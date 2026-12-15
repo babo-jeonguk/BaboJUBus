@@ -1,0 +1,97 @@
+import argparse
+import asyncio
+import json
+import sqlite3
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import get_args
+
+from ._storage import _Store
+from ._subscriptions import EventSubscriptions
+from .config import Config
+from .dispatcher import Dispatcher
+from .doorbell import Channel, Doorbell
+from .prepare import prepare_task
+from .queue import Queue, Task
+from .server import dispatcher_server, worker_server
+
+
+async def dispatch(args, dispatcher: Dispatcher):
+    sources = args.task or ["-"]
+    if sources.count("-") > 1:
+        raise ValueError("Read at most one task from stdin.")
+    tasks = [
+        Task.model_validate_json(sys.stdin.read() if source == "-" else Path(source).read_text(encoding="utf-8"))
+        for source in sources
+    ]
+    return await dispatcher.batch_send(args.batch_id, args.worker, tasks, channel=args.channel)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Dot Doorbell and read-only review task bridge")
+    parser.add_argument("--config", type=Path, default=Path(".babojubus/config.json"))
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("dispatcher", help="Serve the local dispatcher tools on MCP stdio")
+    worker = commands.add_parser("worker", help="Serve the worker tools over Streamable HTTP on loopback")
+    worker.add_argument("--port", type=int, default=8731)
+    worker.add_argument("--oauth", action="store_true", help="Use the configured OAuth issuer instead of static tokens")
+    submit = commands.add_parser("dispatch", help="Register task JSON and request a worker notification.")
+    submit.add_argument("batch_id", help="Unique batch ID; reuse it if retrying the same submission")
+    submit.add_argument("--worker", required=True)
+    submit.add_argument("--task", action="append", metavar="FILE", help="Task JSON file, or - for stdin (default)")
+    submit.add_argument(
+        "--channel", choices=get_args(Channel), default="auto",
+        help="Notification channel: auto (default), smtp, events, or none",
+    )
+    status = commands.add_parser("status", help="Read a batch's delivery state, progress, and review results")
+    status.add_argument("batch_id")
+    status.add_argument("--wait", type=int, default=0, metavar="SECONDS", help="Wait up to this long for task results")
+    prepare = commands.add_parser("prepare", help="Create a review task as JSON from selected Git files")
+    prepare.add_argument("--repo", type=Path, required=True)
+    prepare.add_argument("--project", required=True)
+    prepare.add_argument("--role", choices=["reviewer", "design-checker"], required=True)
+    prepare.add_argument("--effort", choices=["medium", "high"], default="high")
+    prepare.add_argument("--instruction-file", type=Path, required=True)
+    prepare.add_argument("--base", required=True)
+    prepare.add_argument("--head", default="HEAD")
+    prepare.add_argument("--include", action="append", required=True, metavar="FILE")
+    prepare.add_argument(
+        "--artifact", action="append", metavar="ARTIFACT_PATH=LOCAL_FILE",
+        help="Attach an explicitly selected UTF-8 file, including an uncommitted review document",
+    )
+    args = parser.parse_args()
+    try:
+        if args.command == "prepare":
+            task = prepare_task(
+                args.repo, args.role, args.project, args.effort, args.instruction_file,
+                args.base, args.head, args.include, attachments=args.artifact,
+            )
+            print(task.model_dump_json(indent=2))
+            return
+        config = Config.load(args.config)
+        clock = time.time
+        store = _Store(config.database)
+        queue = Queue(store, config.lease_seconds, clock=clock)
+        events = EventSubscriptions(store, clock=clock)
+        if args.command == "worker":
+            if not 1 <= args.port <= 65535:
+                raise ValueError("Port must be between 1 and 65535.")
+            worker_server(queue, config, args.port, events=events, oauth=args.oauth).run(transport="streamable-http")
+        else:
+            bell = Doorbell(store, config, clock=clock, events=events)
+            dispatcher = Dispatcher(queue, config, doorbell=bell)
+            if args.command == "dispatcher":
+                dispatcher_server(dispatcher).run(transport="stdio")
+            elif args.command == "dispatch":
+                print(json.dumps(asyncio.run(dispatch(args, dispatcher)), ensure_ascii=False, indent=2))
+            else:
+                status = dispatcher.batch_status(args.batch_id, wait=args.wait)
+                print(json.dumps(status, ensure_ascii=False, indent=2))
+    except (OSError, ValueError, sqlite3.Error, subprocess.TimeoutExpired) as error:
+        parser.exit(2, f"{error}\n")
+
+
+if __name__ == "__main__":
+    main()

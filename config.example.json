@@ -1,0 +1,9 @@
+{
+  "database": "state.sqlite3",
+  "lease_seconds": 1800,
+  "workers": {
+    "business-dot": {
+      "token_env": "BABOJUBUS_BUSINESS_WORKER_TOKEN"
+    }
+  }
+}

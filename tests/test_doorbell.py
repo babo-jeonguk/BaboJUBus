@@ -1,0 +1,766 @@
+import asyncio
+import os
+import smtplib
+import sqlite3
+import ssl
+import tempfile
+import threading
+import unittest
+from contextlib import closing
+from pathlib import Path
+from unittest.mock import patch
+
+from babojubus._storage import _Store
+from babojubus.config import Config
+from babojubus.dispatcher import Dispatcher
+from babojubus.doorbell import Doorbell
+from babojubus.mcp_events import EventSubscriptions, event_time
+from babojubus.queue import Queue, Task
+from test_mcp_events import URL, ScriptedCallback, signing_secret
+
+
+TASK = Task(
+    role="reviewer", project="Example", instruction="Review the artifact.",
+    allowed_paths=["main.py"], artifacts={"main.py": "pass\n"},
+)
+SENDER = "OWNER@Example.com"
+INBOX = "receiver@workspace.dotmail.com"
+PASSWORD_ENV = "DOORBELL_TEST_PASSWORD"
+AUTO_DISABLED = "SMTP is not configured for this worker and no MCP Events subscription is active."
+
+
+class ScriptedSMTPFactory:
+    def __init__(self, *, error_at=None, error=None):
+        self.calls = []
+        self.error_at = error_at
+        self.error = error
+        self.message = None
+
+    def record(self, operation, *args):
+        self.calls.append((operation, *args))
+        if operation == self.error_at:
+            raise self.error
+
+    def __call__(self, host, port, *, timeout, implicit_tls, context):
+        self.record("connect", host, port, timeout, implicit_tls, context)
+        return self
+
+    def starttls(self, *, context):
+        self.record("starttls", context)
+
+    def ehlo(self):
+        self.record("ehlo")
+
+    def login(self, sender, password):
+        self.record("login", sender, password)
+
+    def send_message(self, message, *, from_addr, to_addrs):
+        self.message = message
+        self.record("send_message", from_addr, to_addrs)
+
+    def close(self):
+        self.record("close")
+
+
+class DoorbellTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.database = str(Path(directory) / "queue.sqlite")
+        self.now = 10_000
+        self.clock = lambda: self.now
+        self.store = _Store(self.database)
+        self.queue = Queue(self.store, 1800, clock=self.clock)
+        self.config = self.make_config()
+        self.callback = ScriptedCallback()
+        self.events = EventSubscriptions(self.store, clock=self.clock, callback=self.callback)
+        self.factory = ScriptedSMTPFactory()
+        self.sleeps = []
+        self.doorbell = self.make_doorbell()
+
+    def make_doorbell(self, store=None, *, config=None, sleeper=None, smtp_factory=None):
+        store = self.store if store is None else store
+        events = EventSubscriptions(
+            store, clock=self.clock, callback=self.callback,
+            sleeper=self.advance_time if sleeper is None else sleeper,
+        )
+        return Doorbell(
+            store, self.config if config is None else config, clock=self.clock, events=events,
+            smtp_factory=self.factory if smtp_factory is None else smtp_factory,
+        )
+
+    async def advance_time(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+    def make_config(self, *, tls=True, smtp=True):
+        return Config(
+            database=self.database,
+            workers={"dot": {"dot_email": INBOX, "owner_email": SENDER}, "other": {}},
+            smtp={"host": "smtp.example.com", "port": 465 if tls else 587, "implicit_tls": tls,
+                  "password_env_by_sender": {"owner@example.com": PASSWORD_ENV}} if smtp else None,
+        )
+
+    async def subscribe(self, url=URL, *, worker="dot", ttl_ms=None):
+        return await self.events.subscribe(worker, url=url, secret=signing_secret(), ttl_ms=ttl_ms)
+
+    async def test_gate_and_replay(self):
+        await self.subscribe()
+        started = asyncio.Event()
+        release = threading.Event()
+        loop = asyncio.get_running_loop()
+
+        def blocked(*_):
+            loop.call_soon_threadsafe(started.set)
+            if not release.wait(3):
+                raise AssertionError("Delivery was not released")
+            return 204, b""
+
+        self.callback.delivery = blocked
+        notice = self.queue.enqueue("batch", "dot", [TASK], "events")
+        store = _Store(self.database)
+        reopened = Queue(store, 1800, clock=self.clock)
+        replay = self.make_doorbell(store)
+        sending = asyncio.create_task(self.doorbell.deliver(notice))
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            current = reopened.status("batch")["notifications"][0]
+            self.assertEqual((current["state"], current["detail"]), ("sending", None))
+            self.assertEqual([(a["state"], a["detail"]) for a in current["attempts"]], [("sending", None)])
+            self.assertEqual(await replay.deliver(notice), {"id": notice, "state": "sending", "detail": None})
+        finally:
+            release.set()
+            result = await sending
+        self.assertEqual(result["state"], "accepted")
+        self.assertEqual(await replay.deliver(notice), result)
+        self.assertEqual(len(self.callback.calls), 2)
+        ring = self.queue.ring("batch", "dot", "manual", "events")
+        self.assertNotEqual(ring, notice)
+        self.assertEqual((await replay.deliver(ring))["state"], "accepted")
+        self.assertEqual(len(self.callback.calls), 3)
+
+    async def test_unknown_notification_and_worker(self):
+        with self.assertRaisesRegex(ValueError, "Unknown notification"):
+            await self.doorbell.deliver("missing")
+        notice = self.queue.enqueue("unknown-worker", "missing", [TASK], "none")
+        for _ in range(2):
+            with self.assertRaisesRegex(ValueError, "^Unknown worker\\.$"):
+                await self.doorbell.deliver(notice)
+            status, = self.queue.status("unknown-worker")["notifications"]
+            self.assertEqual((status["id"], status["state"], status["attempts"]), (notice, "pending", []))
+        restored = self.make_doorbell(config=Config(database=self.database, workers={"missing": {}}))
+        receipt = {"id": notice, "state": "disabled", "detail": "Notification suppressed by channel=none."}
+        self.assertEqual(await restored.deliver(notice), receipt)
+        self.assertEqual(await self.doorbell.deliver(notice), receipt)
+
+    async def test_cancel_during_transport(self):
+        await self.subscribe()
+        started = asyncio.Event()
+        release = threading.Event()
+        loop = asyncio.get_running_loop()
+
+        def blocked(*_):
+            loop.call_soon_threadsafe(started.set)
+            release.wait(3)
+            return 204, b""
+
+        self.callback.delivery = blocked
+        notice = self.queue.enqueue("interrupted", "dot", [TASK], "events")
+        running = asyncio.create_task(self.doorbell.deliver(notice))
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            running.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await running
+        finally:
+            release.set()
+            await asyncio.gather(running, return_exceptions=True)
+        store = _Store(self.database)
+        reopened = Queue(store, 1800, clock=self.clock)
+        self.assertEqual(await self.make_doorbell(store).deliver(notice),
+                         {"id": notice, "state": "sending", "detail": None})
+        self.assertEqual(reopened.status("interrupted")["notifications"][0]["attempts"][0]["state"], "sending")
+
+    async def test_unexpected_transport_failure(self):
+        await self.subscribe()
+        self.queue.enqueue("unexpected", "dot", [TASK], "none")
+        for error in (RuntimeError("unexpected"), sqlite3.OperationalError("callback storage")):
+            def broken(*_):
+                raise error
+
+            self.callback.delivery = broken
+            ring = self.queue.ring("unexpected", "dot", type(error).__name__, "events")
+            with self.assertRaises(type(error)) as caught:
+                await self.doorbell.deliver(ring)
+            self.assertIs(caught.exception, error)
+            self.assertEqual(await self.doorbell.deliver(ring), {"id": ring, "state": "sending", "detail": None})
+            self.assertEqual(self.queue.status("unexpected")["notifications"][-1]["attempts"], [{
+                "transport": "mcp-events", "state": "sending", "detail": None, "updated_at": self.now,
+            }])
+        self.assertEqual(len(self.callback.calls), 3)
+        self.assertEqual(self.sleeps, [])
+
+    async def test_channel_matrix(self):
+        self.enterContext(patch.dict(os.environ, {PASSWORD_ENV: "fixture"}))
+        await self.subscribe()
+        for channel, state, transports in (
+            ("auto", "accepted", ["smtp"]),
+            ("smtp", "accepted", ["smtp"]),
+            ("events", "accepted", ["mcp-events"]),
+            ("none", "disabled", []),
+        ):
+            with self.subTest(channel=channel):
+                self.factory.calls.clear()
+                self.callback.calls.clear()
+                notice = self.queue.enqueue(channel, "dot", [TASK], channel)
+                result = await self.doorbell.deliver(notice)
+                self.assertEqual(result["state"], state)
+                attempts = self.queue.status(channel)["notifications"][0]["attempts"]
+                self.assertEqual([attempt["transport"] for attempt in attempts], transports)
+                self.assertEqual(len(self.callback.calls), transports.count("mcp-events"))
+                self.assertEqual([op for op, *_ in self.factory.calls].count("send_message"),
+                                 transports.count("smtp"))
+                self.assertEqual([op for op, *_ in self.factory.calls].count("connect"), transports.count("smtp"))
+
+        self.events.unsubscribe("dot", url=URL)
+        self.factory.calls.clear()
+        self.callback.calls.clear()
+        self.config = self.make_config(smtp=False)
+        doorbell = self.make_doorbell()
+        for channel, detail in (
+            ("auto", AUTO_DISABLED),
+            ("smtp", "SMTP notification is disabled."),
+            ("events", "No active MCP Events subscription."),
+            ("none", "Notification suppressed by channel=none."),
+        ):
+            with self.subTest(disabled=channel):
+                batch = f"disabled-{channel}"
+                notice = self.queue.enqueue(batch, "dot", [TASK], channel)
+                self.assertEqual(await doorbell.deliver(notice), {"id": notice, "state": "disabled", "detail": detail})
+                self.assertEqual(self.queue.status(batch)["notifications"][0]["attempts"], [])
+        self.assertEqual(self.factory.calls, [])
+        self.assertEqual(self.callback.calls, [])
+
+    async def test_auto_missing_smtp_credential_never_uses_events(self):
+        await self.subscribe()
+        self.callback.calls.clear()
+        detail = "No SMTP credential is configured for this Dot's ChatGPT owner address."
+        for batch, environment in (
+            ("missing-mapping", {PASSWORD_ENV: "fixture"}),
+            ("missing-password", {}),
+            ("empty-password", {PASSWORD_ENV: ""}),
+        ):
+            with self.subTest(batch=batch), patch.dict(os.environ):
+                self.config = self.make_config()
+                if batch == "missing-mapping":
+                    self.config.smtp.password_env_by_sender.clear()
+                os.environ.pop(PASSWORD_ENV, None)
+                os.environ.update(environment)
+                notice = self.queue.enqueue(batch, "dot", [TASK], "auto")
+                self.assertEqual(await self.make_doorbell().deliver(notice), {
+                    "id": notice, "state": "failed", "detail": detail,
+                })
+                self.assertEqual(self.queue.status(batch)["notifications"][0]["attempts"], [{
+                    "transport": "smtp", "state": "failed", "detail": detail, "updated_at": self.now,
+                }])
+        self.assertEqual(self.factory.calls, [])
+        self.assertEqual(self.callback.calls, [])
+
+    async def test_auto_events_when_smtp_unconfigured(self):
+        self.enterContext(patch.dict(os.environ, {PASSWORD_ENV: "fixture"}))
+
+        def timeout(*_):
+            raise TimeoutError("private receiver")
+
+        for worker, config in (("dot", self.make_config(smtp=False)), ("other", self.config)):
+            self.config = config
+            await self.subscribe(worker=worker)
+            doorbell = self.make_doorbell()
+            for delivery, state, count in (
+                (lambda *_: (204, b""), "accepted", 1),
+                (lambda *_: (400, b""), "failed", 1),
+                (timeout, "uncertain", 3),
+            ):
+                with self.subTest(worker=worker, state=state):
+                    self.callback.calls.clear()
+                    self.sleeps.clear()
+                    self.callback.delivery = delivery
+                    batch = f"{worker}-{state}"
+                    notice = self.queue.enqueue(batch, worker, [TASK], "auto")
+                    self.assertEqual((await doorbell.deliver(notice))["state"], state)
+                    attempts = self.queue.status(batch)["notifications"][0]["attempts"]
+                    self.assertEqual([(a["transport"], a["state"]) for a in attempts],
+                                     [("mcp-events", state)] * count)
+                    self.assertEqual(len(self.callback.calls), count)
+                    self.assertEqual(self.sleeps, [1, 2] if count == 3 else [])
+            self.events.unsubscribe(worker, url=URL)
+            self.callback.calls.clear()
+            batch = f"{worker}-unsubscribed"
+            notice = self.queue.enqueue(batch, worker, [TASK], "auto")
+            self.assertEqual(await doorbell.deliver(notice), {"id": notice, "state": "disabled", "detail": AUTO_DISABLED})
+            self.assertEqual(self.queue.status(batch)["notifications"][0]["attempts"], [])
+            self.assertEqual(self.callback.calls, [])
+        self.assertEqual(self.factory.calls, [])
+
+    async def test_auto_event_revocation_preserves_first_failure_without_smtp(self):
+        self.config = self.make_config(smtp=False)
+        await self.subscribe()
+        self.callback.delivery = lambda *_: (503, b"")
+
+        async def unsubscribe(delay):
+            self.assertEqual(delay, 1)
+            self.assertEqual(self.queue.status("vanish")["notifications"][0]["attempts"][0]["state"], "failed")
+            self.events.unsubscribe("dot", url=URL)
+
+        notice = self.queue.enqueue("vanish", "dot", [TASK], "auto")
+        result = await self.make_doorbell(sleeper=unsubscribe).deliver(notice)
+        self.assertEqual((result["state"], result["detail"]), ("failed", "MCP event rejected (HTTP 503)."))
+        attempts = self.queue.status("vanish")["notifications"][0]["attempts"]
+        self.assertEqual([(a["transport"], a["state"]) for a in attempts], [("mcp-events", "failed")])
+        self.assertEqual(len(self.callback.calls), 2)
+        self.assertEqual(self.factory.calls, [])
+
+    async def test_pending_replay_after_reopen(self):
+        self.enterContext(patch.dict(os.environ, {PASSWORD_ENV: "fixture"}))
+        await self.subscribe()
+        pending = {
+            channel: self.queue.enqueue("pending-" + channel, "dot", [TASK], channel)
+            for channel in ("auto", "events")
+        }
+        in_flight = self.queue.enqueue("in-flight", "dot", [TASK], "auto")
+        reserved_at = self.now
+        started = asyncio.Event()
+        release = threading.Event()
+        loop = asyncio.get_running_loop()
+        send_message = self.factory.send_message
+
+        def pause(*args, **kwargs):
+            send_message(*args, **kwargs)
+            loop.call_soon_threadsafe(started.set)
+            if not release.wait(3):
+                raise AssertionError("SMTP send was not released")
+
+        self.factory.send_message = pause
+        running = asyncio.create_task(self.doorbell.deliver(in_flight))
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            running.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await running
+        finally:
+            release.set()
+            await asyncio.gather(running, return_exceptions=True)
+
+        self.now += 5
+        self.config = self.make_config(smtp=False)
+        store = _Store(self.database)
+        reopened = Queue(store, 1800, clock=self.clock)
+        dispatcher = Dispatcher(reopened, self.config, doorbell=self.make_doorbell(store))
+        receipts = {}
+        for channel, notice in pending.items():
+            batch = "pending-" + channel
+            self.assertEqual(reopened.status(batch)["notifications"][0]["state"], "pending")
+            receipts[batch] = await dispatcher.batch_send(batch, "dot", [TASK], channel=channel)
+            self.assertEqual(receipts[batch], {"batch_id": batch, "notification": {
+                "id": notice, "state": "accepted", "detail": "MCP event acknowledged (HTTP 202).",
+            }})
+            attempt, = reopened.status(batch)["notifications"][0]["attempts"]
+            self.assertEqual((attempt["transport"], attempt["state"]), ("mcp-events", "accepted"))
+        deliveries = [call for call in self.callback.calls if not call[-1]]
+        self.assertEqual([call[3]["timestamp"] for call in deliveries], [event_time(reserved_at)] * 2)
+
+        snapshots = {batch: reopened.status(batch) for batch in (*receipts, "in-flight")}
+        for batch, channel in (("pending-auto", "auto"), ("pending-events", "events")):
+            self.assertEqual(await dispatcher.batch_send(batch, "dot", [TASK], channel=channel), receipts[batch])
+        self.assertEqual(await dispatcher.batch_send("in-flight", "dot", [TASK], channel="auto"), {
+            "batch_id": "in-flight", "notification": {"id": in_flight, "state": "sending", "detail": None},
+        })
+        self.assertEqual({batch: reopened.status(batch) for batch in snapshots}, snapshots)
+        self.assertEqual([op for op, *_ in self.factory.calls].count("send_message"), 1)
+        self.assertEqual(len(self.callback.calls), 3)
+
+    async def test_interrupted_reassignment_replays_only_pending_id(self):
+        self.enterContext(patch.dict(os.environ, {PASSWORD_ENV: "fixture"}))
+        await self.subscribe(worker="other")
+        self.queue.enqueue("batch", "dot", [TASK], "none")
+        claim, = self.queue.claim("dot", 1)
+        task = claim["task_id"]
+
+        def fail_assignment(*_):
+            raise RuntimeError("transport interrupted")
+
+        self.callback.delivery = fail_assignment
+        dispatcher = Dispatcher(self.queue, self.config, doorbell=self.doorbell)
+        with self.assertRaisesRegex(RuntimeError, "transport interrupted"):
+            await dispatcher.reassign_task(task, "move", "other")
+        store = _Store(self.database)
+        reopened = Queue(store, 1800, clock=self.clock)
+        assignment, revoked = reopened.status("batch")["notifications"][1:]
+        self.assertEqual((assignment["state"], revoked["state"]), ("sending", "pending"))
+        self.assertEqual([(a["transport"], a["state"]) for a in assignment["attempts"]], [("mcp-events", "sending")])
+        self.assertEqual(revoked["attempts"], [])
+        self.assertEqual(self.factory.calls, [])
+        dispatcher = Dispatcher(reopened, self.config, doorbell=self.make_doorbell(store))
+        replay = await dispatcher.reassign_task(task, "move", "other")
+        self.assertEqual(replay, {"notifications": [
+            {"id": assignment["id"], "state": "sending", "detail": None},
+            {"id": revoked["id"], "state": "accepted",
+             "detail": "SMTP accepted the message. Check task claim status separately."},
+        ]})
+        self.assertEqual(await dispatcher.reassign_task(task, "move", "other"), replay)
+        self.assertEqual([call[3]["data"]["kind"] for call in self.callback.calls if not call[-1]], ["new_assignment"])
+        attempts = reopened.status("batch")["notifications"][-1]["attempts"]
+        self.assertEqual([(a["transport"], a["state"]) for a in attempts], [("smtp", "accepted")])
+        self.assertEqual([op for op, *_ in self.factory.calls].count("send_message"), 1)
+        self.assertIn("Task assignment was revoked.", self.factory.message["Subject"])
+
+    async def test_auto_smtp_gate_cancellation_and_reopen(self):
+        await self.subscribe()
+        self.callback.calls.clear()
+        self.enterContext(patch.dict(os.environ, {PASSWORD_ENV: "fixture"}))
+        started = asyncio.Event()
+        release = threading.Event()
+        closed = threading.Event()
+        loop = asyncio.get_running_loop()
+        send_message = self.factory.send_message
+        close = self.factory.close
+
+        def blocked(*args, **kwargs):
+            send_message(*args, **kwargs)
+            loop.call_soon_threadsafe(started.set)
+            if not release.wait(5):
+                raise AssertionError("SMTP send was not released")
+
+        def mark_closed():
+            close()
+            closed.set()
+
+        self.factory.send_message = blocked
+        self.factory.close = mark_closed
+        notice = self.queue.enqueue("cancel-smtp", "dot", [TASK], "auto")
+        running = asyncio.create_task(self.doorbell.deliver(notice))
+        expected = {"id": notice, "state": "sending", "detail": None}
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            self.assertEqual(await self.make_doorbell().deliver(notice), expected)
+            snapshot = self.queue.status("cancel-smtp")
+            self.assertEqual(snapshot["notifications"][0]["attempts"], [{
+                "transport": "smtp", "state": "sending", "detail": None, "updated_at": self.now,
+            }])
+            running.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await running
+        finally:
+            release.set()
+            await asyncio.gather(running, return_exceptions=True)
+        self.assertTrue(await asyncio.to_thread(closed.wait, 2))
+        store = _Store(self.database)
+        reopened = Queue(store, 1800, clock=self.clock)
+        self.assertEqual(await self.make_doorbell(store).deliver(notice), expected)
+        self.assertEqual(reopened.status("cancel-smtp"), snapshot)
+        self.assertEqual([op for op, *_ in self.factory.calls], ["connect", "login", "send_message", "close"])
+        self.assertEqual(self.callback.calls, [])
+
+    async def test_storage_failures_preserve_durable_progress_without_resending(self):
+        await self.subscribe()
+        self.enterContext(patch.dict(os.environ, {PASSWORD_ENV: "fixture"}))
+        for channel, transport in (("auto", "smtp"), ("events", "mcp-events")):
+            for stage, mutation, states, sends in (
+                ("start", "INSERT ON deliveries", [], 0),
+                ("finish", "UPDATE OF state ON deliveries WHEN NEW.state != 'sending'", ["sending"], 1),
+                ("finalize", "UPDATE OF state ON notifications WHEN OLD.state = 'sending'", ["accepted"], 1),
+            ):
+                with self.subTest(channel=channel, stage=stage):
+                    self.factory.calls.clear()
+                    self.callback.calls.clear()
+                    status = 503 if stage == "finish" else 202
+                    self.callback.delivery = lambda *_: (status, b"")
+                    batch = channel + "-" + stage
+                    notice = self.queue.enqueue(batch, "dot", [TASK], channel)
+                    with closing(sqlite3.connect(self.database)) as db:
+                        db.execute(f"""CREATE TRIGGER reject_write BEFORE {mutation}
+                                       BEGIN SELECT RAISE(ABORT, 'delivery storage unavailable'); END""")
+                        try:
+                            with self.assertRaisesRegex(sqlite3.IntegrityError, "delivery storage unavailable"):
+                                await self.doorbell.deliver(notice)
+                        finally:
+                            db.execute("DROP TRIGGER reject_write")
+
+                    store = _Store(self.database)
+                    reopened = Queue(store, 1800, clock=self.clock)
+                    snapshot = reopened.status(batch)
+                    notification, = snapshot["notifications"]
+                    self.assertEqual([(a["transport"], a["state"]) for a in notification["attempts"]],
+                                     [(transport, state) for state in states])
+                    self.assertEqual(await self.make_doorbell(store).deliver(notice),
+                                     {"id": notice, "state": "sending", "detail": None})
+                    self.assertEqual(reopened.status(batch), snapshot)
+                    operations = [op for op, *_ in self.factory.calls]
+                    smtp_sends = sends if transport == "smtp" else 0
+                    self.assertEqual(operations.count("connect"), smtp_sends)
+                    self.assertEqual(operations.count("send_message"), smtp_sends)
+                    self.assertEqual(len(self.callback.calls), sends - smtp_sends)
+                    self.assertEqual(self.sleeps, [])
+
+    async def test_callback_failure_cancels_sibling_in_backoff(self):
+        await self.subscribe()
+        await self.subscribe(URL + "/broken")
+        backing_off = threading.Event()
+        reaped = asyncio.Event()
+        error = RuntimeError("unexpected callback failure")
+
+        def send(url, *_):
+            if url == URL:
+                return 503, b""
+            if not backing_off.wait(3):
+                raise AssertionError("Sibling did not reach backoff")
+            raise error
+
+        async def hold(seconds):
+            self.assertEqual(seconds, 1)
+            backing_off.set()
+            try:
+                await asyncio.Future()
+            finally:
+                reaped.set()
+
+        self.callback.delivery = send
+        self.callback.calls.clear()
+        notice = self.queue.enqueue("siblings", "dot", [TASK], "events")
+        with self.assertRaises(RuntimeError) as caught:
+            await asyncio.wait_for(self.make_doorbell(sleeper=hold).deliver(notice), 5)
+        self.assertIs(caught.exception, error)
+        self.assertTrue(reaped.is_set())
+        store = _Store(self.database)
+        reopened = Queue(store, 1800, clock=self.clock)
+        snapshot = reopened.status("siblings")
+        self.assertCountEqual([(a["state"], a["detail"]) for a in snapshot["notifications"][0]["attempts"]], [
+            ("failed", "MCP event rejected (HTTP 503)."), ("sending", None),
+        ])
+        self.assertEqual(await self.make_doorbell(store).deliver(notice),
+                         {"id": notice, "state": "sending", "detail": None})
+        self.assertEqual(reopened.status("siblings"), snapshot)
+        self.assertCountEqual([call[0] for call in self.callback.calls], [URL, URL + "/broken"])
+
+    async def test_cancel_during_backoff_preserves_finished_attempt(self):
+        await self.subscribe()
+        self.callback.delivery = lambda *_: (503, b"")
+        waiting = asyncio.Event()
+
+        async def hold(seconds):
+            self.assertEqual(seconds, 1)
+            waiting.set()
+            await asyncio.Future()
+
+        notice = self.queue.enqueue("backoff", "dot", [TASK], "events")
+        running = asyncio.create_task(self.make_doorbell(sleeper=hold).deliver(notice))
+        store = _Store(self.database)
+        reopened = Queue(store, 1800, clock=self.clock)
+        try:
+            await asyncio.wait_for(waiting.wait(), 2)
+            snapshot = reopened.status("backoff")["notifications"][0]
+            self.assertEqual(snapshot["state"], "sending")
+            self.assertEqual(snapshot["attempts"], [{
+                "transport": "mcp-events", "state": "failed",
+                "detail": "MCP event rejected (HTTP 503).", "updated_at": self.now,
+            }])
+        finally:
+            running.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await running
+        self.assertEqual(reopened.status("backoff")["notifications"][0], snapshot)
+        self.assertEqual(await self.make_doorbell(store).deliver(notice),
+                         {"id": notice, "state": "sending", "detail": None})
+        self.assertEqual(len(self.callback.calls), 2)
+
+    async def test_event_retries_are_three_durable_attempts(self):
+        await self.subscribe()
+        responses = iter((408, OSError("connection interrupted"), 503))
+
+        def send(*_):
+            response = next(responses)
+            if isinstance(response, OSError):
+                raise response
+            return response, b""
+
+        self.callback.delivery = send
+        notice = self.queue.enqueue("retry", "dot", [TASK], "events")
+        receipt = {"id": notice, "state": "uncertain", "detail": "MCP event delivery was not acknowledged."}
+        self.assertEqual(await self.doorbell.deliver(notice), receipt)
+        store = _Store(self.database)
+        reopened = Queue(store, 1800, clock=self.clock)
+        self.assertEqual(await self.make_doorbell(store).deliver(notice), receipt)
+        snapshot, = reopened.status("retry")["notifications"]
+        self.assertEqual((snapshot["state"], snapshot["detail"]), (receipt["state"], receipt["detail"]))
+        self.assertEqual(snapshot["attempts"], [
+            {"transport": "mcp-events", "state": "failed", "detail": "MCP event rejected (HTTP 408).",
+             "updated_at": 10_000},
+            {"transport": "mcp-events", "state": "uncertain", "detail": receipt["detail"],
+             "updated_at": 10_001},
+            {"transport": "mcp-events", "state": "failed", "detail": "MCP event rejected (HTTP 503).",
+             "updated_at": 10_003},
+        ])
+        self.assertEqual(self.sleeps, [1, 2])
+
+    async def test_attempt_order_survives_out_of_order_completion(self):
+        second_url = URL + "/second"
+        await self.subscribe(ttl_ms=60_000)
+        await self.subscribe(second_url, ttl_ms=120_000)
+        loop = asyncio.get_running_loop()
+        first_started = asyncio.Event()
+        first_release = threading.Event()
+        second_finished = asyncio.Event()
+
+        def send(url, *_):
+            if url == URL:
+                loop.call_soon_threadsafe(first_started.set)
+                if not first_release.wait(3):
+                    raise AssertionError("First delivery was not released")
+                return 204, b""
+            return 503, b""
+
+        async def revoke_during_backoff(seconds):
+            self.events.unsubscribe("dot", url=second_url)
+            second_finished.set()
+
+        self.callback.delivery = send
+        notice = self.queue.enqueue("order", "dot", [TASK], "events")
+        running = asyncio.create_task(self.make_doorbell(sleeper=revoke_during_backoff).deliver(notice))
+        try:
+            await asyncio.wait_for(first_started.wait(), 2)
+            await asyncio.wait_for(second_finished.wait(), 2)
+            in_flight = self.queue.status("order")["notifications"][0]
+            self.assertEqual(in_flight["state"], "sending")
+            states = [a["state"] for a in in_flight["attempts"]]
+            self.assertCountEqual(states, ["sending", "failed"])
+            self.now += 1
+        finally:
+            first_release.set()
+            result = await running
+        self.assertEqual(result["state"], "accepted")
+        attempts = self.queue.status("order")["notifications"][0]["attempts"]
+        self.assertEqual([(a["state"], a["updated_at"]) for a in attempts],
+                         [("accepted", 10_001) if state == "sending" else ("failed", 10_000)
+                          for state in states])
+
+    async def test_expired_subscription_leaves_no_attempts(self):
+        self.config = self.make_config(smtp=False)
+        subscription = await self.subscribe(ttl_ms=1000)
+        self.now = subscription.expires_at
+        for channel, detail in (("auto", AUTO_DISABLED), ("events", "No active MCP Events subscription.")):
+            with self.subTest(channel=channel):
+                batch = "expiry-" + channel
+                notice = self.queue.enqueue(batch, "dot", [TASK], channel)
+                self.assertEqual(await self.make_doorbell().deliver(notice),
+                                 {"id": notice, "state": "disabled", "detail": detail})
+                self.assertEqual(self.queue.status(batch)["notifications"][0]["attempts"], [])
+        self.assertEqual(len(self.callback.calls), 1)
+        self.assertTrue(self.callback.calls[0][-1])
+        self.assertEqual(self.factory.calls, [])
+
+    async def test_smtp_matrix_and_envelope(self):
+        await self.subscribe()
+        self.callback.calls.clear()
+        self.enterContext(patch.dict(os.environ, {PASSWORD_ENV: "fixture"}))
+        for index, (tls, stage, error, state, detail) in enumerate((
+            (True, None, None, "accepted", "SMTP accepted the message. Check task claim status separately."),
+            (False, None, None, "accepted", "SMTP accepted the message. Check task claim status separately."),
+            (True, "connect", OSError(), "failed", "SMTP did not confirm delivery (OSError)."),
+            (True, "login", smtplib.SMTPServerDisconnected(), "failed",
+             "SMTP did not confirm delivery (SMTPServerDisconnected)."),
+            (True, "send_message", OSError(), "uncertain", "SMTP did not confirm delivery (OSError)."),
+            (True, "send_message", smtplib.SMTPServerDisconnected(), "uncertain",
+             "SMTP did not confirm delivery (SMTPServerDisconnected)."),
+            (True, "send_message", smtplib.SMTPDataError(451, b"hidden"), "failed",
+             "SMTP rejected the message (SMTPDataError)."),
+            (True, "send_message", smtplib.SMTPRecipientsRefused({}), "failed",
+             "SMTP rejected the message (SMTPRecipientsRefused)."),
+            (True, "send_message", smtplib.SMTPSenderRefused(550, b"hidden", SENDER), "failed",
+             "SMTP rejected the message (SMTPSenderRefused)."),
+            (True, "send_message", RuntimeError(), "uncertain", "RuntimeError"),
+            (True, "close", TypeError(), "uncertain", "TypeError"),
+        )):
+            with self.subTest(stage=stage, error=error):
+                config = self.make_config(tls=tls)
+                factory = ScriptedSMTPFactory(error_at=stage, error=error)
+                batch = f"smtp-{index}"
+                notice = self.queue.enqueue(batch, "dot", [TASK], "auto")
+                doorbell = self.make_doorbell(config=config, smtp_factory=factory)
+                result = await doorbell.deliver(notice)
+                self.assertEqual((result["state"], result["detail"]), (state, detail))
+                attempt, = self.queue.status(batch)["notifications"][0]["attempts"]
+                self.assertEqual((attempt["transport"], attempt["state"], attempt["detail"]), ("smtp", state, detail))
+                calls = factory.calls.copy()
+                self.assertEqual(await doorbell.deliver(notice), result)
+                self.assertEqual(factory.calls, calls)
+                self.assertEqual([op for op, *_ in calls].count("connect"), 1)
+                connect = factory.calls[0]
+                self.assertEqual(connect[:5], ("connect", "smtp.example.com", config.smtp.port, 10, tls))
+                self.assertIsInstance(connect[5], ssl.SSLContext)
+                if stage is None:
+                    handshake = [] if tls else [("starttls", connect[5]), ("ehlo",)]
+                    self.assertEqual(factory.calls[1:], [
+                        *handshake, ("login", SENDER, "fixture"), ("send_message", SENDER, [INBOX]), ("close",),
+                    ])
+                if stage != "connect":
+                    self.assertEqual(factory.calls[-1], ("close",))
+
+        config = self.config.model_copy(update={"workers": dict.fromkeys(("dot", "other"), self.config.worker("dot"))})
+        factory = ScriptedSMTPFactory()
+        doorbell = self.make_doorbell(config=config, smtp_factory=factory)
+        batch = "templates"
+        initial = self.queue.enqueue(batch, "dot", [TASK], "smtp")
+        manual = self.queue.ring(batch, "dot", "manual", "smtp")
+        claim = self.queue.claim("dot", 1, batch)[0]
+        task = claim["task_id"]
+        update, = self.queue.change(task, "update", "instruction", "Review again.")
+        assignment, revoked = self.queue.change(task, "move", "reassign", "other")
+        for notice, template, task_id in (
+            (initial, "New tasks have been queued.", None),
+            (manual, "Please check the queued tasks.", None),
+            (update, "Additional instructions were added to a task. Check the latest revision for the in-progress task.", task),
+            (assignment, "A task has been reassigned to you.", task),
+            (revoked, "Task assignment was revoked. Stop any work running under the previous claim.", task),
+        ):
+            self.assertEqual((await doorbell.deliver(notice))["state"], "accepted")
+            message = factory.message
+            subject = f"[dot-bridge] {template} ({batch})"
+            self.assertEqual((message["From"], message["To"], message["Subject"], message["Message-ID"]),
+                             (SENDER, INBOX, subject, f"<{notice}@Example.com>"))
+            task_line = f"Task ID: {task_id}\n" if task_id else ""
+            self.assertEqual(message.get_content(), (
+                f"{subject}\nBatch ID: {batch}\n{task_line}"
+                "Check tasks only through the connected dot-bridge MCP server. Claim new tasks with bridge_claim_tasks, "
+                "and check updated instructions on in-progress tasks with bridge_get_task.\n"
+            ))
+
+        for error in (sqlite3.OperationalError("storage"), asyncio.CancelledError()):
+            factory = ScriptedSMTPFactory(error_at="close", error=error)
+            notice = self.queue.ring("smtp-0", "dot", type(error).__name__, "auto")
+            with self.assertRaises(type(error)):
+                await self.make_doorbell(smtp_factory=factory).deliver(notice)
+            self.assertEqual((await self.doorbell.deliver(notice))["state"], "sending")
+        self.assertEqual(self.callback.calls, [])
+
+    async def test_status_projection(self):
+        await self.subscribe()
+        self.callback.delivery = lambda *_: (200, b"")
+        first = self.queue.enqueue("projection", "dot", [TASK], "events")
+        second = self.queue.ring("projection", "dot", "manual", "none")
+        await self.doorbell.deliver(first)
+        await self.doorbell.deliver(second)
+        status = self.queue.status("projection")
+        self.assertEqual(set(status), {"batch_id", "tasks", "notifications"})
+        self.assertEqual(status["tasks"], [{
+            "task_id": "projection:1", "worker": "dot", "state": "queued", "revision": 1,
+            "claimed_at": None, "lease_until": None, "progress": None, "result": None,
+        }])
+        notifications = status["notifications"]
+        self.assertEqual([notice["id"] for notice in notifications], [first, second])
+        for notice, task_kind in zip(notifications, ("new", "manual")):
+            self.assertEqual(set(notice), {"id", "worker", "kind", "task", "state", "detail", "updated_at", "attempts"})
+            self.assertEqual((notice["kind"], notice["task"]), (task_kind, None))
+            self.assertIsInstance(notice["updated_at"], int)
+        attempt, = notifications[0]["attempts"]
+        self.assertEqual(set(attempt), {"transport", "state", "detail", "updated_at"})
+        self.assertIsInstance(attempt["updated_at"], int)
+        self.assertEqual(notifications[1]["attempts"], [])

@@ -1,0 +1,225 @@
+import asyncio
+import sqlite3
+import tempfile
+import threading
+import unittest
+from contextlib import closing, contextmanager
+from pathlib import Path
+
+from babojubus._storage import _Store
+from babojubus.queue import Queue, Result
+from test_doorbell import TASK
+
+
+INVALID_CLAIM = r"^Task claim is invalid, reassigned, expired, or already finished\.$"
+REVISION_CHANGED = r"^Task revision changed\. Read the task again and incorporate the latest instructions\.$"
+DIFFERENT_RESULT = r"^A different result was already submitted\.$"
+PROOF_REQUIRED = r"^Completed reviews need the requested model, effort and a run reference\. Otherwise report blocked\.$"
+BLOCKED = Result(outcome="blocked", body="Unable to verify execution settings.")
+COMPLETED = Result(outcome="completed", body="Review complete.", model=TASK.model, effort=TASK.effort, run_reference="run-1")
+
+
+class ClaimsTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.database = str(root / "queue.sqlite")
+        self.now = 1000
+        self.queue = Queue(_Store(self.database), 60, clock=self.clock)
+
+    def clock(self):
+        return self.now
+
+    def claim_one(self, batch="batch"):
+        self.queue.enqueue(batch, "dot", [TASK], "none")
+        claim, = self.queue.claim("dot", 1, batch)
+        return claim
+
+    def test_deadline_and_renewal(self):
+        claim = self.claim_one()
+        task, token = claim["task_id"], claim["claim_token"]
+        self.assertEqual(claim["lease_until"], 1060)
+        self.now = 1059
+        self.assertEqual(self.queue.get_task("dot", task, token), {
+            **TASK.model_dump(), "task_id": task, "batch_id": "batch",
+            "revision": 1, "lease_until": 1060, "updates": [],
+        })
+        self.assertEqual(self.queue.status("batch")["tasks"][0]["lease_until"], 1060)
+        renewed = self.queue.progress("dot", task, token, "Reviewing")
+        self.assertEqual(renewed, {"revision": 1, "lease_until": 1119})
+        self.now = 1118
+        self.assertEqual(self.queue.get_task("dot", task, token)["lease_until"], 1119)
+        self.now = 1119
+        operations = (
+            lambda: self.queue.get_task("dot", task, token),
+            lambda: self.queue.progress("dot", task, token, "Still reviewing"),
+            lambda: self.queue.submit("dot", task, token, 1, COMPLETED),
+            lambda: self.queue.submit("dot", task, token, 1, BLOCKED),
+        )
+        for operation in operations:
+            with self.assertRaisesRegex(ValueError, INVALID_CLAIM):
+                operation()
+        self.assertEqual(self.queue.status("batch")["tasks"][0], {
+            "task_id": task, "worker": "dot", "state": "queued", "revision": 1,
+            "claimed_at": 1000, "lease_until": None, "progress": None, "result": None,
+        })
+
+    def test_reclaim_replaces_token_and_preserves_revision(self):
+        first = self.claim_one()
+        task, old_token = first["task_id"], first["claim_token"]
+        self.queue.change(task, "change", "instruction", "Check the boundary.")
+        self.queue.progress("dot", task, old_token, "Reviewing")
+        self.now = first["lease_until"]
+        reclaimed, = self.queue.claim("dot", 1)
+        token = reclaimed["claim_token"]
+        self.assertNotEqual(token, old_token)
+        self.assertEqual((reclaimed["task_id"], reclaimed["revision"], reclaimed["lease_until"]), (task, 2, 1120))
+        with self.assertRaisesRegex(ValueError, INVALID_CLAIM):
+            self.queue.get_task("dot", task, old_token)
+        self.assertEqual(self.queue.get_task("dot", task, token)["updates"], [
+            {"revision": 2, "instruction": "Check the boundary."},
+        ])
+        status, = self.queue.status("batch")["tasks"]
+        self.assertEqual((status["claimed_at"], status["progress"]), (1060, None))
+
+    def test_filtered_claim_counts_all_batches(self):
+        self.queue.enqueue("first", "dot", [TASK] * 5, "none")
+        self.queue.enqueue("second", "dot", [TASK] * 6, "none")
+        self.queue.enqueue("other", "other", [TASK], "none")
+        for limit in (0, 7):
+            with self.assertRaisesRegex(ValueError, r"^Claim 1–6 tasks at a time\.$"):
+                self.queue.claim("dot", limit, "first")
+        first = self.queue.claim("dot", 6, "first")
+        self.assertEqual([claim["task_id"] for claim in first], [f"first:{i}" for i in range(1, 6)])
+        self.now += 1
+        second, = self.queue.claim("dot", 6, "second")
+        self.assertEqual(second["task_id"], "second:1")
+        self.assertEqual(self.queue.claim("dot", 1, "second"), [])
+        other, = self.queue.claim("other", 6)
+        self.assertEqual(other["task_id"], "other:1")
+        self.now = first[0]["lease_until"]
+        self.assertEqual([claim["task_id"] for claim in self.queue.claim("dot", 6, "second")],
+                         [f"second:{i}" for i in range(2, 7)])
+        self.assertEqual(self.queue.claim("dot", 1, "first"), [])
+        self.assertEqual(self.queue.get_task("other", other["task_id"], other["claim_token"])["revision"], 1)
+
+    def test_terminal_replay_precedence(self):
+        for result in (COMPLETED, BLOCKED):
+            with self.subTest(state=result.outcome):
+                batch = result.outcome
+                claim = self.claim_one(batch)
+                task, token = claim["task_id"], claim["claim_token"]
+                self.queue.change(task, "revision-" + batch, "instruction", "Check edge cases.")
+                progress = self.queue.progress("dot", task, token, "Checking")
+                invalid = Result(outcome="completed", body="Missing proof")
+                with self.assertRaisesRegex(ValueError, REVISION_CHANGED):
+                    self.queue.submit("dot", task, token, 1, invalid)
+                for proof in (
+                    invalid,
+                    COMPLETED.model_copy(update={"effort": "medium"}),
+                    COMPLETED.model_copy(update={"run_reference": None}),
+                ):
+                    with self.assertRaisesRegex(ValueError, PROOF_REQUIRED):
+                        self.queue.submit("dot", task, token, 2, proof)
+                receipt = {"task_id": task, "state": result.outcome}
+                self.assertEqual(self.queue.submit("dot", task, token, 2, result), receipt)
+                with self.assertRaisesRegex(ValueError, INVALID_CLAIM):
+                    self.queue.get_task("dot", task, token)
+                self.now = progress["lease_until"] + 1
+                field_values = dict(reversed(list(result.model_dump().items())))
+                identical = Result.model_validate(field_values)
+                self.assertEqual(self.queue.submit("dot", task, token, 2, identical), receipt)
+                for worker, proof_token in (("other", token), ("dot", "incorrect")):
+                    with self.assertRaisesRegex(ValueError, INVALID_CLAIM):
+                        self.queue.submit(worker, task, proof_token, 1, invalid)
+                with self.assertRaisesRegex(ValueError, REVISION_CHANGED):
+                    self.queue.submit("dot", task, token, 1, invalid)
+                with self.assertRaisesRegex(ValueError, DIFFERENT_RESULT):
+                    self.queue.submit("dot", task, token, 2, invalid)
+                with self.assertRaisesRegex(ValueError, INVALID_CLAIM):
+                    self.queue.progress("dot", task, token, "Done")
+                status, = self.queue.status(batch)["tasks"]
+                self.assertEqual(status, {
+                    "task_id": task, "worker": "dot", "state": result.outcome, "revision": 2,
+                    "claimed_at": claim["lease_until"] - 60, "lease_until": None,
+                    "progress": "Checking", "result": result.model_dump(),
+                })
+
+    def test_reassign_uses_one_timestamp(self):
+        claim = self.claim_one()
+        self.now = claim["lease_until"] - 1
+        ids = self.queue.change(claim["task_id"], "move", "reassign", "other")
+        rows = self.queue.status("batch")["notifications"][1:]
+        self.assertEqual([(row["kind"], row["id"], row["updated_at"]) for row in rows], [
+            ("new_assignment", ids[0], self.now), ("revoked", ids[1], self.now),
+        ])
+
+    def test_status_expires_claims_for_other_workers_and_batches(self):
+        self.claim_one()
+        self.queue.enqueue("another", "other", [TASK], "none")
+        other, = self.queue.claim("other", 1, "another")
+        self.queue.progress("other", other["task_id"], other["claim_token"], "Checking")
+        self.now = other["lease_until"]
+        with self.assertRaisesRegex(ValueError, r"^Unknown batch\.$"):
+            self.queue.status("unknown")
+        self.now -= 1
+        self.queue.get_task("other", other["task_id"], other["claim_token"])
+        self.now += 1
+        self.queue.status("batch")
+        self.now -= 1
+        with self.assertRaisesRegex(ValueError, INVALID_CLAIM):
+            self.queue.get_task("other", other["task_id"], other["claim_token"])
+        self.assertEqual(self.queue.status("another")["tasks"], [{
+            "task_id": other["task_id"], "worker": "other", "state": "queued", "revision": 1,
+            "claimed_at": other["lease_until"] - 60, "lease_until": None, "progress": None, "result": None,
+        }])
+
+    async def test_concurrent_queues_share_cross_batch_cap(self):
+        for batch in ("one", "two"):
+            self.queue.enqueue(batch, "dot", [TASK] * 6, "none")
+        reopened = Queue(self.database, 60, clock=self.clock)
+        start = threading.Barrier(2)
+
+        def claim(queue, batch):
+            start.wait(timeout=2)
+            return queue.claim("dot", 6, batch)
+
+        claims = await asyncio.gather(
+            asyncio.to_thread(claim, self.queue, "one"),
+            asyncio.to_thread(claim, reopened, "two"),
+        )
+        self.assertEqual(sorted(map(len, claims)), [0, 6])
+        self.assertEqual(reopened.claim("dot", 1), [])
+
+    def test_reassignment_rolls_back_if_second_notice_fails(self):
+        claim = self.claim_one()
+        task_id, token = claim["task_id"], claim["claim_token"]
+        self.queue.progress("dot", task_id, token, "Reviewing")
+        before = self.queue.status("batch")
+        with self._reject_revoked_insert():
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "revocation unavailable"):
+                self.queue.change(task_id, "move", "reassign", "other")
+        self.assertEqual(self.queue.status("batch"), before)
+        self.assertEqual(self.queue.get_task("dot", task_id, token)["revision"], 1)
+
+        ids = self.queue.change(task_id, "move", "reassign", "other")
+        after = self.queue.status("batch")
+        self.assertEqual([(row["id"], row["kind"], row["worker"]) for row in after["notifications"][1:]], [
+            (ids[0], "new_assignment", "other"), (ids[1], "revoked", "dot"),
+        ])
+        self.assertEqual(after["tasks"], [{
+            "task_id": task_id, "worker": "other", "state": "queued", "revision": 2,
+            "claimed_at": None, "lease_until": None, "progress": None, "result": None,
+        }])
+        with self.assertRaisesRegex(ValueError, INVALID_CLAIM):
+            self.queue.get_task("dot", task_id, token)
+
+    @contextmanager
+    def _reject_revoked_insert(self):
+        with closing(sqlite3.connect(self.database)) as db:
+            db.execute("""CREATE TRIGGER reject_revocation BEFORE INSERT ON notifications
+                          WHEN NEW.kind = 'revoked'
+                          BEGIN SELECT RAISE(ABORT, 'revocation unavailable'); END""")
+            try:
+                yield
+            finally:
+                db.execute("DROP TRIGGER reject_revocation")
