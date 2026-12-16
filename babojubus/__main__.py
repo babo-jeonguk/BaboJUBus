@@ -13,6 +13,7 @@ from ._subscriptions import EventSubscriptions
 from .config import Config, resolve_config_path
 from .dispatcher import Dispatcher
 from .doorbell import Channel, Doorbell
+from .manifest import create_manifest, load_approved_manifest
 from .prepare import prepare_task
 from .queue import Queue, Task
 from .server import dispatcher_server, worker_server
@@ -70,9 +71,24 @@ def main():
         "--artifact", action="append", metavar="ARTIFACT_PATH=LOCAL_FILE",
         help="Attach an explicitly selected UTF-8 file, including an uncommitted review document",
     )
+    manifest_cmd = commands.add_parser("manifest", help="Record approved bindings and task SHA-256 digests in a work manifest")
+    manifest_cmd.add_argument("--work", type=Path, required=True)
+    manifest_cmd.add_argument("--cli", required=True)
+    manifest_cmd.add_argument("--batch-id", required=True)
+    manifest_cmd.add_argument("--worker", required=True)
+    manifest_cmd.add_argument("--channel", choices=get_args(Channel), default="auto")
+    manifest_cmd.add_argument("--task", action="append", required=True, metavar="FILE")
+    submit = commands.add_parser("submit", help="Validate an approved manifest and dispatch its ordered tasks")
+    submit.add_argument("batch_id")
+    submit.add_argument("--worker", required=True)
+    submit.add_argument("--channel", choices=get_args(Channel), default="auto")
+    submit.add_argument("--cli", required=True)
+    submit.add_argument("--work", type=Path, required=True)
+    submit.add_argument("--approved-sha256", required=True)
+    submit.add_argument("--dry-run", action="store_true", help="Validate the approved manifest and task payloads without dispatching")
     args = parser.parse_args()
     try:
-        if args.command in ("prepare", "dispatch", "status") and hasattr(sys.stdout, "reconfigure"):
+        if args.command in ("prepare", "dispatch", "status", "manifest", "submit") and hasattr(sys.stdout, "reconfigure"):
             sys.stdout.reconfigure(encoding="utf-8")
         if args.command == "prepare":
             task = prepare_task(
@@ -81,6 +97,26 @@ def main():
             )
             print(task.model_dump_json(indent=2))
             return
+        if args.command == "manifest":
+            if args.config is None:
+                raise ValueError("Pass --config PATH before manifest.")
+            result = create_manifest(
+                args.work, cli=args.cli, config=args.config, batch_id=args.batch_id,
+                worker=args.worker, channel=args.channel, tasks=args.task,
+            )
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return
+        tasks = None
+        if args.command == "submit":
+            if args.config is None:
+                raise ValueError("Pass --config PATH before submit.")
+            tasks = load_approved_manifest(
+                args.work, args.approved_sha256, cli=args.cli, config=args.config,
+                batch_id=args.batch_id, worker=args.worker, channel=args.channel,
+            )
+            if args.dry_run:
+                print(json.dumps({"verified": True, "tasks": len(tasks)}, ensure_ascii=False, indent=2))
+                return
         config = Config.load(Path(resolve_config_path(args.config)))
         clock = time.time
         store = _Store(config.database)
@@ -97,6 +133,11 @@ def main():
                 dispatcher_server(dispatcher).run(transport="stdio")
             elif args.command == "dispatch":
                 print(json.dumps(asyncio.run(dispatch(args, dispatcher)), ensure_ascii=False, indent=2))
+            elif args.command == "submit":
+                print(json.dumps(
+                    asyncio.run(dispatcher.batch_send(args.batch_id, args.worker, tasks, channel=args.channel)),
+                    ensure_ascii=False, indent=2,
+                ))
             else:
                 status = dispatcher.batch_status(args.batch_id, wait=args.wait)
                 print(json.dumps(status, ensure_ascii=False, indent=2))

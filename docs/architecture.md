@@ -88,6 +88,7 @@ The CLI composes one `_Store` and clock per invocation and passes both to `Queue
 | `babojubus/__main__.py` | CLI entry point and composition of the shared store, clock, queue, subscriptions, and dispatcher. |
 | `babojubus/config.py` | Pydantic config validation (`Config`, `Worker`, `OAuth`, `Smtp`) and bearer token loading. |
 | `babojubus/prepare.py` | Scoped Git snapshot, diff generation (`.dot-bridge/diff.patch`), and local artifact packaging. |
+| `babojubus/manifest.py` | Private work-directory manifest creation and approved-submission validation (digest, bindings, permissions, paths, payload hashes). |
 | `babojubus/queue.py` | Task/result schemas, transaction-scoped claim transitions, and atomic notification reservation. |
 | `babojubus/dispatcher.py` | Coordinates queue mutations with doorbell delivery and `status --wait` polling. |
 | `babojubus/doorbell.py` | `deliver(id)` owns notification replay, routing, durable attempts, and SMTP delivery. |

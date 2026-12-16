@@ -4,7 +4,7 @@ This document covers configuration options, local bearer-token mode, CLI command
 
 ## Configuration (`config.json`)
 
-Config path resolution follows one deterministic order across `dispatcher`, `worker`, `dispatch`, and `status` (`prepare` and `--help` do not load a config):
+Config path resolution follows one deterministic order across `dispatcher`, `worker`, `dispatch`, `submit`, and `status` (`prepare`, `manifest`, and `--help` do not load a config):
 
 1. Explicit global `--config PATH` (before the subcommand). Relative paths are anchored once to the caller's working directory without dereferencing symlinks.
 2. `BABOJUBUS_CONFIG` environment variable (must be an absolute path after optional current-user `~` expansion; no `~user` expansion, blank values, or shell interpolation).
@@ -162,11 +162,11 @@ Build a snapshot task from selected committed Git files, a scoped diff and optio
 - Each task allows up to 100 paths (including the generated diff path and attachment destinations) and 512 KiB of combined UTF-8 artifact content, including snapshots, the diff and its preamble, and explicit attachments. The limit applies to artifact content, not the JSON wire size.
 - `allowed_paths` is a payload allowlist for artifact keys, not a Git or filesystem permission boundary. Dot and its subagents may have independent Git, connector, or filesystem access in their own environment; BaboJUBus neither grants nor restricts it. Review policy permits using only the supplied task materials and is not a sandbox.
 
-### `dispatch`
+### `dispatch`, `manifest`, and `submit`
 
-Register 1–6 ordered task payloads and request a notification. Before dispatching, verify destination approval, confirm any independent permissions in the worker's environment, and screen the exact frozen package—selected sources, deleted/context diff lines, instructions, identifiers, updates, and attachments—for secrets; `prepare` and `dispatch` do not scan payloads. For both single-task and multi-task submissions, write prepared task JSON and a frozen manifest recording `cli`, `config`, `batch_id`, `worker`, `channel`, canonical `work` directory, `task_count`, ordered task paths, and SHA-256 digests into a private directory (`umask 077`, `chmod 700`) and print its path early. Preparation and submission are separate steps: inspect the frozen payload and manifest before dispatching, and do not submit on cancellation. Dispatch through the validated submit recipe linked below so mismatched bindings, wrong directories, malformed/truncated manifests, and changed payloads fail with zero dispatch and no cleanup. Remove the directory only after validated approval and `dispatch` succeed; on an unresolved failure, retain it so you can replay the exact original files without regenerating payloads for the same `batch_id`. A reassignment requires separate approval for the destination worker because revocation cannot recall prior disclosures.
+Register 1–6 ordered task payloads and request a notification. Before dispatching, verify destination approval, confirm any independent permissions in the worker's environment, and screen the exact frozen package—selected sources, deleted/context diff lines, instructions, identifiers, updates, and attachments—for secrets; `prepare`, `manifest`, and `submit` do not scan payloads. Preparation and submission are separate steps: inspect the frozen payload and manifest before dispatching, and do not submit on cancellation. `manifest` and `submit` are POSIX-only consistency checks that verify the complete approved manifest digest, bindings, private directory permissions, ordered task paths, and payload hashes before using the existing queue dispatch; they are local guardrails, not a sandbox, and they never delete files. On an unresolved failure, retain the directory so you can replay the exact original files without regenerating payloads for the same `batch_id`. A reassignment requires separate approval for the destination worker because revocation cannot recall prior disclosures.
 
-Prepare first (no dispatch):
+Prepare locally first (no dispatch):
 
 ```bash
 cli="/absolute/path/to/babojubus"
@@ -175,25 +175,11 @@ config="/absolute/private/path/to/config.json"
 (
   set -euo pipefail
   umask 077
-  hash_file() {
-    if command -v sha256sum >/dev/null 2>&1; then
-      sha256sum "$1" | awk '{print $1}'
-    elif command -v shasum >/dev/null 2>&1; then
-      shasum -a 256 "$1" | awk '{print $1}'
-    else
-      echo "No SHA-256 tool available (need sha256sum or shasum)." >&2
-      return 1
-    fi
-  }
   work="$(mktemp -d "${TMPDIR:-/tmp}/babojubus.XXXXXXXX")"
   chmod 700 "$work"
-  work="$(cd -P -- "$work" && pwd -P)"
   echo "Prepared task directory: $work" >&2
 
   repo="/path/to/repo"
-  worker="personal-dot"
-  batch_id="review-round-1"
-  channel="auto"
   base="$(git --no-replace-objects -C "$repo" rev-parse --verify --end-of-options 'HEAD~1^{commit}')"
   head="$(git --no-replace-objects -C "$repo" rev-parse --verify --end-of-options 'HEAD^{commit}')"
 
@@ -205,18 +191,31 @@ config="/absolute/private/path/to/config.json"
   "$cli" prepare --repo "$repo" --project my-project \
     --role reviewer --instruction-file "$work/tests.md" \
     --base "$base" --head "$head" --include="tests/test_app.py" > "$work/tests.json"
-  app_sha256="$(hash_file "$work/app.json")"
-  tests_sha256="$(hash_file "$work/tests.json")"
-  printf 'cli=%s\nconfig=%s\nbatch_id=%s\nworker=%s\nchannel=%s\nwork=%s\ntask_count=2\ntask=%s\ntask_sha256=%s\ntask=%s\ntask_sha256=%s\n' \
-    "$cli" "$config" "$batch_id" "$worker" "$channel" "$work" "$work/app.json" "$app_sha256" "$work/tests.json" "$tests_sha256" > "$work/bindings.txt"
 )
 ```
 
-Inspect the exact frozen task JSON files and bindings for secrets and confirm destination approval. After approval, use the validated Step 2 submit recipe in the [workflow reference](../skills/babojubus/references/workflow.md) with `work` set to the printed directory and `cli`, `config`, `batch_id`, `worker`, and `channel` set to the approved values. It verifies the private directory identity, approved manifest bindings, ordered task count/paths, and SHA-256 payload digests before dispatching with the trusted CLI/config, refuses mismatches without dispatch or deletion, and removes the directory only after confirmed success.
+Set `work` to the printed directory and record the intended bindings and ordered task hashes with `manifest`; it writes `manifest.json` (`0600`) and prints its path and SHA-256 without dispatching or deleting files:
 
-- Omit `--task` or pass `--task -` to read one task JSON from stdin (note: piping directly does not retain the payload for retry if `dispatch` ends uncertainly). Repeat `--task FILE` up to six times, in submission order.
+```bash
+"$cli" --config "$config" manifest --work "$work" --cli "$cli" \
+  --batch-id "review-round-1" --worker "personal-dot" --channel "auto" \
+  --task "$work/app.json" --task "$work/tests.json"
+```
+
+Inspect the exact frozen task JSON files and `manifest.json` for secrets and confirm destination approval; record the printed digest as `manifest_sha256`. After approval, submit the exact approved manifest:
+
+```bash
+"$cli" --config "$config" submit "review-round-1" --worker "personal-dot" \
+  --channel "auto" --cli "$cli" --work "$work" \
+  --approved-sha256 "$manifest_sha256"
+```
+
+- `manifest` requires literal absolute `--config`, `--cli`, and `--work` paths, a user-owned POSIX work directory without group/other permissions (not a symlink), and 1–6 unique regular task JSON files directly inside it. It refuses to overwrite an existing `manifest.json`. On platforms without POSIX permission verification it fails closed; use directly inspected `dispatch` or a POSIX/WSL workflow there.
+- `submit` recomputes the manifest SHA-256 in constant time, parses the complete UTF-8/JSON manifest with byte-level checks and duplicate-key rejection, compares all bindings against the supplied approved values, verifies task containment and hashes, then dispatches the parsed task objects through the same queue path as `dispatch`. `--dry-run` performs the same validation without loading config or touching the queue, which is useful before MCP `bridge_batch_send`. Any validation failure exits with status 2 before queue mutation or file deletion.
+- Files are never deleted automatically. Remove the work directory manually only after confirmed success or explicit abandonment; never regenerate payloads under the same `batch_id` if originals are lost.
+- Direct `dispatch` remains available when you do not need a manifest: omit `--task` or pass `--task -` to read one task JSON from stdin (piping does not retain the payload for retry), or repeat `--task FILE` up to six times in submission order.
 - `--channel` defaults to `auto`, as does MCP `bridge_batch_send`.
-- After an uncertain response, never regenerate task payloads for the same `batch_id`: replay `dispatch` with the exact original task files in their original order, the same `config`, `worker`, `channel`, and `batch_id` so the server verifies `submission_hash`. Changed inputs fail with a conflict. Pass `--channel events` when retrying a batch submitted under the previous CLI default of `events`.
+- After an uncertain response, never regenerate task payloads for the same `batch_id`: replay the exact original command/manifest with the same `config`, `worker`, `channel`, and `batch_id` so the server verifies `submission_hash`. Changed inputs fail with a conflict. Pass `--channel events` when retrying a batch submitted under the previous CLI default of `events`.
 
 ### `status`
 

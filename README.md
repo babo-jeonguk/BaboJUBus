@@ -172,45 +172,44 @@ Or copy `skills/babojubus/` (and optionally `skills/setup-babojubus/`) into your
 
 ### 1. Check the MCP connection without notifications
 
-In Bash, set the worktree, request file, and refs to the inputs authorized for this review. Before preparing, confirm whether Dot or its subagents can independently access the repository or other connectors, and screen the request, selected files, deleted/context diff lines, and attachments for secrets. `prepare` reads exact committed regular files and includes the pinned commit SHAs in `.dot-bridge/diff.patch`; it and `dispatch` do not scan payloads or restrict independent worker permissions. Write the prepared JSON and submission bindings into a private directory (`umask 077`, `chmod 700`) and inspect the frozen task JSON and `bindings.txt` before submitting.
+In Bash, set the worktree, request file, and refs to the inputs authorized for this review. Before preparing, confirm whether Dot or its subagents can independently access the repository or other connectors, and screen the request, selected files, deleted/context diff lines, and attachments for secrets. `prepare` reads exact committed regular files and includes the pinned commit SHAs in `.dot-bridge/diff.patch`; `prepare`, `manifest`, and `submit` do not scan payloads or restrict independent worker permissions. Write prepared task JSON into a user-private directory (`umask 077`, `chmod 700`); local preparation needs only `cli`:
 
 ```bash
 (
   set -euo pipefail
   umask 077
-  hash_file() {
-    if command -v sha256sum >/dev/null 2>&1; then
-      sha256sum "$1" | awk '{print $1}'
-    elif command -v shasum >/dev/null 2>&1; then
-      shasum -a 256 "$1" | awk '{print $1}'
-    else
-      echo "No SHA-256 tool available (need sha256sum or shasum)." >&2
-      return 1
-    fi
-  }
   work="$(mktemp -d "${TMPDIR:-/tmp}/babojubus.XXXXXXXX")"
   chmod 700 "$work"
-  work="$(cd -P -- "$work" && pwd -P)"
   echo "Prepared task directory: $work" >&2
 
   repo="/path/to/your-repo"
   request="/path/to/review-request.md"
-  worker="personal-dot"
-  batch_id="test-none-1"
-  channel="none"
   base="$(git --no-replace-objects -C "$repo" rev-parse --verify --end-of-options 'HEAD~1^{commit}')"
   head="$(git --no-replace-objects -C "$repo" rev-parse --verify --end-of-options 'HEAD^{commit}')"
 
   "$cli" prepare --repo "$repo" --project your-project \
     --role reviewer --effort high --instruction-file "$request" \
     --base "$base" --head "$head" --include="path/to/changed-file.py" > "$work/task-1.json"
-  task_sha256="$(hash_file "$work/task-1.json")"
-  printf 'cli=%s\nconfig=%s\nbatch_id=%s\nworker=%s\nchannel=%s\nwork=%s\ntask_count=1\ntask=%s\ntask_sha256=%s\n' \
-    "$cli" "$config" "$batch_id" "$worker" "$channel" "$work" "$work/task-1.json" "$task_sha256" > "$work/bindings.txt"
 )
 ```
 
-Stop here to inspect the exact frozen task JSON and bindings for secrets and confirm destination approval; do not dispatch if anything is wrong. After approval, use the validated Step 2 submit recipe in the [workflow reference](skills/babojubus/references/workflow.md) with `work` set to the printed directory and `cli`, `config`, `batch_id`, `worker`, and `channel` set to the approved values. It verifies the private directory identity, approved manifest bindings, ordered task count/paths, and SHA-256 payload digests before dispatching with the trusted CLI/config, refuses mismatches without dispatch or deletion, and removes the directory only after confirmed success.
+Set `work` to the printed directory and record the intended bindings in a manifest. The Python CLI writes `manifest.json` inside `work` and prints its SHA-256 without dispatching or deleting files:
+
+```bash
+"$cli" --config "$config" manifest --work "$work" --cli "$cli" \
+  --batch-id "test-none-1" --worker "personal-dot" --channel "none" \
+  --task "$work/task-1.json"
+```
+
+Inspect the frozen task JSON and `manifest.json` for secrets and confirm destination approval; record the printed SHA-256 as `manifest_sha256`. After approval, submit the exact approved manifest. The CLI verifies the manifest digest, approved bindings, POSIX private directory permissions, ordered task paths, and payload hashes before using the existing queue dispatch, and exits without dispatch or file deletion on any mismatch:
+
+```bash
+"$cli" --config "$config" submit "test-none-1" --worker "personal-dot" \
+  --channel "none" --cli "$cli" --work "$work" \
+  --approved-sha256 "$manifest_sha256"
+```
+
+These checks are local consistency guardrails, not a sandbox. Files are never deleted automatically; remove the directory manually after confirmed success if desired.
 
 `--channel none` suppresses notification delivery only, not disclosure: the queued payload is still retrievable by the authorized worker. Ask Dot directly to claim and process that batch over MCP, then check that the task moves from `queued` to `claimed` and reaches `completed`, `unverified`, or `blocked`.
 
@@ -220,7 +219,7 @@ Stop here to inspect the exact frozen task JSON and bindings for secrets and con
 
 ### 2. Test automatic notification delivery
 
-Once the manual check works, repeat the prepare step and validated submit recipe above with a fresh `batch_id="test-auto-1"` and `channel="auto"` against the same `config` and `worker`, then wait for completion:
+Once the manual check works, repeat the prepare, manifest, and approved submit steps above with a fresh `batch_id="test-auto-1"` and `channel="auto"` against the same `config` and `worker`, then wait for completion:
 
 ```bash
 "$cli" --config "$config" status "test-auto-1" --wait 120
