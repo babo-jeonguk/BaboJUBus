@@ -1,0 +1,50 @@
+#!/bin/sh
+# Enforce the commit convention documented in docs/development.md.
+set -eu
+
+message_file=$1
+cleaned=$(mktemp)
+trap 'rm -f "$cleaned"' EXIT
+
+# Match Git's cleanup of comments and the verbose-diff scissors line.
+awk '
+    /^# ------------------------ >8 ------------------------$/ { exit }
+    /^#/ { next }
+    { print }
+' "$message_file" > "$cleaned"
+
+header=$(awk 'NF { print; exit }' "$cleaned")
+format_exempt=0
+case "$header" in
+    "Merge "*|'Revert "'*|"fixup! "*|"squash! "*|"amend! "*)
+        format_exempt=1
+        ;;
+esac
+
+if [ "$format_exempt" -eq 0 ]; then
+    if ! printf '%s\n' "$header" | grep -Eq '^[a-z]+(\([^)]+\))?!?: .+'; then
+        echo "commit-msg: first line must be '<type>: <subject>'" >&2
+        exit 1
+    fi
+
+    type=$(printf '%s\n' "$header" | sed -E 's/^([a-z]+).*/\1/')
+    case " feat fix refactor docs test chore style ci perf revert " in
+        *" $type "*)
+            ;;
+        *)
+            echo "commit-msg: commit type is not allowed" >&2
+            echo "commit-msg: use feat, fix, refactor, docs, test, chore, style, ci, perf, or revert" >&2
+            exit 1
+            ;;
+    esac
+
+    subject=${header#*: }
+    length=$(printf '%s' "$subject" | wc -m | tr -d ' ')
+    if [ "$length" -gt 50 ]; then
+        echo "commit-msg: subject is $length characters; keep it at 50 or fewer" >&2
+        exit 1
+    fi
+fi
+
+root=$(git rev-parse --show-toplevel)
+"$root/scripts/check-public-content.sh" < "$cleaned"
