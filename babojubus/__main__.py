@@ -32,7 +32,7 @@ async def dispatch(args, dispatcher: Dispatcher):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Dot Doorbell and read-only review task bridge")
+    parser = argparse.ArgumentParser(description="MCP task bridge and doorbell for read-only code reviews and design checks")
     parser.add_argument(
         "--config", default=None, metavar="PATH",
         help="Config file path (defaults to BABOJUBUS_CONFIG or the platform's per-user config path)",
@@ -57,7 +57,7 @@ def main():
     status = commands.add_parser("status", help=status_help, description=status_help)
     status.add_argument("batch_id")
     status.add_argument("--wait", type=int, default=0, metavar="SECONDS", help="Wait up to this long for task results")
-    prepare = commands.add_parser("prepare", help="Create a review task as JSON from selected Git files")
+    prepare = commands.add_parser("prepare", help="Create a snapshot review task as JSON from selected committed Git files")
     prepare.add_argument("--repo", type=Path, required=True)
     prepare.add_argument("--project", required=True)
     prepare.add_argument("--role", choices=["reviewer", "design-checker"], required=True)

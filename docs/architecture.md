@@ -18,7 +18,7 @@ ChatGPT Dot ──────────────────────�
 ```
 
 - **Dispatcher** (`babojubus dispatcher` or `dispatch`/`status` CLI) writes batches, follow-up instructions, and reassignments to SQLite, then delivers doorbell notifications.
-- **Worker** (`babojubus worker`) exposes authenticated read-only task tools and draft MCP Events endpoints (`events/list`, `events/subscribe`, `events/unsubscribe`) over Streamable HTTP.
+- **Worker** (`babojubus worker`) exposes authenticated claim, retrieval, lease/progress, and result tools plus draft MCP Events endpoints (`events/list`, `events/subscribe`, `events/unsubscribe`) over Streamable HTTP.
 - Both MCP servers publish protocol-level `InitializeResult.instructions`, parameter and model (`Task`/`Result`) schema descriptions, and `ToolAnnotations` (no MCP `prompts` or `resources` in v0.1).
 - Both processes share SQLite. `BEGIN IMMEDIATE` serializes claims, lease expirations, and notification reservations across connections.
 
@@ -55,11 +55,11 @@ The CLI composes one `_Store` and clock per invocation and passes both to `Queue
 
 ## Data boundaries
 
-- **Read boundary:** `prepare_task` pins both Git commits with object replacements disabled, then checks exact literal paths against both commit trees at the worktree root. Only regular blobs may be included. It validates add, delete, and modify records from the same invocation that produces the patch, then reads the selected head blobs by object ID. `.dot-bridge/diff.patch` begins with resolved commit SHAs and the preamble counts toward the artifact budget. The UTF-8 instruction comes from `--instruction-file` and is validated after trimming (1–16,000 characters). Explicit `--artifact` UTF-8 files are also supported. All `allowed_paths` must be normalized relative POSIX paths without `..`, backslashes, or control characters.
+- **Local packaging boundary (`prepare`):** `prepare_task` pins both Git commits with object replacements disabled, then checks exact literal paths against both commit trees at the worktree root. Only regular blobs may be included. It validates add, delete, and modify records from the same invocation that produces the patch, then reads the selected head blobs by object ID. Unchanged selected content comes from the head commit and deleted files appear only in the diff. `.dot-bridge/diff.patch` begins with resolved commit SHAs and the preamble counts toward the artifact budget. The UTF-8 instruction comes from `--instruction-file` and is validated after trimming (1–16,000 characters). Explicit `--artifact` UTF-8 files are also supported and may be uncommitted. All `allowed_paths` must be normalized relative POSIX paths without `..`, backslashes, or control characters. This packaging step does not configure worker permissions, verify what tools the worker uses, or include untracked/ignored working-tree files unless explicitly attached. It also does not restrict independent Git, connector, or filesystem access that Dot or its subagents may have in their own environment; review policy permits using only the supplied task materials and is not a sandbox.
 - **Storage boundary:** `_Store` creates the database parent directory with mode `0700` and the SQLite file with mode `0600`. It stores batches, task payloads/artifacts, claims, revisions, delivery attempts, and MCP Events webhook subscriptions (including signing secrets).
-- **Network egress boundary:**
-  - Outbound MCP Events webhooks and SMTP messages contain only metadata (`batch_id`, `kind`, and optional `task_id`), never code, diffs, or task instructions.
-  - Task payloads and artifacts are returned only over the authenticated `/mcp` endpoint to the worker holding a live `claim_token`.
+- **Bridge notification and retrieval boundary:**
+  - Outbound notices sent by the bridge (MCP Events webhooks and SMTP messages) contain only metadata (`batch_id`, `kind`, and optional `task_id`), never code, diffs, or task instructions; keep IDs non-sensitive. These delivery controls apply to the bridge only, not to SQLite, local copies of task JSON, or independent integrations.
+  - The bridge returns task payloads and artifacts only over the authenticated `/mcp` endpoint to the worker holding a live `claim_token`. `allowed_paths` is a payload allowlist for artifact keys, not a Git or filesystem permission boundary.
 
 ## Security controls
 

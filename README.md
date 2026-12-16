@@ -1,14 +1,14 @@
 # BaboJUBus
 
-A read-only MCP task bridge and doorbell between local coding agents and ChatGPT Dot.
+An MCP task bridge and doorbell for read-only code reviews and design checks between local coding agents and ChatGPT Dot.
 
-Pack selected Git files, diffs, and review documents from a local repository, wake ChatGPT Dot over Dot Mail or MCP Events, and collect structured findings without giving the remote worker direct access to your workspace.
+BaboJUBus delivers selected snapshots, a scoped diff and optional attachments. It neither grants nor restricts independent Git, connector or filesystem access. Dot and its subagents may have such access through their own environment. For BaboJUBus reviews, policy permits using only the supplied task materials; it is not a sandbox.
 
 ## Requirements
 
 - **Local host:** Python 3.11 or later and Git.
 - **ChatGPT Dot connection:** A public HTTPS endpoint (TLS reverse proxy or supported Secure MCP Tunnel) and an OAuth 2.1 provider supporting authorization code + PKCE with RS256 access tokens.
-- **Current scope:** Read-only `reviewer` and `design-checker` roles targeting `gpt-6.3-astra` (`medium` or `high` effort).
+- **Current scope:** `reviewer` and `design-checker` roles (read-only by policy) targeting `gpt-6.3-astra` (`medium` or `high` effort).
 
 ## Install
 
@@ -172,7 +172,7 @@ Or copy `skills/babojubus/` (and optionally `skills/setup-babojubus/`) into your
 
 ### 1. Check the MCP connection without notifications
 
-In Bash, set the worktree, request file, and refs to the inputs authorized for this review. `prepare` reads exact committed regular files and includes the pinned commit SHAs in `.dot-bridge/diff.patch`. Write the prepared JSON and submission bindings into a private directory (`umask 077`, `chmod 700`) and remove it only after `dispatch` succeeds—if a submission ends uncertainly, replay the exact saved file rather than regenerating payloads for the same `batch_id`.
+In Bash, set the worktree, request file, and refs to the inputs authorized for this review. Before preparing, confirm whether Dot or its subagents can independently access the repository or other connectors, and screen the request, selected files, deleted/context diff lines, and attachments for secrets. `prepare` reads exact committed regular files and includes the pinned commit SHAs in `.dot-bridge/diff.patch`; it and `dispatch` do not scan payloads or restrict independent worker permissions. Inspect the frozen task JSON before dispatching. Write the prepared JSON and submission bindings into a private directory (`umask 077`, `chmod 700`) and remove it only after `dispatch` succeeds—if a submission ends uncertainly, replay the exact saved file rather than regenerating payloads for the same `batch_id`.
 
 ```bash
 (
@@ -206,7 +206,7 @@ In Bash, set the worktree, request file, and refs to the inputs authorized for t
 )
 ```
 
-`--channel none` still queues the task while suppressing notification delivery. Ask Dot directly to claim and process that batch over MCP, then check that the task moves from `queued` to `claimed` and reaches `completed`, `unverified`, or `blocked`.
+`--channel none` suppresses notification delivery only, not disclosure: the queued payload is still retrievable by the authorized worker. Ask Dot directly to claim and process that batch over MCP, then check that the task moves from `queued` to `claimed` and reaches `completed`, `unverified`, or `blocked`.
 
 ```bash
 "$cli" --config "$config" status "test-none-1"
@@ -233,7 +233,8 @@ See [Running in the background](docs/reference.md#running-in-the-background) for
 - **From another repository with an AI coding agent:** Ask your agent to send a code review or design check through BaboJUBus (the installed `babojubus` skill guides `prepare`, dispatch, and status polling using your registered `dot-bridge-dispatcher` MCP server or installed `babojubus` CLI).
 - **Code reviews:** Run `babojubus prepare --role reviewer` with `--base`, `--head`, and `--include` for each file to inspect.
 - **Design checks:** Run `babojubus prepare --role design-checker`, pass an existing commit SHA (not an unborn `HEAD`) to both `--base` and `--head` when no code changes are committed yet, include at least one committed regular file with `--include`, and attach uncommitted docs with `--artifact "design.md=/path/to/design.md"`.
-- **Batching and follow-ups:** Pass `--task` up to 6 times per batch (or call `bridge_batch_send` over MCP). Use `bridge_add_instruction` to send follow-up guidance mid-review, or `bridge_reassign_task` to move a task to another worker.
+- **Before dispatch:** Confirm independent permissions in the worker's environment, screen the frozen payload for secrets, and remember that `allowed_paths` limits supplied payload keys rather than what a Git-capable worker could read.
+- **Batching and follow-ups:** Pass `--task` up to 6 times per batch (or call `bridge_batch_send` over MCP). `bridge_add_instruction` only appends in-scope guidance and cannot broaden artifacts or `allowed_paths`; use a new task or batch for expanded scope. `bridge_reassign_task` requires separate approval for the destination worker because revocation cannot recall prior disclosures.
 
 All CLI flags, config precedence rules, MCP tools, notification channels, background service templates, and troubleshooting steps are in [Configuration and reference](docs/reference.md).
 
@@ -243,14 +244,14 @@ All CLI flags, config precedence rules, MCP tools, notification channels, backgr
 - **Update:**
   - With **Option A** (tool install), run `uv tool upgrade babojubus` or `pipx upgrade babojubus` (for pinned Git refs, reinstall with the new `@<commit-or-tag>` via `uv tool install --reinstall ...` or `pipx install --force ...`, and verify the installed revision even if the package version did not change).
   - With **Option B** (source checkout), fast-forward your checkout (`git pull --ff-only`) and reinstall with `.venv/bin/pip install -e .`.
-- **Rollout order:** Upgrade readers, including the CLI and dispatcher, reconnect stdio `dot-bridge-dispatcher` sessions, and update the installed Agent Skill first. Then restart `babojubus worker`, refresh the BaboJUBus MCP plugin in ChatGPT, and update Dot's custom instructions. See [Rolling upgrade](docs/reference.md#rolling-upgrade).
+- **Rollout order:** Upgrade readers, including the CLI and dispatcher, reconnect stdio `dot-bridge-dispatcher` sessions, and update the installed Agent Skills first. Then restart `babojubus worker`, refresh the BaboJUBus MCP plugin in ChatGPT to reload tool metadata, and have the owner update saved Dot custom instructions and separate automation handoffs. Use a nonsensitive smoke test. See [Rolling upgrade](docs/reference.md#rolling-upgrade).
 - **Remove:** Ask Dot to unsubscribe from `bridge.work_available` (if used) and remove the custom MCP plugin in ChatGPT, stop and disable your worker and tunnel services, remove `dot-bridge-dispatcher` from your local MCP config and any installed skill, then uninstall the CLI (`uv tool uninstall babojubus` / `pipx uninstall babojubus`) or delete the source checkout.
   - With **Option A** (or Option B using a per-user config outside the checkout), your private `config.json` and SQLite state remain intact until you delete them explicitly.
   - With **Option B** storing `.babojubus/` inside the checkout, check where `config.json` and `state.sqlite3` (plus any `-wal`/`-shm` sidecars) live and back them up or move them outside the checkout before deleting the directory.
 
 ## Known limits
 
-- **Read-only roles only.** Workers can only inspect the selected Git snapshots, diff, and attached UTF-8 files (up to 512 KiB per task, 16,000 instruction characters, 6 tasks per batch, 6 active leases per worker).
+- **Read-only roles by policy, not a sandbox.** Workers are instructed to inspect only the supplied task materials, but Dot and its subagents may have independent Git, connector, or filesystem access; `allowed_paths` is a payload allowlist, not a permission boundary. Snapshot tasks carry selected committed Git files, a scoped diff, and optional UTF-8 attachments (up to 512 KiB per task, 16,000 instruction characters, 6 tasks per batch, 6 active leases per worker).
 - **Three terminal outcomes.** `completed` reports a substantive answer with verified matching execution evidence. `unverified` reports an answer with missing, partial, or mismatched evidence. `blocked` reports that the worker could not answer. Legacy `blocked` results may contain full findings. Read `result.body` in all cases.
 - **Self-reported execution metadata.** The queue checks reported `model`, `effort`, and `run_reference` for consistency with the outcome. Verify actual execution in Dot or the connected runtime's logs.
 - **Dot runtime constraints.** Whether a personal Dot can enforce per-subagent model and reasoning effort settings, and whether Dot Mail can route directly to a specific subagent, is not confirmed in public OpenAI documentation ([Getting started with your Dot](https://help.openai.com/en/articles/20001530-getting-started-with-your-dot) · [Choosing a model in ChatGPT](https://help.openai.com/en/articles/20001354-choosing-a-model-in-chatgpt)).

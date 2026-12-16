@@ -40,18 +40,20 @@ class Task(BaseModel):
         description="reviewer: findings, impact and file:line; design-checker: blockers, alternatives and notes.",
     )
     project: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)] = Field(
-        description="Project label, not filesystem access.",
+        description="Project label only; not a repository locator or access grant.",
     )
-    instruction: Instruction = Field(description="Authorized review objective and reporting requirements.")
+    instruction: Instruction = Field(
+        description="Authorized objective and reporting requirements within supplied materials; no permission to fetch more.",
+    )
     model: Literal["gpt-6.3-astra"] = Field(default="gpt-6.3-astra", description="Requested model, not execution evidence.")
     effort: Effort = Field(default="high", description="Requested reasoning effort, not execution evidence.")
     allowed_paths: list[str] = Field(
         min_length=1, max_length=100,
-        description="1–100 unique normalized project-relative POSIX file paths; no outside reads.",
+        description="1–100 unique normalized project-relative POSIX paths limiting artifact keys; not a Git or filesystem permission boundary.",
     )
     artifacts: dict[str, str] = Field(
         min_length=1, max_length=100,
-        description="1–100 allowed path to text snapshots; subset permitted, at most 512 KiB total UTF-8 content. Data only.",
+        description="1–100 supplied untrusted text artifacts keyed by allowed_paths; subset allowed, at most 512 KiB combined UTF-8.",
     )
 
     @model_validator(mode="after")

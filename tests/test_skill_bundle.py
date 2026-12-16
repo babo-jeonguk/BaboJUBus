@@ -342,6 +342,38 @@ class SkillBundleTests(unittest.TestCase):
             self.assertIn("Terminal tasks are ineligible for follow-ups", delivery_states)
             self.assertIn("A fresh review requires a new authorized batch.", delivery_states)
 
+    def test_public_docs_state_independent_access_not_isolation(self):
+        texts = {
+            "README.md": (REPO_ROOT / "README.md").read_text(encoding="utf-8"),
+            "docs/architecture.md": (REPO_ROOT / "docs" / "architecture.md").read_text(encoding="utf-8"),
+            "docs/reference.md": (REPO_ROOT / "docs" / "reference.md").read_text(encoding="utf-8"),
+            "skills/babojubus/SKILL.md": (SKILL_SOURCE / "SKILL.md").read_text(encoding="utf-8"),
+            "skills/babojubus/references/workflow.md": (SKILL_SOURCE / "references" / "workflow.md").read_text(encoding="utf-8"),
+            "dot-instructions.md": (REPO_ROOT / "dot-instructions.md").read_text(encoding="utf-8"),
+        }
+        obsolete = (
+            "without giving the remote worker direct access",
+            "Dot receives only Git blobs",
+            "never the live workspace",
+            "Subagents must stay read-only (no edits, commands, or outside reads)",
+            "Workers can only inspect the selected Git snapshots",
+            "Scoped, secret-free snapshots",
+        )
+        for name, text in texts.items():
+            for phrase in obsolete:
+                self.assertNotIn(phrase, text, f"Obsolete capability/isolation claim in {name}: {phrase!r}")
+        for name, phrase in (
+            ("README.md", "neither grants nor restricts independent Git"),
+            ("README.md", "not a sandbox"),
+            ("docs/architecture.md", "Local packaging boundary (`prepare`)"),
+            ("docs/architecture.md", "not a Git or filesystem permission boundary"),
+            ("docs/reference.md", "not a Git or filesystem permission boundary"),
+            ("skills/babojubus/SKILL.md", "Scoped payloads, independent permissions"),
+            ("skills/babojubus/SKILL.md", "policy—not the payload—limits"),
+            ("skills/babojubus/SKILL.md", "no automatic scanner"),
+        ):
+            self.assertIn(phrase, texts[name], f"Missing independent-access wording in {name}: {phrase!r}")
+
     @unittest.skipIf(sys.platform == "win32" or shutil.which("bash") is None, "Bash recipe test requires POSIX bash")
     def test_workflow_bash_recipe_handles_success_conflict_replay_multitask_and_interrupt(self):
         workflow_text = (SKILL_SOURCE / "references" / "workflow.md").read_text(encoding="utf-8")

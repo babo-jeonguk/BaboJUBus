@@ -51,7 +51,7 @@ def _selected_patch(output: bytes, expected: dict[bytes, bytes]) -> str:
 
 def prepare_task(repo: Path, role: str, project: str, effort: str, instruction: Path,
                  base: str, head: str, includes: list[str], *, attachments: list[str] | None = None) -> Task:
-    """Build a task from selected Git snapshots, a request, and explicit local text files."""
+    """Build a snapshot task from selected committed Git files, a scoped diff, and explicit local text files."""
 
     def git(*arguments: str) -> bytes:
         process = subprocess.run(
