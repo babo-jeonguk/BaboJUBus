@@ -77,7 +77,7 @@ def main():
     manifest_cmd.add_argument("--batch-id", required=True)
     manifest_cmd.add_argument("--worker", required=True)
     manifest_cmd.add_argument("--channel", choices=get_args(Channel), default="auto")
-    manifest_cmd.add_argument("--task", action="append", required=True, metavar="FILE")
+    manifest_cmd.add_argument("--task", action="append", required=True, type=Path, metavar="FILE")
     submit = commands.add_parser("submit", help="Validate an approved manifest and dispatch its ordered tasks")
     submit.add_argument("batch_id")
     submit.add_argument("--worker", required=True)
@@ -115,7 +115,10 @@ def main():
                 batch_id=args.batch_id, worker=args.worker, channel=args.channel,
             )
             if args.dry_run:
-                print(json.dumps({"verified": True, "tasks": len(tasks)}, ensure_ascii=False, indent=2))
+                print(json.dumps(
+                    {"verified": True, "tasks": [task.model_dump() for task in tasks]},
+                    ensure_ascii=False, indent=2,
+                ))
                 return
         config = Config.load(Path(resolve_config_path(args.config)))
         clock = time.time

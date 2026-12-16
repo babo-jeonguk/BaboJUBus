@@ -9,7 +9,13 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from babojubus.manifest import MANIFEST_NAME, create_manifest, load_approved_manifest
+from babojubus.manifest import (
+    MANIFEST_NAME,
+    MAX_MANIFEST_BYTES,
+    MAX_TASK_BYTES,
+    create_manifest,
+    load_approved_manifest,
+)
 from babojubus.queue import Task
 
 
@@ -26,6 +32,7 @@ def _task(index: int) -> Task:
     )
 
 
+@unittest.skipUnless(os.name == "posix", "Requires POSIX private directory verification")
 class ManifestTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -210,19 +217,30 @@ class ManifestTests(unittest.TestCase):
         )
         self.assertEqual(len(self.load(digest)), 2)
 
-    def test_cli_dry_run_and_submit_preserve_files(self):
-        created = self.create(tasks=[self.task_paths[0]])
-        digest = created["sha256"]
+    def test_cli_manifest_dry_run_and_submit_preserve_files(self):
         base = [
             sys.executable, "-m", "babojubus", "--config", str(self.config),
         ]
+        created = subprocess.run(
+            [*base, "manifest", "--work", str(self.work), "--cli", str(self.cli),
+             "--batch-id", "batch-1", "--worker", "personal-dot", "--channel", "none",
+             "--task", str(self.task_paths[0])],
+            cwd=REPO_ROOT, capture_output=True, text=True,
+        )
+        self.assertEqual(created.returncode, 0, created.stderr)
+        manifest_output = json.loads(created.stdout)
+        digest = manifest_output["sha256"]
+        self.assertEqual(manifest_output["manifest"], str(self.work / MANIFEST_NAME))
         dry = subprocess.run(
             [*base, "submit", "batch-1", "--worker", "personal-dot", "--channel", "none",
              "--cli", str(self.cli), "--work", str(self.work), "--approved-sha256", digest, "--dry-run"],
             cwd=REPO_ROOT, capture_output=True, text=True,
         )
         self.assertEqual(dry.returncode, 0, dry.stderr)
-        self.assertEqual(json.loads(dry.stdout), {"verified": True, "tasks": 1})
+        self.assertEqual(json.loads(dry.stdout), {
+            "verified": True,
+            "tasks": [_task(1).model_dump()],
+        })
         self.assertFalse((self.tmp / "state.sqlite3").exists())
 
         failed = subprocess.run(
@@ -254,6 +272,60 @@ class ManifestTests(unittest.TestCase):
         )
         self.assertEqual(status.returncode, 0, status.stderr)
         self.assertEqual(json.loads(status.stdout)["tasks"][0]["state"], "queued")
+
+    def test_oversize_manifest_and_task_rejected_before_db_or_removal(self):
+        created = self.create(tasks=[self.task_paths[0]])
+        digest = created["sha256"]
+        manifest = self.work / MANIFEST_NAME
+        original_manifest = manifest.read_bytes()
+        base = [
+            sys.executable, "-m", "babojubus", "--config", str(self.config),
+        ]
+
+        manifest.write_bytes(b"x" * (MAX_MANIFEST_BYTES + 1))
+        manifest_digest = hashlib.sha256(manifest.read_bytes()).hexdigest()
+        result = subprocess.run(
+            [*base, "submit", "batch-1", "--worker", "personal-dot", "--channel", "none",
+             "--cli", str(self.cli), "--work", str(self.work), "--approved-sha256", manifest_digest],
+            cwd=REPO_ROOT, capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("Manifest exceeds the allowed size", result.stderr)
+        self.assertFalse((self.tmp / "state.sqlite3").exists())
+        self.assertTrue(manifest.exists())
+
+        manifest.write_bytes(original_manifest)
+        with self.task_paths[0].open("r+b") as handle:
+            handle.truncate(MAX_TASK_BYTES + 1)
+        result = subprocess.run(
+            [*base, "submit", "batch-1", "--worker", "personal-dot", "--channel", "none",
+             "--cli", str(self.cli), "--work", str(self.work), "--approved-sha256", digest],
+            cwd=REPO_ROOT, capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("Task 1 exceeds the allowed size", result.stderr)
+        self.assertFalse((self.tmp / "state.sqlite3").exists())
+        self.assertTrue(manifest.exists())
+        self.assertTrue(self.task_paths[0].exists())
+
+
+class NonPosixManifestTests(unittest.TestCase):
+    def test_non_posix_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / "work"
+            work.mkdir()
+            with patch("babojubus.manifest.POSIX", False):
+                with self.assertRaisesRegex(ValueError, "only supported on POSIX"):
+                    create_manifest(
+                        work, cli="/missing/cli", config="/missing/config.json",
+                        batch_id="batch-1", worker="personal-dot", channel="none",
+                        tasks=[Path("/missing/task.json")],
+                    )
+                with self.assertRaisesRegex(ValueError, "only supported on POSIX"):
+                    load_approved_manifest(
+                        work, "0" * 64, cli="/missing/cli", config="/missing/config.json",
+                        batch_id="batch-1", worker="personal-dot", channel="none",
+                    )
 
 
 if __name__ == "__main__":

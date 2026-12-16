@@ -67,7 +67,13 @@ def _validate_bindings(
     return cli_value, config_value, batch_value, worker_value, channel_value
 
 
+def _require_posix() -> None:
+    if not POSIX:
+        raise ValueError("Private work-directory verification is only supported on POSIX platforms.")
+
+
 def _validate_private_work_directory(work: Path) -> Path:
+    _require_posix()
     if not work.is_absolute():
         raise ValueError("The work directory must be an absolute path.")
     try:
@@ -78,8 +84,6 @@ def _validate_private_work_directory(work: Path) -> Path:
         raise ValueError("The work directory must not be a symlink.")
     if not stat.S_ISDIR(before.st_mode):
         raise ValueError("The work path must be a directory.")
-    if not POSIX:
-        raise ValueError("Private work-directory verification is only supported on POSIX platforms.")
     if before.st_uid != os.geteuid():
         raise ValueError("The work directory must be owned by the current user.")
     if stat.S_IMODE(before.st_mode) & 0o077:
@@ -91,28 +95,51 @@ def _validate_private_work_directory(work: Path) -> Path:
     return resolved
 
 
-def _regular_file(path: Path, *, parent: Path, name: str, max_bytes: int | None = None) -> bytes:
+def _regular_file(path: Path, *, parent: Path, name: str, max_bytes: int) -> bytes:
     try:
         info = os.lstat(path)
     except OSError as error:
         raise ValueError(f"Cannot inspect {name}: {error.strerror or error}.") from None
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
         raise ValueError(f"{name} must be a regular file (not a symlink).")
-    if POSIX and info.st_uid != os.geteuid():
+    if info.st_uid != os.geteuid():
         raise ValueError(f"{name} must be owned by the current user.")
+    if info.st_size > max_bytes:
+        raise ValueError(f"{name} exceeds the allowed size.")
     try:
         resolved_parent = path.parent.resolve(strict=True)
     except OSError as error:
         raise ValueError(f"Cannot resolve {name} parent: {error.strerror or error}.") from None
     if resolved_parent != parent:
         raise ValueError(f"{name} must be directly inside the approved work directory.")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        data = path.read_bytes()
+        descriptor = os.open(path, flags)
+    except OSError as error:
+        raise ValueError(f"Cannot open {name}: {error.strerror or error}.") from None
+    try:
+        opened = os.fstat(descriptor)
+        if not stat.S_ISREG(opened.st_mode):
+            raise ValueError(f"{name} must be a regular file.")
+        if opened.st_uid != os.geteuid():
+            raise ValueError(f"{name} must be owned by the current user.")
+        if opened.st_size > max_bytes:
+            raise ValueError(f"{name} exceeds the allowed size.")
+        chunks = []
+        total = 0
+        while True:
+            chunk = os.read(descriptor, min(65536, max_bytes + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(f"{name} exceeds the allowed size.")
+        return b"".join(chunks)
     except OSError as error:
         raise ValueError(f"Cannot read {name}: {error.strerror or error}.") from None
-    if max_bytes is not None and len(data) > max_bytes:
-        raise ValueError(f"{name} exceeds the allowed size.")
-    return data
+    finally:
+        os.close(descriptor)
 
 
 def _sha256(data: bytes) -> str:
@@ -123,6 +150,7 @@ def create_manifest(
     work: Path, *, cli: str, config: str, batch_id: str, worker: str, channel: str, tasks: list[Path],
 ) -> dict[str, Any]:
     """Record approved bindings and task hashes in a new manifest file."""
+    _require_posix()
     cli_value, config_value, batch_value, worker_value, channel_value = _validate_bindings(
         cli=cli, config=config, batch_id=batch_id, worker=worker, channel=channel,
     )
@@ -216,7 +244,8 @@ def _parse_manifest(raw: bytes) -> dict[str, Any]:
 def load_approved_manifest(
     work: Path, approved_sha256: str, *, cli: str, config: str, batch_id: str, worker: str, channel: str,
 ) -> list[Task]:
-    """Validate the manifest digest, approved bindings, directory, and task payloads."""
+    """Validate the manifest digest, approved bindings, POSIX directory, and task payloads."""
+    _require_posix()
     cli_value, config_value, batch_value, worker_value, channel_value = _validate_bindings(
         cli=cli, config=config, batch_id=batch_id, worker=worker, channel=channel,
     )
