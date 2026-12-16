@@ -35,7 +35,7 @@ def _task(index: int) -> Task:
 @unittest.skipUnless(os.name == "posix", "Requires POSIX private directory verification")
 class ManifestTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.work = self.tmp / "work"
         self.work.mkdir(mode=0o700)
         os.chmod(self.work, 0o700)

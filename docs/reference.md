@@ -4,7 +4,7 @@ This document covers configuration options, local bearer-token mode, CLI command
 
 ## Configuration (`config.json`)
 
-Config path resolution follows one deterministic order across `dispatcher`, `worker`, `dispatch`, `submit`, and `status` (`prepare`, `manifest`, and `--help` do not load a config):
+Except for `submit`, which requires an explicit literal absolute `--config` matching the approved manifest, config path resolution follows one deterministic order across `dispatcher`, `worker`, `dispatch`, and `status` (`prepare`, `manifest`, and `--help` do not load a config):
 
 1. Explicit global `--config PATH` (before the subcommand). Relative paths are anchored once to the caller's working directory without dereferencing symlinks.
 2. `BABOJUBUS_CONFIG` environment variable (must be an absolute path after optional current-user `~` expansion; no `~user` expansion, blank values, or shell interpolation).
@@ -211,7 +211,7 @@ Inspect the exact frozen task JSON files and `manifest.json` for secrets and con
 ```
 
 - `manifest` requires literal absolute `--config`, `--cli`, and `--work` paths, a user-owned POSIX work directory without group/other permissions (not a symlink), and 1–6 unique regular task JSON files directly inside it. It refuses to overwrite an existing `manifest.json`. On platforms without POSIX permission verification it fails closed; use directly inspected `dispatch` or a POSIX/WSL workflow there.
-- `submit` recomputes the manifest SHA-256 in constant time, parses the complete UTF-8/JSON manifest with byte-level checks and duplicate-key rejection, compares all bindings against the supplied approved values, verifies task containment and hashes, then dispatches the parsed task objects through the same queue path as `dispatch`. `--dry-run` performs the same validation without loading config or touching the queue and prints the exact validated ordered task objects for direct use with `bridge_batch_send`; confirm the trusted MCP server/queue identity separately, since the manifest digest does not attest MCP server identity. Any validation failure exits with status 2 before queue mutation or file deletion.
+- `submit` compares the manifest SHA-256 digest in constant time, parses the complete UTF-8/JSON manifest with byte-level checks and duplicate-key rejection, compares all bindings against the supplied approved values, verifies task containment and hashes, then dispatches the parsed task objects through the same queue path as `dispatch`. `--dry-run` performs the same validation without loading config or touching the queue and prints the exact validated ordered task objects for direct use with `bridge_batch_send`; confirm the trusted MCP server/queue identity separately, since the manifest digest does not attest MCP server identity. Any validation failure exits with status 2 before queue mutation or file deletion.
 - Files are never deleted automatically. Remove the work directory manually only after confirmed success or explicit abandonment; never regenerate payloads under the same `batch_id` if originals are lost.
 - Direct `dispatch` remains available when you do not need a manifest: omit `--task` or pass `--task -` to read one task JSON from stdin (piping does not retain the payload for retry), or repeat `--task FILE` up to six times in submission order.
 - `--channel` defaults to `auto`, as does MCP `bridge_batch_send`.
