@@ -1,0 +1,253 @@
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest.mock import AsyncMock, Mock, patch
+
+from babojubus import __main__ as cli
+from babojubus.config import resolve_config_path
+from babojubus.queue import Task
+
+
+OVERRIDE_HINT = "Pass --config PATH or set BABOJUBUS_CONFIG."
+CONFIG_COMMANDS = [
+    ("dispatcher",),
+    ("worker",),
+    ("dispatch", "batch", "--worker", "dot"),
+    ("status", "batch"),
+]
+
+
+class CliConfigTests(unittest.TestCase):
+    def _run_main(
+        self, argv: list[str], *, stdin: bytes = b"", encoding: str = "utf-8",
+    ) -> tuple[int | None, str, str]:
+        stdout_bytes = io.BytesIO()
+        stderr = io.StringIO()
+        exit_code = None
+        with (
+            io.TextIOWrapper(io.BytesIO(stdin), encoding=encoding) as input_stream,
+            io.TextIOWrapper(stdout_bytes, encoding=encoding) as output_stream,
+            patch.object(sys, "argv", argv),
+            patch.object(sys, "stdin", input_stream),
+            redirect_stdout(output_stream),
+            redirect_stderr(stderr),
+        ):
+            try:
+                cli.main()
+            except SystemExit as error:
+                exit_code = error.code
+            output_stream.flush()
+            return exit_code, stdout_bytes.getvalue().decode("utf-8"), stderr.getvalue()
+
+    def test_help_succeeds_without_config(self):
+        previous_cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as tmp:
+            os.chdir(tmp)
+            store = Mock(side_effect=AssertionError("opened storage before validating the config"))
+            resolver = Mock(side_effect=AssertionError("resolved config for a config-free command"))
+            try:
+                with (
+                    patch.dict(os.environ, {"BABOJUBUS_CONFIG": "relative/config.json"}),
+                    patch.object(Path, "home", Mock(side_effect=RuntimeError("home directory is unavailable"))),
+                    patch.object(cli, "resolve_config_path", resolver),
+                    patch.object(cli, "_Store", store),
+                ):
+                    code, out, err = self._run_main(["babojubus", "--help"])
+            finally:
+                os.chdir(previous_cwd)
+
+        self.assertEqual(code, 0)
+        self.assertIn("--config PATH", out)
+        self.assertIn("BABOJUBUS_CONFIG", out)
+        self.assertIn("per-user config path", " ".join(out.split()))
+        self.assertEqual(err, "")
+        resolver.assert_not_called()
+        store.assert_not_called()
+
+    def test_prepare_succeeds_without_config(self):
+        task = Task(
+            role="reviewer", project="Example", instruction="Review the change.",
+            allowed_paths=["main.py"], artifacts={"main.py": "pass\n"},
+        )
+        previous_cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as tmp:
+            os.chdir(tmp)
+            store = Mock(side_effect=AssertionError("opened storage before validating the config"))
+            resolver = Mock(side_effect=AssertionError("resolved config for a config-free command"))
+            try:
+                with (
+                    patch.dict(os.environ, {"BABOJUBUS_CONFIG": "relative/config.json"}),
+                    patch.object(Path, "home", Mock(side_effect=RuntimeError("home directory is unavailable"))),
+                    patch.object(cli, "resolve_config_path", resolver),
+                    patch.object(cli, "_Store", store),
+                    patch.object(cli, "prepare_task", Mock(return_value=task)),
+                ):
+                    code, out, err = self._run_main([
+                        "babojubus", "--config", "missing.json", "prepare", "--repo", ".",
+                        "--project", "Example", "--role", "reviewer",
+                        "--instruction-file", "instructions.md", "--base", "HEAD", "--include", "main.py",
+                    ])
+            finally:
+                os.chdir(previous_cwd)
+
+        self.assertIsNone(code)
+        self.assertEqual(json.loads(out), task.model_dump(mode="json"))
+        self.assertEqual(err, "")
+        resolver.assert_not_called()
+        store.assert_not_called()
+
+    def test_cli_reports_invalid_config_override(self):
+        for command in CONFIG_COMMANDS:
+            with self.subTest(command=command[0]):
+                store = Mock(side_effect=AssertionError("opened storage before validating the config"))
+                with (
+                    patch.dict(os.environ, {"BABOJUBUS_CONFIG": "relative/config.json"}),
+                    patch.object(cli, "_Store", store),
+                ):
+                    code, out, err = self._run_main(["babojubus", *command])
+
+                self.assertEqual(code, 2)
+                self.assertEqual(out, "")
+                self.assertIn("BABOJUBUS_CONFIG", err)
+                self.assertIn("absolute path", err)
+                self.assertIn(OVERRIDE_HINT, err)
+                self.assertNotIn("Traceback", err)
+                store.assert_not_called()
+
+    def test_cli_reports_selected_config_load_errors(self):
+        for command in CONFIG_COMMANDS:
+            for failure in ("missing", "invalid-schema", "invalid-database"):
+                with self.subTest(command=command[0], failure=failure), tempfile.TemporaryDirectory() as tmp:
+                    tmp_path = Path(tmp)
+                    fallback = tmp_path / "other-config.json"
+                    fallback.write_text('{"workers":{"dot":{}}}', encoding="utf-8")
+                    selected = tmp_path / "selected.json"
+                    if failure == "invalid-schema":
+                        selected.write_text('{"workers":{"dot":{"token_env":"secret-input"}}}', encoding="utf-8")
+                    elif failure == "invalid-database":
+                        selected.write_text(json.dumps({
+                            "workers": {"dot": {}}, "database": "secret-input\x00.sqlite3",
+                        }), encoding="utf-8")
+                    store = Mock(side_effect=AssertionError("opened storage before validating the config"))
+                    with (
+                        patch.dict(os.environ, {"BABOJUBUS_CONFIG": str(fallback)}),
+                        patch.object(cli, "_Store", store),
+                    ):
+                        code, out, err = self._run_main(["babojubus", "--config", str(selected), *command])
+
+                    self.assertEqual(code, 2)
+                    self.assertEqual(out, "")
+                    self.assertIn(str(selected), err)
+                    self.assertIn(OVERRIDE_HINT, err)
+                    if failure == "invalid-database":
+                        self.assertIn("database", err)
+                    self.assertNotIn("secret-input", err)
+                    self.assertNotIn("Traceback", err)
+                    store.assert_not_called()
+
+    def test_config_commands_use_shared_resolver_before_opening_storage(self):
+        previous_cwd = os.getcwd()
+        for command in CONFIG_COMMANDS:
+            with self.subTest(command=command[0]), tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                config_name = " settings.json " if sys.platform != "win32" else " settings.json"
+                (tmp_path / config_name).write_text(
+                    '{"workers":{"dot":{}},"database":"selected.sqlite"}', encoding="utf-8",
+                )
+                os.chdir(tmp_path)
+                expected_database = Path.cwd() / "selected.sqlite"
+                resolver = Mock(wraps=resolve_config_path)
+                store = Mock(wraps=cli._Store)
+                dispatcher_server = Mock()
+                worker_server = Mock()
+                dispatch = AsyncMock(return_value={"batch_id": "batch"})
+                batch_status = Mock(return_value={"batch_id": "batch"})
+                try:
+                    with ExitStack() as stack:
+                        stack.enter_context(patch.dict(os.environ, {"BABOJUBUS_CONFIG": "relative/config.json"}))
+                        stack.enter_context(patch.object(cli, "resolve_config_path", resolver))
+                        stack.enter_context(patch.object(cli, "_Store", store))
+                        stack.enter_context(patch.object(cli, "dispatcher_server", dispatcher_server))
+                        stack.enter_context(patch.object(cli, "worker_server", worker_server))
+                        stack.enter_context(patch.object(cli, "dispatch", dispatch))
+                        stack.enter_context(patch.object(cli.Dispatcher, "batch_status", batch_status))
+                        code, out, err = self._run_main(["babojubus", "--config", config_name, *command])
+                finally:
+                    os.chdir(previous_cwd)
+
+                self.assertIsNone(code)
+                resolver.assert_called_once_with(config_name)
+                store.assert_called_once_with(str(expected_database))
+                self.assertEqual(err, "")
+                if command[0] == "dispatcher":
+                    dispatcher_server.return_value.run.assert_called_once_with(transport="stdio")
+                    self.assertEqual(out, "")
+                elif command[0] == "worker":
+                    worker_server.return_value.run.assert_called_once_with(transport="streamable-http")
+                    self.assertEqual(out, "")
+                else:
+                    self.assertEqual(json.loads(out), {"batch_id": "batch"})
+
+    def test_json_commands_use_utf8_with_legacy_stream_encodings(self):
+        task = Task(
+            role="reviewer", project="한국어 프로젝트", instruction="변경 사항을 검토하세요.",
+            allowed_paths=["main.py"], artifacts={"main.py": "# 검토 대상\n"},
+        )
+        for encoding in ("ascii", "cp949"):
+            with self.subTest(encoding=encoding), tempfile.TemporaryDirectory() as tmp:
+                config_path = Path(tmp) / "config.json"
+                config_path.write_text('{"workers":{"dot":{}}}', encoding="utf-8")
+                argv = ["babojubus", "--config", str(config_path)]
+                with patch.object(cli, "prepare_task", return_value=task):
+                    code, prepared, err = self._run_main([
+                        *argv, "prepare", "--repo", ".", "--project", task.project, "--role", task.role,
+                        "--instruction-file", "instructions.md", "--base", "HEAD", "--include", "main.py",
+                    ], encoding=encoding)
+                self.assertIsNone(code)
+                self.assertEqual(err, "")
+                self.assertIn(task.project, prepared)
+                self.assertEqual(json.loads(prepared), task.model_dump(mode="json"))
+
+                detail = "알림을 보냈습니다."
+                receipt = {"batch_id": "batch", "notification": {"detail": detail}}
+                with patch.object(cli.Dispatcher, "batch_send", new_callable=AsyncMock, return_value=receipt) as send:
+                    code, dispatched, err = self._run_main(
+                        [*argv, "dispatch", "batch", "--worker", "dot"], stdin=prepared.encode("utf-8"), encoding=encoding,
+                    )
+                self.assertIsNone(code)
+                self.assertEqual(err, "")
+                send.assert_awaited_once_with("batch", "dot", [task], channel="auto")
+                self.assertIn(detail, dispatched)
+                self.assertEqual(json.loads(dispatched), receipt)
+
+                body = "검토 결과입니다."
+                status = {"batch_id": "batch", "tasks": [{"result": {"body": body}}]}
+                with patch.object(cli.Dispatcher, "batch_status", return_value=status):
+                    code, reported, err = self._run_main([*argv, "status", "batch"], encoding=encoding)
+                self.assertIsNone(code)
+                self.assertEqual(err, "")
+                self.assertIn(body, reported)
+                self.assertEqual(json.loads(reported), status)
+
+    def test_dispatch_reports_invalid_utf8_on_stderr_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = Path(tmp) / "config.json"
+            config_path.write_text('{"workers":{"dot":{}}}', encoding="utf-8")
+            code, out, err = self._run_main(
+                ["babojubus", "--config", str(config_path), "dispatch", "batch", "--worker", "dot"],
+                stdin=b'"\xff"', encoding="cp949",
+            )
+
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("utf-8", err)
+        self.assertNotIn("Traceback", err)
+
+
+if __name__ == "__main__":
+    unittest.main()

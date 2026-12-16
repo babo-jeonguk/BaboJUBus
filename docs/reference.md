@@ -4,16 +4,35 @@ This document covers configuration options, local bearer-token mode, CLI command
 
 ## Configuration (`config.json`)
 
-The default config path is `.babojubus/config.json` (override with `--config PATH`). Relative `database` paths are resolved next to `config.json`.
+Config path resolution follows one deterministic order across `dispatcher`, `worker`, `dispatch`, and `status` (`prepare` and `--help` do not load a config):
+
+1. Explicit global `--config PATH` (before the subcommand). Relative paths are anchored once to the caller's working directory without dereferencing symlinks.
+2. `BABOJUBUS_CONFIG` environment variable (must be an absolute path after optional current-user `~` expansion; no `~user` expansion, blank values, or shell interpolation).
+3. Platform per-user default:
+
+| Platform | Default path | Notes |
+| --- | --- | --- |
+| Linux / WSL / POSIX | `$XDG_CONFIG_HOME/babojubus/config.json` or `~/.config/babojubus/config.json` | Empty or relative `XDG_CONFIG_HOME` falls back to `~/.config`. |
+| macOS | `~/Library/Application Support/babojubus/config.json` | Always under the user's `Library/Application Support`. |
+| Windows | `%APPDATA%\babojubus\config.json` | Falls back to `<home>\AppData\Roaming\babojubus\config.json` if `APPDATA` is unset/empty; a malformed `APPDATA` errors. |
+
+There is no checkout or current-directory autodiscovery (`./.babojubus/config.json` is never probed implicitly) and no silent fallback when a selected file is missing or invalid. Relative `database` paths resolve against the lexical parent directory of the selected `config.json`; absolute `database` paths are used as-is.
+
+### Upgrading from a checkout-local setup
+
+Older versions defaulted bare commands to `./.babojubus/config.json`. Before upgrading:
+
+- Pin `--config /path/to/BaboJUBus/.babojubus/config.json` (or `BABOJUBUS_CONFIG`) in scripts, `dot-bridge-dispatcher` MCP registrations, and background service units; **or**
+- Stop all writers (`worker`, `dispatcher`, CLI runs), back up `config.json` and SQLite state (including any `-wal`/`-shm` sidecars), and move them together (or keep an absolute `database` path) to the new location. Never reassign an existing worker ID to a different principal.
 
 ### Fields
 
 | Field | Required | Default | Notes |
 | --- | --- | --- | --- |
-| `database` | No | `"state.sqlite3"` | SQLite database filename or path relative to `config.json`. |
+| `database` | No | `"state.sqlite3"` | SQLite database filename or relative path (drive/root-free, resolved against `config.json`'s lexical parent) or explicit absolute path. Blank, NUL, and ambiguous Windows drive-relative/rooted-without-drive paths are rejected. |
 | `lease_seconds` | No | `1800` | Claim lease duration in seconds (`60`–`86400`). |
 | `workers` | Yes | — | Map of worker IDs (`1`–`80` chars: `[A-Za-z0-9][A-Za-z0-9_.-]*`) to worker definitions. At least one worker is required. |
-| `oauth` | For `--oauth` | `null` | OAuth 2.1 verifier settings (`issuer`, `jwks_url`, `resource_url`, optional `scope` defaulting to `"bridge:worker"`). All URLs must use HTTPS without credentials, queries, or fragments; `resource_url` must end with `/mcp`. |
+| `oauth` | For `--oauth` | `null` | OAuth 2.1 verifier settings (`issuer`, `jwks_url`, `resource_url`, optional `scope` defaulting to `"bridge:worker"`). All URLs must use HTTPS without credentials, queries, or fragments; `resource_url` path must be `/mcp`. |
 | `smtp` | For Dot Mail | `null` | Outbound SMTP settings (`host`, `port` default `465`, `implicit_tls` default `true`, `password_env_by_sender` map of sender email → env var name). |
 
 Each entry under `workers.<worker_id>` accepts:
@@ -27,18 +46,32 @@ Each entry under `workers.<worker_id>` accepts:
 
 ### Local bearer-token mode (without OAuth / Dot)
 
-For offline testing or local MCP clients, keep a `token_env` worker in `.babojubus/config.json` (as in [config.example.json](../config.example.json)) and start the worker without `--oauth`:
+For offline testing or local MCP clients, create a private config with a `token_env` worker (same shape as [config.example.json](../config.example.json)):
+
+```json
+{
+  "database": "state.sqlite3",
+  "lease_seconds": 1800,
+  "workers": {
+    "personal-dot": {
+      "token_env": "BABOJUBUS_PERSONAL_WORKER_TOKEN"
+    }
+  }
+}
+```
+
+Then start the worker without `--oauth`:
 
 ```sh
-export BABOJUBUS_BUSINESS_WORKER_TOKEN="$(.venv/bin/python -c 'import secrets; print(secrets.token_urlsafe(32))')"
-.venv/bin/babojubus --config .babojubus/config.json worker
+export BABOJUBUS_PERSONAL_WORKER_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+babojubus --config "$config" worker
 ```
 
 The worker listens on `http://127.0.0.1:8731/mcp` and requires `Authorization: Bearer <token>`.
 
 ### Dot Mail (SMTP, recommended)
 
-Add `smtp`, `dot_email`, and `owner_email` to `.babojubus/config.json`:
+Add `smtp`, `dot_email`, and `owner_email` to your `config.json` (preserving your `oauth` settings and `oauth_subject`):
 
 ```json
 {
@@ -71,7 +104,7 @@ Keep both `babojubus worker` and your HTTPS reverse proxy or tunnel running when
 
 ### Linux (`systemd --user`)
 
-Create `~/.config/systemd/user/babojubus-worker.service` (adjust paths and `--port` as needed):
+Create `~/.config/systemd/user/babojubus-worker.service` with literal absolute paths for both the `babojubus` launcher (tool install or checkout `.venv/bin/babojubus`) and `--config` (quote any path containing spaces using systemd quoting rules):
 
 ```ini
 [Unit]
@@ -81,8 +114,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=/path/to/BaboJUBus
-ExecStart=/path/to/BaboJUBus/.venv/bin/babojubus --config /path/to/BaboJUBus/.babojubus/config.json worker --oauth --port 8731
+UMask=0077
+ExecStart=/absolute/path/to/babojubus --config /absolute/private/path/to/config.json worker --oauth --port 8731
 Restart=on-failure
 RestartSec=5
 
@@ -90,9 +123,9 @@ RestartSec=5
 WantedBy=default.target
 ```
 
-If you run in bearer mode instead of `--oauth`, add `EnvironmentFile=/path/to/BaboJUBus/.babojubus/worker.env` (mode `0600`) with the worker token environment variables.
+No `WorkingDirectory` is required because both paths are absolute and relative `database` paths resolve next to `config.json`. Do not place SMTP credentials on the worker service—SMTP secrets belong only on the dispatch/stdio side. If you run in bearer mode instead of `--oauth`, add `EnvironmentFile=/absolute/private/path/to/worker.env` (mode `0600`) with the worker token environment variables.
 
-Run your HTTPS tunnel or reverse proxy as a companion service (for example `babojubus-tunnel.service` pointing at `http://127.0.0.1:8731` with `After=babojubus-worker.service`), then enable both to start automatically at boot:
+Run your HTTPS tunnel or reverse proxy as a companion service (for example `babojubus-tunnel.service` pointing at `http://127.0.0.1:8731` with `After=babojubus-worker.service`), then enable both to start automatically on boot:
 
 ```sh
 systemctl --user daemon-reload
@@ -109,12 +142,12 @@ systemctl --user disable --now babojubus-worker.service
 
 ### macOS and Windows
 
-- **macOS:** Register `babojubus worker --oauth` and your tunnel/proxy client as `launchd` user agents in `~/Library/LaunchAgents/` with `RunAtLoad` and `KeepAlive`.
-- **Windows:** Register both commands in Task Scheduler ("At log on" or "At startup") or run them through a local service manager.
+- **macOS:** Register `babojubus worker --oauth` (using literal absolute launcher and `--config` paths) and your tunnel/proxy client as `launchd` user agents in `~/Library/LaunchAgents/` with `RunAtLoad` and `KeepAlive`.
+- **Windows:** Register both commands with literal absolute paths in Task Scheduler ("At log on" or "At startup") or run them through a local service manager.
 
 ## CLI commands
 
-Global option: `--config PATH` (default `.babojubus/config.json`).
+Global option (must appear before the subcommand): `--config PATH` (overrides `BABOJUBUS_CONFIG` and the platform per-user default).
 
 ### `prepare`
 
@@ -130,65 +163,58 @@ Build one read-only task JSON object from selected Git files and optional local 
 
 ### `dispatch`
 
-Register 1–6 ordered task payloads and request a notification. For a single authorized request, use Bash and pipe directly into the default stdin input.
+Register 1–6 ordered task payloads and request a notification. For both single-task and multi-task submissions, write prepared task JSON and frozen submission bindings (`cli`, `config`, `batch_id`, `worker`, `channel`, ordered task files) into a private directory (`umask 077`, `chmod 700`) and print its path early. Remove the directory only after `dispatch` succeeds; on an unresolved failure, retain it so you can replay the exact original files without regenerating payloads for the same `batch_id`.
 
 ```bash
-set -e -o pipefail
-repo="/path/to/repo"
-request="/path/to/request.md"
-config=".babojubus/config.json"
-worker="personal-dot"
-batch_id="review-round-1"
-base="$(git --no-replace-objects -C "$repo" rev-parse --verify 'HEAD~1^{commit}')"
-head="$(git --no-replace-objects -C "$repo" rev-parse --verify 'HEAD^{commit}')"
+cli="/absolute/path/to/babojubus"
+config="/absolute/private/path/to/config.json"
 
-.venv/bin/babojubus prepare --repo "$repo" --project my-project \
-  --role reviewer --instruction-file "$request" \
-  --base "$base" --head "$head" --include "src/app.py" |
-  .venv/bin/babojubus --config "$config" dispatch "$batch_id" --worker "$worker"
-```
-
-For generated requests or a multi-task batch, create the files inside a private temporary directory. This example uses the same pinned commits, config, and worker as above.
-
-```bash
 (
   set -euo pipefail
   umask 077
   work="$(mktemp -d "${TMPDIR:-/tmp}/babojubus.XXXXXXXX")"
-  trap 'rm -rf "$work"' EXIT
-  trap 'exit 129' HUP
-  trap 'exit 130' INT
-  trap 'exit 143' TERM
   chmod 700 "$work"
+  echo "Prepared task directory: $work" >&2
+
+  repo="/path/to/repo"
+  worker="personal-dot"
+  batch_id="review-round-1"
+  channel="auto"
+  base="$(git --no-replace-objects -C "$repo" rev-parse --verify --end-of-options 'HEAD~1^{commit}')"
+  head="$(git --no-replace-objects -C "$repo" rev-parse --verify --end-of-options 'HEAD^{commit}')"
 
   printf '%s\n' 'Review the authorized application changes.' > "$work/app.md"
   printf '%s\n' 'Review the authorized test changes.' > "$work/tests.md"
-  .venv/bin/babojubus prepare --repo "$repo" --project my-project \
+  "$cli" prepare --repo "$repo" --project my-project \
     --role reviewer --instruction-file "$work/app.md" \
-    --base "$base" --head "$head" --include "src/app.py" > "$work/app.json"
-  .venv/bin/babojubus prepare --repo "$repo" --project my-project \
+    --base "$base" --head "$head" --include="src/app.py" > "$work/app.json"
+  "$cli" prepare --repo "$repo" --project my-project \
     --role reviewer --instruction-file "$work/tests.md" \
-    --base "$base" --head "$head" --include "tests/test_app.py" > "$work/tests.json"
-  batch_id="review-round-2"
-  .venv/bin/babojubus --config "$config" dispatch "$batch_id" --worker "$worker" \
-    --task "$work/app.json" --task "$work/tests.json" || {
-      .venv/bin/babojubus --config "$config" status "$batch_id" || true
-      # If dispatch failed before recording the batch, retry with the exact same payloads before EXIT removes "$work".
-      exit 1
-    }
+    --base "$base" --head "$head" --include="tests/test_app.py" > "$work/tests.json"
+
+  printf 'cli=%s\nconfig=%s\nbatch_id=%s\nworker=%s\nchannel=%s\ntask=%s\ntask=%s\n' \
+    "$cli" "$config" "$batch_id" "$worker" "$channel" "$work/app.json" "$work/tests.json" > "$work/bindings.txt"
+
+  if "$cli" --config "$config" dispatch "$batch_id" --worker "$worker" \
+    --channel "$channel" --task "$work/app.json" --task "$work/tests.json"; then
+    rm -rf "$work"
+  else
+    echo "Dispatch unresolved; preserved original payloads and bindings in $work for identical retry or manual cleanup." >&2
+    exit 1
+  fi
 )
 ```
 
-- Omit `--task` or pass `--task -` to read one task JSON from stdin. Repeat `--task FILE` up to six times, in submission order.
+- Omit `--task` or pass `--task -` to read one task JSON from stdin (note: piping directly does not retain the payload for retry if `dispatch` ends uncertainly). Repeat `--task FILE` up to six times, in submission order.
 - `--channel` defaults to `auto`, as does MCP `bridge_batch_send`.
-- Check status and retry an uncertain submission with the original task payloads in their original order, the same worker and channel, and the same `batch_id`. Use the original generated files while the private directory still exists. Changed inputs conflict. Pass `--channel events` when retrying a batch submitted under the previous CLI default of `events`.
+- After an uncertain response, never regenerate task payloads for the same `batch_id`: replay `dispatch` with the exact original task files in their original order, the same `config`, `worker`, `channel`, and `batch_id` so the server verifies `submission_hash`. Changed inputs fail with a conflict. Pass `--channel events` when retrying a batch submitted under the previous CLI default of `events`.
 
 ### `status`
 
-Inspect task states, progress, results, and notification delivery attempts:
+Inspect task states, progress, results, and notification delivery attempts. Like MCP `bridge_batch_status`, `status` is a write operation that also requeues expired claims globally and clears their `progress`:
 
 ```sh
-.venv/bin/babojubus --config .babojubus/config.json status review-round-1 --wait 120
+"$cli" --config "$config" status review-round-1 --wait 120
 ```
 
 - `--wait SECONDS`: polls until every task in the batch reaches `completed` or `blocked`, or until the timeout expires (`0` returns immediately).

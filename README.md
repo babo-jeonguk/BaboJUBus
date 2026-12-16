@@ -12,44 +12,66 @@ Pack selected Git files, diffs, and review documents from a local repository, wa
 
 ## Install
 
-Clone the repository and install BaboJUBus into a virtual environment:
+Choose one installation lane, then follow the shared setup below.
+
+### Option A: Install without cloning (recommended)
+
+Install the `babojubus` CLI from Git using `uv` or `pipx` (no persistent checkout required; BaboJUBus is not published on PyPI):
+
+```sh
+uv tool install git+https://github.com/babo-jeonguk/BaboJUBus.git
+```
+
+Or with `pipx`:
+
+```sh
+pipx install git+https://github.com/babo-jeonguk/BaboJUBus.git
+```
+
+For reproducible installs, pin a reviewed Git commit or tag by appending `@<commit-or-tag>` to the URL. Ensure your tool `bin` directory is on `PATH`, then verify and note the stable absolute launcher path (`command -v babojubus` on POSIX, `where.exe babojubus` or `(Get-Command babojubus -CommandType Application).Source` in Windows PowerShell).
+
+### Option B: Install from a local checkout (source / development)
+
+Clone the repository and install BaboJUBus in editable mode inside a virtual environment:
 
 ```sh
 git clone https://github.com/babo-jeonguk/BaboJUBus.git
 cd BaboJUBus
 python3 -m venv .venv
 .venv/bin/pip install -e .
-(umask 077 && mkdir -p .babojubus && cp config.example.json .babojubus/config.json)
 ```
 
-If you want your local coding agent to submit tasks through MCP instead of the CLI, register the dispatcher as a stdio MCP server (use absolute paths so it works from any repository). Both MCP servers include built-in MCP `instructions` and tool schemas for connected agents:
+On Windows PowerShell, use `.venv\Scripts\pip install -e .` and `.venv\Scripts\babojubus.exe` as the launcher.
 
-```json
-{
-  "mcpServers": {
-    "dot-bridge-dispatcher": {
-      "command": "/path/to/BaboJUBus/.venv/bin/babojubus",
-      "args": ["--config", "/path/to/BaboJUBus/.babojubus/config.json", "dispatcher"]
-    }
-  }
-}
+### Pin your CLI and config paths
+
+Config precedence is `--config PATH` → `BABOJUBUS_CONFIG` → platform user default (`~/.config/babojubus/config.json` or `$XDG_CONFIG_HOME/babojubus/config.json` on Linux/WSL, `~/Library/Application Support/babojubus/config.json` on macOS, `%APPDATA%\babojubus\config.json` on Windows). Relative `database` paths resolve next to `config.json`.
+
+Before continuing, set `cli` and `config` to trusted absolute paths for your chosen lane:
+
+```bash
+# Option A (tool install — explicit Linux path; adjust for XDG_CONFIG_HOME, macOS, or Windows)
+cli="$(command -v babojubus)"
+config="$HOME/.config/babojubus/config.json"
+
+# Option B (source checkout — keep checkout-local config or use the per-user default path above)
+# cli="/path/to/BaboJUBus/.venv/bin/babojubus"
+# config="/path/to/BaboJUBus/.babojubus/config.json"
 ```
-
-To teach local coding agents in other repositories the full `prepare` → dispatch → status workflow, install the bundled [Agent Skill](skills/babojubus/SKILL.md):
-
-```sh
-npx skills add babo-jeonguk/BaboJUBus
-```
-
-Or copy/symlink `skills/babojubus/` into your coding agent's skills directory.
 
 ## Connect ChatGPT Dot
 
 ### 1. Configure OAuth and start the worker
 
-ChatGPT custom MCP servers use OAuth 2.1 ([Connecting custom MCP servers in ChatGPT](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt) · [OpenAI plugin auth](https://developers.openai.com/plugins/build/auth)). Update `.babojubus/config.json` with your OAuth provider details and your ChatGPT account's stable `sub` claim:
+ChatGPT custom MCP servers use OAuth 2.1 ([Connecting custom MCP servers in ChatGPT](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt) · [OpenAI plugin auth](https://developers.openai.com/plugins/build/auth)). Create a private user-owned config directory (`0700`) and file (`0600`) without overwriting an existing config (on Windows, restrict directory and file ACLs to your user account):
 
-```json
+```bash
+(
+  set -euC
+  umask 077
+  mkdir -p "$(dirname "$config")"
+  chmod 700 "$(dirname "$config")"
+  cat > "$config" <<'JSON'
 {
   "database": "state.sqlite3",
   "lease_seconds": 1800,
@@ -65,12 +87,16 @@ ChatGPT custom MCP servers use OAuth 2.1 ([Connecting custom MCP servers in Chat
     }
   }
 }
+JSON
+)
 ```
+
+Replace the placeholders with your OAuth provider details and your ChatGPT account's stable `sub` claim. Edit existing configs explicitly rather than overwriting them, and avoid shared directories or symlinked destinations. (`config.example.json` in the repo is a local bearer-token example for offline testing, not an OAuth template—see [Local bearer-token mode](docs/reference.md#local-bearer-token-mode-without-oauth--dot).)
 
 Start the worker in OAuth mode. It listens locally on `http://127.0.0.1:8731` (change with `--port`):
 
 ```sh
-.venv/bin/babojubus --config .babojubus/config.json worker --oauth
+"$cli" --config "$config" worker --oauth
 ```
 
 Forward `/mcp` and `/.well-known/oauth-protected-resource/mcp` on your public HTTPS reverse proxy or tunnel to `http://127.0.0.1:8731`, then install the custom MCP plugin in ChatGPT with OAuth selected.
@@ -83,7 +109,7 @@ Copy the prompt in [Dot Instructions](dot-instructions.md) into your Dot's custo
 
 **Dot Mail (SMTP) is recommended when available.** Availability depends on your ChatGPT plan. Pro and Business are examples with Dot Mail access. Accounts without Dot Mail yet, such as Plus, can use MCP Events. [Set up and use your Dot's email](https://help.openai.com/en/articles/20001732-set-up-and-use-your-dots-email)
 
-Add the following settings to your existing configuration, keeping your OAuth settings and the worker's `oauth_subject`.
+Add the following settings to your existing `config.json`, keeping your `oauth` block and the worker's `oauth_subject`:
 
 ```json
 {
@@ -93,6 +119,7 @@ Add the following settings to your existing configuration, keeping your OAuth se
   },
   "workers": {
     "personal-dot": {
+      "oauth_subject": "user-subject-id",
       "dot_email": "your-dot@dotmail.com",
       "owner_email": "owner@example.com"
     }
@@ -100,75 +127,119 @@ Add the following settings to your existing configuration, keeping your OAuth se
 }
 ```
 
-Use the ChatGPT account owner's address as the SMTP sender and provide `BABOJUBUS_SMTP_PASSWORD` in your shell environment (for CLI runs) or in the MCP server's `env` block (for `dot-bridge-dispatcher`). SMTP defaults to implicit TLS on port 465. [SMTP settings](docs/reference.md#dot-mail-smtp-recommended)
+Use the ChatGPT account owner's address as the SMTP sender and provide `BABOJUBUS_SMTP_PASSWORD` only to the process that runs `dispatch` or `dispatcher` (in your shell environment for CLI runs, or in the `dot-bridge-dispatcher` MCP server's `env` block)—the `worker` service does not need SMTP credentials. SMTP defaults to implicit TLS on port 465; `auto` uses SMTP when configured for the worker and MCP Events otherwise, with no failover after an SMTP attempt. [SMTP settings](docs/reference.md#dot-mail-smtp-recommended)
 
 **MCP Events (`bridge.work_available`) is the fallback for workers without Dot Mail configured.** Refresh the `dot-bridge` plugin in ChatGPT and ask Dot to subscribe to `bridge.work_available`. Ask Dot to unsubscribe when you want to stop receiving events. [OpenAI MCP Events](https://developers.openai.com/plugins/build/mcp-events)
 
 With either notification channel, Dot reads tasks through the OAuth-authenticated `/mcp` endpoint.
 
+## Connect a local coding agent (optional)
+
+### Register the MCP dispatcher
+
+To let a local coding agent dispatch and manage batches over MCP instead of CLI commands, register `dot-bridge-dispatcher` as a stdio MCP server using literal absolute paths for both the launcher and `config.json` (no shell expansion, `~`, or working-directory assumptions):
+
+```json
+{
+  "mcpServers": {
+    "dot-bridge-dispatcher": {
+      "command": "/absolute/path/to/babojubus",
+      "args": ["--config", "/absolute/private/path/to/config.json", "dispatcher"]
+    }
+  }
+}
+```
+
+Use the verified absolute path from Option A (for example `/home/you/.local/bin/babojubus`) or Option B (`/path/to/BaboJUBus/.venv/bin/babojubus`). Both MCP servers include built-in MCP `instructions` and tool schemas for connected agents.
+
+### Install the Agent Skill
+
+To teach local coding agents in any repository the scoped `prepare` → dispatch → status workflow, install the self-contained [Agent Skill](skills/babojubus/SKILL.md):
+
+```sh
+npx skills add babo-jeonguk/BaboJUBus --skill babojubus
+```
+
+Or copy `skills/babojubus/` into your coding agent's skills directory. Installing the skill provides workflow guidance only—it does not install the `babojubus` CLI, register the MCP server, or grant permissions.
+
 ## Quick test
 
 ### 1. Check the MCP connection without notifications
 
-In Bash, set the worktree, request file, and refs to the inputs authorized for this review. `prepare` reads exact committed regular files and includes the pinned commit SHAs in `.dot-bridge/diff.patch`. The UTF-8 request becomes the task instruction after trimming.
+In Bash, set the worktree, request file, and refs to the inputs authorized for this review. `prepare` reads exact committed regular files and includes the pinned commit SHAs in `.dot-bridge/diff.patch`. Write the prepared JSON and submission bindings into a private directory (`umask 077`, `chmod 700`) and remove it only after `dispatch` succeeds—if a submission ends uncertainly, replay the exact saved file rather than regenerating payloads for the same `batch_id`.
 
 ```bash
-set -e -o pipefail
-repo="/path/to/your-repo"
-request="/path/to/review-request.md"
-config=".babojubus/config.json"
-worker="personal-dot"
-base="$(git --no-replace-objects -C "$repo" rev-parse --verify 'HEAD~1^{commit}')"
-head="$(git --no-replace-objects -C "$repo" rev-parse --verify 'HEAD^{commit}')"
-batch_id="test-none-1"
+(
+  set -euo pipefail
+  umask 077
+  work="$(mktemp -d "${TMPDIR:-/tmp}/babojubus.XXXXXXXX")"
+  chmod 700 "$work"
+  echo "Prepared task directory: $work" >&2
 
-.venv/bin/babojubus prepare --repo "$repo" --project your-project \
-  --role reviewer --effort high --instruction-file "$request" \
-  --base "$base" --head "$head" --include "path/to/changed-file.py" |
-  .venv/bin/babojubus --config "$config" dispatch "$batch_id" --worker "$worker" --channel none
+  repo="/path/to/your-repo"
+  request="/path/to/review-request.md"
+  worker="personal-dot"
+  batch_id="test-none-1"
+  channel="none"
+  base="$(git --no-replace-objects -C "$repo" rev-parse --verify --end-of-options 'HEAD~1^{commit}')"
+  head="$(git --no-replace-objects -C "$repo" rev-parse --verify --end-of-options 'HEAD^{commit}')"
+
+  "$cli" prepare --repo "$repo" --project your-project \
+    --role reviewer --effort high --instruction-file "$request" \
+    --base "$base" --head "$head" --include="path/to/changed-file.py" > "$work/task-1.json"
+  printf 'cli=%s\nconfig=%s\nbatch_id=%s\nworker=%s\nchannel=%s\ntask=%s\n' \
+    "$cli" "$config" "$batch_id" "$worker" "$channel" "$work/task-1.json" > "$work/bindings.txt"
+
+  if "$cli" --config "$config" dispatch "$batch_id" --worker "$worker" \
+    --channel "$channel" --task "$work/task-1.json"; then
+    rm -rf "$work"
+  else
+    echo "Dispatch unresolved; preserved original payload and bindings in $work for identical retry or cleanup." >&2
+    exit 1
+  fi
+)
 ```
 
-Ask Dot directly to claim and process that batch over MCP, then check for `queued → claimed → completed` (or `blocked`).
+`--channel none` still queues the task while suppressing notification delivery. Ask Dot directly to claim and process that batch over MCP, then check for `queued → claimed → completed` (or `blocked`):
 
 ```bash
-.venv/bin/babojubus --config "$config" status "$batch_id"
+"$cli" --config "$config" status "test-none-1"
 ```
 
 ### 2. Test automatic notification delivery
 
-Once the manual check works, use a fresh batch ID with `auto`. It uses Dot Mail via SMTP when configured for the worker and MCP Events otherwise.
+Once the manual check works, re-run the same private-directory submission block above with a fresh `batch_id="test-auto-1"` and `channel="auto"` against the same `config` and `worker`, then wait for completion:
 
 ```bash
-batch_id="test-auto-1"
-.venv/bin/babojubus prepare --repo "$repo" --project your-project \
-  --role reviewer --effort high --instruction-file "$request" \
-  --base "$base" --head "$head" --include "path/to/changed-file.py" |
-  .venv/bin/babojubus --config "$config" dispatch "$batch_id" --worker "$worker" --channel auto
-
-.venv/bin/babojubus --config "$config" status "$batch_id" --wait 120
+"$cli" --config "$config" status "test-auto-1" --wait 120
 ```
 
-In `status`, check the notification attempts for `smtp` or `mcp-events`. An `accepted` attempt means the transport acknowledged the notice. Check the task state separately for completion. Use a new `batch_id` for each new test and reuse an ID only for a genuine retry with the original task payloads, worker, and channel. See the [private multi-task workflow](docs/reference.md#dispatch) for keeping generated payloads available during a retry.
+In `status`, check the notification attempts for `smtp` or `mcp-events`. An `accepted` attempt means the transport acknowledged the notice—verify task completion separately in `tasks`. Use a new `batch_id` for each new test and reuse an ID only for a genuine retry with the exact original task payloads, order, worker, and channel (never regenerate payloads after an uncertain response). See [dispatch](docs/reference.md#dispatch) for the multi-task workflow.
 
 ## Run in the background
 
-Both `babojubus worker` and your HTTPS reverse proxy or tunnel must stay running whenever Dot claims tasks or submits results. Once the quick test succeeds, run both as background services that start automatically on boot (for example, `systemd --user` services with `loginctl enable-linger` on Linux, a `launchd` user agent on macOS, or Task Scheduler on Windows).
+Both `babojubus worker` and your HTTPS reverse proxy or tunnel must stay running whenever Dot claims tasks or submits results. Once the quick test succeeds, run both as background services that start automatically on boot (`systemd --user` with `loginctl enable-linger` on Linux, a `launchd` user agent on macOS, or Task Scheduler on Windows) with literal absolute paths for the launcher and `--config`.
 
-See [Running in the background](docs/reference.md#running-in-the-background) for a complete `systemd --user` service template, secret handling, and log commands.
+See [Running in the background](docs/reference.md#running-in-the-background) for a complete `systemd --user` service template (`UMask=0077`, no `WorkingDirectory` dependency), secret handling, and log commands.
 
 ## Everyday use
 
-- **From another repository with an AI coding agent:** Ask your agent to send a code review or design check through BaboJUBus (the installed `babojubus` skill guides `prepare`, dispatch, and status polling, and uses your local `dot-bridge-dispatcher` MCP configuration when registered).
+- **From another repository with an AI coding agent:** Ask your agent to send a code review or design check through BaboJUBus (the installed `babojubus` skill guides `prepare`, dispatch, and status polling using your registered `dot-bridge-dispatcher` MCP server or installed `babojubus` CLI).
 - **Code reviews:** Run `babojubus prepare --role reviewer` with `--base`, `--head`, and `--include` for each file to inspect.
-- **Design checks:** Run `babojubus prepare --role design-checker`, pass `--base HEAD --head HEAD` if no code has been committed yet, and attach uncommitted docs with `--artifact "design.md=/path/to/design.md"`.
+- **Design checks:** Run `babojubus prepare --role design-checker`, pass an existing commit SHA (not an unborn `HEAD`) to both `--base` and `--head` when no code changes are committed yet, include at least one committed regular file with `--include`, and attach uncommitted docs with `--artifact "design.md=/path/to/design.md"`.
 - **Batching and follow-ups:** Pass `--task` up to 6 times per batch (or call `bridge_batch_send` over MCP). Use `bridge_add_instruction` to send follow-up guidance mid-review, or `bridge_reassign_task` to move a task to another worker.
 
-All CLI flags, MCP tools, notification channels, background service templates, and troubleshooting steps are in [Configuration and reference](docs/reference.md).
+All CLI flags, config precedence rules, MCP tools, notification channels, background service templates, and troubleshooting steps are in [Configuration and reference](docs/reference.md).
 
 ## Update and remove
 
-- **Update:** Pull the latest commit, reinstall with `.venv/bin/pip install -e .`, and restart your `babojubus worker` background service. Refresh the BaboJUBus connection in ChatGPT if tools or events changed.
-- **Remove:** Ask Dot to unsubscribe from `bridge.work_available` (if used) and remove the custom MCP plugin in ChatGPT, stop and disable your worker and tunnel services, remove `dot-bridge-dispatcher` from your local MCP config and any installed skill, then delete the checkout (including `.babojubus/`).
+- **Upgrading from an older checkout setup:** Bare `babojubus` commands without `--config` now use the per-user default path instead of `./.babojubus/config.json`. Pin `--config /path/to/BaboJUBus/.babojubus/config.json` (or `BABOJUBUS_CONFIG`) in scripts, MCP registrations, and service units before upgrading, or stop all writers and migrate config and SQLite state together. See [Migration and config precedence](docs/reference.md#configuration-configjson).
+- **Update (Option A — tool install):** Run `uv tool upgrade babojubus` or `pipx upgrade babojubus` (for pinned Git refs, reinstall with the new `@<commit-or-tag>` via `uv tool install --reinstall ...` or `pipx install --force ...`, and verify the installed revision even if the package version did not change).
+- **Update (Option B — source checkout):** Fast-forward your checkout (`git pull --ff-only`) and reinstall with `.venv/bin/pip install -e .`.
+- **After updating:** Restart your `babojubus worker` service and reconnect any stdio `dot-bridge-dispatcher` sessions. Refresh the BaboJUBus connection in ChatGPT if tools or events changed, and update any installed Agent Skill separately.
+- **Remove:** Ask Dot to unsubscribe from `bridge.work_available` (if used) and remove the custom MCP plugin in ChatGPT, stop and disable your worker and tunnel services, remove `dot-bridge-dispatcher` from your local MCP config and any installed skill, then uninstall the CLI (`uv tool uninstall babojubus` / `pipx uninstall babojubus`) or delete the source checkout.
+  - With **Option A** (or Option B using a per-user config outside the checkout), your private `config.json` and SQLite state remain intact until you delete them explicitly.
+  - With **Option B** storing `.babojubus/` inside the checkout, check where `config.json` and `state.sqlite3` (plus any `-wal`/`-shm` sidecars) live and back them up or move them outside the checkout before deleting the directory.
 
 ## Known limits
 
@@ -179,8 +250,8 @@ All CLI flags, MCP tools, notification channels, background service templates, a
 ## Documentation
 
 - [Dot Instructions](dot-instructions.md) — custom instructions to save in ChatGPT Dot.
-- [Agent Skill](skills/babojubus/SKILL.md) — skill guide for local coding agents that prepare and dispatch tasks.
-- [Configuration and reference](docs/reference.md) — `config.json` options, local bearer mode, Dot Mail SMTP setup, background services, CLI & MCP reference, and troubleshooting.
+- [Agent Skill](skills/babojubus/SKILL.md) — self-contained skill guide for local coding agents that prepare and dispatch tasks.
+- [Configuration and reference](docs/reference.md) — config precedence, platform paths, local bearer mode, Dot Mail SMTP setup, background services, CLI & MCP reference, and troubleshooting.
 - [Architecture and security](docs/architecture.md) — queue/lease design, data boundaries, OAuth & webhook security controls, repository layout, and running tests.
 
 ## License

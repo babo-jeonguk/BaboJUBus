@@ -10,7 +10,7 @@ from typing import get_args
 
 from ._storage import _Store
 from ._subscriptions import EventSubscriptions
-from .config import Config
+from .config import Config, resolve_config_path
 from .dispatcher import Dispatcher
 from .doorbell import Channel, Doorbell
 from .prepare import prepare_task
@@ -22,6 +22,8 @@ async def dispatch(args, dispatcher: Dispatcher):
     sources = args.task or ["-"]
     if sources.count("-") > 1:
         raise ValueError("Read at most one task from stdin.")
+    if "-" in sources and hasattr(sys.stdin, "reconfigure"):
+        sys.stdin.reconfigure(encoding="utf-8")
     tasks = [
         Task.model_validate_json(sys.stdin.read() if source == "-" else Path(source).read_text(encoding="utf-8"))
         for source in sources
@@ -31,7 +33,10 @@ async def dispatch(args, dispatcher: Dispatcher):
 
 def main():
     parser = argparse.ArgumentParser(description="Dot Doorbell and read-only review task bridge")
-    parser.add_argument("--config", type=Path, default=Path(".babojubus/config.json"))
+    parser.add_argument(
+        "--config", default=None, metavar="PATH",
+        help="Config file path (defaults to BABOJUBUS_CONFIG or the platform's per-user config path)",
+    )
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("dispatcher", help="Serve the local dispatcher tools on MCP stdio")
     worker = commands.add_parser("worker", help="Serve the worker tools over Streamable HTTP on loopback")
@@ -45,7 +50,11 @@ def main():
         "--channel", choices=get_args(Channel), default="auto",
         help="Notification channel: auto (default), smtp, events, or none",
     )
-    status = commands.add_parser("status", help="Read a batch's delivery state, progress, and review results")
+    status_help = (
+        "Read a batch's delivery state, progress, and review results "
+        "(also expires stale claims globally and clears their progress)"
+    )
+    status = commands.add_parser("status", help=status_help, description=status_help)
     status.add_argument("batch_id")
     status.add_argument("--wait", type=int, default=0, metavar="SECONDS", help="Wait up to this long for task results")
     prepare = commands.add_parser("prepare", help="Create a review task as JSON from selected Git files")
@@ -63,6 +72,8 @@ def main():
     )
     args = parser.parse_args()
     try:
+        if args.command in ("prepare", "dispatch", "status") and hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(encoding="utf-8")
         if args.command == "prepare":
             task = prepare_task(
                 args.repo, args.role, args.project, args.effort, args.instruction_file,
@@ -70,7 +81,7 @@ def main():
             )
             print(task.model_dump_json(indent=2))
             return
-        config = Config.load(args.config)
+        config = Config.load(Path(resolve_config_path(args.config)))
         clock = time.time
         store = _Store(config.database)
         queue = Queue(store, config.lease_seconds, clock=clock)
