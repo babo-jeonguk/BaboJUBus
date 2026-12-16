@@ -234,8 +234,9 @@ All CLI flags, config precedence rules, MCP tools, notification channels, backgr
 ## Update and remove
 
 - **Upgrading from an older checkout setup:** Bare `babojubus` commands without `--config` now use the per-user default path instead of `./.babojubus/config.json`. Pin `--config /path/to/BaboJUBus/.babojubus/config.json` (or `BABOJUBUS_CONFIG`) in scripts, MCP registrations, and service units before upgrading, or stop all writers and migrate config and SQLite state together. See [Migration and config precedence](docs/reference.md#configuration-configjson).
-- **Update (Option A — tool install):** Run `uv tool upgrade babojubus` or `pipx upgrade babojubus` (for pinned Git refs, reinstall with the new `@<commit-or-tag>` via `uv tool install --reinstall ...` or `pipx install --force ...`, and verify the installed revision even if the package version did not change).
-- **Update (Option B — source checkout):** Fast-forward your checkout (`git pull --ff-only`) and reinstall with `.venv/bin/pip install -e .`.
+- **Update:**
+  - With **Option A** (tool install), run `uv tool upgrade babojubus` or `pipx upgrade babojubus` (for pinned Git refs, reinstall with the new `@<commit-or-tag>` via `uv tool install --reinstall ...` or `pipx install --force ...`, and verify the installed revision even if the package version did not change).
+  - With **Option B** (source checkout), fast-forward your checkout (`git pull --ff-only`) and reinstall with `.venv/bin/pip install -e .`.
 - **Rollout order:** Upgrade readers, including the CLI and dispatcher, reconnect stdio `dot-bridge-dispatcher` sessions, and update the installed Agent Skill first. Then restart `babojubus worker`, refresh the BaboJUBus MCP plugin in ChatGPT, and update Dot's custom instructions. See [Rolling upgrade](docs/reference.md#rolling-upgrade).
 - **Remove:** Ask Dot to unsubscribe from `bridge.work_available` (if used) and remove the custom MCP plugin in ChatGPT, stop and disable your worker and tunnel services, remove `dot-bridge-dispatcher` from your local MCP config and any installed skill, then uninstall the CLI (`uv tool uninstall babojubus` / `pipx uninstall babojubus`) or delete the source checkout.
   - With **Option A** (or Option B using a per-user config outside the checkout), your private `config.json` and SQLite state remain intact until you delete them explicitly.
