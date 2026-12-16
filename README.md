@@ -152,15 +152,21 @@ To let a local coding agent dispatch and manage batches over MCP instead of CLI 
 
 Use the verified absolute path from Option A (for example `/home/you/.local/bin/babojubus`) or Option B (`/path/to/BaboJUBus/.venv/bin/babojubus`). Both MCP servers include built-in MCP `instructions` and tool schemas for connected agents.
 
-### Install the Agent Skill
+### Install the Agent Skills
 
-To teach local coding agents in any repository the scoped `prepare` → dispatch → status workflow, install the self-contained [Agent Skill](skills/babojubus/SKILL.md):
+To teach local coding agents in any repository the scoped `prepare` → dispatch → status workflow, install the self-contained operational [Agent Skill](skills/babojubus/SKILL.md):
 
 ```sh
 npx skills add babo-jeonguk/BaboJUBus --skill babojubus
 ```
 
-Or copy `skills/babojubus/` into your coding agent's skills directory. Installing the skill provides workflow guidance only—it does not install the `babojubus` CLI, register the MCP server, or grant permissions.
+For guided installation, OAuth/HTTPS wiring, notification setup, layered connection tests, background services, upgrades, migration, or removal, you can also install the optional [Setup Agent Skill](skills/setup-babojubus/SKILL.md):
+
+```sh
+npx skills add babo-jeonguk/BaboJUBus --skill setup-babojubus
+```
+
+Or copy `skills/babojubus/` (and optionally `skills/setup-babojubus/`) into your coding agent's skills directory. Installing a skill provides workflow guidance only—it does not install the `babojubus` CLI, register the MCP server, or grant permissions.
 
 ## Quick test
 
@@ -252,7 +258,8 @@ All CLI flags, config precedence rules, MCP tools, notification channels, backgr
 ## Documentation
 
 - [Dot Instructions](dot-instructions.md) — custom instructions to save in ChatGPT Dot.
-- [Agent Skill](skills/babojubus/SKILL.md) — self-contained skill guide for local coding agents that prepare and dispatch tasks.
+- [Agent Skill (`babojubus`)](skills/babojubus/SKILL.md) — self-contained operational skill guide for local coding agents that prepare, dispatch, and inspect tasks.
+- [Setup Agent Skill (`setup-babojubus`)](skills/setup-babojubus/SKILL.md) — self-contained skill guide for installation, configuration, diagnostics, services, upgrades, migration, and removal.
 - [Configuration and reference](docs/reference.md) — config precedence, platform paths, local bearer mode, Dot Mail SMTP setup, background services, CLI & MCP reference, and troubleshooting.
 - [Architecture and security](docs/architecture.md) — queue/lease design, data boundaries, OAuth & webhook security controls, repository layout, and running tests.
 

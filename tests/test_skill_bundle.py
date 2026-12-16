@@ -14,14 +14,28 @@ from unittest.mock import patch
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SKILL_SOURCE = REPO_ROOT / "skills" / "babojubus"
+SKILLS_ROOT = REPO_ROOT / "skills"
+SKILL_SOURCE = SKILLS_ROOT / "babojubus"
 LINK_PATTERN = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
 BASH_BLOCK_PATTERN = re.compile(r"```bash\n(.*?)\n```", re.DOTALL)
+BUNDLES = (
+    ("babojubus", ("references/workflow.md",)),
+    (
+        "setup-babojubus",
+        (
+            "references/installation.md",
+            "references/connection.md",
+            "references/verification.md",
+            "references/maintenance.md",
+            "references/dot-instructions.md",
+        ),
+    ),
+)
 
 
-def _copy_skill(root: Path) -> Path:
-    dest = root / "isolated-root" / "babojubus"
-    shutil.copytree(SKILL_SOURCE, dest, symlinks=True)
+def _copy_skill(root: Path, skill_name: str = "babojubus") -> Path:
+    dest = root / "isolated-root" / skill_name
+    shutil.copytree(SKILLS_ROOT / skill_name, dest, symlinks=True)
     return dest
 
 
@@ -111,7 +125,14 @@ def _write_fake_cli(root: Path) -> Path:
 
             if args and args[0] == "prepare":
                 record({"cmd": "prepare", "args": args})
-                print(json.dumps({"role": "reviewer", "args": args}, sort_keys=True))
+                if os.environ.get("FAKE_MODE") == "prepare-fail":
+                    sys.stderr.write("Expected an exact regular Git file.\\n")
+                    sys.exit(2)
+                instruction_text = ""
+                if "--instruction-file" in args:
+                    inst_path = Path(args[args.index("--instruction-file") + 1])
+                    instruction_text = inst_path.read_text(encoding="utf-8")
+                print(json.dumps({"role": "reviewer", "instruction": instruction_text, "args": args}, ensure_ascii=False, sort_keys=True))
                 sys.exit(0)
 
             assert len(args) >= 3 and args[0] == "--config", f"Unexpected args: {args}"
@@ -131,10 +152,29 @@ def _write_fake_cli(root: Path) -> Path:
                 record({"cmd": "dispatch", "attempt": attempt, "args": args, "payloads": task_payloads})
                 mode = os.environ["FAKE_MODE"]
                 if mode == "ok":
-                    print(json.dumps({"batch_id": args[3], "notification": {"state": "accepted"}}))
+                    channel = args[args.index("--channel") + 1] if "--channel" in args else "auto"
+                    if channel == "none":
+                        notice = {"state": "disabled", "detail": "Notification suppressed by channel=none."}
+                    else:
+                        notice = {"state": "accepted", "transport": "mcp-events"}
+                    print(json.dumps({"batch_id": args[3], "notification": notice}))
                     sys.exit(0)
                 if mode == "conflict":
                     sys.stderr.write("This batch ID was already used for a different submission.\\n")
+                    sys.exit(2)
+                if mode == "conflict-with-warning":
+                    sys.stderr.write("Warning: stderr prefix\\nThis batch ID was already used for a different submission.\\n")
+                    sys.exit(2)
+                if mode == "config-error":
+                    sys.stderr.write("Could not load config at /bad/config.json: Invalid JSON. Pass --config PATH or set BABOJUBUS_CONFIG.\\n")
+                    sys.exit(2)
+                if mode == "unclassified-error":
+                    sys.stderr.write("Unexpected local validation failure.\\n")
+                    sys.exit(2)
+                if mode == "empty-error":
+                    sys.exit(2)
+                if mode == "mixed-diagnostic":
+                    sys.stderr.write("Warning: context\\nTemporary transport interruption.\\n")
                     sys.exit(2)
                 if mode == "flaky":
                     if attempt == 1:
@@ -143,7 +183,7 @@ def _write_fake_cli(root: Path) -> Path:
                     print(json.dumps({"batch_id": args[3], "notification": {"state": "accepted"}}))
                     sys.exit(0)
                 if mode == "always-fail":
-                    sys.stderr.write("Transient failure.\\n")
+                    sys.stderr.write("Temporary transport interruption.\\n")
                     sys.exit(2)
                 if mode == "sigterm":
                     os.kill(os.getppid(), signal.SIGTERM)
@@ -171,43 +211,49 @@ def _write_fake_cli(root: Path) -> Path:
 
 class SkillBundleTests(unittest.TestCase):
     def test_skill_bundle_is_self_contained_when_copied(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            bundle = _copy_skill(Path(tmp))
-            skill_md = bundle / "SKILL.md"
-            workflow_md = bundle / "references" / "workflow.md"
+        for skill_name, expected_refs in BUNDLES:
+            with self.subTest(skill=skill_name), tempfile.TemporaryDirectory() as tmp:
+                bundle = _copy_skill(Path(tmp), skill_name)
+                skill_md = bundle / "SKILL.md"
+                self.assertTrue(skill_md.is_file())
+                for rel_ref in expected_refs:
+                    self.assertTrue((bundle / rel_ref).is_file(), f"Missing {rel_ref} in {skill_name}")
 
-            self.assertTrue(skill_md.is_file())
-            self.assertTrue(workflow_md.is_file())
+                files = list(bundle.rglob("*"))
+                self.assertTrue(all(not path.is_symlink() for path in files), "Skill bundle must not contain symlinks.")
 
-            files = list(bundle.rglob("*"))
-            self.assertTrue(all(not path.is_symlink() for path in files), "Skill bundle must not contain symlinks.")
+                skill_text = skill_md.read_text(encoding="utf-8")
+                self.assertLess(len(skill_text.splitlines()), 500)
+                self.assertNotIn("```bash", skill_text, f"{skill_name}/SKILL.md should keep bash recipes in references/")
+                frontmatter = _parse_frontmatter(skill_text)
+                self.assertEqual(frontmatter["name"], skill_name)
+                self.assertIsNotNone(re.fullmatch(r"[a-z0-9-]{1,64}", frontmatter["name"]))
+                self.assertTrue(1 <= len(frontmatter["description"]) <= 1024)
 
-            skill_text = skill_md.read_text(encoding="utf-8")
-            self.assertLess(len(skill_text.splitlines()), 500)
-            frontmatter = _parse_frontmatter(skill_text)
-            self.assertEqual(frontmatter["name"], "babojubus")
-            self.assertIsNotNone(re.fullmatch(r"[a-z0-9-]{1,64}", frontmatter["name"]))
-            self.assertTrue(1 <= len(frontmatter["description"]) <= 1024)
-
-            bundle_root = bundle.resolve()
-            for md_file in bundle.rglob("*.md"):
-                content = md_file.read_text(encoding="utf-8")
-                for raw_target in LINK_PATTERN.findall(content):
-                    self.assertFalse(
-                        raw_target.startswith(("http://", "https://")),
-                        f"Skill bundle should not depend on external URLs: {raw_target}",
-                    )
-                    target_path = raw_target.split("#", 1)[0]
-                    self.assertFalse(Path(target_path).is_absolute(), f"Link must be relative: {raw_target}")
-                    resolved = (md_file.parent / target_path).resolve()
-                    self.assertTrue(resolved.is_file(), f"Broken relative link {raw_target} in {md_file.name}")
-                    self.assertTrue(
-                        resolved.is_relative_to(bundle_root),
-                        f"Link escapes skill bundle: {raw_target} in {md_file.name}",
-                    )
-                    if md_file == skill_md:
-                        rel = resolved.relative_to(bundle_root)
-                        self.assertLessEqual(len(rel.parts), 2, f"SKILL.md links should stay one level deep: {rel}")
+                bundle_root = bundle.resolve()
+                for md_file in bundle.rglob("*.md"):
+                    content = md_file.read_text(encoding="utf-8")
+                    for forbidden_cross in ("../babojubus", "../setup-babojubus", "docs/reference.md", "docs/architecture.md"):
+                        self.assertNotIn(
+                            forbidden_cross, content,
+                            f"Found external/cross-skill dependency {forbidden_cross!r} in {skill_name}/{md_file.name}",
+                        )
+                    for raw_target in LINK_PATTERN.findall(content):
+                        self.assertFalse(
+                            raw_target.startswith(("http://", "https://")),
+                            f"Skill bundle should not depend on external URLs: {raw_target}",
+                        )
+                        target_path = raw_target.split("#", 1)[0]
+                        self.assertFalse(Path(target_path).is_absolute(), f"Link must be relative: {raw_target}")
+                        resolved = (md_file.parent / target_path).resolve()
+                        self.assertTrue(resolved.is_file(), f"Broken relative link {raw_target} in {md_file.name}")
+                        self.assertTrue(
+                            resolved.is_relative_to(bundle_root),
+                            f"Link escapes skill bundle: {raw_target} in {md_file.name}",
+                        )
+                        if md_file == skill_md:
+                            rel = resolved.relative_to(bundle_root)
+                            self.assertLessEqual(len(rel.parts), 2, f"SKILL.md links should stay one level deep: {rel}")
 
     def test_skill_bundle_has_no_checkout_assumptions(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -250,7 +296,7 @@ class SkillBundleTests(unittest.TestCase):
                 "bridge_reassign_task",
                 "bridge_ring_doorbell",
                 "submission_hash",
-                "skips `$cli` and `$config` discovery completely",
+                "Skips `$cli` and `$config` discovery completely",
                 "literal **absolute** `--config`",
                 "readOnlyHint=False",
                 "total deadline or max poll count",
@@ -259,9 +305,19 @@ class SkillBundleTests(unittest.TestCase):
                 "This batch ID was already used for a different submission.",
                 "umask 077",
                 "chmod 700",
+                "pending",
                 "sending",
                 "uncertain",
                 "disabled",
+                "Do not install, configure, or modify the bridge environment.",
+                "GIT_DIR",
+                "GIT_WORK_TREE",
+                "never fall back between MCP and CLI",
+                "Non-retryable or unclassified dispatch error",
+                "deleted diff lines",
+                "never sourced or executed",
+                "6 active leases",
+                "channel=channel",
             ]
             for token in required_tokens:
                 self.assertIn(token, combined, f"Expected invariant/token {token!r} missing from skill bundle.")
@@ -294,16 +350,22 @@ class SkillBundleTests(unittest.TestCase):
         recipe = match.group(1)
 
         cases = [
-            ("ok", False),
-            ("conflict", False),
-            ("flaky", True),
-            ("always-fail", True),
-            ("sigterm", False),
+            ("ok", False, "-dash-file.py"),
+            ("ok", False, "한글-파일.py"),
+            ("conflict", False, "-dash-file.py"),
+            ("conflict-with-warning", False, "-dash-file.py"),
+            ("config-error", False, "-dash-file.py"),
+            ("unclassified-error", False, "-dash-file.py"),
+            ("empty-error", False, "-dash-file.py"),
+            ("mixed-diagnostic", False, "-dash-file.py"),
+            ("prepare-fail", False, "-dash-file.py"),
+            ("flaky", True, "-dash-file.py"),
+            ("always-fail", True, "-dash-file.py"),
+            ("sigterm", False, "-dash-file.py"),
         ]
-        for mode, multi_task in cases:
-            with self.subTest(mode=mode, multi_task=multi_task), tempfile.TemporaryDirectory() as tmp:
+        for mode, multi_task, first_file in cases:
+            with self.subTest(mode=mode, multi_task=multi_task, first_file=first_file), tempfile.TemporaryDirectory() as tmp:
                 tmp_path = Path(tmp)
-                first_file = "-dash-file.py"
                 second_file = "second.py"
                 repo = _init_tiny_repo(tmp_path, filenames=(first_file, second_file))
                 fake_cli = _write_fake_cli(tmp_path)
@@ -325,7 +387,7 @@ class SkillBundleTests(unittest.TestCase):
                     "batch_id": f"batch-{mode}",
                     "worker": "personal-dot",
                     "channel": "auto",
-                    "first_instruction": "Review first change.",
+                    "first_instruction": "한글 경로 변경사항 검토." if first_file.startswith("한글") else "Review first change.",
                     "first_file": first_file,
                 }
                 if multi_task:
@@ -356,12 +418,23 @@ class SkillBundleTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(json.loads(result.stdout)["batch_id"], "batch-ok")
                     self.assertEqual(len(dispatch_calls), 1)
+                    dispatched_task = json.loads(dispatch_calls[0]["payloads"][0])
+                    self.assertEqual(dispatched_task["instruction"].strip(), extra_env["first_instruction"])
                     self.assertEqual(remaining_dirs, [], "Temp dir must be removed after confirmed success.")
-                elif mode == "conflict":
+                elif mode == "prepare-fail":
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(dispatch_calls, [], "Must never dispatch when prepare fails.")
+                elif mode in ("conflict", "conflict-with-warning"):
                     self.assertNotEqual(result.returncode, 0)
                     self.assertEqual(result.stdout, "")
                     self.assertIn("Batch ID conflict", result.stderr)
                     self.assertEqual(len(dispatch_calls), 1, "Must fail immediately on batch_id conflict without retry.")
+                    self.assertEqual(len(remaining_dirs), 1)
+                elif mode in ("config-error", "unclassified-error", "empty-error", "mixed-diagnostic"):
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn("Non-retryable or unclassified dispatch error", result.stderr)
+                    self.assertEqual(len(dispatch_calls), 1, "Must fail immediately on non-retryable/unclassified errors without retry.")
                     self.assertEqual(len(remaining_dirs), 1)
                 elif mode == "flaky":
                     self.assertEqual(result.returncode, 0, result.stderr)
@@ -502,12 +575,19 @@ class SkillBundleTests(unittest.TestCase):
                 fixture_root = tmp_path / "fixture"
                 fixture_root.mkdir()
                 repo = _init_tiny_repo(fixture_root, filenames=("app.py",))
+                target_head_sha = subprocess.run(
+                    ["git", "-C", str(repo), "rev-parse", "HEAD"],
+                    env=_isolated_git_env(), capture_output=True, text=True, check=True,
+                ).stdout.strip()
+                self.assertNotEqual(target_head_sha, ext_head_before.strip())
                 fake_cli = _write_fake_cli(fixture_root)
                 state_dir = fixture_root / "state"
                 state_dir.mkdir()
                 work_root = fixture_root / "tmp"
                 work_root.mkdir()
+                # Feed poisoned GIT_* variables directly into the real recipe environment.
                 env = _isolated_git_env({
+                    **poisoned_env,
                     "TMPDIR": str(work_root),
                     "FAKE_STATE_DIR": str(state_dir),
                     "FAKE_MODE": "ok",
@@ -525,6 +605,14 @@ class SkillBundleTests(unittest.TestCase):
                 })
                 result = subprocess.run(["bash", "-c", recipe], env=env, capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
+                calls = [
+                    json.loads(line)
+                    for line in (state_dir / "calls.jsonl").read_text(encoding="utf-8").splitlines()
+                ]
+                prepare_args = next(c for c in calls if c["cmd"] == "prepare")["args"]
+                self.assertEqual(prepare_args[prepare_args.index("--repo") + 1], str(repo.resolve()))
+                self.assertEqual(prepare_args[prepare_args.index("--base") + 1], target_head_sha)
+                self.assertEqual(prepare_args[prepare_args.index("--head") + 1], target_head_sha)
 
             ext_head_after = subprocess.run(
                 ["git", "-C", str(external_repo), "rev-parse", "HEAD"],
