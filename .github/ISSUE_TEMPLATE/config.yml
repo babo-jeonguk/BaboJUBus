@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Development guide
+    url: https://github.com/babo-jeonguk/BaboJUBus/blob/main/docs/development.md
+    about: Read this before opening an issue or pull request.
+  - name: Security report
+    url: https://github.com/babo-jeonguk/BaboJUBus/security/advisories/new
+    about: Report a vulnerability privately. Do not open a public issue.
