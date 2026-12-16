@@ -172,7 +172,7 @@ Or copy `skills/babojubus/` (and optionally `skills/setup-babojubus/`) into your
 
 ### 1. Check the MCP connection without notifications
 
-In Bash, set the worktree, request file, and refs to the inputs authorized for this review. Before preparing, confirm whether Dot or its subagents can independently access the repository or other connectors, and screen the request, selected files, deleted/context diff lines, and attachments for secrets. `prepare` reads exact committed regular files and includes the pinned commit SHAs in `.dot-bridge/diff.patch`; it and `dispatch` do not scan payloads or restrict independent worker permissions. Inspect the frozen task JSON before dispatching. Write the prepared JSON and submission bindings into a private directory (`umask 077`, `chmod 700`) and remove it only after `dispatch` succeeds—if a submission ends uncertainly, replay the exact saved file rather than regenerating payloads for the same `batch_id`.
+In Bash, set the worktree, request file, and refs to the inputs authorized for this review. Before preparing, confirm whether Dot or its subagents can independently access the repository or other connectors, and screen the request, selected files, deleted/context diff lines, and attachments for secrets. `prepare` reads exact committed regular files and includes the pinned commit SHAs in `.dot-bridge/diff.patch`; it and `dispatch` do not scan payloads or restrict independent worker permissions. Write the prepared JSON and submission bindings into a private directory (`umask 077`, `chmod 700`) and inspect the frozen task JSON and `bindings.txt` before submitting.
 
 ```bash
 (
@@ -195,6 +195,18 @@ In Bash, set the worktree, request file, and refs to the inputs authorized for t
     --base "$base" --head "$head" --include="path/to/changed-file.py" > "$work/task-1.json"
   printf 'cli=%s\nconfig=%s\nbatch_id=%s\nworker=%s\nchannel=%s\ntask=%s\n' \
     "$cli" "$config" "$batch_id" "$worker" "$channel" "$work/task-1.json" > "$work/bindings.txt"
+)
+```
+
+Stop here to inspect the exact frozen task JSON and bindings for secrets and confirm destination approval; do not dispatch if anything is wrong. After approval, set `work` to the printed directory (keeping `cli` and `config` pinned as above) and submit the exact prepared file:
+
+```bash
+(
+  set -euo pipefail
+  work="${work:?Set work to the directory printed by prepare.}"
+  worker="personal-dot"
+  batch_id="test-none-1"
+  channel="none"
 
   if "$cli" --config "$config" dispatch "$batch_id" --worker "$worker" \
     --channel "$channel" --task "$work/task-1.json"; then
@@ -214,7 +226,7 @@ In Bash, set the worktree, request file, and refs to the inputs authorized for t
 
 ### 2. Test automatic notification delivery
 
-Once the manual check works, re-run the same private-directory submission block above with a fresh `batch_id="test-auto-1"` and `channel="auto"` against the same `config` and `worker`, then wait for completion:
+Once the manual check works, repeat the prepare and approved submit steps above with a fresh `batch_id="test-auto-1"` and `channel="auto"` against the same `config` and `worker`, then wait for completion:
 
 ```bash
 "$cli" --config "$config" status "test-auto-1" --wait 120

@@ -4,7 +4,9 @@ Concrete operational recipes, OS config paths, and delivery diagnostics bundled 
 
 ## 1. Retry-safe CLI recipe (single or multi-task)
 
-Scrub inherited Git override variables before resolving the worktree or running `prepare` so all Git calls use the exact target repository; this local isolation does not constrain a worker's independent Git access. Before dispatch, screen the exact frozen task JSON (selected sources, deleted/context diff lines, instructions, identifiers, updates, attachments) for secrets; no automatic scanner is implied and destination approval must be confirmed (including separate approval before reassignment, because revocation cannot recall prior disclosures). Save every prepared task JSON (including single-task runs) into a private directory (`umask 077`, `chmod 700`; user-only ACL on Windows), announce its path immediately on stderr, reject embedded CR/LF in manifest bindings, and write a plain-data recovery manifest (`bindings.txt`—read as data only, never `source` or execute it) before dispatching. Remove the directory **only after `dispatch` succeeds**. Replay boundedly **only** on explicitly identified uncertain or interrupted transport responses; stop immediately and preserve originals on conflicts, deterministic errors, or any unclassified failure.
+Scrub inherited Git override variables before resolving the worktree or running `prepare` so all Git calls use the exact target repository; this local isolation does not constrain a worker's independent Git access. Save every prepared task JSON (including single-task runs) into a private directory (`umask 077`, `chmod 700`; user-only ACL on Windows), announce its path immediately on stderr, reject embedded CR/LF in manifest bindings, and write a plain-data recovery manifest (`bindings.txt`—read as data only, never `source` or execute it) during the prepare step. Preparation and submission are **separate steps**: before dispatch, screen the exact frozen task JSON (selected sources, deleted/context diff lines, instructions, identifiers, updates, attachments) for secrets and obtain destination approval; no automatic scanner is implied. Confirm separate approval before reassignment because revocation cannot recall prior disclosures. Remove the directory **only after `dispatch` succeeds**; canceling before approval leaves the prepared files intact. Replay boundedly **only** on explicitly identified uncertain or interrupted transport responses; stop immediately and preserve originals on conflicts, deterministic errors, or any unclassified failure.
+
+### Step 1 — Prepare and inspect (no dispatch)
 
 ```bash
 (
@@ -53,6 +55,60 @@ Scrub inherited Git override variables before resolving the worktree or running 
       printf 'task=%s\n' "$f"
     done
   } > "$work/bindings.txt"
+)
+```
+
+Stop here to inspect the exact frozen task JSON and manifest, screen out secrets, and obtain destination approval. To cancel, do not run Step 2; preserve `$work` or remove it only with explicit approval.
+
+### Step 2 — Submit after approval
+
+Set `work` to the prepared directory path printed by Step 1; the frozen bindings and task files are read as data and kept intact.
+
+```bash
+(
+  set -euo pipefail
+  work="${work:?Set work to the prepared directory from Step 1.}"
+  cli="" config="" batch_id="" worker="" channel=""
+  task_files=()
+  while IFS= read -r line; do
+    key="${line%%=*}"
+    value="${line#*=}"
+    case "$line" in
+      *=*) ;;
+      *)
+        echo "Malformed binding in $work/bindings.txt; preserving prepared files." >&2
+        exit 1
+        ;;
+    esac
+    case "$value" in
+      *$'\n'*|*$'\r'*)
+        echo "Binding contains CR or LF; preserving prepared files without dispatching." >&2
+        exit 1
+        ;;
+    esac
+    case "$key" in
+      cli) cli="$value" ;;
+      config) config="$value" ;;
+      batch_id) batch_id="$value" ;;
+      worker) worker="$value" ;;
+      channel) channel="$value" ;;
+      task) task_files+=("$value") ;;
+      *)
+        echo "Unexpected binding key in $work/bindings.txt; preserving prepared files." >&2
+        exit 1
+        ;;
+    esac
+  done < "$work/bindings.txt"
+  for value in "$cli" "$config" "$batch_id" "$worker" "$channel"; do
+    if [ -z "$value" ]; then
+      echo "Missing binding in $work/bindings.txt; preserving prepared files." >&2
+      exit 1
+    fi
+  done
+  if [ "${#task_files[@]}" -eq 0 ]; then
+    echo "No task files in $work/bindings.txt; preserving prepared files." >&2
+    exit 1
+  fi
 
   task_args=()
   for f in "${task_files[@]}"; do
@@ -110,11 +166,12 @@ Scrub inherited Git override variables before resolving the worktree or running 
 
 1. Scrub inherited Git override variables (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`, `GIT_COMMON_DIR`, `GIT_NAMESPACE`, `GIT_PREFIX`), create a private directory (`umask 077`, `chmod 700`; user-only ACL on Windows), announce its path immediately, and run `"$cli" prepare ... > "$work/task-1.json"` (1–6 UTF-8 tasks, using `--end-of-options` for dynamic refs and `--include="$path"`).
 2. Validate bindings are CR/LF-free and write a plain-data recovery manifest (`$work/bindings.txt`—never executed) recording the trusted MCP server identity (`dot-bridge-dispatcher`), confirmed queue/config identity, `batch_id`, `worker`, approved `channel` (default `"auto"`), and ordered task JSON paths before submitting.
-3. Parse each file into a JSON object (UTF-8), keeping the parsed list and `$work` intact until submission succeeds or is explicitly abandoned.
-4. Call `bridge_batch_send(batch_id=batch_id, worker=worker, tasks=[obj1, obj2, ...], channel=channel)` with the exact parsed objects in order and the approved `channel`.
-5. On any input, config, permission, unclassified, or explicit conflict error (`This batch ID was already used for a different submission.`), stop immediately without retrying and do not treat `bridge_batch_status(batch_id)` as success.
-6. Only on an explicitly identified uncertain error or lost response, replay `bridge_batch_send` on the **same MCP server and queue** with the identical `batch_id`, `worker`, `channel`, and exact original objects so the server verifies `submission_hash` (never fall back to CLI).
-7. Delete `$work` only after submission succeeds or the user explicitly abandons it. Never regenerate payloads under the same `batch_id` if originals or queue identity are lost.
+3. Inspect the exact frozen task objects for secrets and confirm destination approval before submitting; canceling leaves `$work` intact without disclosure.
+4. Parse each file into a JSON object (UTF-8), keeping the parsed list and `$work` intact until submission succeeds or is explicitly abandoned.
+5. Call `bridge_batch_send(batch_id=batch_id, worker=worker, tasks=[obj1, obj2, ...], channel=channel)` with the exact parsed objects in order and the approved `channel`.
+6. On any input, config, permission, unclassified, or explicit conflict error (`This batch ID was already used for a different submission.`), stop immediately without retrying and do not treat `bridge_batch_status(batch_id)` as success.
+7. Only on an explicitly identified uncertain error or lost response, replay `bridge_batch_send` on the **same MCP server and queue** with the identical `batch_id`, `worker`, `channel`, and exact original objects so the server verifies `submission_hash` (never fall back to CLI).
+8. Delete `$work` only after submission succeeds or the user explicitly abandons it. Never regenerate payloads under the same `batch_id` if originals or queue identity are lost.
 
 ## 3. Platform config precedence and discovery
 

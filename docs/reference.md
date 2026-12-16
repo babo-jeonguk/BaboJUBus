@@ -164,7 +164,9 @@ Build a snapshot task from selected committed Git files, a scoped diff and optio
 
 ### `dispatch`
 
-Register 1–6 ordered task payloads and request a notification. Before dispatching, verify destination approval, confirm any independent permissions in the worker's environment, and screen the exact frozen package—selected sources, deleted/context diff lines, instructions, identifiers, updates, and attachments—for secrets; `prepare` and `dispatch` do not scan payloads. For both single-task and multi-task submissions, write prepared task JSON and frozen submission bindings (`cli`, `config`, `batch_id`, `worker`, `channel`, ordered task files) into a private directory (`umask 077`, `chmod 700`) and print its path early. Remove the directory only after `dispatch` succeeds; on an unresolved failure, retain it so you can replay the exact original files without regenerating payloads for the same `batch_id`. A reassignment requires separate approval for the destination worker because revocation cannot recall prior disclosures.
+Register 1–6 ordered task payloads and request a notification. Before dispatching, verify destination approval, confirm any independent permissions in the worker's environment, and screen the exact frozen package—selected sources, deleted/context diff lines, instructions, identifiers, updates, and attachments—for secrets; `prepare` and `dispatch` do not scan payloads. For both single-task and multi-task submissions, write prepared task JSON and frozen submission bindings (`cli`, `config`, `batch_id`, `worker`, `channel`, ordered task files) into a private directory (`umask 077`, `chmod 700`) and print its path early. Preparation and submission are separate steps: inspect the frozen payload and bindings before dispatching, and do not submit on cancellation. Remove the directory only after `dispatch` succeeds; on an unresolved failure, retain it so you can replay the exact original files without regenerating payloads for the same `batch_id`. A reassignment requires separate approval for the destination worker because revocation cannot recall prior disclosures.
+
+Prepare first (no dispatch):
 
 ```bash
 cli="/absolute/path/to/babojubus"
@@ -195,6 +197,21 @@ config="/absolute/private/path/to/config.json"
 
   printf 'cli=%s\nconfig=%s\nbatch_id=%s\nworker=%s\nchannel=%s\ntask=%s\ntask=%s\n' \
     "$cli" "$config" "$batch_id" "$worker" "$channel" "$work/app.json" "$work/tests.json" > "$work/bindings.txt"
+)
+```
+
+Inspect the exact frozen task JSON files and bindings for secrets and confirm destination approval. After approval, set `work` to the printed directory and submit the same files:
+
+```bash
+cli="/absolute/path/to/babojubus"
+config="/absolute/private/path/to/config.json"
+
+(
+  set -euo pipefail
+  work="${work:?Set work to the directory printed by prepare.}"
+  worker="personal-dot"
+  batch_id="review-round-1"
+  channel="auto"
 
   if "$cli" --config "$config" dispatch "$batch_id" --worker "$worker" \
     --channel "$channel" --task "$work/app.json" --task "$work/tests.json"; then

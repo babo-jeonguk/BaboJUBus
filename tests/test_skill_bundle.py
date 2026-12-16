@@ -355,7 +355,6 @@ class SkillBundleTests(unittest.TestCase):
             "without giving the remote worker direct access",
             "Dot receives only Git blobs",
             "never the live workspace",
-            "Subagents must stay read-only (no edits, commands, or outside reads)",
             "Workers can only inspect the selected Git snapshots",
             "Scoped, secret-free snapshots",
         )
@@ -369,21 +368,26 @@ class SkillBundleTests(unittest.TestCase):
             ("docs/architecture.md", "not a Git or filesystem permission boundary"),
             ("docs/reference.md", "not a Git or filesystem permission boundary"),
             ("skills/babojubus/SKILL.md", "Scoped payloads, independent permissions"),
-            ("skills/babojubus/SKILL.md", "policy—not the payload—limits"),
             ("skills/babojubus/SKILL.md", "no automatic scanner"),
+            ("skills/babojubus/references/workflow.md", "screen the exact frozen task JSON"),
+            ("skills/babojubus/references/workflow.md", "destination approval"),
+            ("skills/babojubus/references/workflow.md", "Preparation and submission are **separate steps**"),
         ):
             self.assertIn(phrase, texts[name], f"Missing independent-access wording in {name}: {phrase!r}")
 
     @unittest.skipIf(sys.platform == "win32" or shutil.which("bash") is None, "Bash recipe test requires POSIX bash")
     def test_workflow_bash_recipe_handles_success_conflict_replay_multitask_and_interrupt(self):
         workflow_text = (SKILL_SOURCE / "references" / "workflow.md").read_text(encoding="utf-8")
-        match = BASH_BLOCK_PATTERN.search(workflow_text)
-        self.assertIsNotNone(match, "Expected a ```bash recipe in references/workflow.md")
-        recipe = match.group(1)
+        blocks = BASH_BLOCK_PATTERN.findall(workflow_text)
+        self.assertEqual(len(blocks), 2, "Expected separate prepare and submit ```bash recipes in references/workflow.md")
+        prepare_recipe, submit_recipe = blocks
+        self.assertNotIn('dispatch "', prepare_recipe, "Prepare recipe must not dispatch")
+        self.assertIn("dispatch", submit_recipe)
 
         cases = [
             ("ok", False, "-dash-file.py"),
             ("ok", False, "한글-파일.py"),
+            ("cancelled", False, "-dash-file.py"),
             ("conflict", False, "-dash-file.py"),
             ("conflict-with-warning", False, "-dash-file.py"),
             ("config-error", False, "-dash-file.py"),
@@ -427,24 +431,63 @@ class SkillBundleTests(unittest.TestCase):
                     extra_env["second_file"] = second_file
                 env = _isolated_git_env(extra_env)
 
-                runner = "sleep() { :; }\n" + recipe
-                result = subprocess.run(["bash", "-c", runner], env=env, capture_output=True, text=True)
-                calls = [
-                    json.loads(line)
-                    for line in (state_dir / "calls.jsonl").read_text(encoding="utf-8").splitlines()
+                def read_calls():
+                    calls_file = state_dir / "calls.jsonl"
+                    if not calls_file.exists():
+                        return []
+                    return [
+                        json.loads(line)
+                        for line in calls_file.read_text(encoding="utf-8").splitlines()
+                    ]
+
+                prepared = subprocess.run(
+                    ["bash", "-c", "sleep() { :; }\n" + prepare_recipe], env=env, capture_output=True, text=True,
+                )
+                calls_before_submit = read_calls()
+                prepare_calls = [c for c in calls_before_submit if c["cmd"] == "prepare"]
+                remaining_dirs = list(work_root.glob("babojubus.*"))
+                expected_tasks = 2 if multi_task else 1
+
+                if mode == "prepare-fail":
+                    self.assertNotEqual(prepared.returncode, 0)
+                    self.assertEqual([c for c in calls_before_submit if c["cmd"] == "dispatch"], [])
+                    self.assertEqual(len(prepare_calls), 1, "Prepare failure must stop before any dispatch.")
+                    continue
+
+                self.assertEqual(prepared.returncode, 0, prepared.stderr)
+                self.assertEqual(len(prepare_calls), expected_tasks, "Prepare step must never run dispatch or re-run prepare.")
+                self.assertEqual([c["cmd"] for c in calls_before_submit], ["prepare"] * expected_tasks)
+                self.assertIn(f"--include={first_file}", prepare_calls[0]["args"])
+                if multi_task:
+                    self.assertIn(f"--include={second_file}", prepare_calls[1]["args"])
+                self.assertIn("Prepared task directory:", prepared.stderr)
+                self.assertEqual(len(remaining_dirs), 1, "Prepared directory must remain until approved submission succeeds.")
+                prepared_dir = remaining_dirs[0]
+                self.assertEqual(stat.S_IMODE(prepared_dir.stat().st_mode), 0o700)
+                approved_payloads = [
+                    (prepared_dir / f"task-{index}.json").read_text(encoding="utf-8")
+                    for index in range(1, expected_tasks + 1)
                 ]
-                prepare_calls = [c for c in calls if c["cmd"] == "prepare"]
+
+                if mode == "cancelled":
+                    self.assertEqual([c["cmd"] for c in calls_before_submit], ["prepare"] * expected_tasks)
+                    self.assertTrue(prepared_dir.exists(), "Canceling before approval must preserve prepared files.")
+                    self.assertEqual(read_calls(), calls_before_submit, "Canceling must not dispatch.")
+                    continue
+
+                submit_env = {**env, "work": str(prepared_dir)}
+                result = subprocess.run(
+                    ["bash", "-c", "sleep() { :; }\n" + submit_recipe], env=submit_env, capture_output=True, text=True,
+                )
+                calls = read_calls()
                 dispatch_calls = [c for c in calls if c["cmd"] == "dispatch"]
                 status_calls = [c for c in calls if c["cmd"] == "status"]
                 remaining_dirs = list(work_root.glob("babojubus.*"))
 
-                expected_tasks = 2 if multi_task else 1
-                self.assertEqual(len(prepare_calls), expected_tasks, "Recipe must never re-run prepare.")
-                self.assertIn(f"--include={first_file}", prepare_calls[0]["args"])
-                if multi_task:
-                    self.assertIn(f"--include={second_file}", prepare_calls[1]["args"])
+                self.assertEqual(len([c for c in calls if c["cmd"] == "prepare"]), expected_tasks, "Recipe must never re-run prepare.")
                 self.assertEqual(status_calls, [], "Recipe must not treat status existence as submission success.")
-                self.assertIn("Prepared task directory:", result.stderr)
+                for dispatch_call in dispatch_calls:
+                    self.assertEqual(dispatch_call["payloads"], approved_payloads, "Must submit only the exact approved payloads.")
 
                 if mode == "ok":
                     self.assertEqual(result.returncode, 0, result.stderr)
@@ -453,9 +496,6 @@ class SkillBundleTests(unittest.TestCase):
                     dispatched_task = json.loads(dispatch_calls[0]["payloads"][0])
                     self.assertEqual(dispatched_task["instruction"].strip(), extra_env["first_instruction"])
                     self.assertEqual(remaining_dirs, [], "Temp dir must be removed after confirmed success.")
-                elif mode == "prepare-fail":
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertEqual(dispatch_calls, [], "Must never dispatch when prepare fails.")
                 elif mode in ("conflict", "conflict-with-warning"):
                     self.assertNotEqual(result.returncode, 0)
                     self.assertEqual(result.stdout, "")
@@ -482,7 +522,8 @@ class SkillBundleTests(unittest.TestCase):
                     self.assertEqual(len(remaining_dirs), 1, "Original payloads must be preserved on unresolved failure.")
                     preserved = remaining_dirs[0]
                     self.assertEqual(stat.S_IMODE(preserved.stat().st_mode), 0o700)
-                    self.assertIn(str(preserved), result.stderr)
+                    if mode == "always-fail":
+                        self.assertIn(str(preserved), result.stderr)
                     manifest = (preserved / "bindings.txt").read_text(encoding="utf-8")
                     self.assertIn(f"cli={fake_cli}\n", manifest)
                     self.assertIn(f"config={tmp_path / 'config.json'}\n", manifest)
@@ -500,20 +541,26 @@ class SkillBundleTests(unittest.TestCase):
         readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         ref_text = (REPO_ROOT / "docs" / "reference.md").read_text(encoding="utf-8")
 
-        readme_blocks = [b for b in BASH_BLOCK_PATTERN.findall(readme_text) if "dispatch" in b]
-        readme_status_blocks = [b for b in BASH_BLOCK_PATTERN.findall(readme_text) if 'status "test-none-1"' in b]
-        ref_blocks = [b for b in BASH_BLOCK_PATTERN.findall(ref_text) if "dispatch" in b]
+        readme_all = BASH_BLOCK_PATTERN.findall(readme_text)
+        readme_prepare_blocks = [b for b in readme_all if "prepare" in b and "dispatch" not in b]
+        readme_blocks = [b for b in readme_all if "dispatch" in b]
+        readme_status_blocks = [b for b in readme_all if 'status "test-none-1"' in b]
+        ref_all = BASH_BLOCK_PATTERN.findall(ref_text)
+        ref_prepare_blocks = [b for b in ref_all if "prepare" in b and "dispatch" not in b]
+        ref_blocks = [b for b in ref_all if "dispatch" in b]
         ref_status_blocks = [
             b for b in re.findall(r"```sh\n(.*?)\n```", ref_text, re.DOTALL) if "status review-round-1" in b
         ]
-        self.assertEqual(len(readme_blocks), 1, "Expected one dispatch example in README.md")
+        self.assertEqual(len(readme_prepare_blocks), 1, "Expected one prepare example in README.md")
+        self.assertEqual(len(readme_blocks), 1, "Expected one submit example in README.md")
         self.assertEqual(len(readme_status_blocks), 1, "Expected one test-none-1 status example in README.md")
-        self.assertEqual(len(ref_blocks), 1, "Expected one dispatch example in docs/reference.md")
+        self.assertEqual(len(ref_prepare_blocks), 1, "Expected one prepare example in docs/reference.md")
+        self.assertEqual(len(ref_blocks), 1, "Expected one submit example in docs/reference.md")
         self.assertEqual(len(ref_status_blocks), 1, "Expected one status example in docs/reference.md")
 
-        for doc_name, raw_block, status_block in (
-            ("README.md", readme_blocks[0], readme_status_blocks[0]),
-            ("docs/reference.md", ref_blocks[0], ref_status_blocks[0]),
+        for doc_name, prepare_block, raw_block, tasks, status_block in (
+            ("README.md", readme_prepare_blocks[0], readme_blocks[0], ("task-1.json",), readme_status_blocks[0]),
+            ("docs/reference.md", ref_prepare_blocks[0], ref_blocks[0], ("app.json", "tests.json"), ref_status_blocks[0]),
         ):
             for mode in ("ok", "always-fail"):
                 with self.subTest(doc=doc_name, mode=mode), tempfile.TemporaryDirectory() as tmp:
@@ -534,18 +581,26 @@ class SkillBundleTests(unittest.TestCase):
 
                     prefix = ""
                     if doc_name == "README.md":
-                        # Mirror the README "Pin your CLI and config paths" step in the same shell (no pre-seeded env).
+                        # Mirror the README "Pin your CLI and config paths" step in each shell (no pre-seeded env).
                         prefix = f"cli={shlex.quote(str(fake_cli))}\nconfig={shlex.quote(str(cfg))}\n"
-                    combined_block = prefix + raw_block + (f"\n{status_block}" if mode == "ok" else "")
 
-                    script = (
-                        combined_block
-                        .replace("/absolute/path/to/babojubus", str(fake_cli))
-                        .replace("/absolute/private/path/to/config.json", str(cfg))
-                        .replace("/path/to/your-repo", str(repo))
-                        .replace("/path/to/repo", str(repo))
-                        .replace("/path/to/review-request.md", str(request_file))
-                    )
+                    def render(block):
+                        return (
+                            (prefix + block)
+                            .replace("/absolute/path/to/babojubus", str(fake_cli))
+                            .replace("/absolute/private/path/to/config.json", str(cfg))
+                            .replace("/path/to/your-repo", str(repo))
+                            .replace("/path/to/repo", str(repo))
+                            .replace("/path/to/review-request.md", str(request_file))
+                        )
+
+                    def read_calls():
+                        calls_file = state_dir / "calls.jsonl"
+                        return [
+                            json.loads(line)
+                            for line in calls_file.read_text(encoding="utf-8").splitlines()
+                        ]
+
                     env = _isolated_git_env({
                         "TMPDIR": str(work_root),
                         "FAKE_STATE_DIR": str(state_dir),
@@ -553,26 +608,42 @@ class SkillBundleTests(unittest.TestCase):
                     })
                     env.pop("cli", None)
                     env.pop("config", None)
-                    result = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
+                    prepared = subprocess.run(["bash", "-c", render(prepare_block)], env=env, capture_output=True, text=True)
+                    self.assertEqual(prepared.returncode, 0, prepared.stderr)
+                    self.assertIn("Prepared task directory:", prepared.stderr)
                     remaining_dirs = list(work_root.glob("babojubus.*"))
-                    self.assertIn("Prepared task directory:", result.stderr)
+                    self.assertEqual(len(remaining_dirs), 1)
+                    preserved = remaining_dirs[0]
+                    self.assertEqual(stat.S_IMODE(preserved.stat().st_mode), 0o700)
+                    calls_after_prepare = read_calls()
+                    self.assertEqual([c["cmd"] for c in calls_after_prepare], ["prepare"] * len(tasks))
+                    approved_payloads = [(preserved / task).read_text(encoding="utf-8") for task in tasks]
+
+                    # Canceling before approval means not running the submit block; prepared files remain and nothing is dispatched.
+                    self.assertTrue(preserved.exists())
+                    self.assertEqual(read_calls(), calls_after_prepare)
+
+                    submit_script = render(raw_block) + (f"\n{prefix}{status_block}" if mode == "ok" else "")
+                    result = subprocess.run(
+                        ["bash", "-c", submit_script], env={**env, "work": str(preserved)},
+                        capture_output=True, text=True,
+                    )
+                    remaining_dirs = list(work_root.glob("babojubus.*"))
+                    calls = read_calls()
+                    dispatch_calls = [c for c in calls if c["cmd"] == "dispatch"]
+                    for dispatch_call in dispatch_calls:
+                        self.assertEqual(dispatch_call["payloads"], approved_payloads)
 
                     if mode == "ok":
                         self.assertEqual(result.returncode, 0, result.stderr)
                         self.assertEqual(remaining_dirs, [])
-                        calls = [
-                            json.loads(line)
-                            for line in (state_dir / "calls.jsonl").read_text(encoding="utf-8").splitlines()
-                        ]
-                        dispatch_call = next(c for c in calls if c["cmd"] == "dispatch")
                         status_call = next(c for c in calls if c["cmd"] == "status")
-                        self.assertEqual(dispatch_call["args"][1], str(cfg))
+                        self.assertEqual(dispatch_calls[0]["args"][1], str(cfg))
                         self.assertEqual(status_call["args"][1], str(cfg))
                     else:
                         self.assertNotEqual(result.returncode, 0)
                         self.assertEqual(len(remaining_dirs), 1)
-                        preserved = remaining_dirs[0]
-                        self.assertEqual(stat.S_IMODE(preserved.stat().st_mode), 0o700)
+                        self.assertEqual(remaining_dirs[0], preserved)
                         manifest = (preserved / "bindings.txt").read_text(encoding="utf-8")
                         self.assertIn(f"cli={fake_cli}\n", manifest)
                         self.assertIn(f"config={cfg}\n", manifest)
