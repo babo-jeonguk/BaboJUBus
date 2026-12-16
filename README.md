@@ -178,8 +178,19 @@ In Bash, set the worktree, request file, and refs to the inputs authorized for t
 (
   set -euo pipefail
   umask 077
+  hash_file() {
+    if command -v sha256sum >/dev/null 2>&1; then
+      sha256sum "$1" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+      shasum -a 256 "$1" | awk '{print $1}'
+    else
+      echo "No SHA-256 tool available (need sha256sum or shasum)." >&2
+      return 1
+    fi
+  }
   work="$(mktemp -d "${TMPDIR:-/tmp}/babojubus.XXXXXXXX")"
   chmod 700 "$work"
+  work="$(cd -P -- "$work" && pwd -P)"
   echo "Prepared task directory: $work" >&2
 
   repo="/path/to/your-repo"
@@ -193,30 +204,13 @@ In Bash, set the worktree, request file, and refs to the inputs authorized for t
   "$cli" prepare --repo "$repo" --project your-project \
     --role reviewer --effort high --instruction-file "$request" \
     --base "$base" --head "$head" --include="path/to/changed-file.py" > "$work/task-1.json"
-  printf 'cli=%s\nconfig=%s\nbatch_id=%s\nworker=%s\nchannel=%s\ntask=%s\n' \
-    "$cli" "$config" "$batch_id" "$worker" "$channel" "$work/task-1.json" > "$work/bindings.txt"
+  task_sha256="$(hash_file "$work/task-1.json")"
+  printf 'cli=%s\nconfig=%s\nbatch_id=%s\nworker=%s\nchannel=%s\nwork=%s\ntask_count=1\ntask=%s\ntask_sha256=%s\n' \
+    "$cli" "$config" "$batch_id" "$worker" "$channel" "$work" "$work/task-1.json" "$task_sha256" > "$work/bindings.txt"
 )
 ```
 
-Stop here to inspect the exact frozen task JSON and bindings for secrets and confirm destination approval; do not dispatch if anything is wrong. After approval, set `work` to the printed directory (keeping `cli` and `config` pinned as above) and submit the exact prepared file:
-
-```bash
-(
-  set -euo pipefail
-  work="${work:?Set work to the directory printed by prepare.}"
-  worker="personal-dot"
-  batch_id="test-none-1"
-  channel="none"
-
-  if "$cli" --config "$config" dispatch "$batch_id" --worker "$worker" \
-    --channel "$channel" --task "$work/task-1.json"; then
-    rm -rf "$work"
-  else
-    echo "Dispatch unresolved; preserved original payload and bindings in $work for identical retry or cleanup." >&2
-    exit 1
-  fi
-)
-```
+Stop here to inspect the exact frozen task JSON and bindings for secrets and confirm destination approval; do not dispatch if anything is wrong. After approval, use the validated Step 2 submit recipe in the [workflow reference](skills/babojubus/references/workflow.md) with `work` set to the printed directory and `cli`, `config`, `batch_id`, `worker`, and `channel` set to the approved values. It verifies the private directory identity, approved manifest bindings, ordered task count/paths, and SHA-256 payload digests before dispatching with the trusted CLI/config, refuses mismatches without dispatch or deletion, and removes the directory only after confirmed success.
 
 `--channel none` suppresses notification delivery only, not disclosure: the queued payload is still retrievable by the authorized worker. Ask Dot directly to claim and process that batch over MCP, then check that the task moves from `queued` to `claimed` and reaches `completed`, `unverified`, or `blocked`.
 
@@ -226,7 +220,7 @@ Stop here to inspect the exact frozen task JSON and bindings for secrets and con
 
 ### 2. Test automatic notification delivery
 
-Once the manual check works, repeat the prepare and approved submit steps above with a fresh `batch_id="test-auto-1"` and `channel="auto"` against the same `config` and `worker`, then wait for completion:
+Once the manual check works, repeat the prepare step and validated submit recipe above with a fresh `batch_id="test-auto-1"` and `channel="auto"` against the same `config` and `worker`, then wait for completion:
 
 ```bash
 "$cli" --config "$config" status "test-auto-1" --wait 120

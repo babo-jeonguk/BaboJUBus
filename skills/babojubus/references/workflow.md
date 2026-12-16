@@ -4,9 +4,11 @@ Concrete operational recipes, OS config paths, and delivery diagnostics bundled 
 
 ## 1. Retry-safe CLI recipe (single or multi-task)
 
-Scrub inherited Git override variables before resolving the worktree or running `prepare` so all Git calls use the exact target repository; this local isolation does not constrain a worker's independent Git access. Save every prepared task JSON (including single-task runs) into a private directory (`umask 077`, `chmod 700`; user-only ACL on Windows), announce its path immediately on stderr, reject embedded CR/LF in manifest bindings, and write a plain-data recovery manifest (`bindings.txt`—read as data only, never `source` or execute it) during the prepare step. Preparation and submission are **separate steps**: before dispatch, screen the exact frozen task JSON (selected sources, deleted/context diff lines, instructions, identifiers, updates, attachments) for secrets and obtain destination approval; no automatic scanner is implied. Confirm separate approval before reassignment because revocation cannot recall prior disclosures. Remove the directory **only after `dispatch` succeeds**; canceling before approval leaves the prepared files intact. Replay boundedly **only** on explicitly identified uncertain or interrupted transport responses; stop immediately and preserve originals on conflicts, deterministic errors, or any unclassified failure.
+Scrub inherited Git override variables before resolving the worktree or running `prepare` so all Git calls use the exact target repository; this local isolation does not constrain a worker's independent Git access. Save every prepared task JSON (including single-task runs) into a private directory (`umask 077`, `chmod 700`; user-only ACL on Windows), announce its path immediately on stderr, reject embedded CR/LF in manifest bindings, and write a plain-data recovery manifest (`bindings.txt`—read as data only, never `source` or execute it) during the prepare-for-submission step. Preparation and submission are **separate steps**: before dispatch, screen the exact frozen task JSON (selected sources, deleted/context diff lines, instructions, identifiers, updates, attachments) for secrets and obtain destination approval; no automatic scanner is implied. Confirm separate approval before reassignment because revocation cannot recall prior disclosures. Remove the directory **only after** validated approval and `dispatch` succeeds; canceling before approval leaves the prepared files intact. Replay boundedly **only** on explicitly identified uncertain or interrupted transport responses; stop immediately and preserve originals on conflicts, deterministic errors, or any unclassified failure.
 
 ### Step 1 — Prepare and inspect (no dispatch)
+
+For a prepare-only request, run only the `prepare` invocations and stop without creating a submission manifest or choosing `$config`, `$worker`, `$batch_id`, or `$channel`; no destination approval or notice checks are needed. When preparing for an intended submission, set the frozen bindings and use the recipe below to also record the work directory identity, task count, ordered task paths, and SHA-256 digests.
 
 ```bash
 (
@@ -15,8 +17,20 @@ Scrub inherited Git override variables before resolving the worktree or running 
   unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
     GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_NAMESPACE GIT_PREFIX
 
+  hash_file() {
+    if command -v sha256sum >/dev/null 2>&1; then
+      sha256sum "$1" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+      shasum -a 256 "$1" | awk '{print $1}'
+    else
+      echo "No SHA-256 tool available (need sha256sum or shasum)." >&2
+      return 1
+    fi
+  }
+
   work="$(mktemp -d "${TMPDIR:-/tmp}/babojubus.XXXXXXXX")"
   chmod 700 "$work"
+  work="$(cd -P -- "$work" && pwd -P)"
   echo "Prepared task directory: $work" >&2
 
   repo_root="$(git -C "$target_dir" rev-parse --show-toplevel)"
@@ -38,9 +52,14 @@ Scrub inherited Git override variables before resolving the worktree or running 
     task_files+=("$work/task-2.json")
   fi
 
+  task_hashes=()
+  for f in "${task_files[@]}"; do
+    task_hashes+=("$(hash_file "$f")")
+  done
+
   # Validate CR/LF-free bindings and write a plain-data recovery manifest (never execute or source it).
   channel="${channel:-auto}"
-  for value in "$cli" "$config" "$batch_id" "$worker" "$channel" "${task_files[@]}"; do
+  for value in "$cli" "$config" "$batch_id" "$worker" "$channel" "$work" "${task_files[@]}" "${task_hashes[@]}"; do
     case "$value" in
       *$'\n'*|*$'\r'*)
         echo "Binding contains CR or LF; preserved prepared files in $work without dispatching." >&2
@@ -49,10 +68,10 @@ Scrub inherited Git override variables before resolving the worktree or running 
     esac
   done
   {
-    printf 'cli=%s\nconfig=%s\nbatch_id=%s\nworker=%s\nchannel=%s\n' \
-      "$cli" "$config" "$batch_id" "$worker" "$channel"
-    for f in "${task_files[@]}"; do
-      printf 'task=%s\n' "$f"
+    printf 'cli=%s\nconfig=%s\nbatch_id=%s\nworker=%s\nchannel=%s\nwork=%s\ntask_count=%s\n' \
+      "$cli" "$config" "$batch_id" "$worker" "$channel" "$work" "${#task_files[@]}"
+    for index in "${!task_files[@]}"; do
+      printf 'task=%s\ntask_sha256=%s\n' "${task_files[$index]}" "${task_hashes[$index]}"
     done
   } > "$work/bindings.txt"
 )
@@ -62,53 +81,130 @@ Stop here to inspect the exact frozen task JSON and manifest, screen out secrets
 
 ### Step 2 — Submit after approval
 
-Set `work` to the prepared directory path printed by Step 1; the frozen bindings and task files are read as data and kept intact.
+Supply the approved bindings (`work`, `cli`, `config`, `batch_id`, `worker`, `channel`) from the inspected approval context; never trust the manifest to choose the executable, config, destination, or directory. The recipe validates the private directory and manifest before dispatch, refuses any mismatch or changed payload without dispatching or removing files, and uses the supplied trusted CLI/config for the dispatch call. Cleanup happens only after all checks pass and `dispatch` succeeds.
 
 ```bash
 (
   set -euo pipefail
+  fail() {
+    echo "$1" >&2
+    exit 1
+  }
+  hash_file() {
+    if command -v sha256sum >/dev/null 2>&1; then
+      sha256sum "$1" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+      shasum -a 256 "$1" | awk '{print $1}'
+    else
+      echo "No SHA-256 tool available (need sha256sum or shasum)." >&2
+      return 1
+    fi
+  }
+
   work="${work:?Set work to the prepared directory from Step 1.}"
-  cli="" config="" batch_id="" worker="" channel=""
-  task_files=()
+  cli="${cli:?Set cli to the trusted approved CLI path.}"
+  config="${config:?Set config to the trusted approved config path.}"
+  batch_id="${batch_id:?Set batch_id to the approved value.}"
+  worker="${worker:?Set worker to the approved value.}"
+  channel="${channel:?Set channel to the approved value.}"
+
+  for value in "$work" "$cli" "$config" "$batch_id" "$worker" "$channel"; do
+    case "$value" in
+      *$'\n'*|*$'\r'*) fail "Approved binding contains CR or LF." ;;
+    esac
+  done
+  case "$work" in /*) ;; *) fail "work must be an absolute path." ;; esac
+  case "$cli" in /*) ;; *) fail "cli must be an absolute path." ;; esac
+  case "$config" in /*) ;; *) fail "config must be an absolute path." ;; esac
+  [ -d "$work" ] && [ ! -L "$work" ] && [ -O "$work" ] || fail "work must be a private directory owned by the current user (not a symlink)."
+  [ -f "$cli" ] && [ -x "$cli" ] || fail "cli must be an executable file."
+  [ -f "$config" ] || fail "config must be a regular file."
+  work_real="$(cd -P -- "$work" && pwd -P)"
+  [ -n "$work_real" ] && [ "$work_real" != "/" ] || fail "Refusing unsafe work directory."
+  manifest="$work_real/bindings.txt"
+  [ -f "$manifest" ] && [ ! -L "$manifest" ] && [ -O "$manifest" ] || fail "Missing private bindings manifest."
+  [ -n "$(tail -c 1 "$manifest")" ] && fail "Manifest lacks a trailing newline (truncated record)."
+
+  manifest_cli="" manifest_config="" manifest_batch_id="" manifest_worker="" manifest_channel=""
+  manifest_work="" manifest_task_count=""
+  seen_cli=0 seen_config=0 seen_batch_id=0 seen_worker=0 seen_channel=0 seen_work=0 seen_task_count=0
+  task_files=() task_hashes=() pending_task=""
   while IFS= read -r line; do
+    case "$line" in *=*) ;; *) fail "Malformed manifest record." ;; esac
     key="${line%%=*}"
     value="${line#*=}"
-    case "$line" in
-      *=*) ;;
-      *)
-        echo "Malformed binding in $work/bindings.txt; preserving prepared files." >&2
-        exit 1
-        ;;
-    esac
-    case "$value" in
-      *$'\n'*|*$'\r'*)
-        echo "Binding contains CR or LF; preserving prepared files without dispatching." >&2
-        exit 1
-        ;;
-    esac
+    case "$value" in *$'\r'*|*$'\n'*) fail "Manifest record contains CR or LF." ;; esac
     case "$key" in
-      cli) cli="$value" ;;
-      config) config="$value" ;;
-      batch_id) batch_id="$value" ;;
-      worker) worker="$value" ;;
-      channel) channel="$value" ;;
-      task) task_files+=("$value") ;;
-      *)
-        echo "Unexpected binding key in $work/bindings.txt; preserving prepared files." >&2
-        exit 1
+      cli)
+        [ "$seen_cli" -eq 0 ] || fail "Duplicate manifest key: cli"
+        seen_cli=1; manifest_cli="$value"
         ;;
+      config)
+        [ "$seen_config" -eq 0 ] || fail "Duplicate manifest key: config"
+        seen_config=1; manifest_config="$value"
+        ;;
+      batch_id)
+        [ "$seen_batch_id" -eq 0 ] || fail "Duplicate manifest key: batch_id"
+        seen_batch_id=1; manifest_batch_id="$value"
+        ;;
+      worker)
+        [ "$seen_worker" -eq 0 ] || fail "Duplicate manifest key: worker"
+        seen_worker=1; manifest_worker="$value"
+        ;;
+      channel)
+        [ "$seen_channel" -eq 0 ] || fail "Duplicate manifest key: channel"
+        seen_channel=1; manifest_channel="$value"
+        ;;
+      work)
+        [ "$seen_work" -eq 0 ] || fail "Duplicate manifest key: work"
+        seen_work=1; manifest_work="$value"
+        ;;
+      task_count)
+        [ "$seen_task_count" -eq 0 ] || fail "Duplicate manifest key: task_count"
+        seen_task_count=1; manifest_task_count="$value"
+        ;;
+      task)
+        [ -z "$pending_task" ] || fail "Task record is missing its SHA-256."
+        task_files+=("$value"); pending_task="$value"
+        ;;
+      task_sha256)
+        [ -n "$pending_task" ] || fail "SHA-256 record has no preceding task."
+        task_hashes+=("$value"); pending_task=""
+        ;;
+      *) fail "Unexpected manifest key: $key" ;;
     esac
-  done < "$work/bindings.txt"
-  for value in "$cli" "$config" "$batch_id" "$worker" "$channel"; do
-    if [ -z "$value" ]; then
-      echo "Missing binding in $work/bindings.txt; preserving prepared files." >&2
-      exit 1
-    fi
+  done < "$manifest"
+  [ -z "$pending_task" ] || fail "Task record is missing its SHA-256."
+  for seen in "$seen_cli" "$seen_config" "$seen_batch_id" "$seen_worker" "$seen_channel" "$seen_work" "$seen_task_count"; do
+    [ "$seen" -eq 1 ] || fail "Manifest is missing a required binding key."
   done
-  if [ "${#task_files[@]}" -eq 0 ]; then
-    echo "No task files in $work/bindings.txt; preserving prepared files." >&2
-    exit 1
-  fi
+  case "$manifest_task_count" in [1-6]) ;; *) fail "task_count must be an integer from 1 to 6." ;; esac
+  [ "${#task_files[@]}" -eq "$manifest_task_count" ] || fail "Manifest task count does not match task_count."
+  [ "${#task_hashes[@]}" -eq "$manifest_task_count" ] || fail "Manifest hash count does not match task_count."
+  [ "$manifest_cli" = "$cli" ] || fail "Approved cli does not match the manifest."
+  [ "$manifest_config" = "$config" ] || fail "Approved config does not match the manifest."
+  [ "$manifest_batch_id" = "$batch_id" ] || fail "Approved batch_id does not match the manifest."
+  [ "$manifest_worker" = "$worker" ] || fail "Approved worker does not match the manifest."
+  [ "$manifest_channel" = "$channel" ] || fail "Approved channel does not match the manifest."
+  [ "$manifest_work" = "$work_real" ] || fail "Approved work directory does not match the manifest."
+  case "$channel" in auto|smtp|events|none) ;; *) fail "Approved channel is invalid." ;; esac
+
+  seen_paths=" "
+  for index in "${!task_files[@]}"; do
+    task="${task_files[$index]}"
+    hash="${task_hashes[$index]}"
+    case "$task" in "$work_real"/*) ;; *) fail "Task path is outside the approved work directory." ;; esac
+    case "$task" in *$'\n'*|*$'\r'*|*/../*|*/..|../*|..|*//*) fail "Task path is malformed." ;; esac
+    case " $seen_paths " in *" $task "*) fail "Duplicate task path in manifest." ;; esac
+    seen_paths="$seen_paths$task "
+    case "$hash" in ''|*[!0-9a-f]*) fail "Task SHA-256 is malformed." ;; esac
+    [ "${#hash}" -eq 64 ] || fail "Task SHA-256 has the wrong length."
+    [ -f "$task" ] && [ ! -L "$task" ] && [ -O "$task" ] || fail "Task file is missing, symlinked, or not owned by the current user."
+    parent_real="$(cd -P -- "$(dirname "$task")" && pwd -P)"
+    [ "$parent_real" = "$work_real" ] || fail "Task path is outside the approved work directory."
+    actual_hash="$(hash_file "$task")" || fail "Cannot hash task file."
+    [ "$actual_hash" = "$hash" ] || fail "Task payload changed after approval."
+  done
 
   task_args=()
   for f in "${task_files[@]}"; do
@@ -119,20 +215,20 @@ Set `work` to the prepared directory path printed by Step 1; the frozen bindings
   max_attempts=2
   while true; do
     if "$cli" --config "$config" dispatch "$batch_id" --worker "$worker" \
-      --channel "$channel" "${task_args[@]}" > "$work/dispatch.out" 2> "$work/dispatch.err"; then
-      cat "$work/dispatch.out"
-      rm -rf "$work"
+      --channel "$channel" "${task_args[@]}" > "$work_real/dispatch.out" 2> "$work_real/dispatch.err"; then
+      cat "$work_real/dispatch.out"
+      rm -rf -- "$work_real"
       exit 0
     fi
 
     # Command substitution strips trailing newlines (use cmp for byte-exact matching if needed).
-    err="$(cat "$work/dispatch.err")"
+    err="$(cat "$work_real/dispatch.err")"
     printf '%s\n' "$err" >&2
 
     # Never treat status existence as proof of this submission; fail immediately on conflicts (even with warnings).
     case "$err" in
       *"This batch ID was already used for a different submission."*)
-        echo "Batch ID conflict for $batch_id; preserved payloads and manifest in $work for inspection or explicit cleanup." >&2
+        echo "Batch ID conflict for $batch_id; preserved payloads and manifest in $work_real for inspection or explicit cleanup." >&2
         exit 1
         ;;
     esac
@@ -140,13 +236,13 @@ Set `work` to the prepared directory path printed by Step 1; the frozen bindings
     # Retry ONLY on an exact, explicitly confirmed uncertain/interrupted transport diagnostic;
     # stop immediately on empty stderr, mixed diagnostics, or any unclassified error.
     if [ "$err" != "Temporary transport interruption." ]; then
-      echo "Non-retryable or unclassified dispatch error for $batch_id; preserved payloads and manifest in $work." >&2
+      echo "Non-retryable or unclassified dispatch error for $batch_id; preserved payloads and manifest in $work_real." >&2
       exit 1
     fi
 
     if [ "$attempt" -ge "$max_attempts" ]; then
-      echo "Dispatch unresolved after $attempt attempts; preserved original payloads and manifest in $work." >&2
-      echo "Replay the exact same dispatch arguments or remove $work after confirming/abandoning $batch_id." >&2
+      echo "Dispatch unresolved after $attempt attempts; preserved original payloads and manifest in $work_real." >&2
+      echo "Replay the exact same dispatch arguments or remove $work_real after confirming/abandoning $batch_id." >&2
       exit 1
     fi
 
@@ -165,7 +261,7 @@ Set `work` to the prepared directory path printed by Step 1; the frozen bindings
 ## 2. MCP payload preparation (`bridge_batch_send`)
 
 1. Scrub inherited Git override variables (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`, `GIT_COMMON_DIR`, `GIT_NAMESPACE`, `GIT_PREFIX`), create a private directory (`umask 077`, `chmod 700`; user-only ACL on Windows), announce its path immediately, and run `"$cli" prepare ... > "$work/task-1.json"` (1–6 UTF-8 tasks, using `--end-of-options` for dynamic refs and `--include="$path"`).
-2. Validate bindings are CR/LF-free and write a plain-data recovery manifest (`$work/bindings.txt`—never executed) recording the trusted MCP server identity (`dot-bridge-dispatcher`), confirmed queue/config identity, `batch_id`, `worker`, approved `channel` (default `"auto"`), and ordered task JSON paths before submitting.
+2. Validate bindings are CR/LF-free and write a plain-data recovery manifest (`$work/bindings.txt`—never executed) recording the trusted CLI/config or MCP server identity (`dot-bridge-dispatcher`), confirmed queue/config identity, `batch_id`, `worker`, approved `channel` (default `"auto"`), canonical private `work` directory, `task_count`, and ordered task JSON paths with SHA-256 digests before submitting. Before either dispatch mechanism, reject malformed, truncated, duplicate-key, or mismatched manifests and changed payloads without dispatching or deleting files.
 3. Inspect the exact frozen task objects for secrets and confirm destination approval before submitting; canceling leaves `$work` intact without disclosure.
 4. Parse each file into a JSON object (UTF-8), keeping the parsed list and `$work` intact until submission succeeds or is explicitly abandoned.
 5. Call `bridge_batch_send(batch_id=batch_id, worker=worker, tasks=[obj1, obj2, ...], channel=channel)` with the exact parsed objects in order and the approved `channel`.

@@ -375,6 +375,33 @@ class SkillBundleTests(unittest.TestCase):
         ):
             self.assertIn(phrase, texts[name], f"Missing independent-access wording in {name}: {phrase!r}")
 
+    def test_skill_separates_prepare_only_and_submission_branch_before_dispatch(self):
+        skill_text = (SKILL_SOURCE / "SKILL.md").read_text(encoding="utf-8")
+        step_three = skill_text.partition("\n## 3. ")[2].partition("\n## 4. ")[0]
+        self.assertTrue(step_three, "Expected Step 3 in SKILL.md")
+        local_heading = "### Local preparation (all requests)"
+        submission_heading = "### Submission branch (required before either CLI or MCP dispatch)"
+        self.assertIn(local_heading, step_three)
+        self.assertIn(submission_heading, step_three)
+        local_branch, separator, submission_branch = step_three.partition(submission_heading)
+        self.assertTrue(separator)
+        local_only = local_branch.partition(local_heading)[2]
+        for token in (
+            "Requires only `$cli`",
+            "`$config`, `$worker`, `$channel`, `batch_id`, destination approval, and notice checks are not required yet",
+            "If the request is `prepare`-only, stop here",
+        ):
+            self.assertIn(token, local_only)
+        screening = submission_branch.find("Pre-dispatch screening and approval")
+        validation = submission_branch.find("Validate manifest")
+        cli_dispatch = submission_branch.find("Dispatch (CLI)")
+        mcp_dispatch = submission_branch.find("Dispatch (MCP)")
+        self.assertGreaterEqual(screening, 0)
+        self.assertGreater(validation, screening)
+        self.assertGreater(cli_dispatch, validation)
+        self.assertGreater(mcp_dispatch, validation)
+        self.assertIn("zero dispatch and no cleanup", submission_branch[validation:cli_dispatch])
+
     @unittest.skipIf(sys.platform == "win32" or shutil.which("bash") is None, "Bash recipe test requires POSIX bash")
     def test_workflow_bash_recipe_handles_success_conflict_replay_multitask_and_interrupt(self):
         workflow_text = (SKILL_SOURCE / "references" / "workflow.md").read_text(encoding="utf-8")
@@ -409,6 +436,7 @@ class SkillBundleTests(unittest.TestCase):
                 state_dir.mkdir()
                 work_root = tmp_path / "tmp"
                 work_root.mkdir()
+                (tmp_path / "config.json").write_text("{}\n", encoding="utf-8")
 
                 extra_env = {
                     "TMPDIR": str(work_root),
@@ -540,27 +568,34 @@ class SkillBundleTests(unittest.TestCase):
     def test_public_doc_examples_preserve_payloads_and_bindings_on_failure(self):
         readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         ref_text = (REPO_ROOT / "docs" / "reference.md").read_text(encoding="utf-8")
+        workflow_blocks = BASH_BLOCK_PATTERN.findall(
+            (SKILL_SOURCE / "references" / "workflow.md").read_text(encoding="utf-8"),
+        )
+        self.assertEqual(len(workflow_blocks), 2)
+        _, submit_recipe = workflow_blocks
 
         readme_all = BASH_BLOCK_PATTERN.findall(readme_text)
-        readme_prepare_blocks = [b for b in readme_all if "prepare" in b and "dispatch" not in b]
-        readme_blocks = [b for b in readme_all if "dispatch" in b]
+        readme_prepare_blocks = [b for b in readme_all if "prepare" in b and "bindings.txt" in b]
+        readme_submit_blocks = [b for b in readme_all if "dispatch" in b]
         readme_status_blocks = [b for b in readme_all if 'status "test-none-1"' in b]
         ref_all = BASH_BLOCK_PATTERN.findall(ref_text)
-        ref_prepare_blocks = [b for b in ref_all if "prepare" in b and "dispatch" not in b]
-        ref_blocks = [b for b in ref_all if "dispatch" in b]
+        ref_prepare_blocks = [b for b in ref_all if "prepare" in b and "bindings.txt" in b]
+        ref_submit_blocks = [b for b in ref_all if "dispatch" in b]
         ref_status_blocks = [
             b for b in re.findall(r"```sh\n(.*?)\n```", ref_text, re.DOTALL) if "status review-round-1" in b
         ]
         self.assertEqual(len(readme_prepare_blocks), 1, "Expected one prepare example in README.md")
-        self.assertEqual(len(readme_blocks), 1, "Expected one submit example in README.md")
+        self.assertEqual(readme_submit_blocks, [], "README should link to the validated submit recipe instead of duplicating dispatch arguments")
         self.assertEqual(len(readme_status_blocks), 1, "Expected one test-none-1 status example in README.md")
         self.assertEqual(len(ref_prepare_blocks), 1, "Expected one prepare example in docs/reference.md")
-        self.assertEqual(len(ref_blocks), 1, "Expected one submit example in docs/reference.md")
+        self.assertEqual(ref_submit_blocks, [], "reference should link to the validated submit recipe instead of duplicating dispatch arguments")
         self.assertEqual(len(ref_status_blocks), 1, "Expected one status example in docs/reference.md")
+        self.assertIn("workflow reference", readme_text)
+        self.assertIn("workflow reference", ref_text)
 
-        for doc_name, prepare_block, raw_block, tasks, status_block in (
-            ("README.md", readme_prepare_blocks[0], readme_blocks[0], ("task-1.json",), readme_status_blocks[0]),
-            ("docs/reference.md", ref_prepare_blocks[0], ref_blocks[0], ("app.json", "tests.json"), ref_status_blocks[0]),
+        for doc_name, prepare_block, tasks, batch_id, channel, status_block in (
+            ("README.md", readme_prepare_blocks[0], ("task-1.json",), "test-none-1", "none", readme_status_blocks[0]),
+            ("docs/reference.md", ref_prepare_blocks[0], ("app.json", "tests.json"), "review-round-1", "auto", ref_status_blocks[0]),
         ):
             for mode in ("ok", "always-fail"):
                 with self.subTest(doc=doc_name, mode=mode), tempfile.TemporaryDirectory() as tmp:
@@ -578,6 +613,7 @@ class SkillBundleTests(unittest.TestCase):
                     work_root = tmp_path / "tmp"
                     work_root.mkdir()
                     cfg = tmp_path / "config.json"
+                    cfg.write_text("{}\n", encoding="utf-8")
 
                     prefix = ""
                     if doc_name == "README.md":
@@ -613,21 +649,31 @@ class SkillBundleTests(unittest.TestCase):
                     self.assertIn("Prepared task directory:", prepared.stderr)
                     remaining_dirs = list(work_root.glob("babojubus.*"))
                     self.assertEqual(len(remaining_dirs), 1)
-                    preserved = remaining_dirs[0]
+                    preserved = remaining_dirs[0].resolve()
                     self.assertEqual(stat.S_IMODE(preserved.stat().st_mode), 0o700)
                     calls_after_prepare = read_calls()
                     self.assertEqual([c["cmd"] for c in calls_after_prepare], ["prepare"] * len(tasks))
                     approved_payloads = [(preserved / task).read_text(encoding="utf-8") for task in tasks]
 
-                    # Canceling before approval means not running the submit block; prepared files remain and nothing is dispatched.
+                    # Canceling before approval means not running the submit recipe; prepared files remain and nothing is dispatched.
                     self.assertTrue(preserved.exists())
                     self.assertEqual(read_calls(), calls_after_prepare)
 
-                    submit_script = render(raw_block) + (f"\n{prefix}{status_block}" if mode == "ok" else "")
-                    result = subprocess.run(
-                        ["bash", "-c", submit_script], env={**env, "work": str(preserved)},
-                        capture_output=True, text=True,
+                    submit_env = {
+                        **env,
+                        "work": str(preserved),
+                        "cli": str(fake_cli),
+                        "config": str(cfg),
+                        "batch_id": batch_id,
+                        "worker": "personal-dot",
+                        "channel": channel,
+                    }
+                    submit_script = (
+                        f"cli={shlex.quote(str(fake_cli))}\nconfig={shlex.quote(str(cfg))}\n"
+                        + "sleep() { :; }\n" + submit_recipe
+                        + (f"\n{render(status_block)}" if mode == "ok" else "")
                     )
+                    result = subprocess.run(["bash", "-c", submit_script], env=submit_env, capture_output=True, text=True)
                     remaining_dirs = list(work_root.glob("babojubus.*"))
                     calls = read_calls()
                     dispatch_calls = [c for c in calls if c["cmd"] == "dispatch"]
@@ -643,14 +689,141 @@ class SkillBundleTests(unittest.TestCase):
                     else:
                         self.assertNotEqual(result.returncode, 0)
                         self.assertEqual(len(remaining_dirs), 1)
-                        self.assertEqual(remaining_dirs[0], preserved)
+                        self.assertEqual(remaining_dirs[0].resolve(), preserved)
                         manifest = (preserved / "bindings.txt").read_text(encoding="utf-8")
                         self.assertIn(f"cli={fake_cli}\n", manifest)
                         self.assertIn(f"config={cfg}\n", manifest)
-                        self.assertIn("batch_id=", manifest)
+                        self.assertIn(f"work={preserved}\n", manifest)
+                        self.assertIn(f"batch_id={batch_id}\n", manifest)
                         self.assertIn("worker=personal-dot\n", manifest)
-                        self.assertIn("channel=", manifest)
+                        self.assertIn(f"channel={channel}\n", manifest)
+                        self.assertIn(f"task_count={len(tasks)}\n", manifest)
+                        self.assertIn("task_sha256=", manifest)
                         self.assertIn("task=", manifest)
+
+    @unittest.skipIf(sys.platform == "win32" or shutil.which("bash") is None, "Bash recipe test requires POSIX bash")
+    def test_workflow_submit_rejects_approval_binding_payload_and_manifest_mismatches(self):
+        workflow_text = (SKILL_SOURCE / "references" / "workflow.md").read_text(encoding="utf-8")
+        prepare_recipe, submit_recipe = BASH_BLOCK_PATTERN.findall(workflow_text)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            first_file, second_file = "-dash-file.py", "second.py"
+            repo = _init_tiny_repo(tmp_path, filenames=(first_file, second_file))
+            fake_cli = _write_fake_cli(tmp_path)
+            state_dir = tmp_path / "state"
+            state_dir.mkdir()
+            work_root = tmp_path / "tmp"
+            work_root.mkdir()
+            cfg = tmp_path / "config.json"
+            cfg.write_text("{}\n", encoding="utf-8")
+            env = _isolated_git_env({
+                "TMPDIR": str(work_root),
+                "FAKE_STATE_DIR": str(state_dir),
+                "FAKE_MODE": "ok",
+                "cli": str(fake_cli),
+                "config": str(cfg),
+                "target_dir": str(repo),
+                "base_ref": "HEAD",
+                "head_ref": "HEAD",
+                "project": "BaboJUBus",
+                "batch_id": "batch-approval",
+                "worker": "personal-dot",
+                "channel": "auto",
+                "first_instruction": "Review first change.",
+                "first_file": first_file,
+                "second_instruction": "Review second change.",
+                "second_file": second_file,
+            })
+            prepared = subprocess.run(
+                ["bash", "-c", "sleep() { :; }\n" + prepare_recipe], env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(prepared.returncode, 0, prepared.stderr)
+            prepared_dir = next(work_root.glob("babojubus.*")).resolve()
+            manifest_path = prepared_dir / "bindings.txt"
+            original_manifest = manifest_path.read_text(encoding="utf-8")
+            original_payloads = {
+                name: (prepared_dir / name).read_text(encoding="utf-8")
+                for name in ("task-1.json", "task-2.json")
+            }
+            base_env = {
+                **env,
+                "work": str(prepared_dir),
+                "cli": str(fake_cli),
+                "config": str(cfg),
+                "batch_id": "batch-approval",
+                "worker": "personal-dot",
+                "channel": "auto",
+            }
+
+            def restore():
+                manifest_path.write_text(original_manifest, encoding="utf-8")
+                for name, content in original_payloads.items():
+                    (prepared_dir / name).write_text(content, encoding="utf-8")
+
+            def dispatch_count():
+                calls_file = state_dir / "calls.jsonl"
+                if not calls_file.exists():
+                    return 0
+                return sum(
+                    1 for line in calls_file.read_text(encoding="utf-8").splitlines()
+                    if json.loads(line)["cmd"] == "dispatch"
+                )
+
+            def run_submit(overrides=None, *, manifest_text=None):
+                if manifest_text is not None:
+                    manifest_path.write_text(manifest_text, encoding="utf-8")
+                before = dispatch_count()
+                result = subprocess.run(
+                    ["bash", "-c", "sleep() { :; }\n" + submit_recipe],
+                    env={**base_env, **(overrides or {})}, capture_output=True, text=True,
+                )
+                return result, before, dispatch_count()
+
+            wrong_dir = tmp_path / "wrong"
+            wrong_dir.mkdir(mode=0o700)
+            shutil.copy2(manifest_path, wrong_dir / "bindings.txt")
+            other_cfg = tmp_path / "other.json"
+            other_cfg.write_text("{}\n", encoding="utf-8")
+            lines = original_manifest.splitlines()
+            truncated_task = "\n".join(lines[:-2]) + "\n"
+            missing_key = "".join(f"{line}\n" for line in lines if not line.startswith("config="))
+            duplicate_key = original_manifest + "worker=personal-dot\n"
+            count_mismatch = original_manifest.replace("task_count=2\n", "task_count=3\n")
+            cut_final_record = original_manifest.rsplit("task_sha256=", 1)[0] + "task_sha256=abcd"
+
+            cases = [
+                ("changed-config", {"config": str(other_cfg)}, None, "Approved config does not match"),
+                ("changed-worker", {"worker": "other-dot"}, None, "Approved worker does not match"),
+                ("wrong-directory", {"work": str(wrong_dir.resolve())}, None, "Approved work directory does not match"),
+                ("missing-final-newline", {}, original_manifest.rstrip("\n"), "lacks a trailing newline"),
+                ("cut-final-record", {}, cut_final_record, "lacks a trailing newline"),
+                ("truncated-complete-task", {}, truncated_task, "task count does not match"),
+                ("duplicate-key", {}, duplicate_key, "Duplicate manifest key"),
+                ("missing-key", {}, missing_key, "missing a required binding key"),
+                ("count-mismatch", {}, count_mismatch, "task count does not match"),
+            ]
+            for name, overrides, manifest_text, expected_error in cases:
+                with self.subTest(case=name):
+                    restore()
+                    result, before, after = run_submit(overrides, manifest_text=manifest_text)
+                    self.assertNotEqual(result.returncode, 0, f"{name} should fail")
+                    self.assertIn(expected_error, result.stderr)
+                    self.assertEqual(after, before, f"{name} must not dispatch")
+                    self.assertTrue(prepared_dir.exists(), f"{name} must not remove prepared directory")
+                    self.assertTrue((prepared_dir / "bindings.txt").is_file())
+            self.assertTrue(wrong_dir.exists(), "Rejected wrong directory must also remain untouched")
+
+            with self.subTest(case="changed-payload"):
+                restore()
+                task_path = prepared_dir / "task-1.json"
+                task_path.write_text(original_payloads["task-1.json"] + " ", encoding="utf-8")
+                result, before, after = run_submit()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Task payload changed after approval", result.stderr)
+                self.assertEqual(after, before)
+                self.assertTrue(prepared_dir.exists())
+                self.assertTrue(task_path.exists(), "Changed payload must not be removed")
+            restore()
 
     @unittest.skipIf(sys.platform == "win32" or shutil.which("bash") is None, "Bash recipe test requires POSIX bash")
     def test_fixture_and_recipe_do_not_touch_external_git_repo_when_git_env_is_set(self):
