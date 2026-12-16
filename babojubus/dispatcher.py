@@ -6,7 +6,7 @@ from pydantic import TypeAdapter
 
 from .config import Config
 from .doorbell import Channel, DeliveryReceipt, Doorbell
-from .queue import BatchStatus, Instruction, Queue, Task
+from .queue import TERMINAL_STATES, BatchStatus, Instruction, Queue, Task
 
 
 BatchSubmission = TypedDict("BatchSubmission", {"batch_id": str, "notification": DeliveryReceipt})
@@ -58,7 +58,7 @@ class Dispatcher:
         deadline = time.monotonic() + wait
         while True:
             status = self.queue.status(batch_id)
-            if wait == 0 or all(task["state"] in ("completed", "blocked") for task in status["tasks"]):
+            if wait == 0 or all(task["state"] in TERMINAL_STATES for task in status["tasks"]):
                 return status
             remaining = deadline - time.monotonic()
             if remaining <= 0:

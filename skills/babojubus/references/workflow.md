@@ -113,12 +113,16 @@ CLI runtime precedence (`dispatcher`, `worker`, `dispatch`, `status`; `prepare` 
 
 | Symptom / State | Meaning & Safe Action |
 | --- | --- |
-| `notification.state == "accepted"` | Transport acknowledged the notice. Still poll task `state` until `completed` or `blocked`—delivery is not completion. |
+| `notification.state == "accepted"` | Transport acknowledged the notice. The answer is reported separately. Poll task `state` until `completed`, `unverified`, or `blocked`, within the wait bound. |
 | `notification.state == "sending"` | Delivery was claimed and may still be in flight or interrupted. Inspect status or delivery/webhook/mail logs before calling `bridge_ring_doorbell` with a new `request_id`. |
 | `notification.state == "uncertain"` | Transport timed out or returned an ambiguous result. Tasks remain `queued`. Check status; ring with a fresh `request_id` only if tasks remain unclaimed. |
 | `notification.state == "failed"` | Transport attempt failed (e.g., missing SMTP credential or webhook error). Tasks remain `queued`. Fix transport config/env and ring with a fresh `request_id`. |
 | `notification.state == "disabled"` | Zero transport attempts (`channel="none"`, or neither SMTP nor an active MCP Events subscription exists). For `channel="none"`, ask Dot directly to claim—do not ring implicitly or poll indefinitely. |
-| Task `state == "blocked"` with findings | Worker could not independently verify its subagent model, effort, or run reference, but placed its findings in `result.body`. Inspect `result.body` directly. |
+| Task `state == "completed"` | Worker reports an answer with verified matching execution evidence. Read `result.body` for findings. |
+| Task `state == "unverified"` | Worker produced an answer with missing, partial, or mismatched execution evidence. Read `result.body` for both the answer and the evidence gaps. |
+| Task `state == "blocked"` | Worker could not produce the requested answer. Read `result.body` for the blocker and any partial findings. Legacy `blocked` results may contain full findings. |
 | `Unknown worker.` after `add_instruction` / `reassign_task` | Task change and notice IDs already committed, but the worker entry was removed. Have the operator restore the original worker binding and reload the dispatcher, then replay the identical `request_id` and arguments. Note both follow-up tools notify via `auto` regardless of the batch's original channel. |
 | Tasks stay `queued` while Dot is active | Check whether the worker already holds 6 active unexpired leases across all batches, or whether the worker service or HTTPS tunnel is offline. |
 | `No SMTP credential is configured` | Set the env var named in `smtp.password_env_by_sender` to a non-empty value in the process running `dispatch` or `dispatcher` (MCP client `env` block). |
+
+Terminal tasks are ineligible for follow-ups, reassignment, and automatic retries. A fresh review requires a new authorized batch.

@@ -200,7 +200,7 @@ In Bash, set the worktree, request file, and refs to the inputs authorized for t
 )
 ```
 
-`--channel none` still queues the task while suppressing notification delivery. Ask Dot directly to claim and process that batch over MCP, then check for `queued → claimed → completed` (or `blocked`):
+`--channel none` still queues the task while suppressing notification delivery. Ask Dot directly to claim and process that batch over MCP, then check that the task moves from `queued` to `claimed` and reaches `completed`, `unverified`, or `blocked`.
 
 ```bash
 "$cli" --config "$config" status "test-none-1"
@@ -214,7 +214,7 @@ Once the manual check works, re-run the same private-directory submission block 
 "$cli" --config "$config" status "test-auto-1" --wait 120
 ```
 
-In `status`, check the notification attempts for `smtp` or `mcp-events`. An `accepted` attempt means the transport acknowledged the notice—verify task completion separately in `tasks`. Use a new `batch_id` for each new test and reuse an ID only for a genuine retry with the exact original task payloads, order, worker, and channel (never regenerate payloads after an uncertain response). See [dispatch](docs/reference.md#dispatch) for the multi-task workflow.
+In `status`, check the notification attempts for `smtp` or `mcp-events`. An `accepted` attempt records a transport receipt. Check `tasks` for the terminal state and read `result.body` for the answer or blocker. Use a new `batch_id` for each new test and reuse an ID only for a genuine retry with the exact original task payloads, order, worker, and channel (never regenerate payloads after an uncertain response). See [dispatch](docs/reference.md#dispatch) for the multi-task workflow.
 
 ## Run in the background
 
@@ -236,7 +236,7 @@ All CLI flags, config precedence rules, MCP tools, notification channels, backgr
 - **Upgrading from an older checkout setup:** Bare `babojubus` commands without `--config` now use the per-user default path instead of `./.babojubus/config.json`. Pin `--config /path/to/BaboJUBus/.babojubus/config.json` (or `BABOJUBUS_CONFIG`) in scripts, MCP registrations, and service units before upgrading, or stop all writers and migrate config and SQLite state together. See [Migration and config precedence](docs/reference.md#configuration-configjson).
 - **Update (Option A — tool install):** Run `uv tool upgrade babojubus` or `pipx upgrade babojubus` (for pinned Git refs, reinstall with the new `@<commit-or-tag>` via `uv tool install --reinstall ...` or `pipx install --force ...`, and verify the installed revision even if the package version did not change).
 - **Update (Option B — source checkout):** Fast-forward your checkout (`git pull --ff-only`) and reinstall with `.venv/bin/pip install -e .`.
-- **After updating:** Restart your `babojubus worker` service and reconnect any stdio `dot-bridge-dispatcher` sessions. Refresh the BaboJUBus connection in ChatGPT if tools or events changed, and update any installed Agent Skill separately.
+- **Rollout order:** Upgrade readers, including the CLI and dispatcher, reconnect stdio `dot-bridge-dispatcher` sessions, and update the installed Agent Skill first. Then restart `babojubus worker`, refresh the BaboJUBus MCP plugin in ChatGPT, and update Dot's custom instructions. See [Rolling upgrade](docs/reference.md#rolling-upgrade).
 - **Remove:** Ask Dot to unsubscribe from `bridge.work_available` (if used) and remove the custom MCP plugin in ChatGPT, stop and disable your worker and tunnel services, remove `dot-bridge-dispatcher` from your local MCP config and any installed skill, then uninstall the CLI (`uv tool uninstall babojubus` / `pipx uninstall babojubus`) or delete the source checkout.
   - With **Option A** (or Option B using a per-user config outside the checkout), your private `config.json` and SQLite state remain intact until you delete them explicitly.
   - With **Option B** storing `.babojubus/` inside the checkout, check where `config.json` and `state.sqlite3` (plus any `-wal`/`-shm` sidecars) live and back them up or move them outside the checkout before deleting the directory.
@@ -244,7 +244,8 @@ All CLI flags, config precedence rules, MCP tools, notification channels, backgr
 ## Known limits
 
 - **Read-only roles only.** Workers can only inspect the selected Git snapshots, diff, and attached UTF-8 files (up to 512 KiB per task, 16,000 instruction characters, 6 tasks per batch, 6 active leases per worker).
-- **Self-reported model metadata.** Completed results must include `model`, `effort`, and a `run_reference`, but those values are reported by the worker—verify actual execution in Dot or the connected runtime's logs.
+- **Three terminal outcomes.** `completed` reports a substantive answer with verified matching execution evidence. `unverified` reports an answer with missing, partial, or mismatched evidence. `blocked` reports that the worker could not answer. Legacy `blocked` results may contain full findings. Read `result.body` in all cases.
+- **Self-reported execution metadata.** The queue checks reported `model`, `effort`, and `run_reference` for consistency with the outcome. Verify actual execution in Dot or the connected runtime's logs.
 - **Dot runtime constraints.** Whether a personal Dot can enforce per-subagent model and reasoning effort settings, and whether Dot Mail can route directly to a specific subagent, is not confirmed in public OpenAI documentation ([Getting started with your Dot](https://help.openai.com/en/articles/20001530-getting-started-with-your-dot) · [Choosing a model in ChatGPT](https://help.openai.com/en/articles/20001354-choosing-a-model-in-chatgpt)).
 
 ## Documentation

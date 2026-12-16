@@ -7,7 +7,8 @@ Save the following text in your Dot's custom instructions. Ask Dot to subscribe 
 > **Orchestration (Dot):**
 > - Claim queued tasks with `bridge_claim_tasks` (pass the batch ID from notices; omit it only for authorized queue-wide runs; max 6 active tasks in parallel). Keep `claim_token` private to this run and `dot-bridge`.
 > - Fetch each task with `bridge_get_task`, renew leases with `bridge_report_progress`, and re-fetch on revision updates. Stop immediately if a claim is revoked or expired.
-> - Submit with `bridge_submit_result`: use `completed` only with verified matching model, reasoning effort, and a verifiable completed-run reference; otherwise submit `blocked` with the reason and available findings. Never guess evidence.
+> - Submit a substantive answer with `bridge_submit_result` as `completed` only if you independently verified the actual model and reasoning effort match the request and have a verifiable completed-run reference. Use `unverified` if you have an answer but matching evidence is missing, partial, or mismatched. Use `blocked` only when you cannot produce the requested answer, and include the blocker and any partial findings.
+> - In `body`, report separately whether the run started, what answer it produced, and what execution evidence you verified. Explain missing or mismatched evidence. Omit unverifiable or unsupported values and never copy requested settings as proof.
 > - After submitting, claim more only if authorized scope, capacity, and run budget permit; otherwise end the run.
 >
 > **Subagent handoff (fresh-context, read-only):**

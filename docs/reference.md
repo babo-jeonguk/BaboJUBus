@@ -217,7 +217,7 @@ Inspect task states, progress, results, and notification delivery attempts. Like
 "$cli" --config "$config" status review-round-1 --wait 120
 ```
 
-- `--wait SECONDS`: polls until every task in the batch reaches `completed` or `blocked`, or until the timeout expires (`0` returns immediately).
+- `--wait SECONDS` polls until every task in the batch reaches `completed`, `unverified`, or `blocked`, or the timeout expires and returns the latest snapshot. `0` returns immediately and negative values are rejected.
 
 ### `dispatcher` and `worker`
 
@@ -247,12 +247,27 @@ MCP database operations run off the async event loop. `bridge_get_task` uses a r
 | `bridge_claim_tasks` | Lease up to 6 queued tasks (optionally filtered by `batch_id`), subject to the 6-active-lease cap per worker. Non-idempotent: repeating a lost response can claim additional tasks. |
 | `bridge_get_task` | Read a live claim's instructions, `allowed_paths`, read-only artifacts, `revision`, lease expiry, and follow-up `updates` without renewing the lease (`readOnlyHint=True`). |
 | `bridge_report_progress` | Replace progress text and renew the live claim lease by `lease_seconds`. Compare the returned `revision` against the reviewed revision. |
-| `bridge_submit_result` | Submit `completed` or `blocked` for the current `revision` (`body` up to 100,000 chars). Identical `(claim_token, revision, result)` replays are idempotent; stale revisions or conflicting results are rejected. |
+| `bridge_submit_result` | Submit `completed`, `unverified`, or `blocked` for the reviewed `revision` (`body` up to 100,000 chars). Report run start, answer, and evidence verification separately in `body`. Identical `(claim_token, revision, result)` replays are idempotent. |
 
 ## Task states and notification channels
 
-- **Task states:** `queued` → `claimed` → `completed` or `blocked`. Expired claims return to `queued` automatically.
-- **Notification channels:**
+Tasks move from `queued` to `claimed`, then to `completed`, `unverified`, or `blocked`. Expired claims return to `queued` automatically. All three terminal outcomes release lease capacity immediately and are immutable. A fresh review requires a new authorized batch. Read `result.body` for every terminal result.
+
+### Result validation
+
+The queue considers the metadata a complete match when `model` and `effort` equal the request and `run_reference` is present. The worker must independently verify the actual execution settings and that the reference identifies a completed run. The server checks the reported values for consistency. It cannot verify them against runtime records.
+
+| Outcome | Required report | Metadata accepted for a new submission |
+| --- | --- | --- |
+| `completed` | Substantive answer with independently verified matching execution evidence. | Complete match only. |
+| `unverified` | Substantive answer with missing, partial, or mismatched execution evidence. This includes answers that find no defects or identify a design blocker. | Missing, partial, or mismatched metadata. A complete match is rejected. |
+| `blocked` | Unable to produce the requested answer. Include the blocker and any partial findings. | Any schema-valid combination, including a complete match. |
+
+Explain missing or mismatched evidence in `body`. Omit unknown or unverifiable fields. If the actual model differs and is unsupported by the schema, omit `model` and explain the mismatch in `body`. The requested settings, task ID, and claim token cannot serve as execution evidence.
+
+For a shape-valid submission, the queue checks the worker and claim token, then the revision. If a result is already stored, identical canonical JSON returns the original receipt even after the lease would have expired. Omitted metadata and explicit `null` are equivalent. A different result conflicts before the queue checks evidence. Evidence validation applies to new submissions only.
+
+### Notification channels
 
 | Channel | Behavior | `disabled` detail (zero attempts) |
 | --- | --- | --- |
@@ -276,9 +291,17 @@ The queue commits before notification delivery. Tasks remain queued when a notic
 ## Troubleshooting
 
 - **Notification remains in `sending`.** Delivery was claimed and may have been interrupted. Check your webhook or mail server logs before calling `bridge_ring_doorbell` with a new `request_id`.
-- **Task finishes as `blocked` but includes review findings.** Workers that cannot confirm their subagent's model, reasoning effort, or run reference are instructed to submit `outcome: "blocked"` while still placing their findings in `result.body`.
+- **Task finishes as `unverified`.** Read `result.body` for the answer and the worker's explanation of missing or mismatched execution evidence.
+- **Task finishes as `blocked` and includes review findings.** Read `result.body` for the available findings. Legacy `blocked` results may contain full answers because older workers used that state when they lacked matching execution evidence.
+- **`bridge_submit_result` rejects the evidence for `completed` or `unverified`.** Use `completed` for an answer with independently verified matching evidence. If you produced an answer with incomplete or mismatched evidence, use `unverified`, omit unverifiable fields, and explain the gap in `body`.
 - **`bridge_submit_result` fails with `Task revision changed`.** A follow-up instruction was added via `bridge_add_instruction`. Call `bridge_get_task` to read the latest `updates` and `revision`, then resubmit with the new revision number.
 - **`bridge_claim_tasks` returns `[]` even though tasks are queued.** The worker already holds 6 active, unexpired leases across all batches. Submit results or wait for leases to expire before claiming more.
 - **OAuth token rejected (`401`).** Verify the token uses `RS256`, `iss` matches `oauth.issuer`, `aud` matches `oauth.resource_url`, `scope` includes `oauth.scope`, `exp` is valid, and `sub` matches a worker's `oauth_subject`.
 - **Reverse proxy or tunnel returns `421` / invalid `Host` error.** DNS rebinding protection only allows `127.0.0.1:<port>`, `localhost:<port>`, and the host from `oauth.resource_url`. Ensure your proxy or tunnel forwards one of those `Host` headers.
 - **SMTP notification fails with `No SMTP credential is configured`.** Confirm the environment variable named in `smtp.password_env_by_sender` is set and non-empty in the process that runs `dispatch` or `dispatcher` (for stdio MCP, set it in the client's `env` block).
+
+## Rolling upgrade
+
+Upgrade status readers, the CLI and dispatcher (reconnect stdio sessions), and the installed agent skill before enabling `unverified` writes. Older CLI versions can display the state but may wait until timeout because they recognize only `completed` and `blocked` as terminal. Then restart `babojubus worker`, refresh the ChatGPT MCP plugin to load the updated schema, and update Dot's custom instructions.
+
+SQLite needs no migration or backfill. Existing results, including legacy `blocked` rows, retain their stored state and result JSON. During rollout, read the body of any `blocked` result for the available findings.

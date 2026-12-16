@@ -40,7 +40,12 @@ The CLI composes one `_Store` and clock per invocation and passes both to `Queue
 - **Revisions and reassignment:**
   - `bridge_add_instruction` appends to `changes` and increments `tasks.revision`. `bridge_submit_result` requires an exact revision match so workers cannot silently ignore mid-flight updates.
   - `bridge_reassign_task` clears the token, deadline, progress, and `claimed_at`, requeues the task under the new worker, increments `revision`, and schedules notices for the new worker and any live former claimant.
+- **Terminal task outcomes:**
+  - `queue.py` defines `TerminalOutcome` (`completed`, `unverified`, `blocked`) and derives `TERMINAL_STATES` from it. Claim replay and dispatcher wait polling share that set. New rings, instructions, and reassignments require an active (`queued` or `claimed`) task.
+  - A new result atomically writes the terminal state and canonical result JSON and clears `lease_until`, releasing capacity immediately. The worker, token, revision, and stored result support identical replay after the lease deadline. Ownership and revision checks precede replay and conflict checks, which precede evidence checks. Terminal results are immutable and receive no automatic retries.
+  - SQLite stores `tasks.state` as unconstrained `TEXT`. Adding `unverified` requires no migration or rewrite. Status decodes historical result JSON directly, including legacy `blocked` results with full answers.
 - **Notification state machine:**
+  - Notification outcomes describe transport delivery separately from task outcomes. An `accepted` notice records a transport acknowledgment.
   - Notifications transition `pending` → `sending` → `accepted` / `failed` / `uncertain` / `disabled`. Each transport attempt is recorded in `deliveries`.
   - At claim time, `auto` selects Dot Mail via SMTP if global SMTP settings and both recipient email fields are present. Otherwise it checks the recipient's active MCP Events subscriptions. Each recipient's notice is routed independently.
   - Each notification uses a single channel with no cross-channel failover after an attempt. SMTP makes one attempt. MCP Events can retry on the same channel for each subscription.
@@ -72,8 +77,9 @@ The CLI composes one `_Store` and clock per invocation and passes both to `Queue
   - Enforces `MAX_ACTIVE_SUBSCRIPTIONS_PER_WORKER = 8` independently of lease capacity. Admission is checked when issuing a ticket and again when consuming it. Active IDs can renew at quota, including legacy rows above quota.
   - Signs every verification and delivery request with Standard Webhooks HMAC-SHA256 (`webhook-id`, `webhook-timestamp`, `webhook-signature`, `X-MCP-Subscription-Id`).
   - Supports 24-hour maximum subscription TTLs, a 5-minute dual-key rotation window when secrets rotate, and up to 3 delivery attempts with exponential backoff on retryable failures (`408`, `429`, `5xx`, or network errors).
-- **Model and effort attestation boundary:**
-  - `Queue.submit` enforces that `completed` submissions echo the requested `model` (`gpt-6.3-astra`), `effort` (`medium` or `high`), and a non-empty `run_reference`. Because these fields are reported by the worker, independent verification of execution settings relies on Dot or the connected runtime's logs.
+- **Execution evidence and attestation:**
+  - `completed` reports a substantive answer with independently verified matching execution evidence. `Queue.submit` checks that the reported model and effort match the request and that a run reference is present. `unverified` reports a substantive answer with missing, partial, or mismatched evidence, and the queue rejects a complete match for this outcome. `blocked` reports an inability to answer and accepts any schema-valid metadata.
+  - For all three outcomes, execution metadata is a worker claim. The queue cannot verify the actual model, effort, or completed run. Independent verification relies on Dot or the connected runtime's records.
 
 ## Repository layout
 

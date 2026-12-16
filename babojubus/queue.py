@@ -5,7 +5,7 @@ import sqlite3
 import time
 from collections.abc import Callable
 from pathlib import PurePosixPath
-from typing import Annotated, Any, Literal, NamedTuple, TypedDict
+from typing import Annotated, Any, Final, Literal, NamedTuple, TypedDict, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
@@ -20,6 +20,9 @@ Clock = Callable[[], float]
 Parallelism = 6
 Instruction = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=16000)]
 Effort = Literal["medium", "high"]
+TerminalOutcome = Literal["completed", "unverified", "blocked"]
+TaskState = Literal["queued", "claimed"] | TerminalOutcome
+TERMINAL_STATES: Final[frozenset[str]] = frozenset(get_args(TerminalOutcome))
 
 
 def validate_path(path: str):
@@ -66,14 +69,23 @@ class Task(BaseModel):
 
 class Result(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    outcome: Literal["completed", "blocked"] = Field(
-        description="completed requires verified matching execution; otherwise blocked.",
+    outcome: TerminalOutcome = Field(
+        description="completed requires a substantive answer with verified matching execution evidence. "
+        "Use unverified for an answer without complete matching evidence. "
+        "Use blocked only when unable to produce the requested answer.",
     )
     body: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100000)] = Field(
-        description="Findings or blocker and available findings; distinguish start, answer and evidence verification.",
+        description="Substantive findings or the blocker and any partial findings. "
+        "Report start, answer and evidence verification separately, explaining missing or mismatched evidence.",
     )
-    model: Literal["gpt-6.3-astra"] | None = Field(default=None, description="Verified actual model; omit if unknown.")
-    effort: Effort | None = Field(default=None, description="Verified actual reasoning effort; omit if unknown.")
+    model: Literal["gpt-6.3-astra"] | None = Field(
+        default=None,
+        description="Independently verified actual model. Omit if unknown or unsupported and explain mismatches in body.",
+    )
+    effort: Effort | None = Field(
+        default=None,
+        description="Independently verified actual reasoning effort. Omit if unknown and explain mismatches in body.",
+    )
     run_reference: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)] | None = Field(
         default=None, description="Verifiable completed-run reference, not a task ID or claim token; omit if unavailable.",
     )
@@ -118,13 +130,13 @@ class ProgressReceipt(TypedDict):
 
 class SubmitReceipt(TypedDict):
     task_id: str
-    state: Literal["completed", "blocked"]
+    state: TerminalOutcome
 
 
 class TaskStatus(TypedDict):
     task_id: str
     worker: str
-    state: Literal["queued", "claimed", "completed", "blocked"]
+    state: TaskState
     revision: int
     claimed_at: int | None
     lease_until: int | None
@@ -209,19 +221,28 @@ class _Claims:
         return {"revision": task["revision"], "lease_until": expiration}
 
     def finish(self, worker: str, task_id: str, token: str, revision: int, result: Result) -> SubmitReceipt:
-        body = encoded(result.model_dump())
         task = self._owned(worker, task_id, token, allow_terminal=True)
         if revision != task["revision"]:
             raise ValueError("Task revision changed. Read the task again and incorporate the latest instructions.")
+        body = encoded(result.model_dump())
         if task["result"] is not None:
             if body == task["result"]:
                 return {"task_id": task_id, "state": task["state"]}
             raise ValueError("A different result was already submitted.")
         requested = json.loads(task["payload"])
-        if result.outcome == "completed" and (
-            result.model != requested["model"] or result.effort != requested["effort"] or not result.run_reference
-        ):
-            raise ValueError("Completed reviews need the requested model, effort and a run reference. Otherwise report blocked.")
+        matching = (
+            result.model == requested["model"] and result.effort == requested["effort"] and bool(result.run_reference)
+        )
+        if result.outcome == "completed" and not matching:
+            raise ValueError(
+                "Completed reviews need the requested model, effort and a run reference. "
+                "Report unverified if an answer was produced, or blocked if not."
+            )
+        if result.outcome == "unverified" and matching:
+            raise ValueError(
+                "Unverified reviews cannot include complete matching execution evidence. "
+                "Report completed if verified, or omit unverifiable fields."
+            )
         self._db.execute(
             "UPDATE tasks SET state = ?, result = ?, lease_until = NULL WHERE id = ?",
             (result.outcome, body, task_id),
@@ -266,7 +287,7 @@ class _Claims:
         ).fetchone()
         if task and (
             self._live(task)
-            or (allow_terminal and task["state"] in ("completed", "blocked"))
+            or (allow_terminal and task["state"] in TERMINAL_STATES)
         ):
             return task
         raise ValueError("Task claim is invalid, reassigned, expired, or already finished.")

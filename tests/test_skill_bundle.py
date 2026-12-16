@@ -261,7 +261,11 @@ class SkillBundleTests(unittest.TestCase):
                 "sending",
                 "uncertain",
                 "disabled",
+                "completed",
+                "unverified",
                 "blocked",
+                "result.body",
+                "Legacy `blocked` results may contain full findings.",
             ]
             for token in required_tokens:
                 self.assertIn(token, combined, f"Expected invariant/token {token!r} missing from skill bundle.")

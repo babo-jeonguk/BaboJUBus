@@ -71,7 +71,7 @@ Note: `status` and `bridge_batch_status` are write operations (`readOnlyHint=Fal
 - **MCP:** Poll `bridge_batch_status(batch_id)` with bounded backoff up to a total deadline or max poll count (never poll indefinitely).
 - If the wait bound expires before every task finishes, stop polling and report `batch_id` along with the pending (`queued`/`claimed`) task states and latest progress.
 
-**Done when:** Every task in `tasks` has `state` equal to `completed` or `blocked` (or the wait bound expired and pending states were reported). Read `result.body` for both terminal outcomes: a worker that cannot independently verify its subagent model, effort, or run reference submits `blocked` while still placing its findings in `result.body`.
+**Done when** every task has reached `completed`, `unverified`, or `blocked`, or the wait bound expired and pending states were reported. Read `result.body` for all three outcomes. `completed` reports an answer with matching execution evidence, `unverified` reports an answer with missing, partial, or mismatched evidence, and `blocked` reports an inability to answer and any partial findings. Legacy `blocked` results may contain full findings. Report the answer separately from the execution evidence and treat reported `model`, `effort`, and `run_reference` as unverified worker claims.
 
 ## 5. Follow up on an active batch (MCP only, on demand)
 

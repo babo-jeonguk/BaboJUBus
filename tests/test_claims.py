@@ -1,10 +1,13 @@
 import asyncio
+import json
 import sqlite3
 import tempfile
 import threading
 import unittest
 from contextlib import closing, contextmanager
 from pathlib import Path
+
+from pydantic import ValidationError
 
 from babojubus._storage import _Store
 from babojubus.queue import Queue, Result
@@ -14,8 +17,16 @@ from test_doorbell import TASK
 INVALID_CLAIM = r"^Task claim is invalid, reassigned, expired, or already finished\.$"
 REVISION_CHANGED = r"^Task revision changed\. Read the task again and incorporate the latest instructions\.$"
 DIFFERENT_RESULT = r"^A different result was already submitted\.$"
-PROOF_REQUIRED = r"^Completed reviews need the requested model, effort and a run reference\. Otherwise report blocked\.$"
-BLOCKED = Result(outcome="blocked", body="Unable to verify execution settings.")
+PROOF_REQUIRED = (
+    "Completed reviews need the requested model, effort and a run reference. "
+    "Report unverified if an answer was produced, or blocked if not."
+)
+CONTRADICTORY_PROOF = (
+    "Unverified reviews cannot include complete matching execution evidence. "
+    "Report completed if verified, or omit unverifiable fields."
+)
+BLOCKED = Result(outcome="blocked", body="Unable to review because the required snapshot is missing.")
+UNVERIFIED = Result(outcome="unverified", body="No defects found. Execution settings could not be verified.")
 COMPLETED = Result(outcome="completed", body="Review complete.", model=TASK.model, effort=TASK.effort, run_reference="run-1")
 
 
@@ -53,6 +64,7 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
             lambda: self.queue.get_task("dot", task, token),
             lambda: self.queue.progress("dot", task, token, "Still reviewing"),
             lambda: self.queue.submit("dot", task, token, 1, COMPLETED),
+            lambda: self.queue.submit("dot", task, token, 1, UNVERIFIED),
             lambda: self.queue.submit("dot", task, token, 1, BLOCKED),
         )
         for operation in operations:
@@ -102,8 +114,59 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.queue.claim("dot", 1, "first"), [])
         self.assertEqual(self.queue.get_task("other", other["task_id"], other["claim_token"])["revision"], 1)
 
+    def test_rejects_inconsistent_evidence_without_writing(self):
+        claim = self.claim_one()
+        before = self.queue.status("batch")
+        self.assertEqual((before["tasks"][0]["state"], before["tasks"][0]["result"]), ("claimed", None))
+        for result, message in (
+            (Result(outcome="completed", body="No defects found."), PROOF_REQUIRED),
+            (COMPLETED.model_copy(update={"model": None}), PROOF_REQUIRED),
+            (COMPLETED.model_copy(update={"effort": "medium"}), PROOF_REQUIRED),
+            (COMPLETED.model_copy(update={"run_reference": None}), PROOF_REQUIRED),
+            (COMPLETED.model_copy(update={"outcome": "unverified"}), CONTRADICTORY_PROOF),
+        ):
+            with self.subTest(result=result):
+                with self.assertRaises(ValueError) as rejected:
+                    self.queue.submit("dot", claim["task_id"], claim["claim_token"], claim["revision"], result)
+                self.assertEqual(str(rejected.exception), message)
+                self.assertEqual(self.queue.status("batch"), before)
+
+    def test_result_metadata_matrix(self):
+        self.assertEqual(TASK.effort, "high")
+        complete = {"model": TASK.model, "effort": TASK.effort, "run_reference": "run-1"}
+        cases = (
+            (UNVERIFIED, {}),
+            (UNVERIFIED, {"model": TASK.model, "run_reference": "run-1"}),
+            (UNVERIFIED, {**complete, "effort": "medium", "body": "No defects found. Actual effort was medium."}),
+            (BLOCKED, {}),
+            (BLOCKED, {"effort": TASK.effort}),
+            (BLOCKED, complete),
+            (COMPLETED, complete),
+        )
+        for index, (report, metadata) in enumerate(cases):
+            with self.subTest(outcome=report.outcome, metadata=metadata):
+                result = Result.model_validate({**report.model_dump(), **metadata})
+                batch = f"metadata-{index}"
+                claim = self.claim_one(batch)
+                receipt = self.queue.submit("dot", claim["task_id"], claim["claim_token"], claim["revision"], result)
+                self.assertEqual(receipt, {"task_id": claim["task_id"], "state": result.outcome})
+                status, = self.queue.status(batch)["tasks"]
+                self.assertEqual((status["state"], status["result"]), (result.outcome, result.model_dump()))
+
+    def test_result_shape_and_trimming(self):
+        for body, reference in (("é", "r"), ("é" * 100000, "r" * 500)):
+            result = Result(outcome="unverified", body=f" \n{body}\t ", run_reference=f" \n{reference}\t ")
+            self.assertEqual((result.body, result.run_reference), (body, reference))
+        for fields in (
+            {"body": ""}, {"body": " \n\t"}, {"body": "é" * 100001},
+            {"run_reference": ""}, {"run_reference": " \n\t"}, {"run_reference": "r" * 501},
+            {"outcome": "queued"}, {"extra": "forbidden"}, {"model": "unsupported"}, {"effort": "low"},
+        ):
+            with self.subTest(fields=list(fields)), self.assertRaises(ValidationError):
+                Result.model_validate({"outcome": "unverified", "body": "Findings", **fields})
+
     def test_terminal_replay_precedence(self):
-        for result in (COMPLETED, BLOCKED):
+        for result in (COMPLETED, UNVERIFIED, BLOCKED):
             with self.subTest(state=result.outcome):
                 batch = result.outcome
                 claim = self.claim_one(batch)
@@ -113,19 +176,12 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
                 invalid = Result(outcome="completed", body="Missing proof")
                 with self.assertRaisesRegex(ValueError, REVISION_CHANGED):
                     self.queue.submit("dot", task, token, 1, invalid)
-                for proof in (
-                    invalid,
-                    COMPLETED.model_copy(update={"effort": "medium"}),
-                    COMPLETED.model_copy(update={"run_reference": None}),
-                ):
-                    with self.assertRaisesRegex(ValueError, PROOF_REQUIRED):
-                        self.queue.submit("dot", task, token, 2, proof)
                 receipt = {"task_id": task, "state": result.outcome}
                 self.assertEqual(self.queue.submit("dot", task, token, 2, result), receipt)
                 with self.assertRaisesRegex(ValueError, INVALID_CLAIM):
                     self.queue.get_task("dot", task, token)
                 self.now = progress["lease_until"] + 1
-                field_values = dict(reversed(list(result.model_dump().items())))
+                field_values = dict(reversed(list(result.model_dump(exclude_none=True).items())))
                 identical = Result.model_validate(field_values)
                 self.assertEqual(self.queue.submit("dot", task, token, 2, identical), receipt)
                 for worker, proof_token in (("other", token), ("dot", "incorrect")):
@@ -133,8 +189,9 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
                         self.queue.submit(worker, task, proof_token, 1, invalid)
                 with self.assertRaisesRegex(ValueError, REVISION_CHANGED):
                     self.queue.submit("dot", task, token, 1, invalid)
-                with self.assertRaisesRegex(ValueError, DIFFERENT_RESULT):
-                    self.queue.submit("dot", task, token, 2, invalid)
+                for conflicting in (invalid, COMPLETED.model_copy(update={"outcome": "unverified"})):
+                    with self.assertRaisesRegex(ValueError, DIFFERENT_RESULT):
+                        self.queue.submit("dot", task, token, 2, conflicting)
                 with self.assertRaisesRegex(ValueError, INVALID_CLAIM):
                     self.queue.progress("dot", task, token, "Done")
                 status, = self.queue.status(batch)["tasks"]
@@ -143,6 +200,41 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
                     "claimed_at": claim["lease_until"] - 60, "lease_until": None,
                     "progress": "Checking", "result": result.model_dump(),
                 })
+                self.assertEqual(self.queue.claim("dot", 1, batch), [])
+
+    def test_each_terminal_result_immediately_releases_capacity(self):
+        self.queue.enqueue("first", "dot", [TASK] * 6, "none")
+        self.queue.enqueue("second", "dot", [TASK] * 3, "none")
+        claims = self.queue.claim("dot", 6, "first")
+        for index, (claim, result) in enumerate(zip(claims, (COMPLETED, UNVERIFIED, BLOCKED)), 1):
+            with self.subTest(outcome=result.outcome):
+                self.assertEqual(self.queue.claim("dot", 6), [])
+                self.queue.submit("dot", claim["task_id"], claim["claim_token"], claim["revision"], result)
+                status = self.queue.status("first")["tasks"][index - 1]
+                self.assertIsNone(status["lease_until"])
+                replacement, = self.queue.claim("dot", 6)
+                self.assertEqual(replacement["task_id"], f"second:{index}")
+
+    def test_legacy_blocked_projection_and_replay_after_reopen(self):
+        claim = self.claim_one()
+        task, token = claim["task_id"], claim["claim_token"]
+        historical = (
+            '{"body":"Full findings: résumé reviewed.","effort":null,"model":null,'
+            '"outcome":"blocked","run_reference":null}'
+        )
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("UPDATE tasks SET state = 'blocked', result = ?, lease_until = NULL WHERE id = ?", (historical, task))
+        self.now = claim["lease_until"] + 1
+        reopened = Queue(self.database, 60, clock=self.clock)
+        status, = reopened.status("batch")["tasks"]
+        self.assertEqual((status["state"], status["result"]), ("blocked", json.loads(historical)))
+        for identical in (Result(outcome="blocked", body="Full findings: résumé reviewed."), Result.model_validate_json(historical)):
+            self.assertEqual(reopened.submit("dot", task, token, 1, identical), {"task_id": task, "state": "blocked"})
+        with self.assertRaisesRegex(ValueError, DIFFERENT_RESULT):
+            reopened.submit("dot", task, token, 1, BLOCKED)
+        with closing(sqlite3.connect(self.database)) as db:
+            stored, = db.execute("SELECT CAST(result AS BLOB) FROM tasks WHERE id = ?", (task,)).fetchone()
+        self.assertEqual(stored, historical.encode("utf-8"))
 
     def test_reassign_uses_one_timestamp(self):
         claim = self.claim_one()

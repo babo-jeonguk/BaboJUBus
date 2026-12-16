@@ -7,6 +7,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -25,7 +26,9 @@ from babojubus.server import dispatcher_server
 from test_mcp_events import URL, ScriptedCallback, during_reserved_write, signing_secret
 
 
-BLOCKED = Result(outcome="blocked", body="The model could not be verified.")
+BLOCKED = Result(outcome="blocked", body="The required snapshot is unavailable.")
+UNVERIFIED = Result(outcome="unverified", body="No defects found. Execution settings could not be verified.")
+COMPLETED = Result(outcome="completed", body="No defects found.", model=TASK.model, effort=TASK.effort, run_reference="run-1")
 
 
 class DispatcherTests(unittest.IsolatedAsyncioTestCase):
@@ -132,6 +135,40 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
             await self.dispatcher.ring_doorbell("batch", "dot", "ring", channel="events")
         with self.assertRaisesRegex(ValueError, "No active tasks"):
             await self.dispatcher.ring_doorbell("batch", "dot", "new-ring", channel="none")
+
+    async def test_terminal_guards_and_committed_request_replays(self):
+        for result in (COMPLETED, UNVERIFIED, BLOCKED):
+            with self.subTest(outcome=result.outcome):
+                batch = result.outcome
+                await self.submit(batch)
+                task = f"{batch}:1"
+                instruction = await self.dispatcher.add_instruction(task, f"{batch}-update", "Check the boundary.")
+                move = await self.dispatcher.reassign_task(task, f"{batch}-move", "other")
+                ring = await self.dispatcher.ring_doorbell(batch, "other", f"{batch}-ring", channel="none")
+                claim, = self.queue.claim("other", 1, batch)
+                self.queue.submit("other", task, claim["claim_token"], claim["revision"], result)
+                snapshot = self.dispatcher.batch_status(batch)
+                with self.assertRaisesRegex(ValueError, "No active tasks"):
+                    await self.dispatcher.ring_doorbell(batch, "other", f"{batch}-new-ring", channel="none")
+                with self.assertRaisesRegex(ValueError, "Expected an active task"):
+                    await self.dispatcher.add_instruction(task, f"{batch}-new-update", "Check the next boundary.")
+                with self.assertRaisesRegex(ValueError, "Expected an active task"):
+                    await self.dispatcher.reassign_task(task, f"{batch}-new-move", "dot")
+                self.assertEqual(await self.dispatcher.ring_doorbell(batch, "other", f"{batch}-ring", channel="none"), ring)
+                self.assertEqual(await self.dispatcher.add_instruction(task, f"{batch}-update", "Check the boundary."), instruction)
+                self.assertEqual(await self.dispatcher.reassign_task(task, f"{batch}-move", "other"), move)
+                self.assertEqual(self.dispatcher.batch_status(batch), snapshot)
+
+    async def test_ring_allows_active_task_in_mixed_batch(self):
+        await self.submit(tasks=[TASK] * 4)
+        for claim, result in zip(self.queue.claim("dot", 3, "batch"), (COMPLETED, UNVERIFIED, BLOCKED)):
+            self.queue.submit("dot", claim["task_id"], claim["claim_token"], claim["revision"], result)
+        before = self.dispatcher.batch_status("batch")
+        self.assertEqual([task["state"] for task in before["tasks"]], ["completed", "unverified", "blocked", "queued"])
+        ring = await self.dispatcher.ring_doorbell("batch", "dot", "mixed-ring", channel="none")
+        after = self.dispatcher.batch_status("batch")
+        self.assertEqual(after["tasks"], before["tasks"])
+        self.assertEqual(after["notifications"][-1]["id"], ring["id"])
 
     async def test_instruction_replay_revision_and_claim(self):
         await self.submit()
@@ -426,14 +463,40 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
             def finish(seconds):
                 sleep(seconds)
                 claim, = self.queue.claim("dot", 1, "batch")
-                self.queue.submit("dot", claim["task_id"], claim["claim_token"], claim["revision"], BLOCKED)
+                self.queue.submit("dot", claim["task_id"], claim["claim_token"], claim["revision"], UNVERIFIED)
 
             fake_time.sleep.side_effect = finish
             status = self.dispatcher.batch_status("batch", wait=10)
-            self.assertEqual(status["tasks"][0]["result"], BLOCKED.model_dump())
+            self.assertEqual((status["tasks"][0]["state"], status["tasks"][0]["result"]),
+                             ("unverified", UNVERIFIED.model_dump()))
             self.assertEqual(sleeps, [2, 2, 1, 2])
             self.assertEqual(self.dispatcher.batch_status("batch", wait=10), status)
             self.assertEqual(sleeps, [2, 2, 1, 2])
+
+    async def test_status_wait_mixed_terminal_and_legacy_writer(self):
+        await self.submit(tasks=[TASK] * 3)
+        claims = self.queue.claim("dot", 3, "batch")
+        for claim, result in zip(claims[:2], (COMPLETED, UNVERIFIED)):
+            self.queue.submit("dot", claim["task_id"], claim["claim_token"], claim["revision"], result)
+
+        historical = '{"body":"Full legacy findings.","effort":null,"model":null,"outcome":"blocked","run_reference":null}'
+
+        def finish_with_legacy_writer(seconds):
+            with closing(sqlite3.connect(self.config.database)) as db, db:
+                db.execute(
+                    "UPDATE tasks SET state = 'blocked', result = ?, lease_until = NULL WHERE id = ?",
+                    (historical, claims[2]["task_id"]),
+                )
+
+        fake_time = SimpleNamespace(monotonic=Mock(side_effect=[0, 0, 2]), sleep=Mock(side_effect=finish_with_legacy_writer))
+        with patch("babojubus.dispatcher.time", fake_time):
+            status = self.dispatcher.batch_status("batch", wait=10)
+            fake_time.sleep.assert_called_once_with(2)
+            self.assertEqual([task["state"] for task in status["tasks"]], ["completed", "unverified", "blocked"])
+            self.assertEqual(status["tasks"][2]["result"], json.loads(historical))
+            fake_time.sleep.reset_mock()
+            self.assertEqual(self.dispatcher.batch_status("batch", wait=10), status)
+            fake_time.sleep.assert_not_called()
 
     async def test_status_preserves_projection(self):
         submission = await self.submit()
