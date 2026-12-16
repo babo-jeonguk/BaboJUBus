@@ -93,7 +93,7 @@ The CLI composes one `_Store` and clock per invocation and passes both to `Queue
 | `babojubus/_notifications.py` | Reservation, replay checks, and status projection within the caller's transaction. |
 | `babojubus/_delivery.py` | Shared delivery data types (`Notice`, `Outcome`, `EventOutcome`). |
 | `babojubus/_encoding.py` | Canonical JSON encoding for fingerprints, subscription IDs, and webhook signatures. |
-| `skills/babojubus/SKILL.md` | Agent skill teaching local coding agents the `prepare` → dispatch → status workflow. |
+| `skills/babojubus/` | Self-contained agent skill bundle (`SKILL.md` and `references/workflow.md`) teaching local coding agents the `prepare` → dispatch → status workflow. |
 | `tests/` | Unit and integration tests covering bridge HTTP/stdio flows, MCP guidance/schemas, claims, dispatcher, doorbell, and MCP Events. |
 
 ## Development and tests

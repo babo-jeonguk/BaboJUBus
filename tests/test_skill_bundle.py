@@ -1,0 +1,519 @@
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+from unittest.mock import patch
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SKILL_SOURCE = REPO_ROOT / "skills" / "babojubus"
+LINK_PATTERN = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
+BASH_BLOCK_PATTERN = re.compile(r"```bash\n(.*?)\n```", re.DOTALL)
+
+
+def _copy_skill(root: Path) -> Path:
+    dest = root / "isolated-root" / "babojubus"
+    shutil.copytree(SKILL_SOURCE, dest, symlinks=True)
+    return dest
+
+
+def _parse_frontmatter(text: str) -> dict[str, str]:
+    if not text.startswith("---\n"):
+        raise AssertionError("SKILL.md must start with YAML frontmatter.")
+    end = text.index("\n---\n", 4)
+    block = text[4:end]
+    fields: dict[str, str] = {}
+    for line in block.splitlines():
+        if not line.strip():
+            continue
+        key, sep, value = line.partition(":")
+        if not sep:
+            raise AssertionError(f"Malformed frontmatter line: {line!r}")
+        fields[key.strip()] = value.strip()
+    return fields
+
+
+def _isolated_git_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update({
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+    })
+    if extra:
+        env.update(extra)
+    return env
+
+
+def _init_tiny_repo(root: Path, filenames: tuple[str, ...] = ("app.py",), *, commits: int = 1) -> Path:
+    repo = root / "repo"
+    repo.mkdir()
+    git_env = _isolated_git_env()
+    git_base = ["git", "-c", f"core.hooksPath={os.devnull}"]
+    subprocess.run([*git_base, "init", "-q"], cwd=repo, env=git_env, check=True)
+
+    resolved_repo = repo.resolve()
+    toplevel = Path(
+        subprocess.run(
+            [*git_base, "rev-parse", "--show-toplevel"], cwd=repo, env=git_env,
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+    ).resolve()
+    git_dir = Path(
+        subprocess.run(
+            [*git_base, "rev-parse", "--absolute-git-dir"], cwd=repo, env=git_env,
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+    ).resolve()
+    if toplevel != resolved_repo or not git_dir.is_relative_to(resolved_repo):
+        raise AssertionError(f"Git fixture escaped temp repo: toplevel={toplevel}, git_dir={git_dir}")
+
+    for commit_idx in range(1, commits + 1):
+        for filename in filenames:
+            target = repo / filename
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(f"print('commit {commit_idx}')\n", encoding="utf-8")
+            subprocess.run([*git_base, "add", "--", filename], cwd=repo, env=git_env, check=True)
+        subprocess.run([*git_base, "commit", "-q", "-m", f"commit {commit_idx}"], cwd=repo, env=git_env, check=True)
+    return repo
+
+
+def _write_fake_cli(root: Path) -> Path:
+    impl = root / "fake-babojubus.py"
+    impl.write_text(
+        textwrap.dedent(
+            """\
+            import json
+            import os
+            from pathlib import Path
+            import signal
+            import sys
+
+            state_dir = Path(os.environ["FAKE_STATE_DIR"])
+            log_file = state_dir / "calls.jsonl"
+            args = sys.argv[1:]
+
+            def record(entry):
+                with log_file.open("a", encoding="utf-8") as handle:
+                    handle.write(json.dumps(entry) + "\\n")
+
+            if args and args[0] == "prepare":
+                record({"cmd": "prepare", "args": args})
+                print(json.dumps({"role": "reviewer", "args": args}, sort_keys=True))
+                sys.exit(0)
+
+            assert len(args) >= 3 and args[0] == "--config", f"Unexpected args: {args}"
+            subcommand = args[2]
+            if subcommand == "dispatch":
+                count_file = state_dir / "dispatch_count"
+                attempt = int(count_file.read_text()) + 1 if count_file.exists() else 1
+                count_file.write_text(str(attempt))
+                task_payloads = []
+                idx = 0
+                while idx < len(args):
+                    if args[idx] == "--task":
+                        task_payloads.append(Path(args[idx + 1]).read_text(encoding="utf-8"))
+                        idx += 2
+                    else:
+                        idx += 1
+                record({"cmd": "dispatch", "attempt": attempt, "args": args, "payloads": task_payloads})
+                mode = os.environ["FAKE_MODE"]
+                if mode == "ok":
+                    print(json.dumps({"batch_id": args[3], "notification": {"state": "accepted"}}))
+                    sys.exit(0)
+                if mode == "conflict":
+                    sys.stderr.write("This batch ID was already used for a different submission.\\n")
+                    sys.exit(2)
+                if mode == "flaky":
+                    if attempt == 1:
+                        sys.stderr.write("Temporary transport interruption.\\n")
+                        sys.exit(2)
+                    print(json.dumps({"batch_id": args[3], "notification": {"state": "accepted"}}))
+                    sys.exit(0)
+                if mode == "always-fail":
+                    sys.stderr.write("Transient failure.\\n")
+                    sys.exit(2)
+                if mode == "sigterm":
+                    os.kill(os.getppid(), signal.SIGTERM)
+                    sys.exit(143)
+                raise AssertionError(f"Unknown mode: {mode}")
+
+            if subcommand == "status":
+                record({"cmd": "status", "args": args})
+                print(json.dumps({"batch_id": args[3], "tasks": [{"state": "completed"}]}))
+                sys.exit(0)
+
+            raise AssertionError(f"Unhandled subcommand: {args}")
+            """
+        ),
+        encoding="utf-8",
+    )
+    wrapper = root / "fake-babojubus"
+    wrapper.write_text(
+        f"#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(impl))} \"$@\"\n",
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o700)
+    return wrapper
+
+
+class SkillBundleTests(unittest.TestCase):
+    def test_skill_bundle_is_self_contained_when_copied(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = _copy_skill(Path(tmp))
+            skill_md = bundle / "SKILL.md"
+            workflow_md = bundle / "references" / "workflow.md"
+
+            self.assertTrue(skill_md.is_file())
+            self.assertTrue(workflow_md.is_file())
+
+            files = list(bundle.rglob("*"))
+            self.assertTrue(all(not path.is_symlink() for path in files), "Skill bundle must not contain symlinks.")
+
+            skill_text = skill_md.read_text(encoding="utf-8")
+            self.assertLess(len(skill_text.splitlines()), 500)
+            frontmatter = _parse_frontmatter(skill_text)
+            self.assertEqual(frontmatter["name"], "babojubus")
+            self.assertIsNotNone(re.fullmatch(r"[a-z0-9-]{1,64}", frontmatter["name"]))
+            self.assertTrue(1 <= len(frontmatter["description"]) <= 1024)
+
+            bundle_root = bundle.resolve()
+            for md_file in bundle.rglob("*.md"):
+                content = md_file.read_text(encoding="utf-8")
+                for raw_target in LINK_PATTERN.findall(content):
+                    self.assertFalse(
+                        raw_target.startswith(("http://", "https://")),
+                        f"Skill bundle should not depend on external URLs: {raw_target}",
+                    )
+                    target_path = raw_target.split("#", 1)[0]
+                    self.assertFalse(Path(target_path).is_absolute(), f"Link must be relative: {raw_target}")
+                    resolved = (md_file.parent / target_path).resolve()
+                    self.assertTrue(resolved.is_file(), f"Broken relative link {raw_target} in {md_file.name}")
+                    self.assertTrue(
+                        resolved.is_relative_to(bundle_root),
+                        f"Link escapes skill bundle: {raw_target} in {md_file.name}",
+                    )
+                    if md_file == skill_md:
+                        rel = resolved.relative_to(bundle_root)
+                        self.assertLessEqual(len(rel.parts), 2, f"SKILL.md links should stay one level deep: {rel}")
+
+    def test_skill_bundle_has_no_checkout_assumptions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = _copy_skill(Path(tmp))
+            forbidden = ("<bridge_dir>", "$bridge_dir", ".venv/bin/babojubus", "docs/reference.md")
+            for md_file in bundle.rglob("*.md"):
+                text = md_file.read_text(encoding="utf-8")
+                for token in forbidden:
+                    self.assertNotIn(token, text, f"Found forbidden checkout token {token!r} in {md_file.name}")
+
+    def test_skill_bundle_covers_cli_mcp_and_recovery_invariants(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = _copy_skill(Path(tmp))
+            skill_text = (bundle / "SKILL.md").read_text(encoding="utf-8")
+            combined = "\n".join(p.read_text(encoding="utf-8") for p in sorted(bundle.rglob("*.md")))
+
+            self.assertNotIn("```bash", skill_text)
+
+            required_tokens = [
+                "prepare",
+                "dispatch",
+                "status",
+                "--config",
+                "--worker",
+                "--repo",
+                "--role",
+                "--effort",
+                "--base",
+                "--head",
+                "--include=",
+                "--artifact",
+                "--channel",
+                "--end-of-options",
+                "BABOJUBUS_CONFIG",
+                "dot-bridge-dispatcher",
+                "bridge_batch_send",
+                "bridge_batch_status",
+                "bridge_add_instruction",
+                "bridge_reassign_task",
+                "bridge_ring_doorbell",
+                "submission_hash",
+                "skips `$cli` and `$config` discovery completely",
+                "literal **absolute** `--config`",
+                "readOnlyHint=False",
+                "total deadline or max poll count",
+                "Unknown batch.",
+                "Unknown worker.",
+                "This batch ID was already used for a different submission.",
+                "umask 077",
+                "chmod 700",
+                "sending",
+                "uncertain",
+                "disabled",
+                "blocked",
+            ]
+            for token in required_tokens:
+                self.assertIn(token, combined, f"Expected invariant/token {token!r} missing from skill bundle.")
+
+    @unittest.skipIf(sys.platform == "win32" or shutil.which("bash") is None, "Bash recipe test requires POSIX bash")
+    def test_workflow_bash_recipe_handles_success_conflict_replay_multitask_and_interrupt(self):
+        workflow_text = (SKILL_SOURCE / "references" / "workflow.md").read_text(encoding="utf-8")
+        match = BASH_BLOCK_PATTERN.search(workflow_text)
+        self.assertIsNotNone(match, "Expected a ```bash recipe in references/workflow.md")
+        recipe = match.group(1)
+
+        cases = [
+            ("ok", False),
+            ("conflict", False),
+            ("flaky", True),
+            ("always-fail", True),
+            ("sigterm", False),
+        ]
+        for mode, multi_task in cases:
+            with self.subTest(mode=mode, multi_task=multi_task), tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                first_file = "-dash-file.py"
+                second_file = "second.py"
+                repo = _init_tiny_repo(tmp_path, filenames=(first_file, second_file))
+                fake_cli = _write_fake_cli(tmp_path)
+                state_dir = tmp_path / "state"
+                state_dir.mkdir()
+                work_root = tmp_path / "tmp"
+                work_root.mkdir()
+
+                extra_env = {
+                    "TMPDIR": str(work_root),
+                    "FAKE_STATE_DIR": str(state_dir),
+                    "FAKE_MODE": mode,
+                    "cli": str(fake_cli),
+                    "config": str(tmp_path / "config.json"),
+                    "target_dir": str(repo),
+                    "base_ref": "HEAD",
+                    "head_ref": "HEAD",
+                    "project": "BaboJUBus",
+                    "batch_id": f"batch-{mode}",
+                    "worker": "personal-dot",
+                    "channel": "auto",
+                    "first_instruction": "Review first change.",
+                    "first_file": first_file,
+                }
+                if multi_task:
+                    extra_env["second_instruction"] = "Review second change."
+                    extra_env["second_file"] = second_file
+                env = _isolated_git_env(extra_env)
+
+                runner = "sleep() { :; }\n" + recipe
+                result = subprocess.run(["bash", "-c", runner], env=env, capture_output=True, text=True)
+                calls = [
+                    json.loads(line)
+                    for line in (state_dir / "calls.jsonl").read_text(encoding="utf-8").splitlines()
+                ]
+                prepare_calls = [c for c in calls if c["cmd"] == "prepare"]
+                dispatch_calls = [c for c in calls if c["cmd"] == "dispatch"]
+                status_calls = [c for c in calls if c["cmd"] == "status"]
+                remaining_dirs = list(work_root.glob("babojubus.*"))
+
+                expected_tasks = 2 if multi_task else 1
+                self.assertEqual(len(prepare_calls), expected_tasks, "Recipe must never re-run prepare.")
+                self.assertIn(f"--include={first_file}", prepare_calls[0]["args"])
+                if multi_task:
+                    self.assertIn(f"--include={second_file}", prepare_calls[1]["args"])
+                self.assertEqual(status_calls, [], "Recipe must not treat status existence as submission success.")
+                self.assertIn("Prepared task directory:", result.stderr)
+
+                if mode == "ok":
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(json.loads(result.stdout)["batch_id"], "batch-ok")
+                    self.assertEqual(len(dispatch_calls), 1)
+                    self.assertEqual(remaining_dirs, [], "Temp dir must be removed after confirmed success.")
+                elif mode == "conflict":
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn("Batch ID conflict", result.stderr)
+                    self.assertEqual(len(dispatch_calls), 1, "Must fail immediately on batch_id conflict without retry.")
+                    self.assertEqual(len(remaining_dirs), 1)
+                elif mode == "flaky":
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(json.loads(result.stdout)["batch_id"], "batch-flaky")
+                    self.assertEqual(len(dispatch_calls), 2)
+                    self.assertEqual(dispatch_calls[0]["args"], dispatch_calls[1]["args"])
+                    self.assertEqual(dispatch_calls[0]["payloads"], dispatch_calls[1]["payloads"])
+                    self.assertEqual(len(dispatch_calls[0]["payloads"]), 2)
+                    self.assertEqual(remaining_dirs, [], "Temp dir must be removed once replay succeeds.")
+                elif mode in ("always-fail", "sigterm"):
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(result.stdout, "")
+                    self.assertEqual(len(remaining_dirs), 1, "Original payloads must be preserved on unresolved failure.")
+                    preserved = remaining_dirs[0]
+                    self.assertEqual(stat.S_IMODE(preserved.stat().st_mode), 0o700)
+                    self.assertIn(str(preserved), result.stderr)
+                    manifest = (preserved / "bindings.txt").read_text(encoding="utf-8")
+                    self.assertIn(f"cli={fake_cli}\n", manifest)
+                    self.assertIn(f"config={tmp_path / 'config.json'}\n", manifest)
+                    self.assertIn(f"batch_id=batch-{mode}\n", manifest)
+                    self.assertIn("worker=personal-dot\n", manifest)
+                    self.assertIn("channel=auto\n", manifest)
+                    self.assertIn(f"task={preserved / 'task-1.json'}\n", manifest)
+                    if multi_task:
+                        self.assertIn(f"task={preserved / 'task-2.json'}\n", manifest)
+                        self.assertEqual(dispatch_calls[0]["args"], dispatch_calls[1]["args"])
+                        self.assertEqual(dispatch_calls[0]["payloads"], dispatch_calls[1]["payloads"])
+
+    @unittest.skipIf(sys.platform == "win32" or shutil.which("bash") is None, "Bash recipe test requires POSIX bash")
+    def test_public_doc_examples_preserve_payloads_and_bindings_on_failure(self):
+        readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        ref_text = (REPO_ROOT / "docs" / "reference.md").read_text(encoding="utf-8")
+
+        readme_blocks = [b for b in BASH_BLOCK_PATTERN.findall(readme_text) if "dispatch" in b]
+        readme_status_blocks = [b for b in BASH_BLOCK_PATTERN.findall(readme_text) if 'status "test-none-1"' in b]
+        ref_blocks = [b for b in BASH_BLOCK_PATTERN.findall(ref_text) if "dispatch" in b]
+        ref_status_blocks = [
+            b for b in re.findall(r"```sh\n(.*?)\n```", ref_text, re.DOTALL) if "status review-round-1" in b
+        ]
+        self.assertEqual(len(readme_blocks), 1, "Expected one dispatch example in README.md")
+        self.assertEqual(len(readme_status_blocks), 1, "Expected one test-none-1 status example in README.md")
+        self.assertEqual(len(ref_blocks), 1, "Expected one dispatch example in docs/reference.md")
+        self.assertEqual(len(ref_status_blocks), 1, "Expected one status example in docs/reference.md")
+
+        for doc_name, raw_block, status_block in (
+            ("README.md", readme_blocks[0], readme_status_blocks[0]),
+            ("docs/reference.md", ref_blocks[0], ref_status_blocks[0]),
+        ):
+            for mode in ("ok", "always-fail"):
+                with self.subTest(doc=doc_name, mode=mode), tempfile.TemporaryDirectory() as tmp:
+                    tmp_path = Path(tmp)
+                    repo = _init_tiny_repo(
+                        tmp_path,
+                        filenames=("path/to/changed-file.py", "src/app.py", "tests/test_app.py"),
+                        commits=2,
+                    )
+                    request_file = tmp_path / "review-request.md"
+                    request_file.write_text("Review the changes.\n", encoding="utf-8")
+                    fake_cli = _write_fake_cli(tmp_path)
+                    state_dir = tmp_path / "state"
+                    state_dir.mkdir()
+                    work_root = tmp_path / "tmp"
+                    work_root.mkdir()
+                    cfg = tmp_path / "config.json"
+
+                    prefix = ""
+                    if doc_name == "README.md":
+                        # Mirror the README "Pin your CLI and config paths" step in the same shell (no pre-seeded env).
+                        prefix = f"cli={shlex.quote(str(fake_cli))}\nconfig={shlex.quote(str(cfg))}\n"
+                    combined_block = prefix + raw_block + (f"\n{status_block}" if mode == "ok" else "")
+
+                    script = (
+                        combined_block
+                        .replace("/absolute/path/to/babojubus", str(fake_cli))
+                        .replace("/absolute/private/path/to/config.json", str(cfg))
+                        .replace("/path/to/your-repo", str(repo))
+                        .replace("/path/to/repo", str(repo))
+                        .replace("/path/to/review-request.md", str(request_file))
+                    )
+                    env = _isolated_git_env({
+                        "TMPDIR": str(work_root),
+                        "FAKE_STATE_DIR": str(state_dir),
+                        "FAKE_MODE": mode,
+                    })
+                    env.pop("cli", None)
+                    env.pop("config", None)
+                    result = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
+                    remaining_dirs = list(work_root.glob("babojubus.*"))
+                    self.assertIn("Prepared task directory:", result.stderr)
+
+                    if mode == "ok":
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(remaining_dirs, [])
+                        calls = [
+                            json.loads(line)
+                            for line in (state_dir / "calls.jsonl").read_text(encoding="utf-8").splitlines()
+                        ]
+                        dispatch_call = next(c for c in calls if c["cmd"] == "dispatch")
+                        status_call = next(c for c in calls if c["cmd"] == "status")
+                        self.assertEqual(dispatch_call["args"][1], str(cfg))
+                        self.assertEqual(status_call["args"][1], str(cfg))
+                    else:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertEqual(len(remaining_dirs), 1)
+                        preserved = remaining_dirs[0]
+                        self.assertEqual(stat.S_IMODE(preserved.stat().st_mode), 0o700)
+                        manifest = (preserved / "bindings.txt").read_text(encoding="utf-8")
+                        self.assertIn(f"cli={fake_cli}\n", manifest)
+                        self.assertIn(f"config={cfg}\n", manifest)
+                        self.assertIn("batch_id=", manifest)
+                        self.assertIn("worker=personal-dot\n", manifest)
+                        self.assertIn("channel=", manifest)
+                        self.assertIn("task=", manifest)
+
+    @unittest.skipIf(sys.platform == "win32" or shutil.which("bash") is None, "Bash recipe test requires POSIX bash")
+    def test_fixture_and_recipe_do_not_touch_external_git_repo_when_git_env_is_set(self):
+        workflow_text = (SKILL_SOURCE / "references" / "workflow.md").read_text(encoding="utf-8")
+        recipe = BASH_BLOCK_PATTERN.search(workflow_text).group(1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            external_root = tmp_path / "external"
+            external_root.mkdir()
+            external_repo = _init_tiny_repo(external_root, filenames=("sentinel.txt",))
+            ext_git_dir = external_repo / ".git"
+            ext_head_before = subprocess.run(
+                ["git", "-C", str(external_repo), "rev-parse", "HEAD"],
+                env=_isolated_git_env(), capture_output=True, text=True, check=True,
+            ).stdout
+            ext_index_before = (ext_git_dir / "index").read_bytes()
+
+            poisoned_env = {
+                "GIT_DIR": str(ext_git_dir),
+                "GIT_WORK_TREE": str(external_repo),
+                "GIT_INDEX_FILE": str(ext_git_dir / "index"),
+            }
+            with patch.dict(os.environ, poisoned_env):
+                fixture_root = tmp_path / "fixture"
+                fixture_root.mkdir()
+                repo = _init_tiny_repo(fixture_root, filenames=("app.py",))
+                fake_cli = _write_fake_cli(fixture_root)
+                state_dir = fixture_root / "state"
+                state_dir.mkdir()
+                work_root = fixture_root / "tmp"
+                work_root.mkdir()
+                env = _isolated_git_env({
+                    "TMPDIR": str(work_root),
+                    "FAKE_STATE_DIR": str(state_dir),
+                    "FAKE_MODE": "ok",
+                    "cli": str(fake_cli),
+                    "config": str(fixture_root / "config.json"),
+                    "target_dir": str(repo),
+                    "base_ref": "HEAD",
+                    "head_ref": "HEAD",
+                    "project": "BaboJUBus",
+                    "batch_id": "batch-isolated",
+                    "worker": "personal-dot",
+                    "channel": "auto",
+                    "first_instruction": "Review.",
+                    "first_file": "app.py",
+                })
+                result = subprocess.run(["bash", "-c", recipe], env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+            ext_head_after = subprocess.run(
+                ["git", "-C", str(external_repo), "rev-parse", "HEAD"],
+                env=_isolated_git_env(), capture_output=True, text=True, check=True,
+            ).stdout
+            ext_index_after = (ext_git_dir / "index").read_bytes()
+            self.assertEqual(ext_head_before, ext_head_after)
+            self.assertEqual(ext_index_before, ext_index_after)
+
+
+if __name__ == "__main__":
+    unittest.main()
