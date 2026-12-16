@@ -222,6 +222,7 @@ class SkillBundleTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             bundle = _copy_skill(Path(tmp))
             skill_text = (bundle / "SKILL.md").read_text(encoding="utf-8")
+            workflow_text = (bundle / "references" / "workflow.md").read_text(encoding="utf-8")
             combined = "\n".join(p.read_text(encoding="utf-8") for p in sorted(bundle.rglob("*.md")))
 
             self.assertNotIn("```bash", skill_text)
@@ -261,14 +262,29 @@ class SkillBundleTests(unittest.TestCase):
                 "sending",
                 "uncertain",
                 "disabled",
-                "completed",
-                "unverified",
-                "blocked",
-                "result.body",
-                "Legacy `blocked` results may contain full findings.",
             ]
             for token in required_tokens:
                 self.assertIn(token, combined, f"Expected invariant/token {token!r} missing from skill bundle.")
+
+            terminal_outcomes = "`completed`, `unverified`, or `blocked`"
+            legacy_findings = "Legacy `blocked` results may contain full findings."
+            step_four = skill_text.partition("\n## 4. ")[2].partition("\n## 5. ")[0]
+            self.assertIn(f"**Done when** every task has reached {terminal_outcomes}", step_four)
+            self.assertIn("Read `result.body` for all three outcomes.", step_four)
+            self.assertIn(legacy_findings, step_four)
+
+            delivery_states = workflow_text.partition("\n## 4. Delivery states and error recovery\n")[2]
+            expected_rows = {
+                '`notification.state == "accepted"`': f"Poll task `state` until {terminal_outcomes}",
+                'Task `state == "completed"`': "Worker reports an answer with verified matching execution evidence.",
+                'Task `state == "unverified"`': "Worker produced an answer with missing, partial, or mismatched execution evidence.",
+                'Task `state == "blocked"`': legacy_findings,
+            }
+            for label, phrase in expected_rows.items():
+                with self.subTest(row=label):
+                    self.assertRegex(delivery_states, rf"(?m)^\| {re.escape(label)} \| [^\n]*{re.escape(phrase)}")
+            self.assertIn("Terminal tasks are ineligible for follow-ups", delivery_states)
+            self.assertIn("A fresh review requires a new authorized batch.", delivery_states)
 
     @unittest.skipIf(sys.platform == "win32" or shutil.which("bash") is None, "Bash recipe test requires POSIX bash")
     def test_workflow_bash_recipe_handles_success_conflict_replay_multitask_and_interrupt(self):

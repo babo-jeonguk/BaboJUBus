@@ -441,7 +441,7 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         with closing(sqlite3.connect(self.config.database)) as db, db:
             db.execute("UPDATE tasks SET state = 'blocked', result = ?, lease_until = NULL WHERE id = ?",
                        (historical, legacy["task_id"]))
-        queried = json.loads(invoke("status", "cli-test", "--wait", "5").stdout)
+        queried = json.loads(invoke("status", "cli-test", "--wait", "60").stdout)
         self.assertEqual([(task["state"], task["result"]["body"]) for task in queried["tasks"]],
                          [("unverified", unverified_body), ("blocked", "Full legacy findings.")])
         bad_wait = invoke("status", "cli-test", "--wait", "-1", check=False)

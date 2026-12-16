@@ -28,6 +28,8 @@ CONTRADICTORY_PROOF = (
 BLOCKED = Result(outcome="blocked", body="Unable to review because the required snapshot is missing.")
 UNVERIFIED = Result(outcome="unverified", body="No defects found. Execution settings could not be verified.")
 COMPLETED = Result(outcome="completed", body="Review complete.", model=TASK.model, effort=TASK.effort, run_reference="run-1")
+MEDIUM_TASK = TASK.model_copy(update={"effort": "medium"})
+MEDIUM_COMPLETED = COMPLETED.model_copy(update={"effort": "medium"})
 
 
 class ClaimsTests(unittest.IsolatedAsyncioTestCase):
@@ -40,8 +42,8 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
     def clock(self):
         return self.now
 
-    def claim_one(self, batch="batch"):
-        self.queue.enqueue(batch, "dot", [TASK], "none")
+    def claim_one(self, batch="batch", *, task=TASK):
+        self.queue.enqueue(batch, "dot", [task], "none")
         claim, = self.queue.claim("dot", 1, batch)
         return claim
 
@@ -115,39 +117,48 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.queue.get_task("other", other["task_id"], other["claim_token"])["revision"], 1)
 
     def test_rejects_inconsistent_evidence_without_writing(self):
-        claim = self.claim_one()
-        before = self.queue.status("batch")
-        self.assertEqual((before["tasks"][0]["state"], before["tasks"][0]["result"]), ("claimed", None))
-        for result, message in (
+        high_rejections = (
             (Result(outcome="completed", body="No defects found."), PROOF_REQUIRED),
             (COMPLETED.model_copy(update={"model": None}), PROOF_REQUIRED),
             (COMPLETED.model_copy(update={"effort": "medium"}), PROOF_REQUIRED),
             (COMPLETED.model_copy(update={"run_reference": None}), PROOF_REQUIRED),
             (COMPLETED.model_copy(update={"outcome": "unverified"}), CONTRADICTORY_PROOF),
-        ):
-            with self.subTest(result=result):
-                with self.assertRaises(ValueError) as rejected:
-                    self.queue.submit("dot", claim["task_id"], claim["claim_token"], claim["revision"], result)
-                self.assertEqual(str(rejected.exception), message)
-                self.assertEqual(self.queue.status("batch"), before)
+        )
+        medium_rejections = (
+            (COMPLETED, PROOF_REQUIRED),
+            (MEDIUM_COMPLETED.model_copy(update={"outcome": "unverified"}), CONTRADICTORY_PROOF),
+        )
+        for task, cases in ((TASK, high_rejections), (MEDIUM_TASK, medium_rejections)):
+            batch = f"rejections-{task.effort}"
+            claim = self.claim_one(batch, task=task)
+            before = self.queue.status(batch)
+            self.assertEqual((before["tasks"][0]["state"], before["tasks"][0]["result"]), ("claimed", None))
+            for result, message in cases:
+                with self.subTest(requested_effort=task.effort, result=result):
+                    with self.assertRaises(ValueError) as rejected:
+                        self.queue.submit("dot", claim["task_id"], claim["claim_token"], claim["revision"], result)
+                    self.assertEqual(str(rejected.exception), message)
+                    self.assertEqual(self.queue.status(batch), before)
 
     def test_result_metadata_matrix(self):
         self.assertEqual(TASK.effort, "high")
         complete = {"model": TASK.model, "effort": TASK.effort, "run_reference": "run-1"}
         cases = (
-            (UNVERIFIED, {}),
-            (UNVERIFIED, {"model": TASK.model, "run_reference": "run-1"}),
-            (UNVERIFIED, {**complete, "effort": "medium", "body": "No defects found. Actual effort was medium."}),
-            (BLOCKED, {}),
-            (BLOCKED, {"effort": TASK.effort}),
-            (BLOCKED, complete),
-            (COMPLETED, complete),
+            (TASK, UNVERIFIED, {}),
+            (TASK, UNVERIFIED, {"model": TASK.model, "run_reference": "run-1"}),
+            (TASK, UNVERIFIED, {**complete, "effort": "medium", "body": "No defects found. Actual effort was medium."}),
+            (TASK, BLOCKED, {}),
+            (TASK, BLOCKED, {"effort": TASK.effort}),
+            (TASK, BLOCKED, complete),
+            (TASK, COMPLETED, {}),
+            (MEDIUM_TASK, MEDIUM_COMPLETED, {}),
+            (MEDIUM_TASK, UNVERIFIED, {**complete, "body": "No defects found. Actual effort was high."}),
         )
-        for index, (report, metadata) in enumerate(cases):
-            with self.subTest(outcome=report.outcome, metadata=metadata):
+        for index, (task, report, metadata) in enumerate(cases):
+            with self.subTest(requested_effort=task.effort, outcome=report.outcome, metadata=metadata):
                 result = Result.model_validate({**report.model_dump(), **metadata})
                 batch = f"metadata-{index}"
-                claim = self.claim_one(batch)
+                claim = self.claim_one(batch, task=task)
                 receipt = self.queue.submit("dot", claim["task_id"], claim["claim_token"], claim["revision"], result)
                 self.assertEqual(receipt, {"task_id": claim["task_id"], "state": result.outcome})
                 status, = self.queue.status(batch)["tasks"]
