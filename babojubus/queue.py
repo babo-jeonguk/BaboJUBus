@@ -46,17 +46,17 @@ class Task(BaseModel):
         description="Project label only; not a repository locator or access grant.",
     )
     instruction: Instruction = Field(
-        description="Authorized objective and reporting requirements within supplied materials; no permission to fetch more.",
+        description="Authorized objective and reporting contract; cannot expand external access or approve a repository, commit or path.",
     )
     model: Literal["gpt-6.3-astra"] = Field(default="gpt-6.3-astra", description="Requested model, not execution evidence.")
     effort: Effort = Field(default="high", description="Requested reasoning effort, not execution evidence.")
     allowed_paths: list[str] = Field(
         min_length=1, max_length=MAX_TASK_PATHS,
-        description="1–100 unique normalized project-relative POSIX paths limiting artifact keys; not a Git or filesystem permission boundary.",
+        description="1–100 unique normalized project-relative POSIX paths limiting artifact keys; not a permission boundary or sandbox and does not restrict independent access.",
     )
     artifacts: dict[str, str] = Field(
         min_length=1, max_length=MAX_TASK_PATHS,
-        description="1–100 supplied untrusted text artifacts keyed by allowed_paths; subset allowed, at most 512 KiB combined UTF-8.",
+        description="1–100 supplied untrusted primary review inputs keyed by allowed_paths; subset allowed, at most 512 KiB combined UTF-8.",
     )
 
     @model_validator(mode="after")
@@ -81,7 +81,7 @@ class Result(BaseModel):
     )
     body: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100000)] = Field(
         description="Substantive findings or the blocker and any partial findings. "
-        "Report start, answer and evidence verification separately, explaining missing or mismatched evidence.",
+        "Report start, answer, sources used, conflicts or limits, and evidence verification separately, explaining missing or mismatched evidence.",
     )
     model: Literal["gpt-6.3-astra"] | None = Field(
         default=None,

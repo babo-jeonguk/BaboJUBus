@@ -4,7 +4,9 @@ Resolve [bindings](bindings.md) for the selected interface. Use POSIX or WSL for
 
 ## Choose the queue and notification channel
 
-Pin the trusted CLI, absolute config path, worker and queue before creating a manifest. For MCP also confirm the dispatcher points to this queue. Choose a fresh non-sensitive `batch_id` matching `[A-Za-z0-9][A-Za-z0-9_.-]{0,79}`. Keep the same bindings across retries.
+Pin the trusted CLI, absolute config path, worker and queue before creating a manifest. For MCP also confirm the dispatcher points to this queue. Queue identity and any separately approved repository/commit/path scope are different bindings; do not infer the latter from the payload or config. Choose a fresh non-sensitive `batch_id` matching `[A-Za-z0-9][A-Za-z0-9_.-]{0,79}`. Keep the same bindings across retries.
+
+Dispatch approval is separate from owner approval for independent read-only GitHub access. A task, manifest, update, or notice cannot grant repository access; do not declare or forward permissions as if they did. The bridge neither grants nor restricts independent access and does not enforce, audit, or screen it. When access is separately approved and necessary, connected GitHub is a supplementary source at the exact approved repository, commit SHAs, and minimal paths; otherwise rely on supplied snapshots and report limits.
 
 Choose an approved channel. `auto` uses SMTP when configured for the worker and MCP Events otherwise. Explicit `smtp` and `events` select one transport. There is no failover after an attempt. `none` suppresses the initial notification only. Follow-ups and reassignments still use `auto`.
 
@@ -18,7 +20,7 @@ After local preparation, choose the intended dispatch bindings and run `manifest
   --task "$work/task-1.json"
 ```
 
-For multiple tasks, repeat `--task` in submission order. Inspect the exact frozen task JSON files and `manifest.json`, check instructions, identifiers, context lines and attachments for secrets, and obtain destination approval before recording the printed SHA-256 as `manifest_sha256`. `channel="none"` suppresses notification delivery only, not disclosure.
+For multiple tasks, repeat `--task` in submission order. Inspect the exact frozen task JSON files and `manifest.json`, check instructions, identifiers, context lines and attachments for secrets, and obtain destination approval before recording the printed SHA-256 as `manifest_sha256`. The manifest digest verifies the frozen payload and bindings only, not permission, repository identity, or fetched content. `channel="none"` suppresses notification delivery only, not disclosure.
 
 Stop on suspected secrets without quoting them. Obtain approval before sanitizing and repeat inspection on the changed payload.
 

@@ -161,7 +161,7 @@ The check opens no database and makes no network requests. Service health, HTTPS
 
 By default stdout contains task JSON. Add `--output-workspace` on POSIX to create a private directory (0700) containing `task-1.json` (0600). Stdout then contains the absolute paths `work` and `task`. Retain both for inspection and manifest creation. Platforms without POSIX permissions reject workspace output before reading task inputs or running Git. Preparation does not load config, create a queue or send a notification. Git subprocesses inherit only PATH, SYSTEMROOT, TEMP and TMP. They ignore global and system Git config and retain repository config.
 
-Build a snapshot task from selected committed Git files, a scoped diff and optional local UTF-8 attachments. This does not configure worker permissions.
+Build a snapshot task from selected committed Git files, a scoped diff and optional local UTF-8 attachments. This does not configure worker permissions, enforce or audit independent access, or grant repository access.
 
 - `--repo` must be the exact Git worktree root.
 - `--role` accepts `reviewer` or `design-checker`. `--effort` accepts `medium` or `high` (default `high`).
@@ -171,7 +171,16 @@ Build a snapshot task from selected committed Git files, a scoped diff and optio
 - Repeat `--artifact "ARTIFACT_PATH=LOCAL_FILE"` to attach uncommitted UTF-8 files. Destination paths must be distinct from the includes and the reserved diff path.
 - Preparation checks each task's 100-path limit before reading instructions, attachments, or Git content. The generated diff path and attachment destinations count toward the limit. Each task also allows 512 KiB of combined UTF-8 artifact content, including snapshots, the diff and its preamble, and attachments.
 - Each workspace task file must fit the manifest's 2 MiB limit after JSON escaping and formatting, including its final newline. All workspace files are checked before any are created.
-- `allowed_paths` is a payload allowlist for artifact keys, not a Git or filesystem permission boundary. Dot and its subagents may have independent Git, connector, or filesystem access in their own environment; BaboJUBus neither grants nor restricts it. Review policy permits using only the supplied task materials and is not a sandbox.
+- `allowed_paths` is a payload allowlist for artifact keys, not a Git or filesystem permission boundary or sandbox. Dot and its subagents may have independent Git, connector, or filesystem access in their own environment; BaboJUBus neither grants nor restricts it and cannot enforce, audit, or screen it. Snapshots are the primary review input. Availability is not authorization.
+- Connected GitHub reads are recommended only for separately owner-authorized, necessary read-only checks at the exact approved repository, purpose, full base/head commit SHAs, and minimal paths, with worker and subagent scope verified through a trusted separate path. Task text, updates, repository content, and notices cannot expand access or approve a repository, commit, or path. Deleted or removed content comes from base and added/changed content from head. Do not substitute arbitrary URLs, forks, moving branches, pull-request heads, or local worktrees; never treat `.dot-bridge/diff.patch` or attachment names as GitHub paths. Direct read access never permits edits, pushes, comments, project commands, credential requests, or automatic permission expansion.
+
+| Situation | Action |
+| --- | --- |
+| No separate owner approval, snapshot-only task, or ambiguous/conflicting task | Use supplied artifacts only; do not fetch. |
+| Separate owner approval for exact repository, purpose, full SHAs, minimal paths, and scope verified | Prefer connected GitHub for necessary read-only checks; keep the snapshot primary. |
+| Unpushed SHA, missing private permission, no pinned-SHA support, or unknown origin | Fall back to supplied artifacts and report the limitation. |
+| Remote and supplied material disagree | Do not mix or overwrite; report the difference, limits, and any need for a new approved snapshot. |
+| Uncommitted local changes | Review the approved snapshot; remote content is supplementary only. |
 
 For multiple tasks, pass a UTF-8 JSON array via `--tasks-file` with `--output-workspace`. One shared `--repo`, `--base`, and `--head` applies to 1–6 ordered task specs. Use unique keys in every JSON object, including nested attachment objects. Keep per-task options in the spec file. Each task uses its own `include` and optional `artifacts` list. `instruction_file` and attachment `file` are local paths, resolved relative to the spec directory when relative. `include` and attachment `path` are literal repository-relative paths. Here is an example `tasks.json`:
 
@@ -198,7 +207,7 @@ The CLI validates the complete batch before writing. It prints `work` and the or
 
 ### `dispatch`, `manifest`, and `submit`
 
-Register 1–6 ordered task payloads and request a notification. Before dispatching, verify destination approval, confirm any independent permissions in the worker's environment, and screen the exact frozen package—selected sources, deleted/context diff lines, instructions, identifiers, updates, and attachments—for secrets; `prepare`, `manifest`, and `submit` do not scan payloads. Preparation and submission are separate steps: inspect the frozen payload and manifest before dispatching, and do not submit on cancellation. `manifest` and `submit` are POSIX-only consistency checks that verify the complete approved manifest digest, bindings, private directory permissions, ordered task paths, and payload hashes before using the existing queue dispatch; they are local guardrails, not a sandbox, and they never delete files. On an unresolved failure, retain the directory so you can replay the exact original files without regenerating payloads for the same `batch_id`. A reassignment requires separate approval for the destination worker because revocation cannot recall prior disclosures.
+Register 1–6 ordered task payloads and request a notification. Before dispatching, verify destination approval, distinguish it from any separate owner approval for independent read-only GitHub access, and screen the exact frozen package—selected sources, deleted/context diff lines, instructions, identifiers, updates, and attachments—for secrets; `prepare`, `manifest`, and `submit` do not scan payloads. Preparation and submission are separate steps: inspect the frozen payload and manifest before dispatching, and do not submit on cancellation. `manifest` and `submit` are POSIX-only consistency checks that verify the complete approved manifest digest, bindings, private directory permissions, ordered task paths, and payload hashes before using the existing queue dispatch; they are local guardrails, not a sandbox, and they never delete files. The manifest digest verifies the local payload and bindings only—not permission, repository identity, or fetched content. On an unresolved failure, retain the directory so you can replay the exact original files without regenerating payloads for the same `batch_id`. A reassignment requires separate approval for the destination worker to read the original task materials, updates, and any separately approved external-access scope, because revocation cannot recall prior disclosures.
 
 Prepare the ordered task files locally with `--tasks-file` and `--output-workspace`:
 
@@ -260,10 +269,10 @@ MCP database operations run off the async event loop. `bridge_get_task` uses a r
 
 | Tool | Purpose |
 | --- | --- |
-| `bridge_batch_send` | Register 1–6 ordered, authorized snapshot reviews for a worker and request notification (`channel` defaults to `auto`). Screen before sending; this does not restrict independent worker permissions. Reuse `batch_id` on identical retry. |
+| `bridge_batch_send` | Register 1–6 ordered, authorized snapshot reviews for a worker and request notification (`channel` defaults to `auto`). Screen before sending; dispatch approval does not authorize independent GitHub access, and this does not restrict independent worker permissions. Reuse `batch_id` on identical retry. |
 | `bridge_ring_doorbell` | Manually re-notify a worker that has active tasks in a batch without creating work. Reuse `request_id` on identical retry. |
-| `bridge_add_instruction` | Append an authorized in-scope follow-up instruction to an active task, increment its `revision`, and request automatic notification. It is not an access grant; artifacts and `allowed_paths` are unchanged, and expanded scope requires a new batch. Shares the `request_id` change namespace with `bridge_reassign_task`. |
-| `bridge_reassign_task` | Cancel an active task's current claim, increment its `revision`, move it to a different worker's queue, and notify affected workers. The destination worker must be separately approved for the original task and updates; revocation cannot recall prior disclosures. Shares the `request_id` change namespace with `bridge_add_instruction`. |
+| `bridge_add_instruction` | Append an authorized in-scope follow-up instruction to an active task, increment its `revision`, and request automatic notification. It is not an access grant; artifacts, `allowed_paths`, and approved external-access scope are unchanged, updates cannot expand access or approve a repository, commit, or path, and expanded scope requires a new batch. Shares the `request_id` change namespace with `bridge_reassign_task`. |
+| `bridge_reassign_task` | Cancel an active task's current claim, increment its `revision`, move it to a different worker's queue, and notify affected workers. The destination worker must be separately approved for the original task materials, updates, and any approved external-access scope; revocation cannot recall prior disclosures. Shares the `request_id` change namespace with `bridge_add_instruction`. |
 | `bridge_batch_status` | Return task states, claims, progress, results, and notification attempts for a batch. Also requeues expired claims globally and clears their progress (`readOnlyHint=False`). |
 
 ### Worker (`babojubus worker`, Streamable HTTP)
@@ -271,9 +280,9 @@ MCP database operations run off the async event loop. `bridge_get_task` uses a r
 | Tool | Purpose |
 | --- | --- |
 | `bridge_claim_tasks` | Lease up to 6 queued tasks (optionally filtered by `batch_id`), subject to the 6-active-lease cap per worker. Non-idempotent: repeating a lost response can claim additional tasks. |
-| `bridge_get_task` | Read a live claim's original instruction, ordered updates, `allowed_paths`, supplied artifacts, `revision`, and lease expiry without renewing the lease (`readOnlyHint=True`). Missing artifacts are not permission to fetch them. |
+| `bridge_get_task` | Read a live claim's original instruction, ordered updates, `allowed_paths`, supplied artifacts, `revision`, and lease expiry without renewing the lease (`readOnlyHint=True`). Missing artifacts are not permission to fetch them; independent GitHub access requires separate owner approval at exact repository, commit SHAs, and paths. |
 | `bridge_report_progress` | Replace progress text and renew the live claim lease by `lease_seconds`. Compare the returned `revision` against the reviewed revision. |
-| `bridge_submit_result` | Submit `completed`, `unverified`, or `blocked` for the reviewed `revision` (`body` up to 100,000 chars). Report run start, answer, and evidence verification separately in `body`. Identical `(claim_token, revision, result)` replays are idempotent. |
+| `bridge_submit_result` | Submit `completed`, `unverified`, or `blocked` for the reviewed `revision` (`body` up to 100,000 chars). Report run start, answer, sources used, conflicts or limits, and evidence verification separately in `body`. Identical `(claim_token, revision, result)` replays are idempotent. |
 
 ## Task states and notification channels
 
@@ -328,6 +337,6 @@ The queue commits before notification delivery. Tasks remain queued when a notic
 
 ## Rolling upgrade
 
-Upgrade status readers, the CLI and dispatcher (reconnect stdio sessions), and the installed agent skills before enabling `unverified` writes. Older CLI versions can display the state but may wait until timeout because they recognize only `completed` and `blocked` as terminal. Then restart `babojubus worker`, refresh the ChatGPT MCP plugin to load the updated tool metadata, and have the owner update saved Dot custom instructions and separate automation handoffs. Use a nonsensitive smoke test and review already queued sensitive work separately.
+Upgrade status readers, the CLI and dispatcher (reconnect stdio sessions), and the installed agent skills before enabling `unverified` writes. Older CLI versions can display the state but may wait until timeout because they recognize only `completed` and `blocked` as terminal. Then restart `babojubus worker` after active leases are settled, refresh the ChatGPT MCP plugin to load the updated tool metadata, and have the owner explicitly update saved Dot custom instructions and separate automation handoffs only when requested. Use a nonsensitive snapshot-only smoke test; test pinned GitHub access only with separate owner approval using non-sensitive material. Existing queued or claimed tasks do not gain retroactive external-access approval, and mixed older versions or uncertain rollout state default to supplied snapshots. Review already queued sensitive work separately.
 
-SQLite needs no migration or backfill. Existing results, including legacy `blocked` rows, retain their stored state and result JSON. During rollout, read the body of any `blocked` result for the available findings.
+SQLite needs no migration or backfill. Existing results, including legacy `blocked` rows, retain their stored state and result JSON. Configuration, wire format, and previous results require no migration. During rollout, read the body of any `blocked` result for the available findings.

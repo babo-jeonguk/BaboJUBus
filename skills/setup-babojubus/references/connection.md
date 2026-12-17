@@ -50,7 +50,11 @@ Obtain explicit user approval before exposing endpoints publicly:
 - Forward both `/mcp` and `/.well-known/oauth-protected-resource/mcp` on your public HTTPS reverse proxy or tunnel to `http://127.0.0.1:8731`.
 - Ensure the proxy forwards a `Host` header allowed by DNS rebinding protection (`127.0.0.1:<port>`, `localhost:<port>`, or the `oauth.resource_url` host) to avoid `421` errors.
 - Install the custom MCP plugin in ChatGPT with OAuth selected.
-- For Dot custom instructions, preserve any existing instructions and apply or merge [dot-instructions.md](dot-instructions.md) only with explicit user approval.
+- For Dot custom instructions, preserve any existing instructions and apply or merge [dot-instructions.md](dot-instructions.md) only with explicit user approval. Do not broaden repository access or saved access scope unless the owner separately requests and approves it.
+
+### Optional connected GitHub access (separate from worker OAuth)
+
+BaboJUBus worker OAuth authenticates only the bridge's `/mcp` endpoint. A connected GitHub plugin or repository permissions in Dot's environment are independent: BaboJUBus neither grants nor restricts them and cannot audit them. Do not configure or expand repository access as part of bridge setup without explicit owner approval. The owner may separately approve exact repository, commit SHAs, minimal paths, purpose, and worker/subagent scope; until then, keep Dot on supplied snapshots. If approval, identity, pinning, or access is uncertain, fall back to snapshots and report the limitation.
 
 ## 2. Local bearer-token mode (offline / local testing only)
 

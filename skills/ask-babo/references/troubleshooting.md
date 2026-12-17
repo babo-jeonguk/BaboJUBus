@@ -13,6 +13,7 @@ For an explicitly identified config, place `--config "$config"` before `doctor`.
 | Missing, invalid, or unsafe config | Verify the intended path, regular file, owner and permissions before repair. Shell and service defaults may differ. |
 | OAuth missing or skipped, HTTP 401 | For OAuth, check that the target ID appears in `oauth_workers`. A mixed setup can pass with only some IDs listed. Verify issuer, resource URL ending in /mcp, scope and worker subject. |
 | HTTP 421 or unreachable worker | Check the proxy host and HTTPS routing to the loopback worker and protected-resource metadata. Static checks cannot verify this route. |
+| GitHub repository or commit unavailable or denied | Treat this as an independent connector failure, not a BaboJUBus OAuth error. Fall back to supplied snapshots, report the limitation, and do not request credentials or expand permissions automatically. |
 | SMTP sender or password missing | Check the sender mapping and the dispatcher process environment. A shell result cannot establish what a running service inherited. Keep SMTP secrets off the worker. |
 | Disabled notice | Check the original channel and whether Dot subscribed to bridge.work_available. |
 | Failed, uncertain or accepted notice | The batch may already be running. Recommend inspecting the existing batch before any reminder. Never recommend resubmission for a notification failure. |

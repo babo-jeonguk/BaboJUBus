@@ -1,6 +1,6 @@
 # Layered Verification and Diagnostics
 
-Verification layers and failure diagnostics bundled with [SKILL.md](../SKILL.md). Do not run Layers 2–3 without explicit user approval; if skipped, report end-to-end connectivity as **unverified**.
+Verification layers and failure diagnostics bundled with [SKILL.md](../SKILL.md). Do not run Layers 2–3 without explicit user approval; if skipped, report end-to-end connectivity as **unverified**. Layers 2–3 use a nonsensitive snapshot-only smoke test by default. Test pinned GitHub access only with separate owner approval for an exact repository, commit SHAs, and minimal paths; never request credentials or broaden permissions automatically, and stay snapshot-only if approval is absent or uncertain.
 
 ## Layer 1a: Static inspection and CLI help check
 

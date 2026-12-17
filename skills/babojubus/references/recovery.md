@@ -6,6 +6,8 @@ Use the global `--json-errors` flag before CLI subcommands. Stop on reported err
 
 Replay CLI submissions using the original approved `submit` command and digest. Keep the original channel, including `events` for older batches that used that default. If the queue identity or originals are lost, stop. Never regenerate tasks under the same batch ID.
 
+For independent GitHub reads, fall back to the supplied snapshot whenever approval, repository identity, pinned SHAs, or access cannot be verified. Report conflicts or limits without mixing sources. Expanded access needs a new approved task or batch; never use an instruction update, reassignment, or uncertain retry to widen scope.
+
 ## Delivery states and error recovery
 
 | Symptom / State | Meaning & Safe Action |

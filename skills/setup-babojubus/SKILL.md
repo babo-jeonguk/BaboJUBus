@@ -11,6 +11,7 @@ Configure the local dispatcher and the worker service that connects ChatGPT Dot 
 ## Principles
 
 - Preserve existing config and queue data. Never reuse a worker ID for another principal. Use private files and literal absolute launcher and config paths. Keep secrets out of transcripts and SMTP credentials off the worker.
+- Keep optional GitHub/connector access separate from BaboJUBus worker OAuth. BaboJUBus neither grants nor restricts independent access; do not configure or broaden repository permissions automatically, and leave saved Dot instructions unchanged unless the owner explicitly requests an update.
 - Obtain explicit approval before changing authentication, access, public exposure or Dot instructions, restarting services, running live tests, or deleting private state.
 - Distinguish static checks, local startup, and end-to-end delivery. Report skipped checks as unverified.
 

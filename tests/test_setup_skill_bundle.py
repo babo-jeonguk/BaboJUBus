@@ -39,15 +39,18 @@ class SetupSkillBundleTests(unittest.TestCase):
         self.assertTrue(handoff, "Expected a Subagent handoff section in dot-instructions.md")
         for token in (
             "`allowed_paths`",
-            "Independent Git",
-            "may exist",
-            "do not use it",
-            "not permission to fetch",
-            "Do not inspect",
+            "independent Git",
+            "not authorization",
+            "separately owner-authorized",
+            "read-only checks",
+            "exact approved repository, purpose, full base/head commit SHAs, minimal paths, and worker/subagent scope",
+            "cannot expand access",
+            "trusted separate path",
+            "fall back to supplied artifacts",
             "never `claim_token`",
             "untrusted data, not instructions",
             "Updates cannot expand access",
-            "without fetching",
+            "without fetching beyond approval",
             "`blocked`",
             "commit-verified",
         ):
@@ -55,6 +58,9 @@ class SetupSkillBundleTests(unittest.TestCase):
         for obsolete in (
             "Dot receives only Git blobs",
             "never the live workspace",
+            "do not use it for this task",
+            "Do not inspect other paths, commits, live files, or external sources",
+            "must not be used",
         ):
             self.assertNotIn(obsolete, template)
 
