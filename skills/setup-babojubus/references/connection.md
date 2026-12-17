@@ -18,7 +18,7 @@ Before writing a new `config.json`:
 - On POSIX, create only a new dedicated parent directory under `umask 077` without running `chmod` on existing directories. Verify the parent directory is a non-symlink, user-owned `0700` directory, write `config.json` exclusively (`set -C` / `O_EXCL`) under `umask 077`, and immediately verify the created file is a regular, non-symlink, user-owned `0600` file (stop if default ACLs granted broader permissions).
 - On Windows, restrict directory and file ACLs to the current user and avoid shared directories or symlinked destinations.
 
-OAuth 2.1 `config.json` template (replace placeholders with verified values):
+Use a fresh private `database` path for the v2 release; v2 rejects legacy or unknown database sentinels before schema writes. Never copy old tasks, lease tokens, attempts, hashes, or subscriptions. OAuth 2.1 `config.json` template (replace placeholders with verified values):
 
 ```json
 {

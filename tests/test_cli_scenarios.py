@@ -84,10 +84,10 @@ class CliScenarios(unittest.TestCase):
         self.config.write_text(json.dumps(fields))
         self.config.chmod(0o600)
 
-    def write_profiles(self, profiles):
+    def write_profiles(self, profiles, *, version=2):
         os.chmod(self.root, 0o700)
         path = self.root / "profiles.json"
-        path.write_text(json.dumps({"version": 1, "profiles": profiles}), encoding="utf-8")
+        path.write_text(json.dumps({"version": version, "profiles": profiles}), encoding="utf-8")
         path.chmod(0o600)
         return path
 
@@ -188,12 +188,20 @@ class CliScenarios(unittest.TestCase):
                     self.assertNotIn(secret, str(report))
         self.assertFalse(self.database.exists())
 
-    def test_dispatch_errors_and_legacy_text(self):
+    def test_dispatch_errors_and_legacy_task_rejection(self):
         self.write_config(workers={"dot": {}})
         task = self.root / "task.json"
-        task.write_text(json.dumps(dict(role="reviewer", project="demo", instruction="Review",
-                                        allowed_paths=["a"], artifacts={"a": "example"})))
+        legacy = dict(role="reviewer", project="demo", instruction="Review",
+                      allowed_paths=["a"], artifacts={"a": "example"})
+        task.write_text(json.dumps(legacy))
         args = ("dispatch", "batch", "--task", task, "--channel", "none", "--worker")
+        legacy_result = self.cli(*args, "dot", exit_code=2, json_errors=False)
+        self.assertEqual(legacy_result, "Legacy task format; prepare and approve a new v2 task.\n")
+        v2 = {
+            "task_version": 2, "project": "demo", "instruction": "Review", "model": "m",
+            "effort": "high", "allowed_paths": ["a"], "artifacts": {"a": "example"},
+        }
+        task.write_text(json.dumps(v2))
         self.assertEqual(self.cli(*args, "unknown", exit_code=2)["error"]["code"], "UNKNOWN_WORKER")
         self.cli(*args, "dot")
         task.write_text(task.read_text().replace("example", "changed"))
@@ -213,20 +221,30 @@ class CliScenarios(unittest.TestCase):
 
         with patch("babojubus.__main__._Store", side_effect=sqlite3.Error("hidden")):
             self.assertEqual(self.cli("status", "b", exit_code=2)["error"]["code"], "DATABASE_ERROR")
-        args = ("prepare", "--repo", self.root, "--project", "demo", "--role", "reviewer",
+        args = ("prepare", "--repo", self.root, "--project", "demo", "--model", "gpt-6.2-astra",
                 "--instruction-file", self.root / "missing", "--base", "HEAD", "--include=a")
         self.assertEqual(self.cli(*args, exit_code=2)["error"]["code"], "IO_ERROR")
         with patch("babojubus.prepare.subprocess.run", side_effect=subprocess.TimeoutExpired("git", 30)):
             self.assertEqual(self.cli(*args, "--instruction-file", self.config, exit_code=2)["error"]["code"], "GIT_TIMEOUT")
+
+    def test_cli_rejects_legacy_and_unknown_storage_without_mutation(self):
+        self.write_config(workers={"dot": {}})
+        with sqlite3.connect(self.database) as db:
+            db.execute("CREATE TABLE batches (id TEXT PRIMARY KEY, submission_hash TEXT, created_at INTEGER)")
+        before = self.database.read_bytes()
+        self.assertEqual(self.cli("status", "missing", exit_code=2)["error"]["code"], "INVALID_INPUT")
+        self.assertEqual(self.database.read_bytes(), before)
 
     @unittest.skipUnless(os.name == "posix", "POSIX permissions")
     def test_prepare_isolated_then_validate_and_reject_tampering(self):
         repo = _init_tiny_repo(self.root, commits=2)
         request = self.root / "request"
         request.write_text("변경사항 리뷰", encoding="utf-8")
-        args = ("prepare", "--repo", repo, "--project", "example", "--role", "reviewer",
+        args = ("prepare", "--repo", repo, "--project", "example", "--model", "gpt-6.2-astra",
                 "--instruction-file", request, "--base", "HEAD~1", "--include=app.py")
         expected = self.cli(*args)
+        self.assertEqual((expected["task_version"], expected["model"], expected["effort"]), (2, "gpt-6.2-astra", "low"))
+        self.assertNotIn("role", expected)
         result = subprocess.run([sys.executable, "-m", "babojubus", *args],
                                 env={**os.environ, "PYTHONIOENCODING": "ascii"}, capture_output=True, check=True)
         self.assertIn("변경사항 리뷰", result.stdout.decode("utf-8"))
@@ -249,6 +267,8 @@ class CliScenarios(unittest.TestCase):
         self.write_config(workers={"dot": {}})
         common = ("--work", work, "--cli", sys.executable, "--worker", "dot", "--channel", "none")
         receipt = self.cli("manifest", "--batch-id", "b", *common, "--task", task)
+        manifest = json.loads(Path(receipt["manifest"]).read_text())
+        self.assertEqual(manifest["version"], 2)
         submit = ("submit", "b", *common, "--approved-sha256", receipt["sha256"])
         self.assertEqual(self.cli(*submit, "--dry-run")["tasks"], [expected])
         self.assertFalse(self.database.exists())
@@ -278,12 +298,12 @@ class CliScenarios(unittest.TestCase):
         (inputs / "second.md").write_text("Second review.\n", encoding="utf-8")
         (inputs / "note.txt").write_text("Local attachment", encoding="utf-8")
         first = {
-            "project": "shared", "role": "reviewer", "instruction_file": "first.md",
+            "project": "shared", "model": "gpt-6.2-astra", "instruction_file": "first.md",
             "include": [odd, "shared.py"], "artifacts": [{"path": "notes/local.txt", "file": "note.txt"}],
         }
         second = {
-            "project": "other", "role": "design-checker", "effort": "medium", "instruction_file": "second.md",
-            "include": ["shared.py", "other.py"],
+            "project": "other", "model": "gpt-6.3-astra", "effort": "medium",
+            "instruction_file": "second.md", "include": ["shared.py", "other.py"],
         }
         spec_path.write_text(json.dumps([first, second, {**second, "include": ["other.py"]}] * 2), encoding="utf-8")
         run = subprocess.run
@@ -316,25 +336,96 @@ class CliScenarios(unittest.TestCase):
             self.assertCountEqual(task.allowed_paths, [DIFF_ARTIFACT, *paths])
             self.assertEqual(set(task.artifacts), set(task.allowed_paths))
             self.assertEqual(task.committed_paths, committed)
+            self.assertEqual(task.task_version, 2)
             self.assertTrue(task.artifacts[DIFF_ARTIFACT].startswith(f"Base commit {base}\nHead commit {head}\n"))
         self.assertEqual(tasks[0].artifacts["notes/local.txt"], "Local attachment")
         self.assertEqual([task.instruction for task in tasks], ["First review.", "Second review.", "Second review."] * 2)
+        self.assertEqual((tasks[0].model, tasks[0].effort), ("gpt-6.2-astra", "low"))
+        self.assertEqual((tasks[1].model, tasks[1].effort), ("gpt-6.3-astra", "medium"))
+        self.assertFalse(hasattr(tasks[0], "role"))
         self.assertFalse(self.database.exists())
         self.assertFalse(self.config.exists())
+
+    @unittest.skipUnless(os.name == "posix", "POSIX permissions")
+    def test_prepare_at_pins_one_commit_without_base_head_and_batch_support(self):
+        repo = _init_tiny_repo(self.root, commits=2)
+        head = subprocess.check_output(
+            ["git", "-C", str(repo), "rev-parse", "HEAD"], env=_isolated_git_env(), text=True,
+        ).strip()
+        request = self.root / "review.md"
+        request.write_text("Design check.", encoding="utf-8")
+        lookups = []
+        run = subprocess.run
+
+        def count_refs(command, **kwargs):
+            if "--verify" in command:
+                lookups.append(command[-1])
+            return run(command, **kwargs)
+
+        with patch("babojubus.prepare.subprocess.run", side_effect=count_refs):
+            task = self.cli(
+                "prepare", "--repo", repo, "--project", "example", "--profile", "design-checker",
+                "--instruction-file", request, "--at", "HEAD", "--include", "app.py",
+            )
+        self.assertEqual(lookups, ["HEAD^{commit}"])
+        self.assertEqual(task["artifacts"][DIFF_ARTIFACT], f"Base commit {head}\nHead commit {head}\n")
+        self.assertEqual((task["model"], task["effort"], task["profile_id"]), ("gpt-6.3-astra", "high", "design-checker"))
+        self.assertEqual(task["task_version"], 2)
+
+        spec = self.root / "tasks.json"
+        spec.write_text(json.dumps([{
+            "project": "example", "model": "gpt-6.2-astra", "instruction_file": "review.md", "include": ["app.py"],
+        }]), encoding="utf-8")
+        with patch.object(tempfile, "tempdir", str(self.root)):
+            workspace = self.cli("prepare", "--repo", repo, "--at", head, "--tasks-file", spec, "--output-workspace")
+        batch_task = json.loads(Path(workspace["tasks"][0]).read_text())
+        self.assertEqual(batch_task["artifacts"][DIFF_ARTIFACT], f"Base commit {head}\nHead commit {head}\n")
+
+        common = ("prepare", "--repo", repo, "--project", "example", "--model", "gpt-6.2-astra",
+                  "--instruction-file", request, "--include", "app.py")
+        for extra, expected in (
+            (("--at", "HEAD", "--base", "HEAD"), "--at cannot be combined with --base or --head."),
+            (("--at", "HEAD", "--head", "HEAD"), "--at cannot be combined with --base or --head."),
+            (("--head", "HEAD"), "--head requires --base."),
+            ((), "Choose --at REF or --base REF."),
+        ):
+            with self.subTest(extra=extra):
+                self.assertTrue(
+                    self.cli(*common, *extra, exit_code=2, json_errors=False).endswith(expected + "\n"),
+                )
+                self.assertEqual(self.cli(*common, *extra, exit_code=2)["error"]["code"], "INVALID_ARGUMENTS")
+        missing = self.cli(*common, "--at", "missing-ref", exit_code=2)["error"]["code"]
+        self.assertEqual(missing, "INVALID_INPUT")
+
+        empty_repo = self.root / "unborn"
+        empty_repo.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=empty_repo, env=_isolated_git_env(), check=True)
+        self.assertEqual(
+            self.cli("prepare", "--repo", empty_repo, "--project", "example", "--model", "gpt-6.2-astra",
+                     "--instruction-file", request, "--at", "HEAD", "--include", "app.py", exit_code=2)["error"]["code"],
+            "INVALID_INPUT",
+        )
 
     @unittest.skipUnless(os.name == "posix", "POSIX workspace writing")
     def test_prepare_batch_rejects_invalid_inputs_before_publication(self):
         repo = _init_tiny_repo(self.root)
         spec_path = self.root / "tasks.json"
         (self.root / "review.md").write_text("Review.", encoding="utf-8")
-        spec = {"project": "example", "role": "reviewer", "instruction_file": "review.md", "include": ["app.py"]}
+        spec = {"project": "example", "model": "gpt-6.2-astra", "instruction_file": "review.md", "include": ["app.py"]}
         args = ("prepare", "--repo", repo, "--base", "HEAD", "--tasks-file", spec_path)
         with patch.object(tempfile, "tempdir", str(self.root)):
             self.assertEqual(self.cli(*args, exit_code=2)["error"]["code"], "INVALID_ARGUMENTS")
-            for extra in (("--effort", "high"), ("--include", "app.py"), ("--artifact", "note=review.md")):
+            for extra in (("--effort", "high"), ("--include", "app.py"), ("--artifact", "note=review.md"),
+                          ("--profile", "reviewer"), ("--model", "gpt-6.2-astra")):
                 self.assertEqual(self.cli(*args, "--output-workspace", *extra, exit_code=2)["error"]["code"],
                                  "INVALID_ARGUMENTS")
-            for specs in ([], [spec] * 7, [spec, {**spec, "head": "HEAD"}], [spec, {**spec, "include": ["absent"]}]):
+            for specs in (
+                [], [spec] * 7, [spec, {**spec, "head": "HEAD"}],
+                [spec, {**spec, "include": ["absent"]}],
+                [spec, {**spec, "role": "reviewer"}],
+                [spec, {**spec, "profile_id": "reviewer"}],
+                [spec, {**spec, "profile": "reviewer", "model": "gpt-6.2-astra"}],
+            ):
                 spec_path.write_text(json.dumps(specs), encoding="utf-8")
                 self.assertEqual(self.cli(*args, "--output-workspace", exit_code=2)["error"]["code"], "INVALID_INPUT")
                 self.assertEqual(list(self.root.glob("babojubus-*")), [])
@@ -346,7 +437,7 @@ class CliScenarios(unittest.TestCase):
     @unittest.skipUnless(os.name == "posix", "POSIX workspace preparation")
     def test_prepare_batch_rejects_ambiguous_or_invalid_spec_json_before_reading_sources(self):
         spec_path = self.root / "tasks.json"
-        prefix = '[{"project":"example","role":"reviewer","instruction_file":"review.md","include":["app.py"],'
+        prefix = '[{"project":"example","model":"gpt-6.2-astra","instruction_file":"review.md","include":["app.py"],'
         cases = (
             ('"incl\\u0075de":["different.py"]}]', "Task spec file contains duplicate JSON key: include"),
             ('"artifacts":[{"path":"notes.md","file":"original.md","file":"replacement.md"}]}]',
@@ -393,19 +484,19 @@ class CliScenarios(unittest.TestCase):
         self.write_config(workers={"dot": {}})
         task = self.root / "task.json"
         task.write_text(
-            '{"role":"reviewer","project":"Example","project":"Other","instruction":"Review.",'
-            '"allowed_paths":["a"],"artifacts":{"a":"text"}}',
+            '{"task_version":2,"project":"Example","project":"Other","instruction":"Review.","model":"m",'
+            '"effort":"high","allowed_paths":["a"],"artifacts":{"a":"text"}}',
             encoding="utf-8",
         )
         result = self.cli(
             "dispatch", "batch", "--worker", "dot", "--channel", "none", "--task", task,
             exit_code=2, json_errors=False,
         )
-        self.assertIn("duplicate JSON key: project", result)
+        self.assertEqual(result, "Task JSON contains duplicate JSON key: project\n")
 
     def test_prepare_workspace_rejects_unsupported_platform_after_argument_checks(self):
         batch = ("--tasks-file", self.root / "tasks.json")
-        single = ("--project", "example", "--role", "reviewer", "--instruction-file", self.root / "review.md",
+        single = ("--project", "example", "--model", "gpt-6.2-astra", "--instruction-file", self.root / "review.md",
                   "--include", "app.py")
         prepare = ("prepare", "--repo", self.root, "--base", "HEAD")
         with patch("babojubus.prepare.POSIX", False), \
@@ -429,7 +520,7 @@ class CliScenarios(unittest.TestCase):
         spec_path = self.root / "tasks.json"
         (self.root / "review.md").write_text("Review.", encoding="utf-8")
         (self.root / "note.txt").write_text("Note.", encoding="utf-8")
-        spec = {"project": "example", "role": "reviewer", "instruction_file": "review.md", "include": ["app.py"]}
+        spec = {"project": "example", "model": "gpt-6.2-astra", "instruction_file": "review.md", "include": ["app.py"]}
         attachments = [{"path": f"notes/{index}.txt", "file": "note.txt"} for index in range(99)]
         args = ("prepare", "--repo", repo, "--base", "HEAD", "--tasks-file", spec_path, "--output-workspace")
         spec_path.write_text(json.dumps([spec, {**spec, "artifacts": attachments}]), encoding="utf-8")
@@ -458,7 +549,7 @@ class CliScenarios(unittest.TestCase):
         note = self.root / "note.txt"
         (self.root / "review.md").write_text("Review.", encoding="utf-8")
         note.write_bytes(b"")
-        spec = {"project": "example", "role": "reviewer", "instruction_file": "review.md", "include": ["app.py"]}
+        spec = {"project": "example", "model": "gpt-6.2-astra", "instruction_file": "review.md", "include": ["app.py"]}
         second = {**spec, "artifacts": [{"path": "note.txt", "file": note.name}]}
         spec_path.write_text(json.dumps([spec, second]), encoding="utf-8")
         prepare = ("prepare", "--repo", repo, "--base", "HEAD")
@@ -479,14 +570,15 @@ class CliScenarios(unittest.TestCase):
         with patch("babojubus.prepare.tempfile.mkdtemp", side_effect=AssertionError("Created workspace")):
             self.assertEqual(self.cli(*batch, exit_code=2)["error"]["code"], "INVALID_INPUT")
             self.assertIn("Task 2 exceeds the 2 MiB limit", self.cli(*batch, exit_code=2, json_errors=False))
-        single = self.cli(*prepare, "--role", "reviewer", "--project", "example", "--include", "app.py",
+        single = self.cli(*prepare, "--model", "gpt-6.2-astra", "--project", "example", "--include", "app.py",
                           "--instruction-file", self.root / "review.md", "--artifact", f"note.txt={note}")
         self.assertEqual(single["artifacts"]["note.txt"].encode("utf-8"), note.read_bytes())
         self.assertFalse(self.database.exists())
 
     @unittest.skipUnless(os.name == "posix", "POSIX workspace writing")
     def test_partial_workspace_write_cleans_created_files(self):
-        task = Task(role="reviewer", project="example", instruction="Review.", allowed_paths=["a"], artifacts={"a": "text"})
+        task = Task(task_version=2, project="example", instruction="Review.", model="m", effort="high",
+                    allowed_paths=["a"], artifacts={"a": "text"})
 
         @contextmanager
         def open_with_failed_write(path, *args, **kwargs):
@@ -508,7 +600,8 @@ class CliScenarios(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "posix", "POSIX workspace writing")
     def test_workspace_collision_preserves_unowned_file_and_reports_cleanup(self):
-        task = Task(role="reviewer", project="example", instruction="Review.", allowed_paths=["a"], artifacts={"a": "text"})
+        task = Task(task_version=2, project="example", instruction="Review.", model="m", effort="high",
+                    allowed_paths=["a"], artifacts={"a": "text"})
 
         def open_with_collision(path, *args, **kwargs):
             if path.name == "task-2.json":
@@ -524,51 +617,66 @@ class CliScenarios(unittest.TestCase):
         self.assertNotIn("Unrelated content", str(error.exception))
 
     @unittest.skipUnless(os.name == "posix", "POSIX profile permissions")
-    def test_prepare_profile_selection_and_legacy_parity(self):
+    def test_prepare_selector_matrix_and_profiles(self):
         repo = _init_tiny_repo(self.root)
         request = self.root / "review.md"
         request.write_text("Review.", encoding="utf-8")
         self.write_profiles({
-            "fast-review": {"role": "reviewer", "model": "custom-model-v2", "effort": "medium"},
-            "paper-compare": {"role": "analyst", "model": "example-model-v3"},
+            "fast-review": {"model": "custom-model-v2", "effort": "medium"},
+            "paper-compare": {"model": "example-model-v3"},
         })
         common = ("prepare", "--repo", repo, "--project", "example", "--instruction-file", request,
                   "--base", "HEAD", "--head", "HEAD", "--include", "app.py")
         for selector, expected in (
-            (("--profile", "fast-review"),
-             ("reviewer", "custom-model-v2", "medium", "fast-review")),
-            (("--profile", "paper-compare"),
-             ("analyst", "example-model-v3", "high", "paper-compare")),
-            (("--profile", "reviewer"),
-             ("reviewer", "gpt-6.3-astra", "high", "reviewer")),
-            (("--role", "reviewer", "--effort", "medium"),
-             ("reviewer", "gpt-6.3-astra", "medium", None)),
-            (("--role", "analyst",),
-             ("analyst", "gpt-6.3-astra", "high", None)),
+            (("--profile", "fast-review"), ("custom-model-v2", "medium", "fast-review")),
+            (("--profile", "paper-compare"), ("example-model-v3", "high", "paper-compare")),
+            (("--profile", "reviewer"), ("gpt-6.3-astra", "high", "reviewer")),
+            (("--profile", "analyst"), ("gpt-6.3-astra", "high", "analyst")),
+            (("--model", "gpt-6.2-astra"), ("gpt-6.2-astra", "low", None)),
+            (("--model", "gpt-6.2-astra", "--effort", "max"), ("gpt-6.2-astra", "max", None)),
+            (("--model", "gpt-6.3-astra", "--effort", "persistent"), ("gpt-6.3-astra", "persistent", None)),
         ):
             with self.subTest(selector=selector):
                 task = self.cli(*common, *selector)
-                self.assertEqual(
-                    (task["role"], task["model"], task["effort"], task.get("profile_id")), expected,
-                )
+                self.assertEqual(task["task_version"], 2)
+                self.assertEqual((task["model"], task["effort"], task.get("profile_id")), expected)
+                self.assertNotIn("role", task)
         self.assertFalse(self.database.exists())
         self.assertFalse(self.config.exists())
 
     @unittest.skipUnless(os.name == "posix", "POSIX profile permissions")
-    def test_prepare_profile_selector_conflicts_and_unknowns(self):
+    def test_prepare_selector_conflicts_missing_and_malformed(self):
         repo = _init_tiny_repo(self.root)
         request = self.root / "review.md"
         request.write_text("Review.", encoding="utf-8")
-        self.write_profiles({"fast-review": {"role": "reviewer", "model": "custom-model-v2"}})
+        self.write_profiles({"fast-review": {"model": "custom-model-v2"}})
         common = ("prepare", "--repo", repo, "--project", "example", "--instruction-file", request,
                   "--base", "HEAD", "--include", "app.py")
-        for selector in (
-            ("--profile", "fast-review", "--role", "reviewer"),
-            ("--profile", "fast-review", "--effort", "medium"),
-            (),
+        for selector, message in (
+            (("--profile", "fast-review", "--model", "gpt-6.2-astra"),
+             "--profile cannot be combined with --model or --effort."),
+            (("--profile", "fast-review", "--effort", "high"),
+             "--profile cannot be combined with --model or --effort."),
+            (("--effort", "high"), "--effort requires --model NAME."),
+            ((), "Choose --profile NAME or --model NAME."),
         ):
             with self.subTest(selector=selector):
+                self.assertTrue(
+                    self.cli(*common, *selector, exit_code=2, json_errors=False).endswith(message + "\n"),
+                )
                 self.assertEqual(self.cli(*common, *selector, exit_code=2)["error"]["code"], "INVALID_ARGUMENTS")
+        role_rejected = self.cli(*common, "--role", "reviewer", exit_code=2, json_errors=False)
+        self.assertIn("unrecognized arguments", role_rejected)
+        self.assertEqual(self.cli(*common, "--role", "reviewer", exit_code=2)["error"]["code"], "INVALID_ARGUMENTS")
+
+        for selector in (
+            ("--profile", ""), ("--model", ""), ("--model", "bad model"),
+            ("--model", "gpt-6.2-astra", "--effort", "HIGH"),
+        ):
+            with self.subTest(malformed=selector):
+                code = self.cli(*common, *selector, exit_code=2)["error"]["code"]
+                self.assertEqual(code, "INVALID_INPUT")
+
         spec = self.root / "tasks.json"
         spec.write_text(json.dumps([{"project": "example", "profile": "fast-review",
                                      "instruction_file": "review.md", "include": ["app.py"]}]), encoding="utf-8")
@@ -580,6 +688,8 @@ class CliScenarios(unittest.TestCase):
         base_spec = {"project": "example", "instruction_file": "review.md", "include": ["app.py"]}
         for invalid in (
             {"profile": "fast-review", "role": "reviewer"},
+            {"role": "reviewer", "model": "gpt-6.2-astra"},
+            {"profile_id": "reviewer", "model": "gpt-6.2-astra"},
             {"profile": "fast-review", "effort": "high"},
             {"profile": "fast-review", "model": "gpt-6.2-astra"},
             {"profile": None},
@@ -594,21 +704,24 @@ class CliScenarios(unittest.TestCase):
                              "--output-workspace", exit_code=2)["error"]["code"],
                     "INVALID_INPUT",
                 )
+        spec.write_text(json.dumps([{**base_spec, "profile": "fast-review",
+                                     "role": None}]), encoding="utf-8")
+        self.assertEqual(
+            self.cli("prepare", "--repo", repo, "--base", "HEAD", "--tasks-file", spec,
+                     "--output-workspace", exit_code=2)["error"]["code"],
+            "INVALID_INPUT",
+        )
         unknown = self.cli(*common, "--profile", "missing", exit_code=2, json_errors=False)
         self.assertEqual(unknown, "Unknown profile: missing.\n")
         missing_catalog = self.root / "missing.json"
         for extra in (("--profiles-file", str(missing_catalog)), ("--profiles-file", "relative.json")):
             with self.subTest(extra=extra):
                 self.assertEqual(
-                    self.cli(
-                        *common, "--profile", "fast-review", global_options=extra, exit_code=2,
-                    )["error"]["code"],
+                    self.cli(*common, "--profile", "fast-review", global_options=extra, exit_code=2)["error"]["code"],
                     "INVALID_INPUT",
                 )
         os.chmod(self.root / "profiles.json", 0o644)
-        self.assertEqual(
-            self.cli(*common, "--profile", "fast-review", exit_code=2)["error"]["code"], "INVALID_INPUT",
-        )
+        self.assertEqual(self.cli(*common, "--profile", "fast-review", exit_code=2)["error"]["code"], "INVALID_INPUT")
         os.chmod(self.root / "profiles.json", 0o600)
         self.assertFalse(self.database.exists())
 
@@ -618,14 +731,14 @@ class CliScenarios(unittest.TestCase):
         request = self.root / "review.md"
         request.write_text("Review.", encoding="utf-8")
         profiles_path = self.write_profiles({
-            "fast-review": {"role": "reviewer", "model": "custom-model-v2", "effort": "medium"},
-            "other-review": {"role": "analyst", "model": "custom-model-v3", "effort": "high"},
+            "fast-review": {"model": "custom-model-v2", "effort": "medium"},
+            "other-review": {"model": "custom-model-v3", "effort": "high"},
         })
         spec = self.root / "tasks.json"
         spec.write_text(json.dumps([
             {"project": "example", "profile": "fast-review", "instruction_file": "review.md", "include": ["app.py"]},
             {"project": "example", "profile": "design-checker", "instruction_file": "review.md", "include": ["app.py"]},
-            {"project": "example", "role": "reviewer", "effort": "medium",
+            {"project": "example", "model": "gpt-6.3-astra", "effort": "medium",
              "instruction_file": "review.md", "include": ["app.py"]},
             {"project": "example", "profile": "other-review", "instruction_file": "review.md", "include": ["app.py"]},
         ]), encoding="utf-8")
@@ -636,23 +749,24 @@ class CliScenarios(unittest.TestCase):
         self.assertEqual(load.call_count, 1)
         tasks = [json.loads(Path(path).read_text(encoding="utf-8")) for path in workspace["tasks"]]
         self.assertEqual(
-            [(task["role"], task["model"], task["effort"], task.get("profile_id")) for task in tasks],
+            [(task["task_version"], task["model"], task["effort"], task.get("profile_id")) for task in tasks],
             [
-                ("reviewer", "custom-model-v2", "medium", "fast-review"),
-                ("design-checker", "gpt-6.3-astra", "high", "design-checker"),
-                ("reviewer", "gpt-6.3-astra", "medium", None),
-                ("analyst", "custom-model-v3", "high", "other-review"),
+                (2, "custom-model-v2", "medium", "fast-review"),
+                (2, "gpt-6.3-astra", "high", "design-checker"),
+                (2, "gpt-6.3-astra", "medium", None),
+                (2, "custom-model-v3", "high", "other-review"),
             ],
         )
+        self.assertTrue(all("role" not in task for task in tasks))
         profiles_path.write_text(json.dumps({
-            "version": 1,
-            "profiles": {"fast-review": {"role": "reviewer", "model": "changed-model", "effort": "high"}},
+            "version": 2,
+            "profiles": {"fast-review": {"model": "changed-model", "effort": "high"}},
         }), encoding="utf-8")
         profiles_path.chmod(0o600)
         self.assertEqual(json.loads(Path(workspace["tasks"][0]).read_text(encoding="utf-8"))["model"], "custom-model-v2")
 
     def test_prepare_batch_unknown_profile_fails_before_reading_sources(self):
-        self.write_profiles({"known": {"role": "reviewer", "model": "custom-model-v2"}})
+        self.write_profiles({"known": {"model": "custom-model-v2"}})
         spec = self.root / "tasks.json"
         spec.write_text(json.dumps([
             {"project": "example", "profile": "missing", "instruction_file": "review.md", "include": ["app.py"]},
@@ -667,7 +781,7 @@ class CliScenarios(unittest.TestCase):
     @unittest.skipUnless(os.name == "posix", "POSIX profile permissions")
     def test_doctor_profiles_is_local_validated_and_redacted(self):
         self.write_config(workers={"dot": {}})
-        self.write_profiles({"secret-profile": {"role": "reviewer", "model": "secret-model"}})
+        self.write_profiles({"secret-profile": {"model": "secret-model"}})
         with patch("babojubus.doctor.os.path.lexists", wraps=os.path.lexists):
             report = self.cli("doctor", "--json", "--profiles")
         self.assertEqual(report["profiles"], 1)
@@ -676,13 +790,21 @@ class CliScenarios(unittest.TestCase):
         self.assertNotIn("secret-model", str(report))
 
         (self.root / "profiles.json").write_text(json.dumps({
-            "version": 1, "profiles": {"secret-profile": {"role": "writer", "model": "secret-model"}},
+            "version": 2, "profiles": {"secret-profile": {"model": "secret-model", "role": "writer"}},
         }), encoding="utf-8")
         (self.root / "profiles.json").chmod(0o600)
         invalid = self.cli("doctor", "--json", "--profiles", exit_code=1)
         self.assertIn({"code": "PROFILES_INVALID", "status": "failed"}, invalid["checks"])
         self.assertNotIn("secret-profile", str(invalid))
         self.assertNotIn("secret-model", str(invalid))
+        (self.root / "profiles.json").write_text(json.dumps({
+            "version": 1, "profiles": {"secret-profile": {"role": "writer", "model": "secret-model"}},
+        }), encoding="utf-8")
+        (self.root / "profiles.json").chmod(0o600)
+        legacy = self.cli("doctor", "--json", "--profiles", exit_code=1)
+        self.assertIn({"code": "PROFILES_INVALID", "status": "failed"}, legacy["checks"])
+        self.assertNotIn("secret-profile", str(legacy))
+        self.assertNotIn("secret-model", str(legacy))
         (self.root / "profiles.json").unlink()
         missing = self.cli("doctor", "--json", "--profiles")
         self.assertIn({"code": "PROFILES", "status": "skipped"}, missing["checks"])
@@ -694,7 +816,7 @@ class CliScenarios(unittest.TestCase):
         request = self.root / "review.md"
         request.write_text("Review.", encoding="utf-8")
         profiles_path = self.write_profiles({
-            "fast-review": {"role": "reviewer", "model": "custom-model-v2", "effort": "medium"},
+            "fast-review": {"model": "custom-model-v2", "effort": "medium"},
         })
         with patch.object(tempfile, "tempdir", str(self.root)):
             prepared = self.cli(
@@ -706,8 +828,8 @@ class CliScenarios(unittest.TestCase):
         common = ("--work", work, "--cli", sys.executable, "--worker", "dot", "--channel", "none")
         receipt = self.cli("manifest", "--batch-id", "profile-batch", *common, "--task", task)
         profiles_path.write_text(json.dumps({
-            "version": 1,
-            "profiles": {"fast-review": {"role": "reviewer", "model": "changed-model", "effort": "high"}},
+            "version": 2,
+            "profiles": {"fast-review": {"model": "changed-model", "effort": "high"}},
         }), encoding="utf-8")
         profiles_path.chmod(0o600)
         submit = ("submit", "profile-batch", *common, "--approved-sha256", receipt["sha256"])
@@ -716,7 +838,10 @@ class CliScenarios(unittest.TestCase):
                       side_effect=AssertionError("Read model catalog during submit")):
             dry = self.cli(*submit, "--dry-run")
             self.assertEqual(dry["tasks"][0]["model"], "custom-model-v2")
+            self.assertEqual(dry["tasks"][0]["effort"], "medium")
             self.assertEqual(dry["tasks"][0]["profile_id"], "fast-review")
+            self.assertEqual(dry["tasks"][0]["task_version"], 2)
+            self.assertNotIn("role", dry["tasks"][0])
             self.cli(*submit)
         status = self.cli("status", "profile-batch")
         self.assertEqual(status["tasks"][0]["state"], "queued")
@@ -738,51 +863,50 @@ class CliScenarios(unittest.TestCase):
         self.assertFalse(self.database.exists())
 
     @unittest.skipUnless(os.name == "posix", "POSIX profile permissions")
-    def test_prepare_direct_model_matrix_legacy_efforts_and_errors(self):
+    def test_prepare_direct_model_matrix_and_errors(self):
         repo = _init_tiny_repo(self.root)
         request = self.root / "review.md"
         request.write_text("Review.", encoding="utf-8")
         common = ("prepare", "--repo", repo, "--project", "example", "--instruction-file", request,
                   "--base", "HEAD", "--head", "HEAD", "--include", "app.py")
         for selector, expected in (
-            (("--model", "gpt-6.2-astra"), ("reviewer", "gpt-6.2-astra", "low", None)),
-            (("--model", "gpt-6.2-astra", "--role", "design-checker", "--effort", "max"),
-             ("design-checker", "gpt-6.2-astra", "max", None)),
-            (("--model", "gpt-6.3-astra", "--effort", "persistent"),
-             ("reviewer", "gpt-6.3-astra", "persistent", None)),
-            (("--role", "reviewer", "--effort", "low"), ("reviewer", "gpt-6.3-astra", "low", None)),
-            (("--role", "reviewer", "--effort", "high"), ("reviewer", "gpt-6.3-astra", "high", None)),
-            (("--role", "analyst"), ("analyst", "gpt-6.3-astra", "high", None)),
+            (("--model", "gpt-6.2-astra"), ("gpt-6.2-astra", "low", None)),
+            (("--model", "gpt-6.2-astra", "--effort", "max"), ("gpt-6.2-astra", "max", None)),
+            (("--model", "gpt-6.3-astra", "--effort", "persistent"), ("gpt-6.3-astra", "persistent", None)),
+            (("--model", "gpt-6.3-astra"), ("gpt-6.3-astra", "low", None)),
+            (("--profile", "reviewer"), ("gpt-6.3-astra", "high", "reviewer")),
         ):
             with self.subTest(selector=selector):
                 task = self.cli(*common, *selector)
                 self.assertEqual(
-                    (task["role"], task["model"], task["effort"], task.get("profile_id")), expected,
+                    (task["model"], task["effort"], task.get("profile_id")), expected,
                 )
+                self.assertNotIn("role", task)
         for args, message in (
             (("--model", "gpt-5.5", "--effort", "persistent"), "valid efforts: low, medium, high, xhigh"),
             (("--model", "gpt-6.2-astra", "--effort", "HIGH"), "String should match pattern"),
             (("--model", "codex-auto-review"), "hidden in catalog codex-bundled 0.178.0"),
             (("--model", "missing-model"), "Unknown model 'missing-model' in catalog codex-bundled 0.178.0"),
-            (("--role", "reviewer", "--effort", "bogus"), "valid efforts: low, medium, high, xhigh, max, ultra, persistent"),
         ):
             with self.subTest(args=args):
                 diagnostic = self.cli(*common, *args, exit_code=2, json_errors=False)
                 self.assertIn(message, diagnostic)
-        for args in (
-            ("--effort", "high"),
-            ("--model", "gpt-6.2-astra", "--profile", "reviewer"),
-            ("--profile", "reviewer", "--model", "gpt-6.2-astra"),
-            ("--profile", "reviewer", "--role", "reviewer"),
-            ("--profile", "reviewer", "--effort", "high"),
+        for args, message in (
+            (("--effort", "high"), "--effort requires --model NAME."),
+            (("--model", "gpt-6.2-astra", "--profile", "reviewer"),
+             "--profile cannot be combined with --model or --effort."),
+            (("--profile", "reviewer", "--model", "gpt-6.2-astra"),
+             "--profile cannot be combined with --model or --effort."),
+            (("--profile", "reviewer", "--effort", "high"),
+             "--profile cannot be combined with --model or --effort."),
         ):
             with self.subTest(args=args):
-                self.assertEqual(
-                    self.cli(*common, *args, exit_code=2)["error"]["code"], "INVALID_ARGUMENTS",
+                self.assertTrue(
+                    self.cli(*common, *args, exit_code=2, json_errors=False).endswith(message + "\n"),
                 )
         spec = self.root / "tasks.json"
         spec.write_text(json.dumps([{
-            "project": "example", "model": "gpt-6.2-astra", "role": "reviewer", "effort": "low",
+            "project": "example", "model": "gpt-6.2-astra", "effort": "low",
             "instruction_file": "review.md", "include": ["app.py"],
         }]), encoding="utf-8")
         self.assertEqual(
@@ -799,50 +923,84 @@ class CliScenarios(unittest.TestCase):
         request = self.root / "review.md"
         request.write_text("Review.", encoding="utf-8")
         self.write_profiles({
-            "known-ok": {"role": "reviewer", "model": "gpt-6.2-astra", "effort": "max"},
-            "known-bad": {"role": "reviewer", "model": "gpt-5.5", "effort": "persistent"},
-            "known-legacy": {"role": "reviewer", "model": "gpt-5.5", "effort": "medium"},
-            "unknown-custom": {"role": "analyst", "model": "unknown-custom-model", "effort": "future_effort"},
-            "hidden-private": {"role": "design-checker", "model": "codex-auto-review", "effort": "max"},
+            "known-ok": {"model": "gpt-6.2-astra", "effort": "max"},
+            "known-bad": {"model": "gpt-5.5", "effort": "persistent"},
+            "known-medium": {"model": "gpt-5.5", "effort": "medium"},
+            "unknown-custom": {"model": "unknown-custom-model", "effort": "future_effort"},
+            "hidden-private": {"model": "codex-auto-review", "effort": "max"},
         })
         common = ("prepare", "--repo", repo, "--project", "example", "--instruction-file", request,
                   "--base", "HEAD", "--include", "app.py")
         for profile, expected in (
-            ("known-ok", ("reviewer", "gpt-6.2-astra", "max", "known-ok")),
-            ("known-legacy", ("reviewer", "gpt-5.5", "medium", "known-legacy")),
-            ("unknown-custom", ("analyst", "unknown-custom-model", "future_effort", "unknown-custom")),
-            ("hidden-private", ("design-checker", "codex-auto-review", "max", "hidden-private")),
+            ("known-ok", ("gpt-6.2-astra", "max", "known-ok")),
+            ("known-medium", ("gpt-5.5", "medium", "known-medium")),
+            ("unknown-custom", ("unknown-custom-model", "future_effort", "unknown-custom")),
+            ("hidden-private", ("codex-auto-review", "max", "hidden-private")),
         ):
             with self.subTest(profile=profile):
                 task = self.cli(*common, "--profile", profile)
-                self.assertEqual(
-                    (task["role"], task["model"], task["effort"], task["profile_id"]), expected,
-                )
+                self.assertEqual((task["model"], task["effort"], task["profile_id"]), expected)
+                self.assertNotIn("role", task)
         diagnostic = self.cli(*common, "--profile", "known-bad", exit_code=2, json_errors=False)
         self.assertIn("valid efforts: low, medium, high, xhigh", diagnostic)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX profile permissions")
+    def test_prepare_builtin_packaging_errors_and_no_medium_bypass(self):
+        repo = _init_tiny_repo(self.root)
+        request = self.root / "review.md"
+        request.write_text("Review.", encoding="utf-8")
+        common = ("prepare", "--repo", repo, "--project", "example", "--instruction-file", request,
+                  "--base", "HEAD", "--include", "app.py")
+        self.write_profiles({"legacy-medium": {"model": "gpt-5.5", "effort": "medium"}})
+        limited_payload = {
+            **TEST_CATALOG_PAYLOAD,
+            "models": [
+                {**TEST_CATALOG_PAYLOAD["models"][0], "supported_efforts": ["low"],
+                 "default_effort": "low"},
+                *TEST_CATALOG_PAYLOAD["models"][1:],
+            ],
+        }
+        limited = parse_model_catalog(json.dumps(limited_payload).encode("utf-8"))
+        with patch("babojubus.prepare.load_bundled_catalog", return_value=limited), \
+                patch("babojubus.prepare._PinnedSource", side_effect=AssertionError("Read Git source")), \
+                patch.object(Path, "read_bytes", side_effect=AssertionError("Read instruction")):
+            diagnostic = self.cli(*common, "--profile", "reviewer", exit_code=2, json_errors=False)
+        self.assertIn("packaging error", diagnostic)
+        self.assertIn("reviewer", diagnostic)
+        missing_payload = {
+            **TEST_CATALOG_PAYLOAD,
+            "models": [model for model in TEST_CATALOG_PAYLOAD["models"] if model["id"] != "gpt-6.3-astra"],
+        }
+        missing = parse_model_catalog(json.dumps(missing_payload).encode("utf-8"))
+        with patch("babojubus.prepare.load_bundled_catalog", return_value=missing), \
+                patch("babojubus.prepare._PinnedSource", side_effect=AssertionError("Read Git source")), \
+                patch.object(Path, "read_bytes", side_effect=AssertionError("Read instruction")):
+            diagnostic = self.cli(*common, "--profile", "design-checker", exit_code=2, json_errors=False)
+        self.assertIn("packaging error", diagnostic)
+        self.assertIn("design-checker", diagnostic)
 
     @unittest.skipUnless(os.name == "posix", "POSIX profile and workspace permissions")
     def test_prepare_batch_mixed_model_selectors_and_fails_before_source_reads(self):
         repo = _init_tiny_repo(self.root)
         request = self.root / "review.md"
         request.write_text("Review.", encoding="utf-8")
-        self.write_profiles({"custom": {"role": "design-checker", "model": "custom-model-v2", "effort": "medium"}})
+        self.write_profiles({"custom": {"model": "custom-model-v2", "effort": "medium"}})
         spec = self.root / "tasks.json"
         spec.write_text(json.dumps([
             {"project": "example", "model": "gpt-6.2-astra", "instruction_file": "review.md", "include": ["app.py"]},
             {"project": "example", "profile": "custom", "instruction_file": "review.md", "include": ["app.py"]},
-            {"project": "example", "role": "reviewer", "effort": "low",
+            {"project": "example", "model": "gpt-6.3-astra", "effort": "low",
              "instruction_file": "review.md", "include": ["app.py"]},
         ]), encoding="utf-8")
         with patch.object(tempfile, "tempdir", str(self.root)):
             workspace = self.cli("prepare", "--repo", repo, "--base", "HEAD", "--tasks-file", spec, "--output-workspace")
         tasks = [json.loads(Path(path).read_text(encoding="utf-8")) for path in workspace["tasks"]]
         self.assertEqual(
-            [(task["role"], task["model"], task["effort"], task.get("profile_id")) for task in tasks],
+            [(task["model"], task["effort"], task.get("profile_id")) for task in tasks],
             [
-                ("reviewer", "gpt-6.2-astra", "low", None),
-                ("design-checker", "custom-model-v2", "medium", "custom"),
-                ("reviewer", "gpt-6.3-astra", "low", None),
+                ("gpt-6.2-astra", "low", None),
+                ("custom-model-v2", "medium", "custom"),
+                ("gpt-6.3-astra", "low", None),
             ],
         )
 
@@ -879,3 +1037,7 @@ class CliScenarios(unittest.TestCase):
             )
         with patch("babojubus.__main__.load_bundled_catalog", side_effect=ValueError("Invalid catalog")):
             self.assertEqual(self.cli("models", "--json", exit_code=2)["error"]["code"], "INVALID_INPUT")
+
+
+if __name__ == "__main__":
+    unittest.main()

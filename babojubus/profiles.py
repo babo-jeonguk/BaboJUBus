@@ -18,7 +18,6 @@ from .config import IDENTIFIER, resolve_config_path
 from .model_catalog import DEFAULT_EFFORT, DEFAULT_MODEL, EffortId, ModelId
 
 
-Role = Literal["reviewer", "design-checker", "analyst"]
 Effort = EffortId
 ProfileId = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$")]
 
@@ -31,27 +30,31 @@ _BUILTIN_NAMES: Final = frozenset(("reviewer", "design-checker", "analyst"))
 @dataclass(frozen=True)
 class ResolvedProfile:
     profile_id: str
-    role: Role
     model: ModelId
     effort: Effort
 
 
 BUILTIN_PROFILES: Final[Mapping[str, ResolvedProfile]] = MappingProxyType({
-    name: ResolvedProfile(profile_id=name, role=name, model=DEFAULT_MODEL, effort=DEFAULT_EFFORT)
+    name: ResolvedProfile(profile_id=name, model=DEFAULT_MODEL, effort=DEFAULT_EFFORT)
     for name in _BUILTIN_NAMES
 })
 
+PROFILES_V1_MIGRATION: Final = (
+    "Profiles file version 1 is no longer supported. Migration: retain each profile's model and "
+    "effort (default high), remove role, move any intended framing into task instructions, set "
+    "version to 2, and validate."
+)
+
 
 class Profile(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-    role: Role = Field(description="Task role and reporting framing.")
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
     model: ModelId = Field(description="Opaque requested model identifier.")
     effort: Effort = Field(default=DEFAULT_EFFORT, description="Requested reasoning effort.")
 
 
 class Catalog(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-    version: Literal[1]
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+    version: Literal[2]
     profiles: dict[str, Profile]
 
     @field_validator("profiles")
@@ -248,13 +251,15 @@ def load_catalog(path: str | os.PathLike[str]) -> dict[str, ResolvedProfile]:
         raise ValueError("The profiles file is not valid JSON.") from None
     except DuplicateJsonKeyError:
         raise ValueError("The profiles file contains a duplicate JSON key.") from None
+    if isinstance(parsed, dict) and type(parsed.get("version")) is int and parsed["version"] == 1:
+        raise ValueError(PROFILES_V1_MIGRATION)
     try:
         catalog = Catalog.model_validate(parsed)
     except ValidationError as error:
         raise ValueError(_validation_reason(error)) from None
     return {
         profile_id: ResolvedProfile(
-            profile_id=profile_id, role=profile.role, model=profile.model, effort=profile.effort,
+            profile_id=profile_id, model=profile.model, effort=profile.effort,
         )
         for profile_id, profile in catalog.profiles.items()
     }

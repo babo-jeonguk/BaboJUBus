@@ -472,12 +472,8 @@ class EventSubscriptionsTests(unittest.IsolatedAsyncioTestCase):
             release.set()
             await asyncio.gather(pending, return_exceptions=True)
 
-    async def test_pre_upgrade_database_reopens_and_delivers_in_ordered_groups(self):
+    async def test_legacy_and_unknown_databases_are_rejected_without_mutation(self):
         database = str(Path(self.store.database).with_name("pre-upgrade.sqlite"))
-        task = Task(
-            role="reviewer", project="Legacy", instruction="Review.", allowed_paths=["file"],
-            artifacts={"file": "legacy"},
-        )
         with closing(sqlite3.connect(database)) as db, db:
             db.executescript("""
                 CREATE TABLE batches (id TEXT PRIMARY KEY, submission_hash TEXT NOT NULL, created_at INTEGER NOT NULL);
@@ -491,64 +487,40 @@ class EventSubscriptionsTests(unittest.IsolatedAsyncioTestCase):
                     verified_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
                     previous_secret BLOB, rotate_until INTEGER
                 );
-                CREATE INDEX event_subscriptions_worker ON event_subscriptions(worker, expires_at);
                 INSERT INTO batches VALUES ('legacy', 'fingerprint', 10000);
             """)
-            db.execute(
-                "INSERT INTO tasks(id,batch,worker,payload) VALUES ('legacy:1','legacy','dot',?)",
-                (task.model_dump_json(),),
-            )
-            rows = []
-            for index in reversed(range(10)):
-                url = f"{URL}/{index}"
-                digest = hashlib.sha256(encoded(["dot", EVENT, url]).encode()).hexdigest()
-                rows.append(("sub_" + digest, url, KEY, self.now + 60 + index))
-            db.executemany(
-                """INSERT INTO event_subscriptions(id,worker,url,secret,verified_at,expires_at)
-                   VALUES (?,'dot',?,?,10000,?)""",
-                rows,
-            )
-        _Store(database)
-        store = _Store(database)
-        queue = Queue(store, 1800, clock=lambda: self.now)
-        claim, = queue.claim("dot", 1)
-        self.assertEqual(queue.get_task("dot", claim["task_id"], claim["claim_token"])["artifacts"], task.artifacts)
-        events = self.open_events(store)
-        with self.assertRaisesRegex(ValueError, "Active webhook subscription limit"):
-            await events.subscribe("dot", url=URL, secret=signing_secret())
+        original = Path(database).read_bytes()
+        with self.assertRaisesRegex(ValueError, "Legacy queue database format"):
+            _Store(database)
+        self.assertEqual(Path(database).read_bytes(), original)
 
-        started = []
-        first_group = asyncio.Event()
-        release = asyncio.Event()
+        terminal_only = str(Path(self.store.database).with_name("terminal-only.sqlite"))
+        with closing(sqlite3.connect(terminal_only)) as db, db:
+            db.executescript("""
+                CREATE TABLE batches (id TEXT PRIMARY KEY, submission_hash TEXT NOT NULL, created_at INTEGER NOT NULL);
+                CREATE TABLE tasks (id TEXT PRIMARY KEY, batch TEXT NOT NULL, worker TEXT NOT NULL, payload TEXT NOT NULL);
+                INSERT INTO batches VALUES ('done', 'hash', 1);
+            """)
+        terminal_bytes = Path(terminal_only).read_bytes()
+        with self.assertRaisesRegex(ValueError, "Legacy queue database format"):
+            _Store(terminal_only)
+        self.assertEqual(Path(terminal_only).read_bytes(), terminal_bytes)
 
-        def respond(url, *_):
-            return 410 + int(url.rsplit("/", 1)[1]), b""
+        future = str(Path(self.store.database).with_name("future.sqlite"))
+        with closing(sqlite3.connect(future)) as db, db:
+            db.execute("PRAGMA user_version = 99")
+        future_bytes = Path(future).read_bytes()
+        with self.assertRaisesRegex(ValueError, "Unsupported queue database version 99"):
+            _Store(future)
+        self.assertEqual(Path(future).read_bytes(), future_bytes)
 
-        async def send(prepared):
-            outcome = await asyncio.to_thread(prepared.post)
-            started.append(outcome.detail)
-            if len(started) <= 8:
-                if len(started) == 8:
-                    first_group.set()
-                await release.wait()
-            return outcome
-
-        self.callback.delivery = respond
-        notice = Notice("legacy", "dot", "legacy", "new", None, self.now)
-        running = asyncio.create_task(events.deliver(notice, send=send))
-        try:
-            await asyncio.wait_for(first_group.wait(), 2)
-            self.assertCountEqual([call[0] for call in self.callback.calls], [f"{URL}/{index}" for index in range(8)])
-        finally:
-            release.set()
-            result = await running
-        self.assertEqual(len(started), 10)
-        self.assertEqual(result, Outcome("failed", "MCP event rejected (HTTP 410)."))
-        renewed = await events.subscribe("dot", url=rows[0][1], secret=signing_secret(NEW_KEY))
-        self.assertEqual(renewed.id, rows[0][0])
-        events.unsubscribe("dot", url=rows[0][1])
-        with self.assertRaisesRegex(ValueError, "Active webhook subscription limit"):
-            await events.subscribe("dot", url=URL, secret=signing_secret())
+        empty_v2 = str(Path(self.store.database).with_name("empty-v2.sqlite"))
+        with closing(sqlite3.connect(empty_v2)) as db, db:
+            db.execute("PRAGMA user_version = 2")
+        empty_bytes = Path(empty_v2).read_bytes()
+        with self.assertRaisesRegex(ValueError, "Unrecognized v2 queue database schema"):
+            _Store(empty_v2)
+        self.assertEqual(Path(empty_v2).read_bytes(), empty_bytes)
 
     def test_callback_fallback_and_shared_budget_at_the_socket(self):
         ipv6 = (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2606:4700::1111", 443, 0, 0))

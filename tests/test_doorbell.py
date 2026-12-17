@@ -21,8 +21,8 @@ from test_mcp_events import KEY, NEW_KEY, URL, ScriptedCallback, signing_secret
 
 
 TASK = Task(
-    role="reviewer", project="Example", instruction="Review the artifact.",
-    allowed_paths=["main.py"], artifacts={"main.py": "pass\n"},
+    task_version=2, project="Example", instruction="Review the artifact.",
+    model="gpt-6.3-astra", effort="high", allowed_paths=["main.py"], artifacts={"main.py": "pass\n"},
 )
 SENDER = "OWNER@Example.com"
 INBOX = "receiver@workspace.dotmail.com"

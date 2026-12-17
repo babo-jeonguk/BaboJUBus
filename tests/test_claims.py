@@ -50,6 +50,19 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
         claim, = self.queue.claim("dot", 1, batch)
         return claim
 
+    def test_fresh_store_initializes_v2_sentinel(self):
+        with closing(sqlite3.connect(self.database)) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 2)
+            tables = {
+                row[0] for row in db.execute(
+                    "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+                )
+            }
+        self.assertEqual(tables, {
+            "batches", "tasks", "changes", "notifications", "deliveries",
+            "event_subscriptions", "event_verifications",
+        })
+
     def test_deadline_and_renewal(self):
         claim = self.claim_one()
         task, token = claim["task_id"], claim["claim_token"]
@@ -80,9 +93,11 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
             "claimed_at": 1000, "lease_until": None, "progress": None, "result": None,
         })
 
-    def test_legacy_batch_replay_preserves_fingerprint_and_defaults_committed_paths(self):
-        legacy_payload = TASK.model_dump()
-        legacy_payload.pop("committed_paths", None)
+    def test_legacy_stored_payload_is_rejected_strictly_without_mutation(self):
+        legacy_payload = {
+            "role": "reviewer", "project": "Example", "instruction": "Review.",
+            "allowed_paths": ["main.py"], "artifacts": {"main.py": "pass\n"},
+        }
         legacy_hash = hashlib.sha256(encoded(["dot", [legacy_payload], "none"]).encode()).hexdigest()
         with self.queue._store.transaction() as db:
             db.execute("INSERT INTO batches VALUES (?, ?, ?)", ("legacy", legacy_hash, 1000))
@@ -90,14 +105,21 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
                 "INSERT INTO tasks(id, batch, worker, payload) VALUES (?, ?, ?, ?)",
                 ("legacy:1", "legacy", "dot", encoded(legacy_payload)),
             )
-        self.queue.enqueue("legacy", "dot", [TASK], "none")
-        claim, = self.queue.claim("dot", 1, "legacy")
+        before = self.queue.status("legacy")["tasks"][0]
+        with self.assertRaisesRegex(ValueError, r"^Legacy task format; prepare and approve a new v2 task\.$"):
+            self.queue.claim("dot", 1, "legacy")
+        after = self.queue.status("legacy")["tasks"][0]
+        self.assertEqual(after, before)
+        self.assertEqual(after["state"], "queued")
+        self.assertIsNone(after["lease_until"])
+        self.queue.enqueue("v2-batch", "dot", [TASK], "none")
+        claim, = self.queue.claim("dot", 1, "v2-batch")
         view = self.queue.get_task("dot", claim["task_id"], claim["claim_token"])
+        self.assertEqual(view["task_version"], 2)
         self.assertEqual(view["committed_paths"], [])
-        self.assertEqual(view["task_id"], "legacy:1")
-        changed = TASK.model_copy(update={"committed_paths": ["main.py"]})
+        changed = TASK.model_copy(update={"instruction": "Different instruction."})
         with self.assertRaisesRegex(Exception, "already used for a different submission"):
-            self.queue.enqueue("legacy", "dot", [changed], "none")
+            self.queue.enqueue("v2-batch", "dot", [changed], "none")
 
     def test_reclaim_replaces_token_and_preserves_revision(self):
         first = self.claim_one()
@@ -189,8 +211,8 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
     def test_result_shape_and_trimming(self):
         self.assertEqual(Result(outcome="unverified", body="Findings", effort="persistent").effort, "persistent")
         self.assertEqual(
-            Task(role="reviewer", project="Example", instruction="Review.", effort="xhigh",
-                 allowed_paths=["a"], artifacts={"a": "x"}).effort,
+            Task(task_version=2, project="Example", instruction="Review.", model="custom-model",
+                 effort="xhigh", allowed_paths=["a"], artifacts={"a": "x"}).effort,
             "xhigh",
         )
         for body, reference in (("é", "r"), ("é" * 100000, "r" * 500)):
@@ -205,42 +227,48 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
                 Result.model_validate({"outcome": "unverified", "body": "Findings", **fields})
 
     def test_custom_model_and_profile_wire_compatibility(self):
-        legacy = Task(role="reviewer", project="Example", instruction="Review.", allowed_paths=["a"], artifacts={"a": "x"})
-        self.assertEqual(task_wire_payload(legacy), {
-            "role": "reviewer", "project": "Example", "instruction": "Review.",
+        direct = Task(
+            task_version=2, project="Example", instruction="Review.", model="gpt-6.3-astra",
+            effort="high", allowed_paths=["a"], artifacts={"a": "x"},
+        )
+        self.assertEqual(task_wire_payload(direct), {
+            "task_version": 2, "project": "Example", "instruction": "Review.",
             "model": "gpt-6.3-astra", "effort": "high", "allowed_paths": ["a"], "artifacts": {"a": "x"},
         })
-        self.assertNotIn("profile_id", legacy.model_dump())
+        self.assertNotIn("profile_id", direct.model_dump())
         self.assertEqual(
-            json.loads(legacy.model_dump_json())["allowed_paths"], ["a"],
+            json.loads(direct.model_dump_json())["allowed_paths"], ["a"],
         )
-        legacy_batch = "legacy-golden"
-        self.queue.enqueue(legacy_batch, "dot", [legacy], "none")
+        direct_batch = "direct-golden"
+        self.queue.enqueue(direct_batch, "dot", [direct], "none")
         with closing(sqlite3.connect(self.database)) as db, db:
-            stored, = db.execute("SELECT payload FROM tasks WHERE batch = ?", (legacy_batch,)).fetchone()
-            fingerprint, = db.execute("SELECT submission_hash FROM batches WHERE id = ?", (legacy_batch,)).fetchone()
-        self.assertEqual(
-            fingerprint, "c4a17acdffc20cfa6474e0978fc46841f3aae274e4a933cdcfc69db3e970b1fb",
-        )
+            stored, = db.execute("SELECT payload FROM tasks WHERE batch = ?", (direct_batch,)).fetchone()
+            fingerprint, = db.execute("SELECT submission_hash FROM batches WHERE id = ?", (direct_batch,)).fetchone()
+        expected_fingerprint = hashlib.sha256(
+            encoded(["dot", [task_wire_payload(direct)], "none"]).encode(),
+        ).hexdigest()
+        self.assertEqual(fingerprint, expected_fingerprint)
         self.assertNotIn("profile_id", json.loads(stored))
-        self.assertEqual(stored, json.dumps(task_wire_payload(legacy), ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+        self.assertEqual(stored, json.dumps(task_wire_payload(direct), ensure_ascii=False, sort_keys=True, separators=(",", ":")))
 
         profiled = Task(
-            role="analyst", project="Example", instruction="Analyze.", model="example-model-v2", effort="medium",
-            profile_id="paper-compare", allowed_paths=["a"], artifacts={"a": "x"},
+            task_version=2, project="Example", instruction="Analyze.", model="example-model-v2",
+            effort="medium", profile_id="paper-compare", allowed_paths=["a"], artifacts={"a": "x"},
         )
         payload = task_wire_payload(profiled)
         self.assertEqual(payload["profile_id"], "paper-compare")
         self.assertEqual(payload["model"], "example-model-v2")
         self.assertEqual(payload["effort"], "medium")
         claim = self.claim_one("profiled", task=profiled)
-        self.assertEqual(claim["role"], "analyst")
+        self.assertEqual(claim["task_version"], 2)
         self.assertEqual(claim["model"], "example-model-v2")
         self.assertEqual(claim["effort"], "medium")
         self.assertEqual(claim["profile_id"], "paper-compare")
+        self.assertNotIn("role", claim)
         view = self.queue.get_task("dot", claim["task_id"], claim["claim_token"])
         self.assertEqual(view["profile_id"], "paper-compare")
-        self.assertEqual(view["role"], "analyst")
+        self.assertEqual(view["task_version"], 2)
+        self.assertNotIn("role", view)
         complete = Result(
             outcome="completed", body="Done.", model="example-model-v2", effort="medium", run_reference="run-2",
         )
@@ -265,21 +293,35 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
             self.queue.submit("dot", mismatched_claim["task_id"], mismatched_claim["claim_token"], 1, mismatched),
             {"task_id": mismatched_claim["task_id"], "state": "unverified"},
         )
-        legacy_claim = self.claim_one("legacy-view", task=legacy)
-        self.assertNotIn("profile_id", legacy_claim)
-        self.assertNotIn("profile_id", self.queue.get_task("dot", legacy_claim["task_id"], legacy_claim["claim_token"]))
+        direct_claim = self.claim_one("direct-view", task=direct)
+        self.assertNotIn("profile_id", direct_claim)
+        self.assertNotIn("profile_id", self.queue.get_task("dot", direct_claim["task_id"], direct_claim["claim_token"]))
 
         for fields in (
             {"profile_id": "paper-compare"},
             {"profile_id": "paper-compare", "model": "example-model-v2"},
             {"profile_id": "paper-compare", "effort": "medium"},
             {"profile_id": "bad id", "model": "m", "effort": "high"},
+            {"role": "reviewer", "model": "m", "effort": "high"},
+            {"profile": "reviewer", "model": "m", "effort": "high"},
         ):
             with self.subTest(fields=fields), self.assertRaises(ValidationError):
                 Task.model_validate({
-                    "role": "reviewer", "project": "Example", "instruction": "Review.",
+                    "task_version": 2, "project": "Example", "instruction": "Review.",
                     "allowed_paths": ["a"], "artifacts": {"a": "x"}, **fields,
                 })
+
+        legacy = {
+            "role": "reviewer", "project": "Example", "instruction": "Review.",
+            "allowed_paths": ["a"], "artifacts": {"a": "x"},
+        }
+        with self.assertRaisesRegex(ValueError, r"^Legacy task format; prepare and approve a new v2 task\.$"):
+            parse_task_json(json.dumps(legacy))
+        with self.assertRaisesRegex(ValueError, "model|Field required"):
+            parse_task_json(json.dumps({
+                "task_version": 2, "project": "Example", "instruction": "Review.",
+                "allowed_paths": ["a"], "artifacts": {"a": "x"},
+            }))
 
     def test_parse_task_json_rejects_duplicate_keys(self):
         raw = json.dumps(task_wire_payload(TASK), separators=(",", ":"))

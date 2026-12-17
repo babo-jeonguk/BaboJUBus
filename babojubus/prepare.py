@@ -8,20 +8,18 @@ from dataclasses import dataclass
 from json import JSONDecodeError
 from pathlib import Path
 
-from pydantic import BaseModel, ConfigDict, TypeAdapter, model_validator
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError, model_validator
 
 from ._encoding import MAX_TASK_BYTES, load_unique_json
 from .model_catalog import (
-    DEFAULT_EFFORT,
     EffortId,
     ModelCatalog,
     ModelId,
     load_bundled_catalog,
-    validate_legacy_role_selection,
     validate_model_selection,
     validate_profile_selection,
 )
-from .profiles import ProfileId, Role, resolve_profiles
+from .profiles import BUILTIN_PROFILES, ProfileId, resolve_profiles
 from .queue import DIFF_ARTIFACT, MAX_TASK_PATHS, Instruction, Parallelism, Task, validate_path
 
 
@@ -35,20 +33,20 @@ class GitSource:
     repo: Path
     base: str
     head: str = "HEAD"
+    single_commit: bool = False
 
 
 class Attachment(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
     path: str
     file: Path
 
 
 class TaskSpec(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
     project: str
     profile: ProfileId | None = None
     model: ModelId | None = None
-    role: Role | None = None
     effort: EffortId | None = None
     instruction_file: Path
     include: tuple[str, ...]
@@ -57,25 +55,22 @@ class TaskSpec(BaseModel):
     @model_validator(mode="after")
     def validate_selector(self):
         fields = self.model_fields_set
-        for name in ("profile", "model", "role", "effort"):
+        for name in ("profile", "model", "effort"):
             if name in fields and getattr(self, name) is None:
                 raise ValueError(f"{name} must not be null.")
         if self.profile is not None:
-            if any(name in fields for name in ("model", "role", "effort")):
-                raise ValueError("Provide either profile or model/role/effort, not both.")
+            if any(name in fields for name in ("model", "effort")):
+                raise ValueError("Provide either profile or model/effort, not both.")
             return self
         if self.model is not None:
             return self
-        if self.role is not None:
-            return self
         if self.effort is not None:
-            raise ValueError("Provide profile, model, or role; effort alone is not a selector.")
-        raise ValueError("Provide profile, model, or role.")
+            raise ValueError("Provide profile or model; effort alone is not a selector.")
+        raise ValueError("Provide profile or model.")
 
 
 @dataclass(frozen=True)
 class _ResolvedSelection:
-    role: Role
     model: ModelId
     effort: EffortId
     profile_id: str | None = None
@@ -86,24 +81,35 @@ def _resolve_spec_selection(
 ) -> _ResolvedSelection:
     if spec.profile is not None:
         profile = resolved_profiles[spec.profile]
-        validate_profile_selection(catalog, profile.model, profile.effort)
+        validate_profile_selection(
+            catalog, profile.model, profile.effort,
+            builtin_profile=spec.profile if spec.profile in BUILTIN_PROFILES else None,
+        )
         return _ResolvedSelection(
-            role=profile.role, model=profile.model, effort=profile.effort, profile_id=profile.profile_id,
+            model=profile.model, effort=profile.effort, profile_id=profile.profile_id,
         )
-    if spec.model is not None:
-        role = spec.role if spec.role is not None else "reviewer"
-        role, model, effort = validate_model_selection(
-            catalog, spec.model, effort=spec.effort, role=role,
-        )
-        return _ResolvedSelection(role=role, model=model, effort=effort)
-    assert spec.role is not None
-    role, model, effort = validate_legacy_role_selection(
-        catalog, role=spec.role, effort=spec.effort,
-    )
-    return _ResolvedSelection(role=role, model=model, effort=effort)
+    assert spec.model is not None
+    model, effort = validate_model_selection(catalog, spec.model, effort=spec.effort)
+    return _ResolvedSelection(model=model, effort=effort)
 
 
 _specs = TypeAdapter(list[TaskSpec])
+
+
+def _spec_validation_reason(error: ValidationError) -> str:
+    details = error.errors(include_input=False, include_context=False, include_url=False)
+    if details and details[0]["type"] == "json_invalid":
+        return "Invalid JSON in task spec file."
+    issues: list[str] = []
+    for issue in details:
+        location = ".".join(str(part) for part in issue["loc"]) or "task"
+        message = issue["msg"]
+        if message.startswith("Value error, "):
+            message = message[len("Value error, "):]
+        entry = f"{location}: {message}"
+        if entry not in issues:
+            issues.append(entry)
+    return "Invalid task spec: " + "; ".join(issues) + "."
 
 
 def load_task_specs(path: Path) -> tuple[TaskSpec, ...]:
@@ -111,11 +117,19 @@ def load_task_specs(path: Path) -> tuple[TaskSpec, ...]:
     text = path.read_bytes().decode("utf-8")
     try:
         load_unique_json(text, document="Task spec file")
-    except (JSONDecodeError, RecursionError) as error:
-        _specs.validate_json(text)  # Preserve the schema reader's diagnostic for malformed JSON.
+    except JSONDecodeError as error:
+        try:
+            _specs.validate_json(text)
+        except ValidationError as validation:
+            raise ValueError(_spec_validation_reason(validation)) from error
+        raise ValueError("Task spec file is not valid JSON.") from error
+    except RecursionError as error:
         raise ValueError("Task spec file is not valid JSON.") from error
     # Keep the task schema's JSON validation, including rejection of lone surrogates.
-    specs = _specs.validate_json(text)
+    try:
+        specs = _specs.validate_json(text)
+    except ValidationError as error:
+        raise ValueError(_spec_validation_reason(error)) from None
     return tuple(spec.model_copy(update={
         "instruction_file": parent / spec.instruction_file,
         "artifacts": tuple(artifact.model_copy(update={"file": parent / artifact.file}) for artifact in spec.artifacts),
@@ -167,8 +181,11 @@ class _PinnedSource:
         root = Path(self._git("rev-parse", "--show-toplevel").decode("utf-8").rstrip("\n")).resolve()
         if root != self._repo:
             raise ValueError("--repo must point to the Git worktree root.")
-        self._base = self._commit(source.base)
-        self._head = self._commit(source.head)
+        if source.single_commit:
+            self._base = self._head = self._commit(source.base)
+        else:
+            self._base = self._commit(source.base)
+            self._head = self._commit(source.head)
         self._blobs: dict[bytes, str] = {}
 
     def _git(self, *arguments: str) -> bytes:
@@ -255,7 +272,7 @@ def prepare_tasks(
         for attachment in spec.artifacts:
             artifacts[attachment.path] = attachment.file.read_text(encoding="utf-8")
         kwargs = {
-            "role": selection.role, "model": selection.model, "effort": selection.effort,
+            "task_version": 2, "model": selection.model, "effort": selection.effort,
             "project": spec.project, "instruction": instruction, "allowed_paths": paths,
             "artifacts": artifacts, "committed_paths": list(spec.include),
         }
@@ -265,37 +282,52 @@ def prepare_tasks(
     return tuple(tasks)
 
 
-def prepare_task(repo: Path, role: str | None, project: str, effort: str | None, instruction: Path,
-                 base: str, head: str, includes: list[str], *, attachments: list[str] | None = None,
-                 profile: str | None = None, model: str | None = None,
-                 profiles_file: str | os.PathLike[str] | None = None,
-                 config: str | os.PathLike[str] | None = None,
-                 catalog: ModelCatalog | None = None) -> Task:
+def prepare_task(
+    repo: Path, project: str, instruction: Path, includes: Sequence[str], *,
+    profile: str | None = None, model: str | None = None, effort: str | None = None,
+    base: str | None = None, head: str | None = None, at: str | None = None,
+    attachments: list[str] | None = None,
+    profiles_file: str | os.PathLike[str] | None = None,
+    config: str | os.PathLike[str] | None = None,
+    catalog: ModelCatalog | None = None,
+) -> Task:
+    if profile is not None and (model is not None or effort is not None):
+        raise ValueError("--profile cannot be combined with --model or --effort.")
+    if profile is None and model is None:
+        if effort is not None:
+            raise ValueError("--effort requires --model NAME.")
+        raise ValueError("Choose --profile NAME or --model NAME.")
+    if at is not None:
+        if base is not None or head is not None:
+            raise ValueError("--at cannot be combined with --base or --head.")
+        source = GitSource(repo, at, at, single_commit=True)
+    else:
+        if base is None:
+            if head is not None:
+                raise ValueError("--head requires --base.")
+            raise ValueError("Choose --at REF or --base REF.")
+        source = GitSource(repo, base, "HEAD" if head is None else head)
     artifacts = []
     for attachment in attachments or ():
-        destination, separator, source = attachment.partition("=")
-        if not separator or not source:
+        destination, separator, source_file = attachment.partition("=")
+        if not separator or not source_file:
             raise ValueError("Pass attachments as --artifact ARTIFACT_PATH=LOCAL_FILE.")
-        artifacts.append(Attachment(path=destination, file=Path(source)))
+        artifacts.append(Attachment(path=destination, file=Path(source_file)))
+    fields: dict = {"project": project}
     if profile is not None:
-        if model is not None or role is not None or effort is not None:
-            raise ValueError("Provide either profile or model/role/effort, not both.")
-        spec = TaskSpec(
-            project=project, profile=profile, instruction_file=instruction, include=includes, artifacts=artifacts,
-        )
+        fields["profile"] = profile
     else:
-        fields = {"project": project}
-        if model is not None:
-            fields["model"] = model
-        if role is not None:
-            fields["role"] = role
+        fields["model"] = model
         if effort is not None:
             fields["effort"] = effort
-        if model is None and role is None:
-            raise ValueError("Provide profile, model, or role.")
-        spec = TaskSpec(**fields, instruction_file=instruction, include=includes, artifacts=artifacts)
+    try:
+        spec = TaskSpec(
+            **fields, instruction_file=instruction, include=includes, artifacts=artifacts,
+        )
+    except ValidationError as error:
+        raise ValueError(_spec_validation_reason(error)) from None
     task, = prepare_tasks(
-        GitSource(repo, base, head), (spec,), profiles_file=profiles_file, config=config, catalog=catalog,
+        source, (spec,), profiles_file=profiles_file, config=config, catalog=catalog,
     )
     return task
 

@@ -11,7 +11,7 @@ Run `PYTHONDONTWRITEBYTECODE=1 "$cli" --json-errors --config "$config" doctor --
 
 ## Layer 1b: Local worker startup check (stateful)
 
-Starting `babojubus worker` opens the configured SQLite database and creates the database file/schema if absent. Run this check only when no worker service is already running and DB initialization is intended: confirm `"$cli" --json-errors --config "$config" worker --oauth` (or bearer mode for local tests) starts cleanly on `127.0.0.1:<port>` without config or auth-verifier errors.
+Starting `babojubus worker` opens the configured SQLite database and atomically initializes the fresh v2 database/sentinel if absent. Legacy or unknown databases are refused without mutation, so use a fresh `database` path for v2. Run this check only when no worker service is already running and DB initialization is intended: confirm `"$cli" --json-errors --config "$config" worker --oauth` (or bearer mode for local tests) starts cleanly on `127.0.0.1:<port>` without config or auth-verifier errors.
 
 ## Layer 2 & Layer 3: Authorized live connection tests
 
@@ -26,7 +26,7 @@ Keep one frozen set of trusted bindings (`$cli`, `$config`, `$worker`, fresh non
      ```sh
      head="$(env -i PATH="$PATH" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 git --no-replace-objects -C "$repo_root" rev-parse --verify --end-of-options 'HEAD^{commit}')" || exit 1
      "$cli" --json-errors prepare --repo "$repo_root" --project "$project" \
-       --role reviewer --effort medium --instruction-file "$work/task-1.md" \
+       --model gpt-6.3-astra --effort high --instruction-file "$work/task-1.md" \
        --base "$head" --head "$head" --include="$test_file" > "$work/task-1.json"
      ```
 2. **Pre-dispatch inspection (required before sending):**

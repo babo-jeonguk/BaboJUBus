@@ -27,7 +27,6 @@ EffortId = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_-]{0,31}$")]
 
 DEFAULT_MODEL: Final = "gpt-6.3-astra"
 DEFAULT_EFFORT: Final = "high"
-LEGACY_EFFORTS: Final = frozenset(("medium", "high"))
 EFFORT_ORDER: Final = ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 CATALOG_RESOURCE: Final = "codex_models.json"
 MAX_CATALOG_BYTES: Final = 8 * 1024 * 1024
@@ -314,18 +313,18 @@ def _valid_efforts_text(record: ModelRecord) -> str:
 
 
 def validate_model_selection(
-    catalog: ModelCatalog, model_id: str, *, effort: str | None = None, role: str = "reviewer",
-) -> tuple[str, str, str]:
+    catalog: ModelCatalog, model_id: str, *, effort: str | None = None,
+) -> tuple[str, str]:
     record = catalog.find(model_id)
     if record is None:
         raise ValueError(
             f"Unknown model '{model_id}' in catalog {catalog.describe()}. "
-            "Use --profile or a raw task for private/custom requests."
+            "Use --profile or a raw v2 task for private/custom requests."
         )
     if record.visibility != "list":
         raise ValueError(
             f"Model '{model_id}' is hidden in catalog {catalog.describe()}; direct --model selection requires a listed model. "
-            "Use a custom profile or raw task for private/custom requests."
+            "Use a custom profile or raw v2 task for private/custom requests."
         )
     selected_effort = effort if effort is not None else record.default_effort
     if selected_effort not in record.supported_efforts:
@@ -333,36 +332,27 @@ def validate_model_selection(
             f"Unsupported effort '{selected_effort}' for model '{model_id}' in catalog {catalog.describe()}; "
             f"valid efforts: {_valid_efforts_text(record)}."
         )
-    return role, model_id, selected_effort
+    return model_id, selected_effort
 
 
-def validate_legacy_role_selection(
-    catalog: ModelCatalog, *, role: str, effort: str | None = None,
-) -> tuple[str, str, str]:
-    selected_effort = effort if effort is not None else DEFAULT_EFFORT
-    if selected_effort in LEGACY_EFFORTS:
-        return role, DEFAULT_MODEL, selected_effort
-    record = catalog.find(DEFAULT_MODEL)
-    if record is None:
-        raise ValueError(
-            f"Default model '{DEFAULT_MODEL}' is missing from catalog {catalog.describe()}; "
-            f"legacy efforts are limited to: {', '.join(sorted(LEGACY_EFFORTS))}."
-        )
-    if selected_effort not in record.supported_efforts:
-        raise ValueError(
-            f"Unsupported effort '{selected_effort}' for model '{DEFAULT_MODEL}' in catalog {catalog.describe()}; "
-            f"valid efforts: {_valid_efforts_text(record)}."
-        )
-    return role, DEFAULT_MODEL, selected_effort
-
-
-def validate_profile_selection(catalog: ModelCatalog, model_id: str, effort: str) -> None:
+def validate_profile_selection(
+    catalog: ModelCatalog, model_id: str, effort: str, *, builtin_profile: str | None = None,
+) -> None:
     record = catalog.find(model_id)
     if record is None:
-        return
-    if effort in LEGACY_EFFORTS:
+        if builtin_profile is not None:
+            raise ValueError(
+                f"Bundled model catalog packaging error: built-in profile '{builtin_profile}' requires "
+                f"model '{model_id}' in catalog {catalog.describe()}."
+            )
         return
     if effort not in record.supported_efforts:
+        if builtin_profile is not None:
+            raise ValueError(
+                f"Bundled model catalog packaging error: built-in profile '{builtin_profile}' requires "
+                f"supported effort '{effort}' for model '{model_id}' in catalog {catalog.describe()}; "
+                f"valid efforts: {_valid_efforts_text(record)}."
+            )
         raise ValueError(
             f"Unsupported effort '{effort}' for model '{model_id}' in catalog {catalog.describe()}; "
             f"valid efforts: {_valid_efforts_text(record)}."

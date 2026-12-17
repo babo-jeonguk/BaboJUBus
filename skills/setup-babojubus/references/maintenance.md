@@ -48,15 +48,17 @@ Register both the absolute `.exe` launcher with `--config` and the HTTPS proxy/t
 
 ## 2. Upgrades and rollout order
 
-Existing users do not need to recreate `config.json` or SQLite databases for routine upgrades.
+This release is a breaking v2 cutover. Application task wire (`task_version: 2`), manifests (`version: 2`), profiles (`version: 2`), and SQLite storage sentinel (`user_version = 2`) are separate from MCP transport version and require a fresh database path.
 
 1. **Upgrade binaries by lane:**
    - **Option A (`uv tool` / `pipx`):** Run `uv tool upgrade babojubus` or `pipx upgrade babojubus` (for pinned Git refs, reinstall the reviewed `@<commit-or-tag>` with `uv tool install --reinstall ...` or `pipx install --force ...` and verify the installed revision even when the package version string is unchanged).
    - **Option B (source checkout):** Check that the working tree is clean (`git status --short`), run `git fetch --tags origin`, check out the reviewed target `<commit-or-tag>` (`git checkout --detach <commit-or-tag>`, or `git pull --ff-only` only when on an explicitly tracked branch), verify `git rev-parse HEAD` matches the reviewed SHA, and abort before reinstalling editable in the dedicated venv if checkout fails.
-2. **Rollout order:**
-   1. Upgrade readers first: CLI, stdio `dot-bridge-dispatcher` (reconnect sessions), and the installed operational `babojubus` Agent Skill.
-   2. Restart `babojubus worker` after active leases are settled, refresh the custom MCP plugin in ChatGPT, and update Dot custom instructions and separate automation handoffs only with explicit user approval. Use a nonsensitive snapshot-only smoke test; test read-only pinned GitHub access only with non-sensitive material when available.
-3. **Compatibility:** SQLite, configuration, wire format, and previous results require no backfill or migration. Preserve existing `blocked` rows (including legacy `blocked` results with full findings) and preserve original channels for any unresolved batches. Existing queued or claimed tasks keep their original scope; when versions are mixed or rollout state is uncertain, keep to supplied snapshots.
+2. **Rollout order (clean breaking cutover):**
+   1. **Drain v1 before upgrading the queue:** stop v1 admissions; finish queued and claimed work; reconcile submissions, retries, and deliveries. Postpone old work unless an operator explicitly decides otherwise; never auto-requeue old work.
+   2. **Archive v1:** stop old services and keep a consistent private archive of the original `config.json`, SQLite DB, and any `-wal`/`-shm` sidecars for isolated v1 history/recovery. Preserve legacy `blocked` rows (including legacy `blocked` results with full findings) only in that isolated archive. Keep the original config/DB for v1 recovery, never as a v2 rollback target.
+   3. **Start v2 on fresh storage:** use a fresh `database` path and fresh batch IDs. Do not copy tasks, lease tokens, attempts, hashes, or subscriptions; re-establish subscriptions. Distinct service bindings and isolation are required because a v1 binary can ignore the v2 sentinel; never open a v2 database in v1.
+   4. **Upgrade consumers together:** update CLI, stdio `dot-bridge-dispatcher` (reconnect sessions), installed operational Agent Skills, worker MCP plugin, and saved Dot custom instructions and separate automation handoffs together under explicit owner authorization for any live change. Re-discover schemas and verify one nonsensitive snapshot-only smoke test round trip before enabling notices. Test read-only pinned GitHub access only with non-sensitive material when available.
+3. **Compatibility:** Existing queued or claimed v1 tasks keep their original scope in the isolated archive; when versions are mixed or rollout state is uncertain, keep to supplied snapshots. New work must use fresh v2 preparation, screening, approval, manifest, and batch IDs. Never rewrite, strip, downgrade, or substitute an old approved payload; legacy raw tasks fail with `Legacy task format; prepare and approve a new v2 task.`
 
 ## 3. Migrating a checkout-local config/DB (only when needed)
 

@@ -18,7 +18,6 @@ from .doorbell import Channel, Doorbell
 from .manifest import create_manifest, load_approved_manifest
 from .model_catalog import load_bundled_catalog, visible_models
 from .prepare import GitSource, load_task_specs, prepare_task, prepare_tasks, require_private_workspace, save_workspace
-from .profiles import Role
 from .queue import Queue, Task, parse_task_json
 from .server import dispatcher_server, worker_server
 
@@ -90,12 +89,12 @@ def main():
     prepare.add_argument("--tasks-file", type=Path, help="Ordered JSON task specs; requires --output-workspace")
     prepare.add_argument("--project")
     prepare.add_argument("--profile", help="Named profile from profiles.json or a built-in profile")
-    prepare.add_argument("--model", help="Listed Codex model ID; defaults role reviewer and the model's default effort")
-    prepare.add_argument("--role", choices=get_args(Role))
-    prepare.add_argument("--effort", help="Reasoning effort ID validated against the selected model's Codex catalog entry")
+    prepare.add_argument("--model", help="Listed Codex model ID; uses that model's catalog default effort unless --effort is given")
+    prepare.add_argument("--effort", help="Reasoning effort ID validated against the selected model's Codex catalog entry; requires --model")
     prepare.add_argument("--instruction-file", type=Path)
-    prepare.add_argument("--base", required=True)
-    prepare.add_argument("--head", default="HEAD")
+    prepare.add_argument("--at", metavar="REF", help="Pin one existing commit as both base and head; excludes --base/--head")
+    prepare.add_argument("--base", help="Base commit-ish for a comparison (required unless --at is used)")
+    prepare.add_argument("--head", help="Head commit-ish for a comparison; defaults to HEAD with --base")
     prepare.add_argument("--include", action="append", metavar="FILE")
     prepare.add_argument(
         "--artifact", action="append", metavar="ARTIFACT_PATH=LOCAL_FILE",
@@ -162,32 +161,43 @@ def main():
         if args.command == "prepare":
             required = ("project", "instruction_file", "include")
             if args.tasks_file is not None:
-                if any(getattr(args, name) is not None for name in (*required, "role", "model", "effort", "profile", "artifact")):
+                if any(getattr(args, name) is not None for name in (*required, "model", "effort", "profile", "artifact")):
                     prepare.error("--tasks-file cannot be combined with single-task options.")
                 if not args.output_workspace:
                     prepare.error("--tasks-file requires --output-workspace.")
             else:
-                if args.profile is not None and (args.role is not None or args.model is not None or args.effort is not None):
-                    prepare.error("--profile cannot be combined with --role, --model, or --effort.")
-                if args.profile is None and args.role is None and args.model is None:
+                if args.profile is not None and (args.model is not None or args.effort is not None):
+                    prepare.error("--profile cannot be combined with --model or --effort.")
+                if args.profile is None and args.model is None:
                     if args.effort is not None:
-                        prepare.error("--effort requires --role, --model, or --profile.")
-                    prepare.error("the following arguments are required: --role, --model, or --profile")
+                        prepare.error("--effort requires --model NAME.")
+                    prepare.error("Choose --profile NAME or --model NAME.")
                 missing = ["--" + name.replace("_", "-") for name in required if getattr(args, name) is None]
                 if missing:
                     prepare.error("the following arguments are required: " + ", ".join(missing))
+            if args.at is not None and (args.base is not None or args.head is not None):
+                prepare.error("--at cannot be combined with --base or --head.")
+            if args.at is None and args.base is None:
+                if args.head is not None:
+                    prepare.error("--head requires --base.")
+                prepare.error("Choose --at REF or --base REF.")
+            if args.at is not None:
+                source = GitSource(args.repo, args.at, args.at, single_commit=True)
+            else:
+                source = GitSource(args.repo, args.base, "HEAD" if args.head is None else args.head)
             if args.output_workspace:
                 require_private_workspace()
             if args.tasks_file is not None:
                 tasks = prepare_tasks(
-                    GitSource(args.repo, args.base, args.head), load_task_specs(args.tasks_file),
+                    source, load_task_specs(args.tasks_file),
                     profiles_file=args.profiles_file, config=args.config,
                 )
             else:
                 tasks = (prepare_task(
-                    args.repo, args.role, args.project, args.effort, args.instruction_file,
-                    args.base, args.head, args.include, attachments=args.artifact, profile=args.profile,
-                    model=args.model, profiles_file=args.profiles_file, config=args.config,
+                    args.repo, args.project, args.instruction_file, args.include,
+                    profile=args.profile, model=args.model, effort=args.effort,
+                    base=args.base, head=args.head, at=args.at,
+                    attachments=args.artifact, profiles_file=args.profiles_file, config=args.config,
                 ),)
             if args.output_workspace:
                 files = save_workspace(tasks)

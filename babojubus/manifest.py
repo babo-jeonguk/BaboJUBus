@@ -18,7 +18,7 @@ from .queue import Task, parse_task_json
 
 
 MANIFEST_NAME = "manifest.json"
-MANIFEST_VERSION = 1
+MANIFEST_VERSION = 2
 BINDING_KEYS = ("cli", "config", "batch_id", "worker", "channel", "work")
 MANIFEST_KEYS = frozenset(("version", *BINDING_KEYS, "tasks"))
 TASK_KEYS = frozenset(("path", "sha256"))
@@ -191,7 +191,7 @@ def create_manifest(
     work_real = _validate_private_work_directory(work)
     task_entries = []
     seen: set[Path] = set()
-    for raw in tasks:
+    for index, raw in enumerate(tasks, start=1):
         if not raw.is_absolute():
             raise ValueError("Task paths must be absolute.")
         if _has_control(str(raw)):
@@ -207,6 +207,10 @@ def create_manifest(
             raise ValueError("Task paths must be unique.")
         seen.add(resolved)
         data = _regular_file(resolved, parent=work_real, name="Task file", max_bytes=MAX_TASK_BYTES)
+        try:
+            parse_task_json(data)
+        except (ValueError, UnicodeDecodeError) as error:
+            raise ValueError(f"Task file {index} is not a valid v2 task JSON: {error}.") from None
         task_entries.append({"path": str(resolved), "sha256": _sha256(data)})
     manifest = {
         "version": MANIFEST_VERSION,
