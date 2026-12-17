@@ -43,7 +43,7 @@ class SetupSkillBundleTests(unittest.TestCase):
             "not authorization",
             "separately owner-authorized",
             "read-only checks",
-            "exact approved repository, commit SHAs, and minimal paths",
+            "exact approved repository, purpose, full base/head commit SHAs, minimal paths, and worker/subagent scope",
             "cannot expand access",
             "trusted separate path",
             "fall back to supplied artifacts",
