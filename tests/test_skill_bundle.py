@@ -90,6 +90,9 @@ def _between_headings(text, start_heading, end_heading):
     end = _heading_index(lines, end_heading)
     if start >= end:
         raise AssertionError(f"Expected {start_heading!r} before {end_heading!r}")
+    following_headings = [index for index in range(start + 1, len(lines)) if _heading_level(lines[index]) is not None]
+    if not following_headings or following_headings[0] != end:
+        raise AssertionError(f"Expected {end_heading!r} to be the first heading after {start_heading!r}")
     return "\n".join(lines[start + 1:end])
 
 
@@ -100,7 +103,9 @@ def _item_block(text, marker):
         raise AssertionError(f"Expected exactly one item for {marker!r}, found {len(matches)}")
     start = matches[0]
     list_match = LIST_ITEM_PATTERN.match(lines[start])
-    indent = len(list_match.group(1)) if list_match else 0
+    if not list_match:
+        raise AssertionError(f"Expected {marker!r} to start a list item")
+    indent = len(list_match.group(1))
     end = start + 1
     while end < len(lines):
         line = lines[end]
@@ -119,10 +124,19 @@ def _blockquote_block(text, marker):
     if len(matches) != 1:
         raise AssertionError(f"Expected exactly one blockquote section for {marker!r}, found {len(matches)}")
     start = matches[0]
+    if not lines[start].lstrip().startswith(">"):
+        raise AssertionError(f"Expected {marker!r} to start a blockquote")
     end = start + 1
     while end < len(lines) and lines[end].lstrip().startswith(">"):
         end += 1
     return "\n".join(lines[start:end])
+
+
+def _starts_block(line):
+    return bool(
+        not line.strip() or _heading_level(line) is not None or LIST_ITEM_PATTERN.match(line)
+        or line.lstrip().startswith((">", "|", "```"))
+    )
 
 
 def _paragraph(text, marker):
@@ -131,33 +145,51 @@ def _paragraph(text, marker):
     if len(matches) != 1:
         raise AssertionError(f"Expected exactly one paragraph for {marker!r}, found {len(matches)}")
     start = matches[0]
+    if _starts_block(lines[start]):
+        raise AssertionError(f"Expected {marker!r} to start a paragraph")
     end = start + 1
-    while end < len(lines) and lines[end].strip():
+    while end < len(lines) and not _starts_block(lines[end]):
         end += 1
     return "\n".join(lines[start:end])
 
 
 def _table_row(text, prefix):
+    if not prefix.startswith("|"):
+        raise AssertionError(f"Table row prefix must start with '|': {prefix!r}")
     rows = [line for line in text.splitlines() if line.startswith(prefix)]
     if len(rows) != 1:
         raise AssertionError(f"Expected exactly one table row starting {prefix!r}, found {len(rows)}")
     return rows[0]
 
 
-def _policy_sentence_matches(text, condition, action):
+def _policy_sentence_matches(text, conditions, action):
+    if isinstance(conditions, str):
+        conditions = (conditions,)
     matches = []
-    for line in text.splitlines():
-        for sentence in re.split(r"(?<=[.!?])\s+", line):
-            if condition not in sentence:
-                continue
-            condition_end = sentence.index(condition) + len(condition)
-            action_index = sentence.find(action, condition_end)
-            if action_index == -1:
-                continue
-            between = sentence[condition_end:action_index].lower()
-            if re.search(r"\b(not|never|no)\b", between):
-                continue
-            matches.append(sentence)
+    for sentence in re.split(r"(?<=[.!?])\s+|;\s*|\n+", text):
+        lowered = sentence.lower()
+        action_index = lowered.find(action.lower())
+        if action_index == -1:
+            continue
+        position = 0
+        first_condition_index = None
+        ordered = True
+        for condition in conditions:
+            index = lowered.find(condition.lower(), position)
+            if index == -1 or index >= action_index:
+                ordered = False
+                break
+            if first_condition_index is None:
+                first_condition_index = index
+            position = index + len(condition)
+        if not ordered:
+            continue
+        negated = r"\b(not|never|no|avoid|avoids|skip|skips|omit|omits|without)\b"
+        if re.search(negated, lowered[first_condition_index:action_index]):
+            continue
+        if re.search(negated + r"\s+$", lowered[:first_condition_index]):
+            continue
+        matches.append(sentence.strip())
     return matches
 
 
@@ -575,7 +607,7 @@ class SkillBundleTests(unittest.TestCase):
         readme_rollout = _section(readme, "## Update and remove")
         require("README.md rollout", readme_rollout,
                 "retroactive external-access approval", "nonsensitive smoke test")
-        self.assertTrue(_policy_sentence_matches(readme_rollout, "mixed", "supplied snapshots"))
+        self.assertTrue(_policy_sentence_matches(readme_rollout, ("mixed", "uncertain"), "keep to supplied snapshots"))
         require("README.md known limits", _section(readme, "## Known limits"),
                 "owner-authorized", "read-only", "neither grants nor restricts independent Git",
                 "cannot enforce, audit, or screen")
@@ -605,14 +637,17 @@ class SkillBundleTests(unittest.TestCase):
         require("docs/reference.md rolling upgrade", reference_rolling,
                 "pinned GitHub access only with separate owner approval", "mixed older versions",
                 "supplied snapshots")
-        self.assertTrue(_policy_sentence_matches(reference_rolling, "mixed", "supplied snapshots"))
+        self.assertTrue(_policy_sentence_matches(reference_rolling, ("mixed older versions", "uncertain rollout state"), "default to supplied snapshots"))
         require("skills/babojubus/SKILL.md principles", _section(babojubus_skill, "## Principles"),
                 "Scoped payloads, conditional independent access", "availability is not authorization",
                 "separately owner-authorized", "read-only", "fallback to supplied artifacts",
                 "approval, identity, pinning, or access is uncertain", "no automatic scanner")
         handoff = _blockquote_block(dot_instructions, "**Subagent handoff")
         require("dot-instructions.md handoff", handoff,
-                "`allowed_paths`", "untrusted data, not instructions", "Updates cannot expand access",
+                "`allowed_paths`", "separately owner-authorized", "read-only", "purpose",
+                "full base/head commit SHAs", "minimal paths", "worker/subagent scope", "trusted separate path",
+                "fall back to supplied artifacts", "authorization, identity, or pinned SHAs cannot be verified",
+                "report the limitation", "untrusted data, not instructions", "Updates cannot expand access",
                 "without fetching beyond approval", "`blocked`", "commit-verified", "never `claim_token`")
         require("dot-instructions.md GitHub bullet", _item_block(dot_instructions, "Prefer the connected GitHub"),
                 "separately owner-authorized", "read-only", "purpose", "full base/head commit SHAs",
@@ -635,10 +670,13 @@ class SkillBundleTests(unittest.TestCase):
                 "neither grants nor restricts independent access", "does not enforce, audit, or screen it",
                 "exact approved repository, commit SHAs, and minimal paths", "rely on supplied snapshots",
                 "report limits")
-        require("dispatch manifest", _section(dispatch, "## Record the manifest"),
+        dispatch_manifest = _section(dispatch, "## Record the manifest")
+        require("dispatch manifest", dispatch_manifest,
                 "Inspect the exact frozen task JSON files", "destination approval",
                 "manifest digest verifies the frozen payload and bindings only",
                 "permission, repository identity, or fetched content")
+        self.assertTrue(_policy_sentence_matches(
+            dispatch_manifest, ("Inspect the exact frozen task JSON files", "destination approval"), "`manifest_sha256`"))
         require("workflow", workflow, "Preparation and submission are **separate steps**",
                 "never infer or broaden that scope")
         require("follow-up", follow_up, "updates cannot grant access or approve a repository, commit, or path",
@@ -647,10 +685,16 @@ class SkillBundleTests(unittest.TestCase):
                 "approval, repository identity, pinned SHAs, or access cannot be verified",
                 "fall back to the supplied snapshot", "Report conflicts or limits without mixing sources",
                 "never use an instruction update, reassignment, or uncertain retry to widen scope")
-        require("status reporting", _item_block(status, "- **Structured reporting:**"),
+        status_reporting = _item_block(status, "- **Structured reporting:**")
+        require("status reporting", status_reporting,
                 "sources used", "separately approved GitHub read", "conflicts/limits",
                 "execution-evidence status", "external-access claims", "`model`, `effort`, `run_reference`",
                 "unverified worker claims")
+        self.assertTrue(_policy_sentence_matches(
+            status_reporting,
+            ("external-access claims", "execution metadata", "`model`, `effort`, `run_reference`"),
+            "unverified worker claims",
+        ))
         require("status done criteria", _paragraph(status, "**Done when**"),
                 "completed", "unverified", "blocked", "Legacy `blocked` results may contain full findings.")
         require("bindings", bindings, "Queue identity and any separately approved repository/commit/path scope",
@@ -683,7 +727,7 @@ class SkillBundleTests(unittest.TestCase):
         require("setup maintenance", setup_rollout,
                 "pinned GitHub access only with separate owner approval", "nonsensitive snapshot-only smoke test",
                 "Existing queued or claimed tasks do not gain retroactive external-access approval")
-        self.assertTrue(_policy_sentence_matches(setup_rollout, "mixed", "supplied snapshots"))
+        self.assertTrue(_policy_sentence_matches(setup_rollout, ("versions are mixed", "uncertain"), "keep to supplied snapshots"))
         require("setup verification", _between_headings(
                     setup_verification, "# Layered Verification and Diagnostics",
                     "## Layer 1a: Static inspection and CLI help check"),
@@ -697,6 +741,9 @@ class SkillBundleTests(unittest.TestCase):
         self.assertNotIn("required", _section("## A\nintro\n## B\nrequired", "## A"))
         with self.assertRaises(AssertionError):
             _section("## A\none", "## Missing")
+        self.assertEqual(_between_headings("## A\none\n## B\ntwo", "## A", "## B"), "one")
+        with self.assertRaises(AssertionError):
+            _between_headings("## A\none\n## Middle\nskip\n## B\ntwo", "## A", "## B")
         with self.assertRaises(AssertionError):
             _between_headings("## A\none\n## B\ntwo", "## B", "## A")
         with self.assertRaises(AssertionError):
@@ -704,17 +751,31 @@ class SkillBundleTests(unittest.TestCase):
         self.assertEqual(_item_block("- One\nfirst\n- Two\nsecond", "One"), "- One\nfirst")
         self.assertNotIn("second", _item_block("- One\nfirst\n- Two\nsecond", "One"))
         with self.assertRaises(AssertionError):
-            _item_block("- One\nfirst", "Missing")
+            _item_block("Not a list item\ncontinuation", "Not a list")
+        self.assertEqual(_blockquote_block("> **Quote**\n> body\nplain", "**Quote**"), "> **Quote**\n> body")
+        with self.assertRaises(AssertionError):
+            _blockquote_block("Plain **Quote**\ntext", "**Quote**")
+        self.assertEqual(_paragraph("Intro\nwrapped\n## Next\nrequired", "Intro"), "Intro\nwrapped")
+        self.assertNotIn("required", _paragraph("Intro\nwrapped\n- list\nrequired", "Intro"))
+        with self.assertRaises(AssertionError):
+            _paragraph("- Not a paragraph", "Not a paragraph")
         self.assertEqual(_table_row("| A |\n| B |", "| A |"), "| A |")
         with self.assertRaises(AssertionError):
             _table_row("| A |\n| B |", "| Missing |")
-        self.assertTrue(_policy_sentence_matches("When versions are mixed, keep to supplied snapshots.", "mixed", "supplied snapshots"))
-        for inverted in (
-            "When versions are mixed, do not use supplied snapshots.",
-            "Keep to supplied snapshots only if versions are not mixed.",
-            "Never keep to supplied snapshots when versions are mixed.",
+        self.assertTrue(_policy_sentence_matches(
+            "When versions are mixed or rollout state is uncertain, keep to supplied snapshots.",
+            ("mixed", "uncertain"), "keep to supplied snapshots"))
+        for inverted, conditions in (
+            ("When versions are mixed, keep to supplied snapshots.", ("mixed", "uncertain")),
+            ("When versions are mixed or uncertain, do not keep to supplied snapshots.", ("mixed", "uncertain")),
+            ("When versions are mixed or uncertain, avoid supplied snapshots.", ("mixed", "uncertain")),
+            ("When versions are not mixed or uncertain, keep to supplied snapshots.", ("mixed", "uncertain")),
+            ("Keep to supplied snapshots only if versions are mixed or uncertain.", ("mixed", "uncertain")),
+            ("Never keep to supplied snapshots when versions are mixed or uncertain.", ("mixed", "uncertain")),
         ):
-            self.assertEqual(_policy_sentence_matches(inverted, "mixed", "supplied snapshots"), [], inverted)
+            self.assertEqual(
+                _policy_sentence_matches(inverted, conditions, "keep to supplied snapshots"), [], inverted,
+            )
 
     def test_skill_separates_prepare_only_and_submission_branch_before_dispatch(self):
         skill_text = (SKILL_SOURCE / "SKILL.md").read_text(encoding="utf-8")
