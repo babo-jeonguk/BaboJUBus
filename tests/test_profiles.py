@@ -162,37 +162,37 @@ class ProfileTests(unittest.TestCase):
     def test_duplicate_private_profile_key_is_redacted(self):
         self.write_catalog(
             '{"version":1,"profiles":{'
-            '"secret-profile-id":{"role":"reviewer","model":"m"},'
-            '"secret-profile-id":{"role":"reviewer","model":"m"}}}',
+            '"private-profile-id-marker":{"role":"reviewer","model":"m"},'
+            '"private-profile-id-marker":{"role":"reviewer","model":"m"}}}',
             as_text=True,
         )
         with self.assertRaisesRegex(
             ValueError, r"^The profiles file contains a duplicate JSON key\.$",
         ) as error:
             load_catalog(self.path)
-        self.assertNotIn("secret-profile-id", str(error.exception))
+        self.assertNotIn("private-profile-id-marker", str(error.exception))
 
     def test_loader_sanitizes_schema_errors_and_enforces_catalog_limits(self):
-        secrets = {
+        hidden_entries = {
             "private-profile-id": {
-                "role": "reviewer", "model": "secret-model-value", "effort": "low", "extra": "secret-extra",
+                "role": "reviewer", "model": "private-model-marker", "effort": "low", "extra": "private-extra-marker",
             },
         }
-        for value, secret in (
-            ({"version": 2, "profiles": {}}, "secret-version"),
+        for value, private_value in (
+            ({"version": 2, "profiles": {}}, "private-version-marker"),
             ({"version": 1, "profiles": {"reviewer": {"role": "reviewer", "model": "m"}}}, "reviewer"),
             ({"version": 1, "profiles": {"bad id": {"role": "reviewer", "model": "m"}}}, "bad id"),
-            ({"version": 1, "profiles": secrets}, "private-profile-id"),
-            ({"version": 1, "profiles": {}, "extra": "secret-top-level"}, "secret-top-level"),
-            ({"version": 1, "profiles": {"p": {"role": "writer", "model": "secret-model"}}}, "secret-model"),
+            ({"version": 1, "profiles": hidden_entries}, "private-profile-id"),
+            ({"version": 1, "profiles": {}, "extra": "private-top-level-marker"}, "private-top-level-marker"),
+            ({"version": 1, "profiles": {"p": {"role": "writer", "model": "private-model-marker"}}}, "private-model-marker"),
         ):
-            with self.subTest(secret=secret):
+            with self.subTest(private_value=private_value):
                 self.write_catalog(value)
                 with self.assertRaises(ValueError) as error:
                     load_catalog(self.path)
                 self.assertIn("Invalid profiles file", str(error.exception))
-                self.assertNotIn(secret, str(error.exception))
-                self.assertNotIn("secret-", str(error.exception))
+                self.assertNotIn(private_value, str(error.exception))
+                self.assertNotIn("private-", str(error.exception))
 
         at_limit = {
             "version": 1,
@@ -235,7 +235,7 @@ class ProfileTests(unittest.TestCase):
             path = directory / "profiles.json"
             path.write_text(json.dumps({
                 "version": 1,
-                "profiles": {"secret-profile": {"role": "reviewer", "model": "secret-model"}},
+                "profiles": {"private-profile": {"role": "reviewer", "model": "private-model-marker"}},
             }), encoding="utf-8")
             if os.name == "posix":
                 os.chmod(path, 0o600)
