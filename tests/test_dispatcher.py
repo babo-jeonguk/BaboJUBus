@@ -11,17 +11,17 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from mcp import ClientSession, StdioServerParameters
-from mcp.client.stdio import stdio_client
+from mcp import Client, StdioServerParameters
 
 from babojubus._storage import _Store
 from babojubus.config import Config
 from babojubus.dispatcher import Dispatcher
 from babojubus.doorbell import Doorbell
+from babojubus.errors import BridgeError, BridgeRejection, PublicBridgeError
 from babojubus.mcp_events import EventSubscriptions
 from babojubus.queue import Queue, Result
 from test_doorbell import INBOX, PASSWORD_ENV, SENDER, TASK, ScriptedSMTPFactory
-from babojubus.server import dispatcher_server
+from babojubus.server import bridge_call, dispatcher_server
 from test_mcp_events import URL, ScriptedCallback, during_reserved_write, signing_secret
 
 
@@ -514,6 +514,66 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
             }],
         })
 
+    async def test_bridge_call_exposes_only_public_rejections(self):
+        from mcp.server.mcpserver.exceptions import ToolError
+
+        async def public_async():
+            raise BridgeRejection("Public async rejection.")
+
+        def public_sync():
+            raise PublicBridgeError("UNKNOWN_WORKER", "Unknown worker.")
+
+        def public_thread():
+            raise BridgeRejection("Public thread rejection.")
+
+        async def internal_async():
+            raise ValueError("sensitive internal detail")
+
+        def internal_sync():
+            raise ValueError("sensitive internal detail")
+
+        def cli_only():
+            raise BridgeError("CONFIG_INVALID", "/private/config.json is invalid.")
+
+        for call, message in (
+            (lambda: bridge_call(public_async), "Public async rejection."),
+            (lambda: bridge_call(public_sync), "Unknown worker."),
+            (lambda: bridge_call(asyncio.to_thread, public_thread), "Public thread rejection."),
+        ):
+            with self.subTest(message=message):
+                with self.assertRaises(ToolError) as caught:
+                    await call()
+                self.assertEqual(str(caught.exception), message)
+        for call, expected in (
+            (lambda: bridge_call(internal_async), ValueError),
+            (lambda: bridge_call(internal_sync), ValueError),
+            (lambda: bridge_call(asyncio.to_thread, internal_sync), ValueError),
+            (lambda: bridge_call(cli_only), BridgeError),
+        ):
+            with self.subTest(call=call):
+                with self.assertRaises(expected) as caught:
+                    await call()
+                self.assertNotIsInstance(caught.exception, ToolError)
+                if expected is ValueError:
+                    self.assertEqual(str(caught.exception), "sensitive internal detail")
+                else:
+                    self.assertIn("/private/config.json", str(caught.exception))
+
+        server = dispatcher_server(self.dispatcher)
+        arguments = {
+            "batch_id": "error-map", "worker": "dot", "tasks": [TASK.model_dump()], "channel": "none",
+        }
+        async with Client(server, mode="legacy") as client:
+            with patch.object(self.dispatcher, "batch_send", side_effect=BridgeRejection("Public rejection.")):
+                public = await client.call_tool("bridge_batch_send", arguments)
+            self.assertTrue(public.is_error)
+            self.assertIn("Public rejection.", public.content[0].text)
+            with patch.object(self.dispatcher, "batch_send", side_effect=ValueError("sensitive internal detail")):
+                internal = await client.call_tool("bridge_batch_send", arguments)
+            self.assertTrue(internal.is_error)
+            self.assertNotIn("sensitive internal detail", internal.content[0].text)
+            self.assertIn("Error executing tool bridge_batch_send", internal.content[0].text)
+
     async def test_cli_and_mcp_share_auto_default_and_reject_changed_channel(self):
         config_path = self.root / "config.json"
         config_path.write_text(self.config.model_dump_json())
@@ -528,9 +588,7 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
         server = StdioServerParameters(
             command=command[0], args=[*command[1:], "dispatcher"], env=os.environ.copy(),
         )
-        async with stdio_client(server) as (read, write), ClientSession(read, write) as client:
-            await client.initialize()
-
+        async with Client(server, mode="legacy") as client:
             async def mcp(batch, **arguments):
                 return await client.call_tool("bridge_batch_send", {
                     "batch_id": batch, "worker": "dot", "tasks": [TASK.model_dump()], **arguments,
@@ -540,19 +598,19 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(cli_first.returncode, 0, cli_first.stderr)
             for arguments in ({}, {"channel": "auto"}):
                 replay = await mcp("cli-first", **arguments)
-                self.assertFalse(replay.isError)
-                self.assertEqual(replay.structuredContent, json.loads(cli_first.stdout))
+                self.assertFalse(replay.is_error)
+                self.assertEqual(replay.structured_content, json.loads(cli_first.stdout))
 
             for batch, arguments in (("mcp-default", {}), ("mcp-explicit", {"channel": "auto"})):
                 mcp_first = await mcp(batch, **arguments)
-                self.assertFalse(mcp_first.isError)
+                self.assertFalse(mcp_first.is_error)
                 replay = await cli(batch)
                 self.assertEqual(replay.returncode, 0, replay.stderr)
-                self.assertEqual(json.loads(replay.stdout), mcp_first.structuredContent)
+                self.assertEqual(json.loads(replay.stdout), mcp_first.structured_content)
 
             before = self.queue.status("cli-first")
             conflict = await mcp("cli-first", channel="events")
-            self.assertTrue(conflict.isError)
+            self.assertTrue(conflict.is_error)
             self.assertIn("different submission", conflict.content[0].text)
             self.assertEqual(self.queue.status("cli-first"), before)
             before = self.queue.status("mcp-default")
@@ -567,8 +625,8 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(legacy_cli.returncode, 0, legacy_cli.stderr)
             self.assertEqual(json.loads(legacy_cli.stdout), legacy)
             legacy_mcp = await mcp("legacy", channel="events")
-            self.assertFalse(legacy_mcp.isError)
-            self.assertEqual(legacy_mcp.structuredContent, legacy)
+            self.assertFalse(legacy_mcp.is_error)
+            self.assertEqual(legacy_mcp.structured_content, legacy)
             changed_default = await cli("legacy")
             self.assertEqual(changed_default.returncode, 2)
             self.assertIn("different submission", changed_default.stderr)

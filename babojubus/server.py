@@ -1,22 +1,25 @@
 import asyncio
+import inspect
 from hmac import compare_digest
 from typing import Annotated, Any
 from urllib.parse import urlsplit
 
 import jwt
-from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.settings import AuthSettings
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from pydantic import AnyHttpUrl, Field
 
+from ._identity import authenticated_worker
 from ._subscriptions import EventSubscriptions
 from .config import Config, oauth_workers, worker_tokens
 from .dispatcher import Dispatcher
 from .doorbell import Channel
-from .mcp_events import EventsFastMCP
+from .errors import BridgeRejection
+from .mcp_events import EventsMCPServer
 from .queue import Instruction, Queue, Result, Task
 
 
@@ -75,6 +78,17 @@ CLAIMED_TASK_ID = "Exact task ID from this claim."
 CLAIM_TOKEN = "Private token returned for this task; use only with the bridge."
 
 
+async def bridge_call(function, *args: Any, **kwargs: Any) -> Any:
+    """Map expected bridge-domain rejections to MCP tool errors instead of server crashes."""
+    try:
+        result = function(*args, **kwargs)
+        if inspect.isawaitable(result):
+            result = await result
+        return result
+    except BridgeRejection as error:
+        raise ToolError(str(error)) from error
+
+
 class BearerVerifier:
     def __init__(self, config: Config):
         self.tokens = worker_tokens(config)
@@ -123,8 +137,8 @@ class OAuthVerifier:
         )
 
 
-def dispatcher_server(dispatcher: Dispatcher) -> FastMCP:
-    server = FastMCP("dot-bridge dispatcher", instructions=DISPATCHER_INSTRUCTIONS)
+def dispatcher_server(dispatcher: Dispatcher) -> MCPServer:
+    server = MCPServer("dot-bridge dispatcher", instructions=DISPATCHER_INSTRUCTIONS)
 
     @server.tool(annotations=IDEMPOTENT_NOTIFICATION)
     async def bridge_batch_send(
@@ -138,7 +152,7 @@ def dispatcher_server(dispatcher: Dispatcher) -> FastMCP:
             "this does not restrict independent worker permissions. Retry identical worker, tasks and channel "
             "with the same batch_id; changed submissions conflict. Check status if delivery is unclear."
         )
-        return await dispatcher.batch_send(batch_id, worker, tasks, channel=channel)
+        return await bridge_call(dispatcher.batch_send, batch_id, worker, tasks, channel=channel)
 
     @server.tool(annotations=IDEMPOTENT_NOTIFICATION)
     async def bridge_ring_doorbell(
@@ -151,7 +165,7 @@ def dispatcher_server(dispatcher: Dispatcher) -> FastMCP:
             "Request a reminder for the worker's queued or claimed tasks in this batch without creating work. "
             "Repeat identical arguments with the same request_id; use a fresh ID for a new reminder. Check status if inactive."
         )
-        return await dispatcher.ring_doorbell(batch_id, worker, request_id, channel=channel)
+        return await bridge_call(dispatcher.ring_doorbell, batch_id, worker, request_id, channel=channel)
 
     @server.tool(annotations=IDEMPOTENT_NOTIFICATION)
     async def bridge_add_instruction(
@@ -166,7 +180,7 @@ def dispatcher_server(dispatcher: Dispatcher) -> FastMCP:
             "Artifacts and allowed_paths unchanged; use a new batch for expanded scope. "
             "Retry unchanged with the same request_id. Check status if inactive."
         )
-        return await dispatcher.add_instruction(task_id, request_id, instruction)
+        return await bridge_call(dispatcher.add_instruction, task_id, request_id, instruction)
 
     @server.tool(annotations=IDEMPOTENT_REASSIGNMENT)
     async def bridge_reassign_task(
@@ -179,7 +193,7 @@ def dispatcher_server(dispatcher: Dispatcher) -> FastMCP:
             "and requeue. Request notice to the new worker and any live former claimant. "
             "Revocation cannot recall prior disclosures. Retry unchanged with the same request_id; check status on conflict."
         )
-        return await dispatcher.reassign_task(task_id, request_id, worker)
+        return await bridge_call(dispatcher.reassign_task, task_id, request_id, worker)
 
     @server.tool(annotations=LOCAL_DESTRUCTIVE_WRITE)
     async def bridge_batch_status(batch_id: Annotated[str, Field(description=EXISTING_BATCH)]) -> dict[str, Any]:
@@ -187,14 +201,14 @@ def dispatcher_server(dispatcher: Dispatcher) -> FastMCP:
             "Check a batch for assignments, revisions, progress, results and notice attempts. "
             "Also requeues expired claims globally and clears their progress. Verify batch_id if unknown; poll with backoff."
         )
-        return await asyncio.to_thread(dispatcher.batch_status, batch_id)
+        return await bridge_call(asyncio.to_thread, dispatcher.batch_status, batch_id)
 
     return server
 
 
 def worker_server(
     queue: Queue, config: Config, port: int, *, events: EventSubscriptions, oauth: bool = False,
-) -> EventsFastMCP:
+) -> EventsMCPServer:
     settings = {}
     hosts = [f"127.0.0.1:{port}", f"localhost:{port}"]
     scope = None
@@ -217,7 +231,7 @@ def worker_server(
             "token_verifier": BearerVerifier(config),
             "auth": AuthSettings(issuer_url=AnyHttpUrl(f"http://127.0.0.1:{port}"), resource_server_url=None),
         }
-    server = EventsFastMCP(
+    server = EventsMCPServer(
         "dot-bridge worker", host="127.0.0.1", port=port, stateless_http=True, json_response=True,
         events=events, instructions=WORKER_INSTRUCTIONS,
         max_request_body_size=1024 * 1024,
@@ -229,10 +243,10 @@ def worker_server(
     metadata = {"securitySchemes": [{"type": "oauth2", "scopes": [scope]}]} if scope else None
 
     def worker_identity() -> str:
-        token = get_access_token()
-        if token is None or token.subject is None:
-            raise ValueError("Worker authentication required.")
-        return token.subject
+        try:
+            return authenticated_worker()
+        except BridgeRejection as error:
+            raise ToolError(str(error)) from error
 
     @server.tool(annotations=LOCAL_DESTRUCTIVE_WRITE, meta=metadata)
     async def bridge_claim_tasks(
@@ -244,7 +258,7 @@ def worker_server(
             "Keep tokens private. Repeating can claim other tasks; do not blindly retry a lost response."
         )
         worker = worker_identity()
-        return {"tasks": await asyncio.to_thread(queue.claim, worker, limit, batch_id)}
+        return {"tasks": await bridge_call(asyncio.to_thread, queue.claim, worker, limit, batch_id)}
 
     @server.tool(annotations=READ_ONLY, meta=metadata)
     async def bridge_get_task(
@@ -256,7 +270,7 @@ def worker_server(
             "without renewal. Missing artifacts are not permission to fetch. Repeat on updates; stop if ownership is lost."
         )
         worker = worker_identity()
-        return await asyncio.to_thread(queue.get_task, worker, task_id, claim_token)
+        return await bridge_call(asyncio.to_thread, queue.get_task, worker, task_id, claim_token)
 
     @server.tool(annotations=LOCAL_DESTRUCTIVE_WRITE, meta=metadata)
     async def bridge_report_progress(
@@ -271,7 +285,7 @@ def worker_server(
             "Compare returned revision with the reviewed revision; fetch again if changed."
         )
         worker = worker_identity()
-        return await asyncio.to_thread(queue.progress, worker, task_id, claim_token, progress)
+        return await bridge_call(asyncio.to_thread, queue.progress, worker, task_id, claim_token, progress)
 
     @server.tool(annotations=LOCAL_IDEMPOTENT_WRITE, meta=metadata)
     async def bridge_submit_result(
@@ -292,6 +306,6 @@ def worker_server(
             "stop on lost ownership."
         )
         worker = worker_identity()
-        return await asyncio.to_thread(queue.submit, worker, task_id, claim_token, revision, result)
+        return await bridge_call(asyncio.to_thread, queue.submit, worker, task_id, claim_token, revision, result)
 
     return server

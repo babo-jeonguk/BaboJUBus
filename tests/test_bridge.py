@@ -6,16 +6,18 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import asynccontextmanager
 from pathlib import Path
 from unittest.mock import patch
 
 import httpx
+import httpx2
 import jwt
 from cryptography.hazmat.primitives.asymmetric import rsa
-from mcp import ClientSession, StdioServerParameters
-from mcp.client.stdio import stdio_client
+from mcp import Client, StdioServerParameters
 from mcp.client.streamable_http import streamable_http_client
 from mcp.types import ToolAnnotations
+from mcp.types.version import LATEST_MODERN_VERSION
 
 from babojubus._storage import _Store
 from babojubus.config import Config
@@ -33,6 +35,25 @@ SAMPLE = Task(
     role="reviewer", project="Example", instruction="Review the change.",
     allowed_paths=["main.py"], artifacts={"main.py": "pass\n"},
 )
+
+
+@asynccontextmanager
+async def sdk_http_transport(app, url, *, base_url="http://localhost:8731", headers=None):
+    async with httpx2.AsyncClient(
+        transport=httpx2.ASGITransport(app=app),
+        base_url=base_url,
+        headers=headers,
+        timeout=httpx2.Timeout(30, read=300),
+    ) as http:
+        async with streamable_http_client(url, http_client=http) as streams:
+            yield streams
+
+
+def sdk_http_client(app, url, *, base_url="http://localhost:8731", headers=None):
+    return Client(
+        sdk_http_transport(app, url, base_url=base_url, headers=headers),
+        mode="legacy",
+    )
 
 LOCAL_MUTATION = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False)
 NOTIFICATION = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True)
@@ -202,8 +223,8 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
                 description, annotations, parameters = expected[tool.name]
                 self.assertEqual(tool.description, description)
                 wire_tool = tool.model_dump(by_alias=True, exclude_unset=True)
-                self.assertEqual(wire_tool["annotations"], annotations.model_dump(exclude_unset=True))
-                schema = tool.inputSchema
+                self.assertEqual(wire_tool["annotations"], annotations.model_dump(by_alias=True, exclude_unset=True))
+                schema = tool.input_schema
                 self.assertEqual(
                     set(schema.get("required", [])), parameters.keys() - OPTIONAL_PARAMETERS.get(tool.name, set()),
                 )
@@ -228,8 +249,7 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((prop["type"], prop["minLength"], prop["maxLength"]), ("string", 1, 16000))
 
     async def assert_dispatcher_guidance(self, session):
-        initialized = await session.initialize()
-        self.assertEqual(initialized.instructions, DISPATCHER_INSTRUCTIONS)
+        self.assertEqual(session.instructions, DISPATCHER_INSTRUCTIONS)
         schemas = await self.assert_tool_metadata(session, DISPATCHER_TOOLS)
         for name in ("bridge_batch_send", "bridge_ring_doorbell"):
             channel = schemas[name]["properties"]["channel"]
@@ -249,9 +269,7 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         })
 
     async def assert_worker_guidance(self, session, *, scope=None):
-        initialized = await session.initialize()
-        self.assertEqual(initialized.instructions, WORKER_INSTRUCTIONS)
-        self.assertEqual(initialized.capabilities.events, {})
+        self.assertEqual(session.instructions, WORKER_INSTRUCTIONS)
         schemas = await self.assert_tool_metadata(session, WORKER_TOOLS, scope=scope)
         claim = schemas["bridge_claim_tasks"]
         limit = claim["properties"]["limit"]
@@ -288,18 +306,32 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_dispatcher_guidance_over_stdio(self):
-        async with stdio_client(self.stdio_dispatcher()) as (read, write), ClientSession(read, write) as local:
+        async with Client(self.stdio_dispatcher(), mode="legacy") as local:
             await self.assert_dispatcher_guidance(local)
 
     async def test_bearer_worker_guidance_over_http(self):
         with patch.dict(os.environ, {"DOT_TEST_TOKEN": TOKEN, "OTHER_TEST_TOKEN": OTHER}):
             app = worker_server(self.queue, self.config, 8731, events=self.events).streamable_http_app()
-        async with app.router.lifespan_context(app), httpx.AsyncClient(
-            transport=httpx.ASGITransport(app), headers={"Authorization": f"Bearer {TOKEN}"},
-        ) as http:
-            async with streamable_http_client("http://localhost:8731/mcp", http_client=http) as (read, write, _):
-                async with ClientSession(read, write) as worker:
-                    await self.assert_worker_guidance(worker)
+        headers = {"Authorization": f"Bearer {TOKEN}"}
+        async with app.router.lifespan_context(app), sdk_http_client(
+            app, "http://localhost:8731/mcp", headers=headers,
+        ) as worker:
+            await self.assert_worker_guidance(worker)
+
+    async def test_v2_default_protocol_negotiation(self):
+        async with Client(self.stdio_dispatcher()) as local:
+            self.assertEqual(local.protocol_version, LATEST_MODERN_VERSION)
+            await self.assert_dispatcher_guidance(local)
+        with patch.dict(os.environ, {"DOT_TEST_TOKEN": TOKEN, "OTHER_TEST_TOKEN": OTHER}):
+            app = worker_server(self.queue, self.config, 8731, events=self.events).streamable_http_app()
+        headers = {"Authorization": f"Bearer {TOKEN}"}
+        async with app.router.lifespan_context(app), Client(
+            sdk_http_transport(app, "http://localhost:8731/mcp", headers=headers),
+        ) as worker:
+            self.assertEqual(worker.protocol_version, LATEST_MODERN_VERSION)
+            await self.assert_worker_guidance(worker)
+            claim = await worker.call_tool("bridge_claim_tasks", {})
+            self.assertEqual(claim.structured_content, {"tasks": []})
 
     async def test_mcp_dispatch_claim_and_submit(self):
         results = [
@@ -308,14 +340,14 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
             {"outcome": "unverified", "body": "No findings in the selected file. Run reference unavailable."},
             {"outcome": "blocked", "body": "Required diff unavailable. Partial finding: the snapshot parses."},
         ]
-        async with stdio_client(self.stdio_dispatcher()) as (read, write), ClientSession(read, write) as local:
+        async with Client(self.stdio_dispatcher(), mode="legacy") as local:
             await self.assert_dispatcher_guidance(local)
             submitted = await local.call_tool("bridge_batch_send", {
                 "batch_id": "batch1", "worker": "dot", "tasks": [SAMPLE.model_dump()] * len(results), "channel": "none",
             })
-            self.assertFalse(submitted.isError)
-            self.assertEqual(submitted.structuredContent["notification"]["state"], "disabled")
-            self.assertEqual(submitted.structuredContent["notification"]["detail"],
+            self.assertFalse(submitted.is_error)
+            self.assertEqual(submitted.structured_content["notification"]["state"], "disabled")
+            self.assertEqual(submitted.structured_content["notification"]["detail"],
                              "Notification suppressed by channel=none.")
             with patch.dict(os.environ, {"DOT_TEST_TOKEN": TOKEN, "OTHER_TEST_TOKEN": OTHER}):
                 app = worker_server(self.queue, self.config, 8731, events=self.events, oauth=False).streamable_http_app()
@@ -323,62 +355,58 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
                 async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://localhost:8731") as http:
                     denied = await http.post("/mcp", json={})
                     self.assertEqual(denied.status_code, 401)
-                    http.headers["Authorization"] = f"Bearer {OTHER}"
-                    async with streamable_http_client("http://localhost:8731/mcp", http_client=http) as (r, w, _):
-                        async with ClientSession(r, w) as worker:
-                            await worker.initialize()
-                            empty = await worker.call_tool("bridge_claim_tasks", {"batch_id": "batch1"})
-                            self.assertEqual(empty.structuredContent, {"tasks": []})
-                    http.headers["Authorization"] = f"Bearer {TOKEN}"
-                    async with streamable_http_client("http://localhost:8731/mcp", http_client=http) as (r, w, _):
-                        async with ClientSession(r, w) as worker:
-                            await worker.initialize()
-                            async def call_with_lock(name, arguments, *, writes=True):
-                                return await during_reserved_write(
-                                    self.config.database, lambda: worker.call_tool(name, arguments), writes=writes,
-                                )
+                other_headers = {"Authorization": f"Bearer {OTHER}"}
+                async with sdk_http_client(app, "http://localhost:8731/mcp", headers=other_headers) as worker:
+                    empty = await worker.call_tool("bridge_claim_tasks", {"batch_id": "batch1"})
+                    self.assertEqual(empty.structured_content, {"tasks": []})
+                token_headers = {"Authorization": f"Bearer {TOKEN}"}
+                async with sdk_http_client(app, "http://localhost:8731/mcp", headers=token_headers) as worker:
+                    async def call_with_lock(name, arguments, *, writes=True):
+                        return await during_reserved_write(
+                            self.config.database, lambda: worker.call_tool(name, arguments), writes=writes,
+                        )
 
-                            claimed = await call_with_lock("bridge_claim_tasks", {"batch_id": "batch1"})
-                            claims = claimed.structuredContent["tasks"]
-                            self.assertEqual(len(claims), len(results))
-                            claim = claims[0]
-                            keys = {key: claim[key] for key in ("task_id", "claim_token")}
-                            task = await call_with_lock("bridge_get_task", keys, writes=False)
-                            self.assertEqual(task.structuredContent["artifacts"], SAMPLE.artifacts)
-                            report = await call_with_lock("bridge_report_progress", {**keys, "progress": "Reviewing"})
-                            self.assertEqual(report.structuredContent["revision"], 1)
-                            arguments = [
-                                {**{key: claim[key] for key in ("task_id", "claim_token", "revision")}, "result": result}
-                                for claim, result in zip(claims, results)
-                            ]
-                            contradictory = {
-                                **arguments[1], "result": {**results[0], "outcome": "unverified"},
-                            }
-                            rejected = await worker.call_tool("bridge_submit_result", contradictory)
-                            self.assertTrue(rejected.isError)
-                            self.assertIn(
-                                "Unverified reviews cannot include complete matching execution evidence. "
-                                "Report completed if verified, or omit unverifiable fields.", rejected.content[0].text,
-                            )
-                            before = await local.call_tool("bridge_batch_status", {"batch_id": "batch1"})
-                            pending = before.structuredContent["tasks"][1]
-                            self.assertEqual((pending["state"], pending["result"]), ("claimed", None))
+                    claimed = await call_with_lock("bridge_claim_tasks", {"batch_id": "batch1"})
+                    claims = claimed.structured_content["tasks"]
+                    self.assertEqual(len(claims), len(results))
+                    claim = claims[0]
+                    keys = {key: claim[key] for key in ("task_id", "claim_token")}
+                    task = await call_with_lock("bridge_get_task", keys, writes=False)
+                    self.assertEqual(task.structured_content["artifacts"], SAMPLE.artifacts)
+                    report = await call_with_lock("bridge_report_progress", {**keys, "progress": "Reviewing"})
+                    self.assertEqual(report.structured_content["revision"], 1)
+                    arguments = [
+                        {**{key: claim[key] for key in ("task_id", "claim_token", "revision")}, "result": result}
+                        for claim, result in zip(claims, results)
+                    ]
+                    contradictory = {
+                        **arguments[1], "result": {**results[0], "outcome": "unverified"},
+                    }
+                    rejected = await worker.call_tool("bridge_submit_result", contradictory)
+                    self.assertTrue(rejected.is_error)
+                    self.assertIn(
+                        "Unverified reviews cannot include complete matching execution evidence. "
+                        "Report completed if verified, or omit unverifiable fields.", rejected.content[0].text,
+                    )
+                    before = await local.call_tool("bridge_batch_status", {"batch_id": "batch1"})
+                    pending = before.structured_content["tasks"][1]
+                    self.assertEqual((pending["state"], pending["result"]), ("claimed", None))
 
-                            for argument in arguments:
-                                accepted = await call_with_lock("bridge_submit_result", argument)
-                                self.assertFalse(accepted.isError)
-                                self.assertEqual(accepted.structuredContent, {
-                                    "task_id": argument["task_id"], "state": argument["result"]["outcome"],
-                                })
-                                replay = await worker.call_tool("bridge_submit_result", argument)
-                                self.assertFalse(replay.isError)
-                                self.assertEqual(replay.structuredContent, accepted.structuredContent)
-                            conflict = await worker.call_tool("bridge_submit_result", contradictory)
-                            self.assertTrue(conflict.isError)
-                            self.assertIn("A different result was already submitted.", conflict.content[0].text)
+                    for argument in arguments:
+                        accepted = await call_with_lock("bridge_submit_result", argument)
+                        self.assertFalse(accepted.is_error)
+                        self.assertEqual(accepted.structured_content, {
+                            "task_id": argument["task_id"], "state": argument["result"]["outcome"],
+                        })
+                        replay = await worker.call_tool("bridge_submit_result", argument)
+                        self.assertFalse(replay.is_error)
+                        self.assertEqual(replay.structured_content, accepted.structured_content)
+                    conflict = await worker.call_tool("bridge_submit_result", contradictory)
+                    self.assertTrue(conflict.is_error)
+                    self.assertIn("A different result was already submitted.", conflict.content[0].text)
             status = await local.call_tool("bridge_batch_status", {"batch_id": "batch1"})
             self.assertEqual(
-                [(task["state"], task["result"]["body"]) for task in status.structuredContent["tasks"]],
+                [(task["state"], task["result"]["body"]) for task in status.structured_content["tasks"]],
                 [(result["outcome"], result["body"]) for result in results],
             )
 
@@ -468,21 +496,24 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
             for change in ({"aud": "https://another.example/mcp"}, {"sub": "another-user"}, {"scope": ""}, {"exp": 0}):
                 self.assertIsNone(await verifier.verify_token(jwt.encode({**claims, **change}, key, algorithm="RS256")))
             app = worker_server(self.queue, self.config, 8731, events=self.events, oauth=True).streamable_http_app()
-            async with app.router.lifespan_context(app), httpx.AsyncClient(
-                transport=httpx.ASGITransport(app), base_url="https://review.example.com",
-            ) as http:
-                discovery = await http.get("/.well-known/oauth-protected-resource/mcp")
-                self.assertEqual(discovery.json()["resource"], self.config.oauth.resource_url)
-                denied = await http.post("/mcp", json={})
-                self.assertEqual(denied.status_code, 401)
-                self.assertIn("/.well-known/oauth-protected-resource/mcp", denied.headers["www-authenticate"])
+            async with app.router.lifespan_context(app):
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app), base_url="https://review.example.com",
+                ) as http:
+                    discovery = await http.get("/.well-known/oauth-protected-resource/mcp")
+                    self.assertEqual(discovery.json()["resource"], self.config.oauth.resource_url)
+                    denied = await http.post("/mcp", json={})
+                    self.assertEqual(denied.status_code, 401)
+                    self.assertIn("/.well-known/oauth-protected-resource/mcp", denied.headers["www-authenticate"])
                 with patch.object(jwt.PyJWKClient, "get_signing_key_from_jwt", return_value=public):
-                    http.headers["Authorization"] = f"Bearer {valid}"
-                    async with streamable_http_client(self.config.oauth.resource_url, http_client=http) as (r, w, _):
-                        async with ClientSession(r, w) as dot:
-                            await self.assert_worker_guidance(dot, scope=self.config.oauth.scope)
-                            claim = await dot.call_tool("bridge_claim_tasks", {})
-                            self.assertEqual(claim.structuredContent, {"tasks": []})
+                    headers = {"Authorization": f"Bearer {valid}"}
+                    async with sdk_http_client(
+                        app, self.config.oauth.resource_url,
+                        base_url="https://review.example.com", headers=headers,
+                    ) as dot:
+                        await self.assert_worker_guidance(dot, scope=self.config.oauth.scope)
+                        claim = await dot.call_tool("bridge_claim_tasks", {})
+                        self.assertEqual(claim.structured_content, {"tasks": []})
 
     def git(self, *args):
         return subprocess.check_output(["git", "-C", str(self.root), *args], text=True).strip()

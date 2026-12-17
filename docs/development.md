@@ -28,6 +28,17 @@ If you only need the hook:
 git config core.hooksPath .githooks
 ```
 
+## MCP SDK pin
+
+`pyproject.toml` pins `mcp==2.3.0` because `babojubus/mcp_events.py` wraps the SDK-owned Streamable HTTP route (the authenticated `RequireAuthMiddleware` route and its inner app) to add MCP Events request handling and `capabilities.events` advertisement for both legacy `initialize` and modern `server/discover` responses. That route shape is an SDK implementation detail, not a public extension point. Before upgrading `mcp`:
+
+1. Inspect the new release's `MCPServer.streamable_http_app`, auth middleware, transport security, and Streamable HTTP request handling.
+2. Update or replace the event adapter wrapper if the route/app structure or capability schema changed.
+3. Install in clean Python 3.11 and 3.12 environments, run `pip check`, `python -B -m unittest discover -s tests -v`, and both public-content checks.
+4. Verify legacy (`2025-11-25`) and default modern (`2026-07-28`) protocol negotiation plus worker CLI startup and shutdown.
+
+The test suite uses `httpx2` for SDK client transports (it must match the SDK's HTTP client type) and `httpx` for raw ASGI event adapter requests.
+
 ## Commit convention
 
 Commit messages use `<type>: <subject>` (optional scope, for example `fix(queue): ...`) with a subject of 50 characters or fewer. Allowed types are `feat`, `fix`, `refactor`, `docs`, `test`, `chore`, `style`, `ci`, `perf`, and `revert`.

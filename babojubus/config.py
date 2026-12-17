@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
-from .errors import BridgeError
+from .errors import BridgeError, BridgeRejection, PublicBridgeError
 
 
 IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}")
@@ -103,7 +103,7 @@ def resolve_config_path(
 
 def identifier(value: str) -> str:
     if not IDENTIFIER.fullmatch(value):
-        raise ValueError("Use 1–80 letters, digits, dots, underscores or hyphens for IDs.")
+        raise BridgeRejection("Use 1–80 letters, digits, dots, underscores or hyphens for IDs.")
     return value
 
 
@@ -240,7 +240,7 @@ class Config(BaseModel):
 
     def worker(self, worker_id: str) -> Worker:
         if worker_id not in self.workers:
-            raise BridgeError("UNKNOWN_WORKER", "Unknown worker.")
+            raise PublicBridgeError("UNKNOWN_WORKER", "Unknown worker.")
         return self.workers[worker_id]
 
 

@@ -14,16 +14,23 @@ import threading
 import unittest
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import httpx
 
+from mcp.server.auth.provider import AccessToken
+from mcp.server.mcpserver import MCPServer
+from mcp.server.transport_security import TransportSecuritySettings
+
 from babojubus._delivery import Notice, Outcome
+from babojubus._identity import authenticated_worker
 from babojubus._storage import _Store
 from babojubus.config import Config
+from babojubus.errors import BridgeRejection
 from babojubus.mcp_events import (
-    EVENT, EVENT_DEFINITION, CallbackError, EventSubscriptions, PreparedEvent, PublicHTTPSConnection, Subscription,
-    event_time, post_callback,
+    EVENT, EVENT_DEFINITION, CallbackError, EventRequests, EventSubscriptions, EventsMCPServer, PreparedEvent,
+    PublicHTTPSConnection, Subscription, event_time, post_callback,
 )
 from babojubus.queue import Queue, Task, encoded
 from babojubus.server import worker_server
@@ -964,6 +971,281 @@ class EventSubscriptionsTests(unittest.IsolatedAsyncioTestCase):
                 signature = base64.b64encode(hmac.new(KEY, signed, hashlib.sha256).digest()).decode()
                 self.assertEqual(headers["webhook-signature"], "v1," + signature)
 
+    async def test_event_capability_advertisement_buffers_complete_json_response(self):
+        async def run(inner, method="initialize", *, body=b"", cap=1024 * 1024, chunk_cap=256):
+            app = EventRequests(
+                inner, self.events, TransportSecuritySettings(enable_dns_rebinding_protection=False),
+                max_advertised_response_bytes=cap, max_advertised_response_chunks=chunk_cap,
+            )
+            payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": {}}).encode()
+            delivered = False
+
+            async def receive():
+                nonlocal delivered
+                if not delivered:
+                    delivered = True
+                    return {"type": "http.request", "body": payload, "more_body": False}
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            sent = []
+
+            async def send(message):
+                sent.append(message)
+
+            scope = {
+                "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST",
+                "scheme": "http", "path": "/mcp", "raw_path": b"/mcp", "query_string": b"", "root_path": "",
+                "headers": [
+                    (b"host", b"localhost:8731"), (b"content-type", b"application/json"),
+                    (b"accept", b"application/json"),
+                ],
+                "client": ("127.0.0.1", 1234), "server": ("localhost", 8731),
+            }
+            await app(scope, receive, send)
+            return sent
+
+        def inner_for(messages):
+            async def inner(scope, receive, send):
+                for message in messages:
+                    await send(message)
+            return inner
+
+        document = b'{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"tools":{}}}}'
+        start = {
+            "type": "http.response.start", "status": 200,
+            "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(document)).encode())],
+        }
+        split = [
+            start,
+            {"type": "http.response.body", "body": document[:17], "more_body": True},
+            {"type": "http.response.body", "body": document[17:], "more_body": True},
+            {"type": "http.response.body", "body": b"", "more_body": False},
+        ]
+        for method in ("initialize", "server/discover"):
+            with self.subTest(method=method):
+                sent = await run(inner_for(split), method)
+                self.assertEqual([message["type"] for message in sent],
+                                 ["http.response.start", "http.response.body"])
+                self.assertEqual(json.loads(sent[1]["body"])["result"]["capabilities"]["events"], {})
+                headers = dict(sent[0]["headers"])
+                self.assertEqual(int(headers[b"content-length"]), len(sent[1]["body"]))
+                self.assertEqual(sent[1]["more_body"], False)
+
+        passthrough = (
+            ("error-status", {
+                "type": "http.response.start", "status": 500,
+                "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(document)).encode())],
+            }, document),
+            ("event-stream", {
+                "type": "http.response.start", "status": 200,
+                "headers": [(b"content-type", b"text/event-stream; charset=utf-8")],
+            }, b"data: one\n\n"),
+            ("gzip", {
+                "type": "http.response.start", "status": 200,
+                "headers": [(b"content-type", b"application/json"), (b"content-encoding", b"gzip")],
+            }, document),
+            ("malformed", {
+                "type": "http.response.start", "status": 200,
+                "headers": [(b"content-type", b"application/json")],
+            }, b"not-json"),
+            ("non-json", {
+                "type": "http.response.start", "status": 200,
+                "headers": [(b"content-type", b"text/plain")],
+            }, document),
+        )
+        for name, response_start, response_body in passthrough:
+            with self.subTest(name=name):
+                messages = [
+                    response_start,
+                    {"type": "http.response.body", "body": response_body[:5], "more_body": True},
+                    {"type": "http.response.body", "body": response_body[5:], "more_body": False},
+                ]
+                self.assertEqual(await run(inner_for(messages)), messages)
+
+        oversized = [
+            {"type": "http.response.start", "status": 200,
+             "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(document)).encode())]},
+            {"type": "http.response.body", "body": document[:3], "more_body": True},
+            {"type": "http.response.body", "body": document[3:], "more_body": False},
+        ]
+        self.assertEqual(await run(inner_for(oversized), cap=8), oversized)
+
+        many_chunks = [
+            {"type": "http.response.start", "status": 200,
+             "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(document)).encode())]},
+            {"type": "http.response.body", "body": b"", "more_body": True},
+            {"type": "http.response.body", "body": b"", "more_body": True},
+            {"type": "http.response.body", "body": document, "more_body": True},
+            {"type": "http.response.body", "body": b"", "more_body": False},
+        ]
+        self.assertEqual(await run(inner_for(many_chunks), chunk_cap=2), many_chunks)
+
+    async def test_event_auth_and_error_classification(self):
+        for token in (
+            None,
+            AccessToken(token="token", client_id="dot", subject=None, scopes=[]),
+        ):
+            with self.subTest(token=token), patch("babojubus._identity.get_access_token", return_value=token), \
+                    self.assertRaisesRegex(BridgeRejection, "Worker authentication required."):
+                authenticated_worker()
+
+        config = Config(database=self.store.database, workers={"dot": {"token_env": "EVENT_TEST_TOKEN"}})
+        with patch.dict(os.environ, {"EVENT_TEST_TOKEN": TOKEN}):
+            app = worker_server(Queue(self.store, 1800), config, 8731, events=self.events).streamable_http_app()
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app), base_url="http://localhost:8731",
+        ) as http:
+            headers = {
+                "Authorization": f"Bearer {TOKEN}", "Accept": "application/json", "Content-Type": "application/json",
+            }
+            payload = {"jsonrpc": "2.0", "id": "request-id", "method": "events/subscribe", "params": params()}
+
+            with patch.object(self.events, "subscribe", side_effect=ValueError("sensitive internal detail")):
+                internal = await http.post("/mcp", headers=headers, json=payload)
+            self.assertEqual(internal.json(), {
+                "jsonrpc": "2.0", "id": "request-id",
+                "error": {"code": -32602, "message": "Invalid request."},
+            })
+            self.assertNotIn("sensitive", internal.text)
+
+            with patch.object(self.events, "subscribe", side_effect=BridgeRejection("Public validation rejection.")):
+                public = await http.post("/mcp", headers=headers, json=payload)
+            self.assertEqual(public.json(), {
+                "jsonrpc": "2.0", "id": "request-id",
+                "error": {"code": -32602, "message": "Public validation rejection."},
+            })
+
+            with patch(
+                "babojubus.mcp_events.authenticated_worker",
+                side_effect=BridgeRejection("Worker authentication required."),
+            ), patch.object(self.events, "subscribe") as subscribe:
+                unauthenticated = await http.post("/mcp", headers=headers, json=payload)
+                subscribe.assert_not_called()
+            self.assertEqual(unauthenticated.json(), {
+                "jsonrpc": "2.0", "id": "request-id",
+                "error": {"code": -32602, "message": "Worker authentication required."},
+            })
+
+    async def test_worker_modern_event_methods_and_validation(self):
+        config = Config(database=self.store.database, workers={"dot": {"token_env": "EVENT_TEST_TOKEN"}})
+        with patch.dict(os.environ, {"EVENT_TEST_TOKEN": TOKEN}):
+            app = worker_server(Queue(self.store, 1800), config, 8731, events=self.events).streamable_http_app()
+        meta = {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": {"name": "test", "version": "1"},
+            "io.modelcontextprotocol/clientCapabilities": {},
+        }
+        base_headers = {
+            "Authorization": f"Bearer {TOKEN}", "Accept": "application/json", "Content-Type": "application/json",
+            "MCP-Protocol-Version": "2026-07-28",
+        }
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app), base_url="http://localhost:8731",
+        ) as http:
+            async def modern(method, arguments=None, *, headers=None, meta_override=None):
+                payload = {"jsonrpc": "2.0", "id": "modern-id", "method": method}
+                if arguments is not None or method in ("events/list", "events/subscribe", "events/unsubscribe"):
+                    payload["params"] = {**(arguments or {}), "_meta": meta if meta_override is None else meta_override}
+                return await http.post(
+                    "/mcp", headers={**base_headers, "MCP-Method": method, **(headers or {})}, json=payload,
+                )
+
+            listed = await modern("events/list")
+            self.assertEqual(listed.status_code, 200)
+            self.assertEqual(listed.json(), {
+                "jsonrpc": "2.0", "id": "modern-id", "result": {"events": [EVENT_DEFINITION]},
+            })
+            subscribed = await modern("events/subscribe", params())
+            self.assertEqual(subscribed.status_code, 200)
+            subscription_id = subscribed.json()["result"]["id"]
+            repeated = await modern("events/subscribe", params())
+            self.assertEqual(repeated.json(), subscribed.json())
+            with closing(sqlite3.connect(self.store.database)) as db:
+                active = db.execute(
+                    "SELECT COUNT(*) FROM event_subscriptions WHERE expires_at > ?", (self.now,),
+                ).fetchone()[0]
+            self.assertEqual(active, 1)
+            self.assertEqual((await modern("events/unsubscribe", params(None))).json(), {
+                "jsonrpc": "2.0", "id": "modern-id", "result": {},
+            })
+
+            wrong_method = await modern("events/list", headers={"MCP-Method": "events/subscribe"})
+            self.assertEqual(wrong_method.status_code, 400)
+            self.assertEqual(wrong_method.json(), {
+                "jsonrpc": "2.0", "id": "modern-id",
+                "error": {"code": -32020, "message": "mcp-method header does not match the request body's method"},
+            })
+            missing_meta = await modern("events/list", meta_override={})
+            self.assertEqual(missing_meta.status_code, 400)
+            self.assertEqual(missing_meta.json()["error"]["code"], -32602)
+            self.assertIn("params._meta is missing", missing_meta.json()["error"]["message"])
+            version_mismatch = await modern(
+                "events/list", meta_override={**meta, "io.modelcontextprotocol/protocolVersion": "2025-11-25"},
+            )
+            self.assertEqual(version_mismatch.status_code, 400)
+            self.assertEqual(version_mismatch.json()["error"]["code"], -32020)
+            unsupported = await modern(
+                "events/list",
+                headers={"MCP-Protocol-Version": "2099-01-01"},
+                meta_override={**meta, "io.modelcontextprotocol/protocolVersion": "2099-01-01"},
+            )
+            self.assertEqual(unsupported.status_code, 400)
+            self.assertEqual(unsupported.json()["error"]["code"], -32022)
+
+            subscribe_payload = {
+                "jsonrpc": "2.0", "id": "duplicate-id", "method": "events/subscribe",
+                "params": {**params(), "_meta": meta},
+            }
+            duplicate_cases = (
+                ("modern", (
+                    ("MCP-Method", "events/subscribe"), ("MCP-Protocol-Version", "2025-11-25"),
+                    ("MCP-Protocol-Version", "2026-07-28"),
+                )),
+                ("modern-reversed", (
+                    ("MCP-Method", "events/subscribe"), ("MCP-Protocol-Version", "2026-07-28"),
+                    ("MCP-Protocol-Version", "2025-11-25"),
+                )),
+                ("legacy-only", (
+                    ("MCP-Protocol-Version", "2025-11-25"), ("MCP-Protocol-Version", "2025-11-25"),
+                )),
+            )
+            for name, routing_headers in duplicate_cases:
+                with self.subTest(name=name):
+                    raw_headers = [
+                        ("Authorization", f"Bearer {TOKEN}"), ("Accept", "application/json"),
+                        ("Content-Type", "application/json"), *routing_headers,
+                    ]
+                    with patch.object(self.events, "subscribe") as subscribe:
+                        duplicated = await http.post("/mcp", headers=raw_headers, json=subscribe_payload)
+                        subscribe.assert_not_called()
+                    self.assertEqual(duplicated.status_code, 400)
+                    self.assertEqual(duplicated.json(), {
+                        "jsonrpc": "2.0", "id": "duplicate-id",
+                        "error": {
+                            "code": -32020,
+                            "message": "mcp-protocol-version header appears more than once",
+                        },
+                    })
+            with closing(sqlite3.connect(self.store.database)) as db:
+                active = db.execute(
+                    "SELECT COUNT(*) FROM event_subscriptions WHERE expires_at > ?", (self.now,),
+                ).fetchone()[0]
+            self.assertEqual(active, 0)
+
+    async def test_worker_event_adapter_startup_checks_authenticated_route(self):
+        server = EventsMCPServer("missing-auth", events=self.events)
+        with self.assertRaisesRegex(RuntimeError, "authenticated worker endpoint"):
+            server.streamable_http_app()
+        for routes in (
+            [],
+            [SimpleNamespace(path="/mcp", app=object()), SimpleNamespace(path="/mcp", app=object())],
+            [SimpleNamespace(path="/other", app=object())],
+        ):
+            with self.subTest(routes=len(routes)), patch.object(
+                MCPServer, "streamable_http_app", return_value=SimpleNamespace(routes=routes),
+            ), self.assertRaisesRegex(RuntimeError, "authenticated worker endpoint"):
+                server.streamable_http_app()
+
     async def test_worker_event_adapter(self):
         config = Config(database=self.store.database, workers={"dot": {"token_env": "EVENT_TEST_TOKEN"}})
         with patch.dict(os.environ, {"EVENT_TEST_TOKEN": TOKEN}):
@@ -1002,6 +1284,44 @@ class EventSubscriptionsTests(unittest.IsolatedAsyncioTestCase):
 
             headers = {"Authorization": f"Bearer {TOKEN}", "Accept": "application/json",
                        "Content-Type": "application/json"}
+            discover_headers = {
+                **headers, "MCP-Protocol-Version": "2026-07-28", "MCP-Method": "server/discover",
+            }
+            discover = await http.post("/mcp", headers=discover_headers, json={
+                "jsonrpc": "2.0", "id": "discover-id", "method": "server/discover",
+                "params": {"_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientInfo": {"name": "test", "version": "1"},
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                }},
+            })
+            self.assertEqual(discover.status_code, 200)
+            self.assertEqual(discover.json()["result"]["capabilities"]["events"], {})
+            self.assertEqual(int(discover.headers["content-length"]), len(discover.content))
+            wrong_host = await http.post("/mcp", headers={**headers, "Host": "evil.example"}, json={
+                "jsonrpc": "2.0", "id": 1, "method": "events/list",
+            })
+            self.assertEqual(wrong_host.status_code, 421)
+            wrong_origin = await http.post("/mcp", headers={**headers, "Origin": "https://evil.example"}, json={
+                "jsonrpc": "2.0", "id": 1, "method": "events/list",
+            })
+            self.assertEqual(wrong_origin.status_code, 403)
+            exact = json.dumps({"jsonrpc": "2.0", "id": "limit", "method": "events/list", "params": {}}).encode()
+            exact += b" " * (1024 * 1024 - len(exact))
+            self.assertEqual(len(exact), 1024 * 1024)
+            at_limit = await http.post("/mcp", headers=headers, content=exact)
+            self.assertEqual(at_limit.status_code, 200)
+            self.assertEqual(at_limit.json()["result"]["events"], [EVENT_DEFINITION])
+            oversized = await http.post("/mcp", headers=headers, content=exact + b" ")
+            self.assertEqual(oversized.status_code, 413)
+
+            async def oversized_chunks():
+                chunk = b"{" + b" " * 65535
+                for _ in range(17):
+                    yield chunk
+
+            chunked = await http.post("/mcp", headers=headers, content=oversized_chunks())
+            self.assertEqual(chunked.status_code, 413)
             for raw, code, error_start in (
                 (b"{", -32700, "Parse error:"),
                 (b"[]", -32602, "Validation error:"),
@@ -1012,15 +1332,15 @@ class EventSubscriptionsTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(forwarded.status_code, 400)
                     body = forwarded.json()
                     self.assertEqual((body["jsonrpc"], body["id"], body["error"]["code"]),
-                                     ("2.0", "server-error", code))
+                                     ("2.0", None, code))
                     self.assertTrue(body["error"]["message"].startswith(error_start))
-            with self.assertLogs(level="WARNING") as logs:
-                unknown = await request("events/unknown")
-            self.assertIn("Failed to validate request", logs.output[0])
+            unknown = await http.post("/mcp", headers=headers, json={
+                "jsonrpc": "2.0", "id": "request-id", "method": "events/unknown",
+            })
             self.assertEqual(unknown.status_code, 200)
             self.assertEqual(unknown.json(), {
                 "jsonrpc": "2.0", "id": "request-id",
-                "error": {"code": -32602, "message": "Invalid request parameters", "data": ""},
+                "error": {"code": -32601, "message": "Method not found", "data": "events/unknown"},
             })
 
             for envelope in (
