@@ -8,7 +8,7 @@ BaboJUBus delivers selected snapshots, a scoped diff, and optional attachments. 
 
 - **Local host:** Python 3.11 or later and Git.
 - **ChatGPT Dot connection:** A public HTTPS endpoint (TLS reverse proxy or supported Secure MCP Tunnel) and an OAuth 2.1 provider supporting authorization code + PKCE with RS256 access tokens.
-- **Current scope:** `reviewer` and `design-checker` roles (read-only by policy) targeting `gpt-6.3-astra` (`medium` or `high` effort).
+- **Current scope:** `reviewer`, `design-checker`, and `analyst` roles (read-only by policy) targeting `gpt-6.3-astra` (`medium` or `high` effort). User-defined profiles may request other well-formed model IDs; a profile changes requested settings, not permissions or execution evidence.
 
 ## Install
 
@@ -236,10 +236,31 @@ See [Running in the background](docs/reference.md#running-in-the-background) for
 - **From another repository with an AI coding agent:** Ask your agent to send a code review or design check through BaboJUBus (the installed `babojubus` skill guides `prepare`, dispatch, and status polling using your registered `dot-bridge-dispatcher` MCP server or installed `babojubus` CLI).
 - **Code reviews:** Run `babojubus prepare --role reviewer` with `--base`, `--head`, and `--include` for each file to inspect.
 - **Design checks:** Run `babojubus prepare --role design-checker`, pass an existing commit SHA (not an unborn `HEAD`) to both `--base` and `--head` when no code changes are committed yet, include at least one committed regular file with `--include`, and attach uncommitted docs with `--artifact "design.md=/path/to/design.md"`.
+- **Profiles:** Create a private `profiles.json` beside your `config.json` (or pass an absolute `--profiles-file PATH` before the subcommand) and select a named preset with `babojubus prepare --profile NAME`. Built-in profiles `reviewer`, `design-checker`, and `analyst` need no catalog; legacy `--role` and `--effort` keep working. A profile only selects `role`, requested `model`, and `effort`; it is resolved into the task before approval and cannot grant access, change read-only policy, or prove execution. `manifest`, `submit`, and `--dry-run` do not re-read the catalog, so later profile edits cannot change an approved request.
 - **Before dispatch:** Distinguish dispatch approval from separate owner approval for independent read-only GitHub access (exact repository, commit SHAs, minimal paths). Screen the frozen payload for secrets; `allowed_paths` limits supplied payload keys, not what a Git-capable worker could read. With such approval and need, connected GitHub supplements the supplied snapshot; otherwise report limits.
 - **Batching and follow-ups:** Pass `--task` up to 6 times per batch (or call `bridge_batch_send` over MCP). `bridge_add_instruction` only appends in-scope guidance and cannot broaden artifacts, `allowed_paths`, or approved external-access scope; use a new task or batch for expanded scope. `bridge_reassign_task` requires separate approval for the destination worker—covering original task materials, updates, and any approved external-access scope—because revocation cannot recall prior disclosures.
 
 All CLI flags, config precedence rules, MCP tools, notification channels, background service templates, and troubleshooting steps are in [Configuration and reference](docs/reference.md).
+
+## Profiles (`profiles.json`)
+
+A profile is a named **request preset** containing `role`, `model`, and `effort`. It is not a worker, permission grant, or execution attestation. Define custom profiles in a private `profiles.json` alongside the selected `config.json` (directory `0700`, file `0600` on POSIX; no symlinks or `..` traversal; bounded to 100 profiles and 64 KiB):
+
+```json
+{
+  "version": 1,
+  "profiles": {
+    "fast-review": {"role": "reviewer", "model": "gpt-6.3-astra", "effort": "medium"},
+    "paper-compare": {"role": "analyst", "model": "example-model-v2", "effort": "high"}
+  }
+}
+```
+
+- Built-in profiles `reviewer`, `design-checker`, and `analyst` always request `gpt-6.3-astra` with `high` effort and cannot be shadowed in the catalog.
+- Profile IDs use the same 1–80 character ASCII ID syntax as workers. `role` and `model` are required; `model` is an opaque ID (`[A-Za-z0-9][A-Za-z0-9._-]{0,127}`), and `effort` defaults to `high` (`medium` or `high`).
+- Use `prepare --profile NAME` for one task, or `"profile": "NAME"` in a `tasks.json` entry. Do not combine a profile with `--role` or `--effort`; a batch may mix profile entries and legacy `role`/`effort` entries.
+- Resolution happens once at preparation time before source files are read. The resolved tuple and an informational `profile_id` are embedded in the task; raw MCP/dispatch clients may still send explicit settings without a catalog, and a task with `profile_id` must include explicit `role`, `model`, and `effort`.
+- Custom catalogs are loaded only when a custom profile is selected. No specific model is assumed to be available: pass the requested model to the runtime explicitly, never silently substitute or fall back, and report unsupported requests honestly in the result.
 
 ## Update and remove
 
@@ -247,7 +268,7 @@ All CLI flags, config precedence rules, MCP tools, notification channels, backgr
 - **Update:**
   - With **Option A** (tool install), run `uv tool upgrade babojubus` or `pipx upgrade babojubus` (for pinned Git refs, reinstall with the new `@<commit-or-tag>` via `uv tool install --reinstall ...` or `pipx install --force ...`, and verify the installed revision even if the package version did not change).
   - With **Option B** (source checkout), fast-forward your checkout (`git pull --ff-only`) and reinstall with `.venv/bin/pip install -e .`.
-- **Rollout order:** Upgrade readers, including the CLI and dispatcher, reconnect stdio `dot-bridge-dispatcher` sessions, and update the installed Agent Skills first. Then restart `babojubus worker`, refresh the BaboJUBus MCP plugin in ChatGPT to reload tool metadata, and have the owner explicitly update saved Dot custom instructions and separate automation handoffs only when requested. Existing queued or claimed tasks do not gain retroactive external-access approval; if rollout state is mixed or uncertain, keep to supplied snapshots. Use a nonsensitive smoke test. See [Rolling upgrade](docs/reference.md#rolling-upgrade).
+- **Rollout order:** Upgrade readers, including the CLI and dispatcher, reconnect stdio `dot-bridge-dispatcher` sessions, and update the installed Agent Skills first. Then restart `babojubus worker`, refresh the BaboJUBus MCP plugin in ChatGPT to reload tool metadata, and have the owner explicitly update saved Dot custom instructions and separate automation handoffs only when requested. Existing queued or claimed tasks do not gain retroactive external-access approval; if rollout state is mixed or uncertain, keep to supplied snapshots. Older worker/plugin validators reject `profile_id`, `analyst`, or non-default model IDs, so update consumers before emitting such tasks and fail clearly rather than stripping or downgrading settings. Use a nonsensitive smoke test. See [Rolling upgrade](docs/reference.md#rolling-upgrade).
 - **Remove:** Ask Dot to unsubscribe from `bridge.work_available` (if used) and remove the custom MCP plugin in ChatGPT, stop and disable your worker and tunnel services, remove `dot-bridge-dispatcher` from your local MCP config and any installed skill, then uninstall the CLI (`uv tool uninstall babojubus` / `pipx uninstall babojubus`) or delete the source checkout.
   - With **Option A** (or Option B using a per-user config outside the checkout), your private `config.json` and SQLite state remain intact until you delete them explicitly.
   - With **Option B** storing `.babojubus/` inside the checkout, check where `config.json` and `state.sqlite3` (plus any `-wal`/`-shm` sidecars) live and back them up or move them outside the checkout before deleting the directory.
@@ -255,6 +276,7 @@ All CLI flags, config precedence rules, MCP tools, notification channels, backgr
 ## Known limits
 
 - **Read-only roles by policy, not a sandbox.** Workers start from supplied snapshots and may use connected GitHub only for separately owner-authorized, necessary read-only checks at exact approved repository, commit SHAs, and minimal paths. BaboJUBus neither grants nor restricts independent Git, connector, or filesystem access; `allowed_paths` is a payload allowlist, not a permission boundary, and the bridge cannot enforce, audit, or screen independent reads. Snapshot tasks carry selected committed Git files, a scoped diff, and optional UTF-8 attachments (up to 512 KiB per task, 16,000 instruction characters, 6 tasks per batch, 6 active leases per worker).
+- **Profiles are requests, not guarantees.** A profile selects `role`, requested `model`, and `effort`; `profile_id` is informational provenance. Read-only behavior remains a policy invariant, not a profile field or sandbox. Model support depends on the selected runtime; the bridge does not silently substitute or fall back, and cannot attest execution. Use `doctor --profiles` to validate a catalog locally without exposing values.
 - **Three terminal outcomes.** `completed` reports a substantive answer with verified matching execution evidence. `unverified` reports an answer with missing, partial, or mismatched evidence. `blocked` reports that the worker could not answer. Legacy `blocked` results may contain full findings. Read `result.body` in all cases.
 - **Self-reported execution metadata.** The queue checks reported `model`, `effort`, and `run_reference` for consistency with the outcome. Verify actual execution in Dot or the connected runtime's logs.
 - **Dot runtime constraints.** Whether a personal Dot can enforce per-subagent model and reasoning effort settings, and whether Dot Mail can route directly to a specific subagent, is not confirmed in public OpenAI documentation ([Getting started with your Dot](https://help.openai.com/en/articles/20001530-getting-started-with-your-dot) · [Choosing a model in ChatGPT](https://help.openai.com/en/articles/20001354-choosing-a-model-in-chatgpt)).

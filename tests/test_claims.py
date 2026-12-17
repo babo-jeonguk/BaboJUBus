@@ -11,7 +11,7 @@ from unittest.mock import Mock
 from pydantic import ValidationError
 
 from babojubus._storage import _Store
-from babojubus.queue import Queue, Result
+from babojubus.queue import Queue, Result, Task, parse_task_json, task_wire_payload
 from test_doorbell import TASK
 
 
@@ -172,10 +172,94 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
         for fields in (
             {"body": ""}, {"body": " \n\t"}, {"body": "é" * 100001},
             {"run_reference": ""}, {"run_reference": " \n\t"}, {"run_reference": "r" * 501},
-            {"outcome": "queued"}, {"extra": "forbidden"}, {"model": "unsupported"}, {"effort": "low"},
+            {"outcome": "queued"}, {"extra": "forbidden"}, {"model": "bad/model"}, {"effort": "low"},
         ):
             with self.subTest(fields=list(fields)), self.assertRaises(ValidationError):
                 Result.model_validate({"outcome": "unverified", "body": "Findings", **fields})
+
+    def test_custom_model_and_profile_wire_compatibility(self):
+        legacy = Task(role="reviewer", project="Example", instruction="Review.", allowed_paths=["a"], artifacts={"a": "x"})
+        self.assertEqual(task_wire_payload(legacy), {
+            "role": "reviewer", "project": "Example", "instruction": "Review.",
+            "model": "gpt-6.3-astra", "effort": "high", "allowed_paths": ["a"], "artifacts": {"a": "x"},
+        })
+        self.assertNotIn("profile_id", legacy.model_dump())
+        self.assertEqual(
+            json.loads(legacy.model_dump_json())["allowed_paths"], ["a"],
+        )
+        legacy_batch = "legacy-golden"
+        self.queue.enqueue(legacy_batch, "dot", [legacy], "none")
+        with closing(sqlite3.connect(self.database)) as db, db:
+            stored, = db.execute("SELECT payload FROM tasks WHERE batch = ?", (legacy_batch,)).fetchone()
+            fingerprint, = db.execute("SELECT submission_hash FROM batches WHERE id = ?", (legacy_batch,)).fetchone()
+        self.assertEqual(
+            fingerprint, "c4a17acdffc20cfa6474e0978fc46841f3aae274e4a933cdcfc69db3e970b1fb",
+        )
+        self.assertNotIn("profile_id", json.loads(stored))
+        self.assertEqual(stored, json.dumps(task_wire_payload(legacy), ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+
+        profiled = Task(
+            role="analyst", project="Example", instruction="Analyze.", model="example-model-v2", effort="medium",
+            profile_id="paper-compare", allowed_paths=["a"], artifacts={"a": "x"},
+        )
+        payload = task_wire_payload(profiled)
+        self.assertEqual(payload["profile_id"], "paper-compare")
+        self.assertEqual(payload["model"], "example-model-v2")
+        self.assertEqual(payload["effort"], "medium")
+        claim = self.claim_one("profiled", task=profiled)
+        self.assertEqual(claim["role"], "analyst")
+        self.assertEqual(claim["model"], "example-model-v2")
+        self.assertEqual(claim["effort"], "medium")
+        self.assertEqual(claim["profile_id"], "paper-compare")
+        view = self.queue.get_task("dot", claim["task_id"], claim["claim_token"])
+        self.assertEqual(view["profile_id"], "paper-compare")
+        self.assertEqual(view["role"], "analyst")
+        complete = Result(
+            outcome="completed", body="Done.", model="example-model-v2", effort="medium", run_reference="run-2",
+        )
+        self.assertEqual(
+            self.queue.submit("dot", claim["task_id"], claim["claim_token"], 1, complete),
+            {"task_id": claim["task_id"], "state": "completed"},
+        )
+        self.assertEqual(
+            self.queue.submit("dot", claim["task_id"], claim["claim_token"], 1, complete),
+            {"task_id": claim["task_id"], "state": "completed"},
+        )
+        with self.assertRaisesRegex(ValueError, "different submission"):
+            self.queue.enqueue(
+                "profiled", "dot",
+                [profiled.model_copy(update={"profile_id": "other-profile"})], "none",
+            )
+        mismatched_claim = self.claim_one("mismatched-model", task=profiled)
+        mismatched = Result(
+            outcome="unverified", body="Actual model differed.", model="other-model-v1", effort="medium",
+        )
+        self.assertEqual(
+            self.queue.submit("dot", mismatched_claim["task_id"], mismatched_claim["claim_token"], 1, mismatched),
+            {"task_id": mismatched_claim["task_id"], "state": "unverified"},
+        )
+        legacy_claim = self.claim_one("legacy-view", task=legacy)
+        self.assertNotIn("profile_id", legacy_claim)
+        self.assertNotIn("profile_id", self.queue.get_task("dot", legacy_claim["task_id"], legacy_claim["claim_token"]))
+
+        for fields in (
+            {"profile_id": "paper-compare"},
+            {"profile_id": "paper-compare", "model": "example-model-v2"},
+            {"profile_id": "paper-compare", "effort": "medium"},
+            {"profile_id": "bad id", "model": "m", "effort": "high"},
+        ):
+            with self.subTest(fields=fields), self.assertRaises(ValidationError):
+                Task.model_validate({
+                    "role": "reviewer", "project": "Example", "instruction": "Review.",
+                    "allowed_paths": ["a"], "artifacts": {"a": "x"}, **fields,
+                })
+
+    def test_parse_task_json_rejects_duplicate_keys(self):
+        raw = json.dumps(task_wire_payload(TASK), separators=(",", ":"))
+        self.assertEqual(parse_task_json(raw), TASK)
+        duplicate = raw.replace('"project":"Example"', '"project":"Example","project":"Changed"')
+        with self.assertRaisesRegex(ValueError, "duplicate JSON key: project"):
+            parse_task_json(duplicate)
 
     def test_terminal_replay_precedence(self):
         for result in (COMPLETED, UNVERIFIED, BLOCKED):

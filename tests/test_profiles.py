@@ -1,0 +1,201 @@
+import json
+import os
+import stat
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from babojubus import profiles
+from babojubus.profiles import (
+    MAX_PROFILES,
+    MAX_PROFILES_BYTES,
+    ResolvedProfile,
+    load_catalog,
+    resolve_profile,
+    resolve_profiles,
+    resolve_profiles_path,
+)
+
+
+class ProfileTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.directory = self.root / "private"
+        self.directory.mkdir(mode=0o700)
+        os.chmod(self.directory, 0o700)
+        self.path = self.directory / "profiles.json"
+        self.config = self.directory / "config.json"
+        self.write_catalog({
+            "version": 1,
+            "profiles": {
+                "fast-review": {"role": "reviewer", "model": "custom-model-v2", "effort": "medium"},
+                "paper-compare": {"role": "analyst", "model": "example-model-v3"},
+            },
+        })
+
+    def write_catalog(self, value, *, mode=0o600, as_text=False):
+        if as_text:
+            self.path.write_text(value, encoding="utf-8")
+        else:
+            self.path.write_text(json.dumps(value), encoding="utf-8")
+        os.chmod(self.path, mode)
+
+    def resolve(self, *names):
+        return resolve_profiles(names, config=str(self.config))
+
+    def test_builtin_profiles_never_read_a_catalog(self):
+        with patch.object(profiles, "resolve_profiles_path", side_effect=AssertionError("resolved catalog path")), \
+                patch.object(profiles, "load_catalog", side_effect=AssertionError("loaded catalog")):
+            resolved = self.resolve("reviewer", "design-checker", "analyst")
+        self.assertEqual(resolved, {
+            name: ResolvedProfile(profile_id=name, role=name, model="gpt-6.3-astra", effort="high")
+            for name in ("reviewer", "design-checker", "analyst")
+        })
+        with patch.object(profiles, "resolve_profiles_path", side_effect=AssertionError("resolved catalog path")):
+            self.assertEqual(resolve_profile("reviewer"), resolved["reviewer"])
+
+    def test_custom_profiles_resolve_with_catalog_defaults_once(self):
+        original = profiles.load_catalog
+        with patch.object(profiles, "load_catalog", wraps=original) as load:
+            resolved = self.resolve("fast-review", "reviewer", "paper-compare", "fast-review")
+        self.assertEqual(load.call_count, 1)
+        self.assertEqual(resolved, {
+            "fast-review": ResolvedProfile(
+                profile_id="fast-review", role="reviewer", model="custom-model-v2", effort="medium",
+            ),
+            "reviewer": profiles.BUILTIN_PROFILES["reviewer"],
+            "paper-compare": ResolvedProfile(
+                profile_id="paper-compare", role="analyst", model="example-model-v3", effort="high",
+            ),
+        })
+
+    def test_profiles_path_is_lexical_sibling_and_explicit_path_must_be_absolute(self):
+        self.assertEqual(
+            resolve_profiles_path(None, config="/home/user/.config/babojubus/config.json", platform="linux"),
+            Path("/home/user/.config/babojubus/profiles.json"),
+        )
+        self.assertEqual(
+            resolve_profiles_path(None, env={"XDG_CONFIG_HOME": "/xdg"}, platform="linux", home=Path("/home/user")),
+            Path("/xdg/babojubus/profiles.json"),
+        )
+        explicit = self.directory / "custom.json"
+        self.assertEqual(resolve_profiles_path(explicit), explicit)
+        for raw in ("profiles.json", "~/.config/babojubus/profiles.json", "", " \t", "bad\x00name"):
+            with self.subTest(raw=raw), self.assertRaisesRegex(ValueError, "profiles path"):
+                resolve_profiles_path(raw)
+
+    def test_loader_accepts_private_regular_catalog_and_rejects_unsafe_paths(self):
+        catalog = load_catalog(self.path)
+        self.assertEqual(set(catalog), {"fast-review", "paper-compare"})
+
+        for mode in (0o644, 0o400):
+            with self.subTest(file_mode=oct(mode)):
+                os.chmod(self.path, mode)
+                with self.assertRaisesRegex(ValueError, "mode 0600"):
+                    load_catalog(self.path)
+                os.chmod(self.path, 0o600)
+
+        os.chmod(self.directory, 0o755)
+        with self.assertRaisesRegex(ValueError, "mode 0700"):
+            load_catalog(self.path)
+        os.chmod(self.directory, 0o700)
+
+        link = self.directory / "link.json"
+        link.symlink_to(self.path)
+        with self.assertRaisesRegex(ValueError, "must not contain symlinks"):
+            load_catalog(link)
+        with self.assertRaisesRegex(ValueError, r"must not contain '\.\.'"):
+            load_catalog(self.directory / ".." / "private" / "profiles.json")
+        with self.assertRaisesRegex(ValueError, "regular file"):
+            load_catalog(self.directory)
+        with self.assertRaisesRegex(ValueError, "Profiles file not found"):
+            load_catalog(self.directory / "missing.json")
+
+    def test_loader_rejects_oversize_invalid_utf8_and_json(self):
+        self.path.write_bytes(b"x" * (MAX_PROFILES_BYTES + 1))
+        os.chmod(self.path, 0o600)
+        with self.assertRaisesRegex(ValueError, "allowed size"):
+            load_catalog(self.path)
+        self.path.write_bytes(b'{"version":1,"profiles":{"p":{"role":"reviewer","model":"\xff"}}}')
+        os.chmod(self.path, 0o600)
+        with self.assertRaisesRegex(ValueError, "valid UTF-8"):
+            load_catalog(self.path)
+        self.write_catalog("{not json", as_text=True)
+        with self.assertRaisesRegex(ValueError, "not valid JSON"):
+            load_catalog(self.path)
+        self.write_catalog('{"version":1,"profiles":{},"profiles":{}}', as_text=True)
+        with self.assertRaisesRegex(ValueError, "duplicate JSON key"):
+            load_catalog(self.path)
+
+    def test_loader_sanitizes_schema_errors_and_enforces_catalog_limits(self):
+        secrets = {
+            "private-profile-id": {
+                "role": "reviewer", "model": "secret-model-value", "effort": "low", "extra": "secret-extra",
+            },
+        }
+        for value, secret in (
+            ({"version": 2, "profiles": {}}, "secret-version"),
+            ({"version": 1, "profiles": {"reviewer": {"role": "reviewer", "model": "m"}}}, "reviewer"),
+            ({"version": 1, "profiles": {"bad id": {"role": "reviewer", "model": "m"}}}, "bad id"),
+            ({"version": 1, "profiles": secrets}, "private-profile-id"),
+            ({"version": 1, "profiles": {}, "extra": "secret-top-level"}, "secret-top-level"),
+            ({"version": 1, "profiles": {"p": {"role": "writer", "model": "secret-model"}}}, "secret-model"),
+        ):
+            with self.subTest(secret=secret):
+                self.write_catalog(value)
+                with self.assertRaises(ValueError) as error:
+                    load_catalog(self.path)
+                self.assertIn("Invalid profiles file", str(error.exception))
+                self.assertNotIn(secret, str(error.exception))
+                self.assertNotIn("secret-", str(error.exception))
+
+        at_limit = {
+            "version": 1,
+            "profiles": {
+                f"p{index}": {"role": "reviewer", "model": "model-1"}
+                for index in range(MAX_PROFILES + 1)
+            },
+        }
+        self.write_catalog(at_limit)
+        with self.assertRaisesRegex(ValueError, "Invalid profiles file"):
+            load_catalog(self.path)
+        at_limit["profiles"].pop("p0")
+        self.write_catalog(at_limit)
+        self.assertEqual(len(load_catalog(self.path)), MAX_PROFILES)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX ownership checks")
+    def test_loader_checks_owner_on_posix(self):
+        with patch("babojubus.profiles.os.geteuid", return_value=os.geteuid() + 1):
+            with self.assertRaisesRegex(ValueError, "owned by the current user"):
+                load_catalog(self.path)
+
+    def test_unknown_and_invalid_profile_names_are_explicit(self):
+        with self.assertRaisesRegex(ValueError, r"^Unknown profile: missing\.$"):
+            self.resolve("reviewer", "missing")
+        with self.assertRaisesRegex(ValueError, r"^Unknown profiles: missing, absent\.$"):
+            self.resolve("missing", "absent")
+        for name in ("bad id", "bad/id", "", "é"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "profile IDs"):
+                self.resolve(name)
+        with self.assertRaisesRegex(ValueError, "absolute path"):
+            resolve_profiles(["fast-review"], profiles_file="relative.json", config=str(self.config))
+
+    def test_doctor_style_catalog_count_does_not_expose_values(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            directory = root / "private"
+            directory.mkdir(mode=0o700)
+            os.chmod(directory, 0o700)
+            path = directory / "profiles.json"
+            path.write_text(json.dumps({
+                "version": 1,
+                "profiles": {"secret-profile": {"role": "reviewer", "model": "secret-model"}},
+            }), encoding="utf-8")
+            os.chmod(path, 0o600)
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            self.assertEqual(len(load_catalog(path)), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

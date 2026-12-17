@@ -53,3 +53,7 @@ This command registers the batch and requests the selected notification.
 ```
 
 Inspect notification state separately from submission. Follow [recovery](recovery.md) for any failure, uncertain outcome or missing notice.
+
+## Profile provenance
+
+Resolved profile settings (`role`, `model`, `effort`) and optional informational `profile_id` are frozen into the approved task bytes. `manifest`, `submit`, and `--dry-run` never read the profiles catalog, so later catalog edits cannot change an approved submission or retry. A reprepared task with a changed tuple or provenance conflicts on the same batch ID and needs fresh approval. Profile metadata is not a permission grant or execution evidence; read-only scope is unchanged, and unsupported requested models must be reported honestly rather than silently substituted.

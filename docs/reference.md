@@ -98,6 +98,37 @@ Add `smtp`, `dot_email`, and `owner_email` to your `config.json` (preserving you
 - For STARTTLS, set `"implicit_tls": false` and the matching port (such as `587`).
 - Emails carry only notification metadata and fixed text directing Dot to MCP. Dot still needs OAuth to read tasks through `/mcp`.
 
+## Profiles (`profiles.json`)
+
+A profile is a named request preset for a task: `role`, requested `model`, and `effort`. It is resolved before preparation approval, not at claim time, and is not a worker, permission grant, or execution evidence. Read-only is a policy invariant, not a profile field; a profile cannot grant independent Git, filesystem, network, execution, write, delegation, or disclosure authority.
+
+Profile path resolution is lexical, with no checkout or current-directory autodiscovery:
+
+1. Explicit global `--profiles-file PATH` before the subcommand. The path must be absolute.
+2. Otherwise `profiles.json` beside the selected `config.json` path (using the same config path precedence).
+
+Built-in profiles `reviewer`, `design-checker`, and `analyst` are always available and request `gpt-6.3-astra` with `high` effort. They do not read a catalog. Custom profiles load from the catalog only when selected; all profile names in a batch are resolved together with one catalog read before instruction, attachment, or Git source reads. Catalogs are not read by `manifest`, `submit`, or `--dry-run`.
+
+The catalog is strict UTF-8 JSON (at most 64 KiB) with duplicate JSON keys rejected and a bounded map of at most 100 profiles:
+
+```json
+{
+  "version": 1,
+  "profiles": {
+    "fast-review": {"role": "reviewer", "model": "gpt-6.3-astra", "effort": "medium"},
+    "paper-compare": {"role": "analyst", "model": "example-model-v2", "effort": "high"}
+  }
+}
+```
+
+- `version` must be `1`; `profiles` is required. Unknown fields, wrong types, blank values, and reserved built-in IDs (`reviewer`, `design-checker`, `analyst`) are rejected.
+- Profile IDs use the same case-sensitive 1–80 character ASCII ID syntax as workers. `role` must be `reviewer`, `design-checker`, or `analyst`; `model` is a required opaque ID matching `[A-Za-z0-9][A-Za-z0-9._-]{0,127}`; `effort` defaults to `high` and accepts `medium` or `high`.
+- The catalog must be a private regular file with no symlink or `..` traversal. On POSIX the parent directory must be owned by the current user with mode `0700` and the file owned by the current user with mode `0600`; other platforms do not claim POSIX or Windows ACL verification.
+- No mutable global default, prompt/policy field, include, or permission field is supported. Task instructions remain mandatory. Strings are inert: model IDs do not select commands, endpoints, credentials, executable paths, imports, or privileges.
+- Resolved tasks carry explicit `role`, `model`, and `effort` plus an optional informational `profile_id` (omitted when absent for legacy wire compatibility). A raw task with `profile_id` must explicitly include all three settings. Changing a catalog after preparation cannot affect an approved manifest, dry-run, submit, or replay.
+
+Out of scope for this profile MVP: write/access modes, automatic discovery, fallback/routing, provider aliases, prompt/policy inheritance, execution attestation, artifact-free/text-only preparation, automatic changes to saved Dot instructions, and per-worker capability declarations. A future per-worker capability layer would govern new assignments without changing already accepted replay. Explicit worker selection remains required and unsupported model requests must be reported honestly rather than substituted.
+
 ## Running in the background
 
 Keep both `babojubus worker` and your HTTPS reverse proxy or tunnel running whenever Dot claims tasks or submits results.
@@ -147,13 +178,15 @@ systemctl --user disable --now babojubus-worker.service
 
 ## CLI commands
 
-Global option (must appear before the subcommand): `--config PATH` (overrides `BABOJUBUS_CONFIG` and the platform per-user default).
+Global option (must appear before the subcommand): `--config PATH` (overrides `BABOJUBUS_CONFIG` and the platform per-user default) and `--profiles-file PATH` (explicit absolute profiles catalog path; defaults to `profiles.json` beside the selected config path).
 
 Use the global `--json-errors` flag before the subcommand for machine-readable argument and command errors on stderr (exit 2). The envelope is `{"error":{"code":"UNKNOWN_BATCH","retryable":false}}`. Codes include `INVALID_ARGUMENTS`, `CONFIG_INVALID`, `INVALID_INPUT`, `INVALID_SUBMISSION`, `UNKNOWN_WORKER`, `UNKNOWN_BATCH`, `BATCH_CONFLICT`, `DATABASE_ERROR`, `IO_ERROR` and `GIT_TIMEOUT`. Stop on these errors. A lost response needs separate recovery. Delivery outcomes remain part of successful submission responses.
 
 ### `doctor`
 
 Run `babojubus doctor` for text or `babojubus --config "$config" doctor --json` for a report with `ok`, `config`, `workers`, `oauth_workers` and `checks`. Exit 1 indicates failed checks and still writes the report to stdout. Exit 0 means all performed checks passed. The command checks the config path, POSIX ownership and permissions, schema, OAuth subject availability and configured SMTP sender credentials in the current environment. Unsafe POSIX permissions or ownership stop inspection before loading the config. `oauth_workers` lists IDs with both global OAuth configuration and a subject. Mixed authentication passes with `OAUTH_PARTIAL`. Check the target ID even on exit 0. Use a canonical path without symlinks or parent traversal.
+
+Add `--profiles` to also validate the profiles catalog locally. It reports `PROFILES_VALID` with a profile count, `PROFILES_INVALID` on a malformed or unsafe catalog, or `PROFILES` skipped when the optional default catalog is absent. Values and raw validation errors are not printed; an explicit `--profiles-file PATH` must exist and be valid.
 
 The check opens no database and makes no network requests. Service health, HTTPS and delivery remain unverified. Windows ACLs require separate inspection. A missing SMTP password in the current shell does not establish what a running dispatcher inherited.
 
@@ -164,7 +197,8 @@ By default stdout contains task JSON. Add `--output-workspace` on POSIX to creat
 Build a snapshot task from selected committed Git files, a scoped diff and optional local UTF-8 attachments. This does not configure worker permissions, enforce or audit independent access, or grant repository access.
 
 - `--repo` must be the exact Git worktree root.
-- `--role` accepts `reviewer` or `design-checker`. `--effort` accepts `medium` or `high` (default `high`).
+- `--role` accepts `reviewer`, `design-checker`, or `analyst`. `--effort` accepts `medium` or `high` (default `high`). Legacy `--role`/`--effort` tasks keep the `gpt-6.3-astra` default model and omit `profile_id`.
+- `--profile NAME` selects a built-in (`reviewer`, `design-checker`, `analyst`) or custom catalog profile instead of `--role`/`--effort`. Mixed selectors, including `--profile` with `--role` or `--effort`, are rejected rather than given precedence. The selected profile supplies an explicit `role`, `model`, and `effort` plus informational `profile_id`. `--profiles-file PATH` is the global catalog override; the default catalog is the lexical sibling `profiles.json` of the selected config path, and custom profiles load it once before source reads. Built-in profiles and legacy selectors do not read a catalog.
 - `--base` and `--head` are pinned to commit SHAs with Git object replacements disabled. `--head` defaults to `HEAD`. Pass the same SHA to both for a pre-implementation design check.
 - Repeat `--include` for one or more distinct, normalized paths relative to the worktree root. Each path must name a regular Git file in at least one commit. Both entries are checked, so symlinks, directories, and gitlinks are rejected even if the other revision contains a regular file. Deleted files stay on the allowlist and appear in the patch without a head snapshot; unchanged selected files are supplied from the head commit.
 - `--instruction-file` supplies the UTF-8 task instruction, which must contain 1–16,000 characters after trimming. `.dot-bridge/diff.patch` starts with the base and head SHAs and has zero hunks for unchanged paths. Git's raw diff records must match the selected files exactly.
@@ -182,7 +216,7 @@ Build a snapshot task from selected committed Git files, a scoped diff and optio
 | Remote and supplied material disagree | Do not mix or overwrite; report the difference, limits, and any need for a new approved snapshot. |
 | Uncommitted local changes | Review the approved snapshot; remote content is supplementary only. |
 
-For multiple tasks, pass a UTF-8 JSON array via `--tasks-file` with `--output-workspace`. One shared `--repo`, `--base`, and `--head` applies to 1–6 ordered task specs. Use unique keys in every JSON object, including nested attachment objects. Keep per-task options in the spec file. Each task uses its own `include` and optional `artifacts` list. `instruction_file` and attachment `file` are local paths, resolved relative to the spec directory when relative. `include` and attachment `path` are literal repository-relative paths. Here is an example `tasks.json`:
+For multiple tasks, pass a UTF-8 JSON array via `--tasks-file` with `--output-workspace`. One shared `--repo`, `--base`, and `--head` applies to 1–6 ordered task specs. Use unique keys in every JSON object, including nested attachment objects. Keep per-task options in the spec file. Each task uses its own `include` and optional `artifacts` list. Each entry uses either `"profile": "NAME"` or legacy `"role"` (with optional `"effort"`), and entries may mix both forms; explicit `effort` cannot be combined with `profile`. Profile names across the batch resolve together in one catalog read before any source reads. `instruction_file` and attachment `file` are local paths, resolved relative to the spec directory when relative. `include` and attachment `path` are literal repository-relative paths. Here is an example `tasks.json`:
 
 ```json
 [
@@ -207,7 +241,7 @@ The CLI validates the complete batch before writing. It prints `work` and the or
 
 ### `dispatch`, `manifest`, and `submit`
 
-Register 1–6 ordered task payloads and request a notification. Before dispatching, verify destination approval, distinguish it from any separate owner approval for independent read-only GitHub access, and screen the exact frozen package—selected sources, deleted/context diff lines, instructions, identifiers, updates, and attachments—for secrets; `prepare`, `manifest`, and `submit` do not scan payloads. Preparation and submission are separate steps: inspect the frozen payload and manifest before dispatching, and do not submit on cancellation. `manifest` and `submit` are POSIX-only consistency checks that verify the complete approved manifest digest, bindings, private directory permissions, ordered task paths, and payload hashes before using the existing queue dispatch; they are local guardrails, not a sandbox, and they never delete files. The manifest digest verifies the local payload and bindings only—not permission, repository identity, or fetched content. On an unresolved failure, retain the directory so you can replay the exact original files without regenerating payloads for the same `batch_id`. A reassignment requires separate approval for the destination worker to read the original task materials, updates, and any separately approved external-access scope, because revocation cannot recall prior disclosures.
+Register 1–6 ordered task payloads and request a notification. Before dispatching, verify destination approval, distinguish it from any separate owner approval for independent read-only GitHub access, and screen the exact frozen package—selected sources, deleted/context diff lines, instructions, identifiers, updates, and attachments—for secrets; `prepare`, `manifest`, and `submit` do not scan payloads. Preparation and submission are separate steps: inspect the frozen payload and manifest before dispatching, and do not submit on cancellation. `manifest`, `submit`, and `--dry-run` accept the exact approved task bytes and never read the profiles catalog; the effective resolved `role`, `model`, `effort`, and optional `profile_id` are part of that approved payload. Changing or removing a catalog entry after preparation cannot alter approved submission or retry behavior; a reprepared task with a changed tuple or provenance conflicts on the same batch ID and needs fresh approval. Task JSON and manifest parsing reject duplicate keys. `manifest` and `submit` are POSIX-only consistency checks that verify the complete approved manifest digest, bindings, private directory permissions, ordered task paths, and payload hashes before using the existing queue dispatch; they are local guardrails, not a sandbox, and they never delete files. The manifest digest verifies the local payload and bindings only—not permission, repository identity, or fetched content. On an unresolved failure, retain the directory so you can replay the exact original files without regenerating payloads for the same `batch_id`. A reassignment requires separate approval for the destination worker to read the original task materials, updates, and any separately approved external-access scope, because revocation cannot recall prior disclosures.
 
 Prepare the ordered task files locally with `--tasks-file` and `--output-workspace`:
 
@@ -298,7 +332,7 @@ The queue considers the metadata a complete match when `model` and `effort` equa
 | `unverified` | Substantive answer with missing, partial, or mismatched execution evidence. This includes answers that find no defects or identify a design blocker. | Missing, partial, or mismatched metadata. A complete match is rejected. |
 | `blocked` | Unable to produce the requested answer. Include the blocker and any partial findings. | Any schema-valid combination, including a complete match. |
 
-Explain missing or mismatched evidence in `body`. Omit unknown or unverifiable fields. If the actual model differs and is unsupported by the schema, omit `model` and explain the mismatch in `body`. The requested settings, task ID, and claim token cannot serve as execution evidence.
+Explain missing or mismatched evidence in `body`. Omit unknown or unverifiable fields. If the actual model differs, report its well-formed actual model ID and explain the mismatch; if the identifier is unknown or not well-formed, omit `model` and explain the mismatch in `body`. The requested settings, task ID, and claim token cannot serve as execution evidence. A requested model is an opaque runtime request: do not silently substitute or fall back to another model, and report unsupported requests honestly (`blocked` when no answer was produced, `unverified` when an answer exists without matching evidence).
 
 For a shape-valid submission, the queue checks the worker and claim token, then the revision. If a result is already stored, identical canonical JSON returns the original receipt even after the lease would have expired. Omitted metadata and explicit `null` are equivalent. A different result conflicts before the queue checks evidence. Evidence validation applies to new submissions only.
 
@@ -337,6 +371,6 @@ The queue commits before notification delivery. Tasks remain queued when a notic
 
 ## Rolling upgrade
 
-Upgrade status readers, the CLI and dispatcher (reconnect stdio sessions), and the installed agent skills before enabling `unverified` writes. Older CLI versions can display the state but may wait until timeout because they recognize only `completed` and `blocked` as terminal. Then restart `babojubus worker` after active leases are settled, refresh the ChatGPT MCP plugin to load the updated tool metadata, and have the owner explicitly update saved Dot custom instructions and separate automation handoffs only when requested. Use a nonsensitive snapshot-only smoke test; test pinned GitHub access only with separate owner approval using non-sensitive material. Existing queued or claimed tasks do not gain retroactive external-access approval, and mixed older versions or uncertain rollout state default to supplied snapshots. Review already queued sensitive work separately.
+Upgrade status readers, the CLI and dispatcher (reconnect stdio sessions), and the installed agent skills before enabling `unverified` writes. Older CLI versions can display the state but may wait until timeout because they recognize only `completed` and `blocked` as terminal. Then restart `babojubus worker` after active leases are settled, refresh the ChatGPT MCP plugin to load the updated tool metadata (including the `analyst` role, arbitrary `model` IDs, and optional `profile_id`), and have the owner explicitly update saved Dot custom instructions and separate automation handoffs only when requested. Older worker/plugin validators reject `profile_id`, `analyst`, or non-default model IDs; update consumers before emitting such tasks and fail clearly rather than stripping/downgrading settings. Use a nonsensitive snapshot-only smoke test; test pinned GitHub access only with separate owner approval using non-sensitive material. Existing queued or claimed tasks do not gain retroactive external-access approval, and mixed older versions or uncertain rollout state default to supplied snapshots. Review already queued sensitive work separately.
 
-SQLite needs no migration or backfill. Existing results, including legacy `blocked` rows, retain their stored state and result JSON. Configuration, wire format, and previous results require no migration. During rollout, read the body of any `blocked` result for the available findings.
+SQLite needs no migration or backfill. Existing results, including legacy `blocked` rows, retain their stored state and result JSON. Configuration, wire format, and previous results require no migration; the new `profile_id` is omitted when absent so legacy task payload hashes and terminal replays remain unchanged. During rollout, read the body of any `blocked` result for the available findings.

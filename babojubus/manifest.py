@@ -12,11 +12,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TypedDict
 
-from pydantic import ValidationError
-
 from ._encoding import MAX_TASK_BYTES as MAX_TASK_BYTES, load_unique_json
 from .config import identifier
-from .queue import Task
+from .queue import Task, parse_task_json
 
 
 MANIFEST_NAME = "manifest.json"
@@ -310,8 +308,8 @@ def load_approved_manifest(
         if not hmac.compare_digest(_sha256(data), digest):
             raise ValueError(f"Task {index} payload does not match the approved SHA-256.")
         try:
-            task = Task.model_validate_json(data)
-        except (ValidationError, UnicodeDecodeError) as error:
+            task = parse_task_json(data)
+        except (ValueError, UnicodeDecodeError) as error:
             raise ValueError(f"Task {index} is not a valid UTF-8 task JSON: {error}.") from None
         tasks.append(task)
     return ApprovedSubmission(bindings, tuple(tasks))

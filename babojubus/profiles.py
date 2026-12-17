@@ -1,0 +1,254 @@
+"""User-defined request profiles and the protected profiles catalog loader."""
+
+import json
+import os
+import stat
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from json import JSONDecodeError
+from pathlib import Path, PurePath
+from types import MappingProxyType
+from typing import Annotated, Final, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, field_validator
+
+from ._encoding import load_unique_json
+from .config import IDENTIFIER, resolve_config_path
+
+
+Role = Literal["reviewer", "design-checker", "analyst"]
+Effort = Literal["medium", "high"]
+ModelId = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")]
+ProfileId = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$")]
+
+DEFAULT_MODEL: Final = "gpt-6.3-astra"
+DEFAULT_EFFORT: Final = "high"
+MAX_PROFILES: Final = 100
+MAX_PROFILES_BYTES: Final = 64 * 1024
+PROFILES_FILENAME: Final = "profiles.json"
+_BUILTIN_NAMES: Final = frozenset(("reviewer", "design-checker", "analyst"))
+
+
+@dataclass(frozen=True)
+class ResolvedProfile:
+    profile_id: str
+    role: Role
+    model: ModelId
+    effort: Effort
+
+
+BUILTIN_PROFILES: Final[Mapping[str, ResolvedProfile]] = MappingProxyType({
+    name: ResolvedProfile(profile_id=name, role=name, model=DEFAULT_MODEL, effort=DEFAULT_EFFORT)
+    for name in _BUILTIN_NAMES
+})
+
+
+class Profile(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    role: Role = Field(description="Task role and reporting framing.")
+    model: ModelId = Field(description="Opaque requested model identifier.")
+    effort: Effort = Field(default=DEFAULT_EFFORT, description="Requested reasoning effort.")
+
+
+class Catalog(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    version: Literal[1]
+    profiles: dict[str, Profile]
+
+    @field_validator("profiles")
+    @classmethod
+    def validate_profiles(cls, value: dict[str, Profile]):
+        if len(value) > MAX_PROFILES:
+            raise ValueError(f"Use at most {MAX_PROFILES} profiles.")
+        for profile_id in value:
+            if not IDENTIFIER.fullmatch(profile_id):
+                raise ValueError("Use 1–80 ASCII letters, digits, dots, underscores or hyphens for profile IDs.")
+            if profile_id in _BUILTIN_NAMES:
+                raise ValueError("Built-in profile IDs are reserved.")
+        return value
+
+
+def resolve_profiles_path(
+    explicit: str | os.PathLike[str] | None = None,
+    *,
+    config: str | os.PathLike[str] | None = None,
+    env: Mapping[str, str] | None = None,
+    platform: str | None = None,
+    cwd: PurePath | None = None,
+    home: PurePath | None = None,
+) -> Path | PurePath:
+    """Select the profiles catalog path lexically without reading anything."""
+    if explicit is not None:
+        raw = os.fspath(explicit)
+        if not raw.strip() or "\x00" in raw or any(ord(char) < 32 for char in raw):
+            raise ValueError("The profiles path must be a non-blank path without control characters.")
+        if raw.startswith("~") or not Path(raw).is_absolute():
+            raise ValueError("The profiles path must be an absolute path.")
+        return Path(raw)
+    return resolve_config_path(config, env=env, platform=platform, cwd=cwd, home=home).with_name(PROFILES_FILENAME)
+
+
+def _validation_reason(error: ValidationError) -> str:
+    details = error.errors(include_input=False, include_context=False, include_url=False)
+    if details[0]["type"] == "json_invalid":
+        return "Profiles file is not valid JSON."
+    issues = []
+    for issue in details:
+        location = issue["loc"]
+        if location and location[0] == "version":
+            field = "version"
+        elif location and location[0] == "profiles":
+            if len(location) == 1:
+                field = "profiles"
+            elif len(location) == 2:
+                field = "profiles.<profile>"
+            else:
+                nested = location[2] if isinstance(location[2], str) and location[2] in Profile.model_fields else None
+                field = f"profiles.<profile>.{nested}" if nested else "profiles.<profile>"
+        else:
+            field = "profiles"
+        issue_text = f"{field} ({issue['type']})"
+        if issue_text not in issues:
+            issues.append(issue_text)
+    return "Invalid profiles file fields: " + ", ".join(issues) + "."
+
+
+def _read_private_catalog(path: Path) -> bytes:
+    if not path.is_absolute():
+        raise ValueError("The profiles path must be an absolute path.")
+    if any(part == ".." for part in path.parts):
+        raise ValueError("The profiles path must not contain '..'.")
+    if any(ord(char) < 32 for char in str(path)):
+        raise ValueError("The profiles path must not contain control characters.")
+    for candidate in (*reversed(path.parents), path):
+        try:
+            info = os.lstat(candidate)
+        except FileNotFoundError:
+            if candidate == path:
+                raise ValueError(f"Profiles file not found: {path}.") from None
+            raise ValueError(f"Profiles directory not found: {candidate}.") from None
+        except OSError as error:
+            raise ValueError(f"Cannot inspect profiles path: {error.strerror or error}.") from None
+        if stat.S_ISLNK(info.st_mode):
+            raise ValueError("The profiles path must not contain symlinks.")
+    if os.name == "posix":
+        parent = os.lstat(path.parent)
+        if not stat.S_ISDIR(parent.st_mode):
+            raise ValueError("The profiles parent must be a directory.")
+        if parent.st_uid != os.geteuid():
+            raise ValueError("The profiles directory must be owned by the current user.")
+        if stat.S_IMODE(parent.st_mode) != 0o700:
+            raise ValueError("The profiles directory must have mode 0700.")
+        info = os.lstat(path)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("The profiles path must be a regular file.")
+        if info.st_uid != os.geteuid():
+            raise ValueError("The profiles file must be owned by the current user.")
+        if stat.S_IMODE(info.st_mode) != 0o600:
+            raise ValueError("The profiles file must have mode 0600.")
+    else:
+        info = os.lstat(path)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("The profiles path must be a regular file.")
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(path, flags)
+    except OSError as error:
+        raise ValueError(f"Cannot open profiles file: {error.strerror or error}.") from None
+    try:
+        opened = os.fstat(descriptor)
+        if not stat.S_ISREG(opened.st_mode):
+            raise ValueError("The profiles path must be a regular file.")
+        if os.name == "posix" and (opened.st_uid != os.geteuid() or stat.S_IMODE(opened.st_mode) != 0o600):
+            raise ValueError("The profiles file must be owned by the current user with mode 0600.")
+        chunks = []
+        total = 0
+        while True:
+            chunk = os.read(descriptor, min(65536, MAX_PROFILES_BYTES + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > MAX_PROFILES_BYTES:
+                raise ValueError(f"The profiles file exceeds the allowed size of {MAX_PROFILES_BYTES} bytes.")
+        return b"".join(chunks)
+    except OSError as error:
+        raise ValueError(f"Cannot read profiles file: {error.strerror or error}.") from None
+    finally:
+        os.close(descriptor)
+
+
+def load_catalog(path: str | os.PathLike[str]) -> dict[str, ResolvedProfile]:
+    """Load a private profiles catalog and return immutable resolved profiles."""
+    catalog_path = Path(path)
+    data = _read_private_catalog(catalog_path)
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError("The profiles file must be valid UTF-8.") from None
+    try:
+        parsed = load_unique_json(text, document="Profiles file")
+    except JSONDecodeError:
+        raise ValueError("The profiles file is not valid JSON.") from None
+    except (ValueError, RecursionError) as error:
+        if isinstance(error, RecursionError):
+            raise ValueError("The profiles file is not valid JSON.") from None
+        raise ValueError(str(error)) from None
+    try:
+        catalog = Catalog.model_validate(parsed)
+    except ValidationError as error:
+        raise ValueError(_validation_reason(error)) from None
+    return {
+        profile_id: ResolvedProfile(
+            profile_id=profile_id, role=profile.role, model=profile.model, effort=profile.effort,
+        )
+        for profile_id, profile in catalog.profiles.items()
+    }
+
+
+def resolve_profiles(
+    names: Iterable[str],
+    *,
+    profiles_file: str | os.PathLike[str] | None = None,
+    config: str | os.PathLike[str] | None = None,
+    env: Mapping[str, str] | None = None,
+    platform: str | None = None,
+    cwd: PurePath | None = None,
+    home: PurePath | None = None,
+) -> dict[str, ResolvedProfile]:
+    """Resolve all profile names together, reading the catalog at most once."""
+    ordered: list[str] = []
+    for name in names:
+        if not isinstance(name, str) or not IDENTIFIER.fullmatch(name):
+            raise ValueError("Use 1–80 ASCII letters, digits, dots, underscores or hyphens for profile IDs.")
+        if name not in ordered:
+            ordered.append(name)
+    custom = [name for name in ordered if name not in BUILTIN_PROFILES]
+    catalog: dict[str, ResolvedProfile] = {}
+    if custom:
+        path = resolve_profiles_path(profiles_file, config=config, env=env, platform=platform, cwd=cwd, home=home)
+        catalog = load_catalog(path)
+        unknown = [name for name in custom if name not in catalog]
+        if unknown:
+            label = "profile" if len(unknown) == 1 else "profiles"
+            raise ValueError(f"Unknown {label}: {', '.join(unknown)}.")
+    return {
+        name: BUILTIN_PROFILES[name] if name in BUILTIN_PROFILES else catalog[name]
+        for name in ordered
+    }
+
+
+def resolve_profile(
+    name: str,
+    *,
+    profiles_file: str | os.PathLike[str] | None = None,
+    config: str | os.PathLike[str] | None = None,
+    env: Mapping[str, str] | None = None,
+    platform: str | None = None,
+    cwd: PurePath | None = None,
+    home: PurePath | None = None,
+) -> ResolvedProfile:
+    return resolve_profiles(
+        [name], profiles_file=profiles_file, config=config, env=env, platform=platform, cwd=cwd, home=home,
+    )[name]

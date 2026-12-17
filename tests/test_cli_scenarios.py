@@ -28,8 +28,8 @@ class CliScenarios(unittest.TestCase):
         self.config = self.root / "config.json"
         self.database = self.root / "state.sqlite3"
 
-    def cli(self, *args, exit_code=0, json_errors=True):
-        argv = ["babojubus", "--config", str(self.config), *map(str, args)]
+    def cli(self, *args, exit_code=0, json_errors=True, global_options=()):
+        argv = ["babojubus", *global_options, "--config", str(self.config), *map(str, args)]
         if json_errors:
             argv.insert(1, "--json-errors")
         out, err = io.StringIO(), io.StringIO()
@@ -48,6 +48,13 @@ class CliScenarios(unittest.TestCase):
     def write_config(self, **fields):
         self.config.write_text(json.dumps(fields))
         self.config.chmod(0o600)
+
+    def write_profiles(self, profiles):
+        os.chmod(self.root, 0o700)
+        path = self.root / "profiles.json"
+        path.write_text(json.dumps({"version": 1, "profiles": profiles}), encoding="utf-8")
+        path.chmod(0o600)
+        return path
 
     def test_diagnostics_are_local_and_redacted(self):
         with patch("babojubus.__main__._Store", side_effect=AssertionError), patch("socket.socket.connect", side_effect=AssertionError):
@@ -342,6 +349,20 @@ class CliScenarios(unittest.TestCase):
                     "error": {"code": "INVALID_INPUT", "retryable": False},
                 })
 
+    def test_dispatch_rejects_duplicate_task_json_keys(self):
+        self.write_config(workers={"dot": {}})
+        task = self.root / "task.json"
+        task.write_text(
+            '{"role":"reviewer","project":"Example","project":"Other","instruction":"Review.",'
+            '"allowed_paths":["a"],"artifacts":{"a":"text"}}',
+            encoding="utf-8",
+        )
+        result = self.cli(
+            "dispatch", "batch", "--worker", "dot", "--channel", "none", "--task", task,
+            exit_code=2, json_errors=False,
+        )
+        self.assertIn("duplicate JSON key: project", result)
+
     def test_prepare_workspace_rejects_unsupported_platform_after_argument_checks(self):
         batch = ("--tasks-file", self.root / "tasks.json")
         single = ("--project", "example", "--role", "reviewer", "--instruction-file", self.root / "review.md",
@@ -461,3 +482,196 @@ class CliScenarios(unittest.TestCase):
         self.assertEqual(list(work.iterdir()), [work / "task-2.json"])
         self.assertEqual((work / "task-2.json").read_text(encoding="utf-8"), "Unrelated content")
         self.assertNotIn("Unrelated content", str(error.exception))
+
+    @unittest.skipUnless(os.name == "posix", "POSIX profile permissions")
+    def test_prepare_profile_selection_and_legacy_parity(self):
+        repo = _init_tiny_repo(self.root)
+        request = self.root / "review.md"
+        request.write_text("Review.", encoding="utf-8")
+        self.write_profiles({
+            "fast-review": {"role": "reviewer", "model": "custom-model-v2", "effort": "medium"},
+            "paper-compare": {"role": "analyst", "model": "example-model-v3"},
+        })
+        common = ("prepare", "--repo", repo, "--project", "example", "--instruction-file", request,
+                  "--base", "HEAD", "--head", "HEAD", "--include", "app.py")
+        for selector, expected in (
+            (("--profile", "fast-review"),
+             ("reviewer", "custom-model-v2", "medium", "fast-review")),
+            (("--profile", "paper-compare"),
+             ("analyst", "example-model-v3", "high", "paper-compare")),
+            (("--profile", "reviewer"),
+             ("reviewer", "gpt-6.3-astra", "high", "reviewer")),
+            (("--role", "reviewer", "--effort", "medium"),
+             ("reviewer", "gpt-6.3-astra", "medium", None)),
+            (("--role", "analyst",),
+             ("analyst", "gpt-6.3-astra", "high", None)),
+        ):
+            with self.subTest(selector=selector):
+                task = self.cli(*common, *selector)
+                self.assertEqual(
+                    (task["role"], task["model"], task["effort"], task.get("profile_id")), expected,
+                )
+        self.assertFalse(self.database.exists())
+        self.assertFalse(self.config.exists())
+
+    @unittest.skipUnless(os.name == "posix", "POSIX profile permissions")
+    def test_prepare_profile_selector_conflicts_and_unknowns(self):
+        repo = _init_tiny_repo(self.root)
+        request = self.root / "review.md"
+        request.write_text("Review.", encoding="utf-8")
+        self.write_profiles({"fast-review": {"role": "reviewer", "model": "custom-model-v2"}})
+        common = ("prepare", "--repo", repo, "--project", "example", "--instruction-file", request,
+                  "--base", "HEAD", "--include", "app.py")
+        for selector in (
+            ("--profile", "fast-review", "--role", "reviewer"),
+            ("--profile", "fast-review", "--effort", "medium"),
+            (),
+        ):
+            with self.subTest(selector=selector):
+                self.assertEqual(self.cli(*common, *selector, exit_code=2)["error"]["code"], "INVALID_ARGUMENTS")
+        spec = self.root / "tasks.json"
+        spec.write_text(json.dumps([{"project": "example", "profile": "fast-review",
+                                     "instruction_file": "review.md", "include": ["app.py"]}]), encoding="utf-8")
+        self.assertEqual(
+            self.cli("prepare", "--repo", repo, "--base", "HEAD", "--tasks-file", spec,
+                     "--profile", "fast-review", "--output-workspace", exit_code=2)["error"]["code"],
+            "INVALID_ARGUMENTS",
+        )
+        base_spec = {"project": "example", "instruction_file": "review.md", "include": ["app.py"]}
+        for invalid in (
+            {"profile": "fast-review", "role": "reviewer"},
+            {"profile": "fast-review", "effort": "high"},
+            {"profile": None},
+            {},
+        ):
+            with self.subTest(invalid=invalid):
+                spec.write_text(json.dumps([{**base_spec, **invalid}]), encoding="utf-8")
+                self.assertEqual(
+                    self.cli("prepare", "--repo", repo, "--base", "HEAD", "--tasks-file", spec,
+                             "--output-workspace", exit_code=2)["error"]["code"],
+                    "INVALID_INPUT",
+                )
+        unknown = self.cli(*common, "--profile", "missing", exit_code=2, json_errors=False)
+        self.assertEqual(unknown, "Unknown profile: missing.\n")
+        missing_catalog = self.root / "missing.json"
+        for extra in (("--profiles-file", str(missing_catalog)), ("--profiles-file", "relative.json")):
+            with self.subTest(extra=extra):
+                self.assertEqual(
+                    self.cli(
+                        *common, "--profile", "fast-review", global_options=extra, exit_code=2,
+                    )["error"]["code"],
+                    "INVALID_INPUT",
+                )
+        os.chmod(self.root / "profiles.json", 0o644)
+        self.assertEqual(
+            self.cli(*common, "--profile", "fast-review", exit_code=2)["error"]["code"], "INVALID_INPUT",
+        )
+        os.chmod(self.root / "profiles.json", 0o600)
+        self.assertFalse(self.database.exists())
+
+    @unittest.skipUnless(os.name == "posix", "POSIX profile and workspace permissions")
+    def test_prepare_batch_resolves_profiles_once_and_freezes_tuple(self):
+        repo = _init_tiny_repo(self.root)
+        request = self.root / "review.md"
+        request.write_text("Review.", encoding="utf-8")
+        profiles_path = self.write_profiles({
+            "fast-review": {"role": "reviewer", "model": "custom-model-v2", "effort": "medium"},
+            "other-review": {"role": "analyst", "model": "custom-model-v3", "effort": "high"},
+        })
+        spec = self.root / "tasks.json"
+        spec.write_text(json.dumps([
+            {"project": "example", "profile": "fast-review", "instruction_file": "review.md", "include": ["app.py"]},
+            {"project": "example", "profile": "design-checker", "instruction_file": "review.md", "include": ["app.py"]},
+            {"project": "example", "role": "reviewer", "effort": "medium",
+             "instruction_file": "review.md", "include": ["app.py"]},
+            {"project": "example", "profile": "other-review", "instruction_file": "review.md", "include": ["app.py"]},
+        ]), encoding="utf-8")
+        with patch("babojubus.profiles.load_catalog", wraps=__import__("babojubus.profiles", fromlist=["load_catalog"]).load_catalog) as load, \
+                patch.object(tempfile, "tempdir", str(self.root)):
+            workspace = self.cli("prepare", "--repo", repo, "--base", "HEAD", "--head", "HEAD",
+                                 "--tasks-file", spec, "--output-workspace")
+        self.assertEqual(load.call_count, 1)
+        tasks = [json.loads(Path(path).read_text(encoding="utf-8")) for path in workspace["tasks"]]
+        self.assertEqual(
+            [(task["role"], task["model"], task["effort"], task.get("profile_id")) for task in tasks],
+            [
+                ("reviewer", "custom-model-v2", "medium", "fast-review"),
+                ("design-checker", "gpt-6.3-astra", "high", "design-checker"),
+                ("reviewer", "gpt-6.3-astra", "medium", None),
+                ("analyst", "custom-model-v3", "high", "other-review"),
+            ],
+        )
+        profiles_path.write_text(json.dumps({
+            "version": 1,
+            "profiles": {"fast-review": {"role": "reviewer", "model": "changed-model", "effort": "high"}},
+        }), encoding="utf-8")
+        profiles_path.chmod(0o600)
+        self.assertEqual(json.loads(Path(workspace["tasks"][0]).read_text(encoding="utf-8"))["model"], "custom-model-v2")
+
+    def test_prepare_batch_unknown_profile_fails_before_reading_sources(self):
+        self.write_profiles({"known": {"role": "reviewer", "model": "custom-model-v2"}})
+        spec = self.root / "tasks.json"
+        spec.write_text(json.dumps([
+            {"project": "example", "profile": "missing", "instruction_file": "review.md", "include": ["app.py"]},
+        ]), encoding="utf-8")
+        args = ("prepare", "--repo", self.root, "--base", "HEAD", "--tasks-file", spec, "--output-workspace")
+        with patch("babojubus.prepare._PinnedSource", side_effect=AssertionError("Read Git source")), \
+                patch.object(Path, "read_text", side_effect=AssertionError("Read instruction or attachment")), \
+                patch("babojubus.prepare.subprocess.run", side_effect=AssertionError("Ran Git")):
+            diagnostic = self.cli(*args, exit_code=2, json_errors=False)
+        self.assertEqual(diagnostic, "Unknown profile: missing.\n")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX profile permissions")
+    def test_doctor_profiles_is_local_validated_and_redacted(self):
+        self.write_config(workers={"dot": {}})
+        self.write_profiles({"secret-profile": {"role": "reviewer", "model": "secret-model"}})
+        with patch("babojubus.doctor.os.path.lexists", wraps=os.path.lexists):
+            report = self.cli("doctor", "--json", "--profiles")
+        self.assertEqual(report["profiles"], 1)
+        self.assertIn({"code": "PROFILES_VALID", "status": "passed"}, report["checks"])
+        self.assertNotIn("secret-profile", str(report))
+        self.assertNotIn("secret-model", str(report))
+
+        (self.root / "profiles.json").write_text(json.dumps({
+            "version": 1, "profiles": {"secret-profile": {"role": "writer", "model": "secret-model"}},
+        }), encoding="utf-8")
+        (self.root / "profiles.json").chmod(0o600)
+        invalid = self.cli("doctor", "--json", "--profiles", exit_code=1)
+        self.assertIn({"code": "PROFILES_INVALID", "status": "failed"}, invalid["checks"])
+        self.assertNotIn("secret-profile", str(invalid))
+        self.assertNotIn("secret-model", str(invalid))
+        (self.root / "profiles.json").unlink()
+        missing = self.cli("doctor", "--json", "--profiles")
+        self.assertIn({"code": "PROFILES", "status": "skipped"}, missing["checks"])
+        self.assertNotIn("profiles", missing)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX manifest verification")
+    def test_prepare_profile_manifest_submit_ignores_later_catalog_changes(self):
+        repo = _init_tiny_repo(self.root)
+        request = self.root / "review.md"
+        request.write_text("Review.", encoding="utf-8")
+        profiles_path = self.write_profiles({
+            "fast-review": {"role": "reviewer", "model": "custom-model-v2", "effort": "medium"},
+        })
+        with patch.object(tempfile, "tempdir", str(self.root)):
+            prepared = self.cli(
+                "prepare", "--repo", repo, "--project", "example", "--profile", "fast-review",
+                "--instruction-file", request, "--base", "HEAD", "--include", "app.py", "--output-workspace",
+            )
+        work, task = prepared["work"], Path(prepared["task"])
+        self.write_config(workers={"dot": {}})
+        common = ("--work", work, "--cli", sys.executable, "--worker", "dot", "--channel", "none")
+        receipt = self.cli("manifest", "--batch-id", "profile-batch", *common, "--task", task)
+        profiles_path.write_text(json.dumps({
+            "version": 1,
+            "profiles": {"fast-review": {"role": "reviewer", "model": "changed-model", "effort": "high"}},
+        }), encoding="utf-8")
+        profiles_path.chmod(0o600)
+        submit = ("submit", "profile-batch", *common, "--approved-sha256", receipt["sha256"])
+        with patch("babojubus.profiles.load_catalog", side_effect=AssertionError("Read catalog during submit")):
+            dry = self.cli(*submit, "--dry-run")
+            self.assertEqual(dry["tasks"][0]["model"], "custom-model-v2")
+            self.assertEqual(dry["tasks"][0]["profile_id"], "fast-review")
+            self.cli(*submit)
+        status = self.cli("status", "profile-batch")
+        self.assertEqual(status["tasks"][0]["state"], "queued")
