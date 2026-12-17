@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -84,15 +84,23 @@ class CliScenarios(unittest.TestCase):
         self.assertEqual(self.cli("doctor", "--json", exit_code=1)["checks"][0]["code"], "CONFIG_UNSAFE_PATH")
 
     def test_oauth_worker_coverage(self):
-        oauth = dict(issuer="https://example.com", jwks_url="https://example.com/keys",
-                     resource_url="https://example.com/mcp")
+        self.write_config(workers={"dot": {}})
+        endpoints = dict(issuer="https://example.com", jwks_url="https://example.com/keys",
+                         resource_url="https://example.com/mcp")
         for workers, ids, code in [
             ({"dot": {}}, [], "OAUTH_SUBJECT_MISSING"),
             ({"dot": {"oauth_subject": "hidden"}}, ["dot"], "OAUTH_CONFIGURED"),
             ({"dot": {"oauth_subject": "hidden"}, "local": {"token_env": "KEY"}}, ["dot"], "OAUTH_PARTIAL"),
         ]:
-            self.write_config(workers=workers, oauth=oauth)
-            report = self.cli("doctor", "--json", exit_code=0 if ids else 1)
+            fixture = json.dumps({"workers": workers, "oauth": endpoints})
+            with patch.object(Path, "read_text", return_value=fixture):
+                report = self.cli("doctor", "--json", exit_code=0 if ids else 1)
+                text = io.StringIO()
+                with patch.object(sys, "argv", ["babojubus", "--config", str(self.config), "doctor"]), \
+                        redirect_stdout(text), self.assertRaises(SystemExit) if not ids else nullcontext():
+                    main()
+                self.assertIn("OAuth workers: " + (", ".join(ids) or "none confirmed"), text.getvalue())
+                self.assertNotIn("hidden", text.getvalue())
             self.assertEqual(report["oauth_workers"], ids)
             self.assertIn({"code": code, "status": "passed" if ids else "failed"}, report["checks"])
             self.assertNotIn("hidden", str(report))

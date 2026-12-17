@@ -114,7 +114,9 @@ def main():
             else:
                 print("Config:", report["config"])
                 print("Workers:", ", ".join(report["workers"]) or "unknown")
-                print("OAuth workers:", ", ".join(report["oauth_workers"]) or "none confirmed")
+                # Display only registered IDs, keeping authentication data out of text output.
+                eligible = sorted(set(report["workers"]).intersection(report["oauth_workers"]))
+                print("OAuth workers:", ", ".join(eligible) or "none confirmed")
                 for check in report["checks"]:
                     print(check["status"], check["code"])
             if not report["ok"]:
