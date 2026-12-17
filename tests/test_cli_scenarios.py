@@ -1288,34 +1288,235 @@ class CliScenarios(unittest.TestCase):
         self.assertTrue(stderr.closed)
 
     def test_bounded_runner_grandchild_writer_fails_closed_within_bound(self):
-        from babojubus.prepare import _run_bounded
+        from babojubus import prepare as prepare_module
 
-        env = dict(os.environ)
-        scripts = (
-            # Direct child exits successfully after writing a partial line, but a
-            # grandchild retains stdout/stderr write ends so EOF never arrives.
-            (
-                "import subprocess, sys; "
-                "sys.stdout.write('partial'); sys.stdout.flush(); "
-                "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(0.6)'])"
-            ),
-            # Direct child is still running while a grandchild retains the writers;
-            # cleanup kills the direct child and must not block on pipe closure/EOF.
-            (
-                "import subprocess, sys, time; "
-                "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(0.6)']); "
-                "time.sleep(5)"
-            ),
+        script = (
+            "import os, sys, time\n"
+            "direct_pid = os.environ['DIRECT_PID_FILE']\n"
+            "pid_file = os.environ['GRANDCHILD_PID_FILE']\n"
+            "ready = os.environ['READY_FILE']\n"
+            "release = os.environ['RELEASE_FILE']\n"
+            "mode = os.environ['MODE']\n"
+            "open(direct_pid, 'w').write(str(os.getpid()))\n"
+            "pid = os.fork()\n"
+            "if pid == 0:\n"
+            "    tmp = pid_file + '.tmp'\n"
+            "    open(tmp, 'w').write(str(os.getpid()))\n"
+            "    os.replace(tmp, ready)\n"
+            "    while not os.path.exists(release):\n"
+            "        time.sleep(0.005)\n"
+            "    os._exit(0)\n"
+            "deadline = time.monotonic() + 5\n"
+            "while not os.path.exists(ready):\n"
+            "    if time.monotonic() > deadline:\n"
+            "        os._exit(3)\n"
+            "    time.sleep(0.005)\n"
+            "if mode == 'exit':\n"
+            "    open(os.environ['DIRECT_EXIT_FILE'], 'w').write('exited')\n"
+            "    sys.stdout.write('partial'); sys.stdout.flush()\n"
+            "    os._exit(0)\n"
+            "time.sleep(30)\n"
         )
-        for script in scripts:
-            with self.subTest(script=script[:40]):
-                started = time.monotonic()
-                with self.assertRaises((subprocess.TimeoutExpired, ValueError)):
-                    _run_bounded(
-                        [sys.executable, "-c", script], env=env, timeout=0.1,
-                        max_stdout=1000, stdout_message="stdout limit",
+        timeout = 1.0
+        for mode in ("exit", "running"):
+            with self.subTest(mode=mode):
+                directory = Path(tempfile.mkdtemp(dir=self.root))
+                direct_pid_file = directory / "direct.pid"
+                grandchild_pid_file = directory / "grandchild.pid"
+                ready_file = directory / "ready"
+                release_file = directory / "release"
+                direct_exit_file = directory / "direct-exit"
+                env = {
+                    **os.environ,
+                    "DIRECT_PID_FILE": str(direct_pid_file),
+                    "GRANDCHILD_PID_FILE": str(grandchild_pid_file),
+                    "READY_FILE": str(ready_file),
+                    "RELEASE_FILE": str(release_file),
+                    "DIRECT_EXIT_FILE": str(direct_exit_file),
+                    "MODE": mode,
+                }
+                done = threading.Event()
+                outcome = {}
+                spawned = []
+                real_popen = subprocess.Popen
+
+                def recording_popen(command, **kwargs):
+                    process = real_popen(command, **kwargs)
+                    spawned.append(process)
+                    return process
+
+                def run_runner():
+                    started = time.monotonic()
+                    try:
+                        outcome["value"] = prepare_module._run_bounded(
+                            [sys.executable, "-c", script], env=env, timeout=timeout,
+                            max_stdout=1000, stdout_message="stdout limit",
+                        )
+                    except BaseException as error:
+                        outcome["error"] = error
+                    outcome["elapsed"] = time.monotonic() - started
+                    done.set()
+
+                worker = threading.Thread(target=run_runner, daemon=True)
+                direct_pid = grandchild_pid = None
+                try:
+                    with patch("babojubus.prepare.subprocess.Popen", side_effect=recording_popen):
+                        worker.start()
+                        # Synchronize on the grandchild writer being ready before release.
+                        watchdog_deadline = time.monotonic() + 4.0
+                        while not ready_file.exists():
+                            if time.monotonic() > watchdog_deadline:
+                                self.fail("grandchild writer did not become ready")
+                            time.sleep(0.005)
+                        self.assertTrue(done.wait(timeout=4.0), "runner did not return to watchdog")
+                    direct_pid = int(direct_pid_file.read_text(encoding="utf-8"))
+                    grandchild_pid = int(ready_file.read_text(encoding="utf-8"))
+                    self.assertIsInstance(outcome.get("error"), subprocess.TimeoutExpired)
+                    self.assertNotIn("value", outcome)
+                    self.assertGreaterEqual(outcome["elapsed"], timeout * 0.8)
+                    self.assertLess(outcome["elapsed"], timeout + 0.8)
+                    self.assertEqual(len(spawned), 1)
+                    direct = spawned[0]
+                    if mode == "exit":
+                        self.assertEqual(direct.returncode, 0)
+                        self.assertTrue(direct_exit_file.exists())
+                    else:
+                        self.assertIsNotNone(direct.returncode)
+                        self.assertLess(direct.returncode, 0)
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(direct_pid, 0)
+                    # The grandchild writer is still alive and has not been released yet.
+                    os.kill(grandchild_pid, 0)
+                finally:
+                    release_file.write_text("release", encoding="utf-8")
+                    for pid in (grandchild_pid, direct_pid):
+                        if pid is None:
+                            try:
+                                if ready_file.exists():
+                                    pid = int(ready_file.read_text(encoding="utf-8"))
+                                elif direct_pid_file.exists():
+                                    pid = int(direct_pid_file.read_text(encoding="utf-8"))
+                            except (OSError, ValueError):
+                                pid = None
+                        if pid is not None:
+                            deadline = time.monotonic() + 2.0
+                            while time.monotonic() < deadline:
+                                try:
+                                    os.kill(pid, 0)
+                                except ProcessLookupError:
+                                    break
+                                time.sleep(0.01)
+                            else:
+                                try:
+                                    os.kill(pid, 9)
+                                except ProcessLookupError:
+                                    pass
+
+    def test_bounded_runner_selector_setup_failure_cleans_process_and_streams(self):
+        from babojubus import prepare as prepare_module
+
+        real_popen = subprocess.Popen
+        env = dict(os.environ)
+        for failure in (
+            patch.object(prepare_module.selectors, "DefaultSelector",
+                         side_effect=KeyboardInterrupt("selector setup interrupted")),
+            patch.object(prepare_module.os, "set_blocking",
+                         side_effect=OSError("set_blocking failed")),
+        ):
+            with self.subTest(failure=failure):
+                spawned = []
+
+                def recording_popen(command, **kwargs):
+                    process = real_popen(command, **kwargs)
+                    spawned.append(process)
+                    return process
+
+                with failure, \
+                        patch("babojubus.prepare.subprocess.Popen", side_effect=recording_popen):
+                    started = time.monotonic()
+                    with self.assertRaises(BaseException) as caught:
+                        prepare_module._run_bounded(
+                            [sys.executable, "-c", "import time; time.sleep(5)"], env=env,
+                            timeout=2, max_stdout=100, stdout_message="too big",
+                        )
+                    self.assertLess(time.monotonic() - started, 1.0)
+                self.assertIn(str(caught.exception), (
+                    "selector setup interrupted", "set_blocking failed",
+                ))
+                self.assertEqual(len(spawned), 1)
+                process = spawned[0]
+                self.assertIsNotNone(process.poll())
+                self.assertTrue(process.stdout.closed)
+                self.assertTrue(process.stderr.closed)
+
+    def test_bounded_runner_reader_start_failure_closes_only_supervisor_streams(self):
+        from babojubus import prepare as prepare_module
+
+        release = threading.Event()
+
+        class BlockingStream:
+            def __init__(self):
+                self.closed = False
+
+            def read(self, size):
+                release.wait(timeout=5)
+                return b""
+
+            def close(self):
+                self.closed = True
+
+        class FakeProcess:
+            def __init__(self, stdout, stderr):
+                self.stdout = stdout
+                self.stderr = stderr
+                self.returncode = None
+                self.killed = False
+
+            def poll(self):
+                return self.returncode
+
+            def kill(self):
+                self.killed = True
+                self.returncode = -9
+
+            def wait(self, timeout=None):
+                if self.returncode is None:
+                    raise subprocess.TimeoutExpired("fake", timeout or 0)
+                return self.returncode
+
+        stdout = BlockingStream()
+        stderr = BlockingStream()
+        process = FakeProcess(stdout, stderr)
+        real_start = threading.Thread.start
+        starts = 0
+
+        def fail_second_start(thread):
+            nonlocal starts
+            starts += 1
+            if starts == 2:
+                raise RuntimeError("later reader failed")
+            return real_start(thread)
+
+        started = time.monotonic()
+        try:
+            with patch("babojubus.prepare.os.name", "nt"), \
+                    patch("babojubus.prepare.subprocess.Popen", return_value=process), \
+                    patch("babojubus.prepare.threading.Thread.start", fail_second_start):
+                with self.assertRaisesRegex(RuntimeError, "later reader failed"):
+                    prepare_module._run_bounded(
+                        ["fake"], env={}, timeout=1, max_stdout=100, stdout_message="too big",
                     )
-                self.assertLess(time.monotonic() - started, 0.8)
+            self.assertLess(time.monotonic() - started, 1.0)
+            self.assertTrue(process.killed)
+            self.assertTrue(stderr.closed)
+            self.assertFalse(stdout.closed)
+            release.set()
+            deadline = time.monotonic() + 2.0
+            while not stdout.closed and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(stdout.closed)
+        finally:
+            release.set()
 
     def test_bounded_runner_exact_limits_and_oversize(self):
         from babojubus.prepare import _run_bounded
