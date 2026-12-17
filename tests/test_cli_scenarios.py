@@ -126,6 +126,8 @@ class CliScenarios(unittest.TestCase):
             self.assertNotIn("hidden", str(report))
 
     def test_smtp_sender_and_local_credential_cases(self):
+        self.config.touch(mode=0o600)
+        self.config.chmod(0o600)
         worker = {"dot_email": "a@dotmail.com", "owner_email": "Sender@Example.com"}
         smtp = {"host": "example.com", "password_env_by_sender": {"sender@example.com": "TEST_PASSWORD"}}
         for workers, senders, env, code, exit_code in (
@@ -136,8 +138,8 @@ class CliScenarios(unittest.TestCase):
             ({"dot": worker}, smtp["password_env_by_sender"], {"TEST_PASSWORD": "secret-sentinel"}, "SMTP_PASSWORD_PRESENT", 0),
         ):
             with self.subTest(code=code, supplied=tuple(env)):
-                self.write_config(workers=workers, smtp={**smtp, "password_env_by_sender": senders})
-                with patch.dict(os.environ, env, clear=True):
+                fixture = json.dumps({"workers": workers, "smtp": {**smtp, "password_env_by_sender": senders}})
+                with patch.object(Path, "read_text", return_value=fixture), patch.dict(os.environ, env, clear=True):
                     report = self.cli("doctor", "--json", exit_code=exit_code)
                 self.assertIn(code, [check["code"] for check in report["checks"]])
                 for secret in ("secret-sentinel", "Sender@Example.com", "example.com", "TEST_PASSWORD"):
