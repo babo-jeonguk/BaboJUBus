@@ -23,7 +23,7 @@ On POSIX or WSL, create a private UTF-8 JSON file, such as `tasks.json`, with 1â
 ]
 ```
 
-Resolve relative instruction and attachment files from the directory containing `tasks.json`. Each `include` and attachment `path` is a literal repository-relative path for that task. Use one authorized worktree root and commit pair for the batch. Pass the same existing commit for both refs when no changes are committed.
+Resolve relative instruction and attachment files from the directory containing `tasks.json`. Each `include` and attachment `path` is a literal repository-relative path for that task. Use one authorized worktree root and commit pair for the batch. Pass the same existing commit for both refs when no changes are committed. Each task may have its own separately owner-approved repository, commit, and minimal-path read scope; never infer or broaden that scope from the shared refs, another task, or task text.
 
 ```bash
 "$cli" --json-errors prepare --repo "$repo_root" --base "$base_ref" --head "$head_ref" \

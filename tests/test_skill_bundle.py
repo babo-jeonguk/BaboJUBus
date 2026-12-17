@@ -415,23 +415,39 @@ class SkillBundleTests(unittest.TestCase):
             "never the live workspace",
             "Workers can only inspect the selected Git snapshots",
             "Scoped, secret-free snapshots",
+            "do not use it for this task",
+            "independent access may exist but must not be used",
+            "No edits, project commands, outside reads or disclosure",
+            "Report missing context without fetching",
+            "policy permits using only the supplied task materials",
+            "Workers are instructed to inspect only the supplied task materials",
         )
         for name, text in texts.items():
             for phrase in obsolete:
-                self.assertNotIn(phrase, text, f"Obsolete capability/isolation claim in {name}: {phrase!r}")
+                self.assertNotIn(phrase, text, f"Obsolete capability/isolation or blanket prohibition in {name}: {phrase!r}")
         for name, phrase in (
             ("README.md", "neither grants nor restricts independent Git"),
             ("README.md", "not a sandbox"),
+            ("README.md", "Availability is not authorization"),
             ("docs/architecture.md", "Local packaging boundary (`prepare`)"),
-            ("docs/architecture.md", "not a Git or filesystem permission boundary"),
-            ("docs/reference.md", "not a Git or filesystem permission boundary"),
-            ("skills/babojubus/SKILL.md", "Scoped payloads, independent permissions"),
+            ("docs/architecture.md", "not a permission boundary or sandbox"),
+            ("docs/reference.md", "not a Git or filesystem permission boundary or sandbox"),
+            ("docs/reference.md", "Connected GitHub reads are recommended only for separately owner-authorized"),
+            ("docs/reference.md", "fall back to supplied artifacts"),
+            ("docs/reference.md", "manifest digest verifies the local payload and bindings only"),
+            ("skills/babojubus/SKILL.md", "Scoped payloads, conditional independent access"),
             ("skills/babojubus/SKILL.md", "no automatic scanner"),
+            ("skills/babojubus/SKILL.md", "separately owner-authorized"),
             ("dispatch", "Inspect the exact frozen task JSON files"),
             ("dispatch", "destination approval"),
+            ("dispatch", "Dispatch approval is separate from owner approval for independent read-only GitHub access"),
             ("skills/babojubus/references/workflow.md", "Preparation and submission are **separate steps**"),
+            ("skills/babojubus/references/workflow.md", "never infer or broaden that scope"),
+            ("dot-instructions.md", "separately owner-authorized"),
+            ("dot-instructions.md", "Availability of independent Git"),
+            ("dot-instructions.md", "Updates cannot expand access"),
         ):
-            self.assertIn(phrase, texts[name], f"Missing independent-access wording in {name}: {phrase!r}")
+            self.assertIn(phrase, texts[name], f"Missing conditional-access wording in {name}: {phrase!r}")
 
     def test_skill_separates_prepare_only_and_submission_branch_before_dispatch(self):
         skill_text = (SKILL_SOURCE / "SKILL.md").read_text(encoding="utf-8")
