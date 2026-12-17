@@ -5,8 +5,12 @@ from typing import Any, Literal, TypedDict, cast
 
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.middleware.bearer_auth import RequireAuthMiddleware
-from mcp.server.fastmcp import FastMCP
-from mcp.server.transport_security import RequestBodyLimitMiddleware, TransportSecurityMiddleware
+from mcp.server.mcpserver import MCPServer
+from mcp.server.transport_security import (
+    DEFAULT_MAX_REQUEST_BODY_SIZE,
+    RequestBodyLimitMiddleware,
+    TransportSecurityMiddleware,
+)
 from mcp.types import JSONRPCRequest
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -95,7 +99,7 @@ class EventRequests:
             replayed = True
             return {"type": "http.request", "body": body, "more_body": False}
 
-        if method != "initialize":
+        if method not in ("initialize", "server/discover"):
             return await self.app(scope, replay, send)
 
         async def advertise(message):
@@ -160,18 +164,37 @@ class EventRequests:
         return JSONResponse(response)
 
 
-class EventsFastMCP(FastMCP):
+class EventsMCPServer(MCPServer):
+    _TRANSPORT_OPTIONS = frozenset({
+        "host", "port", "streamable_http_path", "json_response", "stateless_http", "event_store",
+        "retry_interval", "max_request_body_size", "session_idle_timeout", "max_sessions",
+        "transport_security",
+    })
+
     def __init__(self, *args: Any, events: EventSubscriptions, **kwargs: Any) -> None:
+        self._transport_options = {
+            key: kwargs.pop(key) for key in tuple(kwargs) if key in self._TRANSPORT_OPTIONS
+        }
         super().__init__(*args, **kwargs)
         self._events = events
 
-    def streamable_http_app(self):
-        app = super().streamable_http_app()
-        route = next(route for route in app.routes if getattr(route, "path", None) == self.settings.streamable_http_path)
-        if not isinstance(route.app, RequireAuthMiddleware):
+    def streamable_http_app(self, **kwargs: Any):
+        options = {**self._transport_options, **kwargs}
+        app_options = {key: value for key, value in options.items() if key != "port"}
+        app = super().streamable_http_app(**app_options)
+        path = app_options.get("streamable_http_path", "/mcp")
+        routes = [route for route in app.routes if getattr(route, "path", None) == path]
+        if len(routes) != 1 or not isinstance(routes[0].app, RequireAuthMiddleware):
             raise RuntimeError("MCP event subscriptions require an authenticated worker endpoint.")
+        route = routes[0]
         route.app.app = RequestBodyLimitMiddleware(
-            EventRequests(route.app.app, self._events, self.settings.transport_security),
-            self.settings.max_request_body_size,
+            EventRequests(route.app.app, self._events, app_options.get("transport_security")),
+            app_options.get("max_request_body_size", DEFAULT_MAX_REQUEST_BODY_SIZE),
         )
         return app
+
+    def run(self, transport: Literal["stdio", "sse", "streamable-http"] = "stdio", **kwargs: Any) -> None:
+        if transport == "streamable-http":
+            super().run(transport, **{**self._transport_options, **kwargs})
+        else:
+            super().run(transport, **kwargs)

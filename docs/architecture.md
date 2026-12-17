@@ -94,10 +94,10 @@ The CLI composes one `_Store` and clock per invocation and passes both to `Queue
 | `babojubus/queue.py` | Task/result schemas, transaction-scoped claim transitions, and atomic notification reservation. |
 | `babojubus/dispatcher.py` | Coordinates queue mutations with doorbell delivery and `status --wait` polling. |
 | `babojubus/doorbell.py` | `deliver(id)` owns notification replay, routing, durable attempts, and SMTP delivery. |
-| `babojubus/mcp_events.py` | Authenticated MCP Events request adapter for catalog, subscribe, unsubscribe, and initialize capability advertisement. |
+| `babojubus/mcp_events.py` | Authenticated MCP Events request adapter for catalog, subscribe, unsubscribe, and initialize/discover capability advertisement, wrapped inside the MCP SDK 2.3.0 streamable HTTP route. |
 | `babojubus/_subscriptions.py` | Subscription storage, verification, expiry, key rotation, fan-out, and retry policy. |
 | `babojubus/_webhook.py` | HTTPS destination validation, DNS pinning, signing, and outcomes for individual webhook posts. |
-| `babojubus/server.py` | `FastMCP` dispatcher server, `EventsFastMCP` worker server, MCP `instructions`/annotations/schemas, bearer and OAuth verifiers. |
+| `babojubus/server.py` | `MCPServer` dispatcher server, `EventsMCPServer` worker server, MCP `instructions`/annotations/schemas, bearer and OAuth verifiers. |
 | `babojubus/_storage.py` | SQLite schema, connection lifetime, and read/write transaction modes. |
 | `babojubus/_notifications.py` | Reservation, replay checks, and status projection within the caller's transaction. |
 | `babojubus/_delivery.py` | Shared delivery data types (`Notice`, `Outcome`, `EventOutcome`). |

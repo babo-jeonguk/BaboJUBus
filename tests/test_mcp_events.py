@@ -1002,6 +1002,30 @@ class EventSubscriptionsTests(unittest.IsolatedAsyncioTestCase):
 
             headers = {"Authorization": f"Bearer {TOKEN}", "Accept": "application/json",
                        "Content-Type": "application/json"}
+            discover_headers = {
+                **headers, "MCP-Protocol-Version": "2026-07-28", "MCP-Method": "server/discover",
+            }
+            discover = await http.post("/mcp", headers=discover_headers, json={
+                "jsonrpc": "2.0", "id": "discover-id", "method": "server/discover",
+                "params": {"_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientInfo": {"name": "test", "version": "1"},
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                }},
+            })
+            self.assertEqual(discover.status_code, 200)
+            self.assertEqual(discover.json()["result"]["capabilities"]["events"], {})
+            self.assertEqual(int(discover.headers["content-length"]), len(discover.content))
+            wrong_host = await http.post("/mcp", headers={**headers, "Host": "evil.example"}, json={
+                "jsonrpc": "2.0", "id": 1, "method": "events/list",
+            })
+            self.assertEqual(wrong_host.status_code, 421)
+            wrong_origin = await http.post("/mcp", headers={**headers, "Origin": "https://evil.example"}, json={
+                "jsonrpc": "2.0", "id": 1, "method": "events/list",
+            })
+            self.assertEqual(wrong_origin.status_code, 403)
+            oversized = await http.post("/mcp", headers=headers, content=b"{" + b" " * (1024 * 1024))
+            self.assertEqual(oversized.status_code, 413)
             for raw, code, error_start in (
                 (b"{", -32700, "Parse error:"),
                 (b"[]", -32602, "Validation error:"),
@@ -1012,15 +1036,15 @@ class EventSubscriptionsTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(forwarded.status_code, 400)
                     body = forwarded.json()
                     self.assertEqual((body["jsonrpc"], body["id"], body["error"]["code"]),
-                                     ("2.0", "server-error", code))
+                                     ("2.0", None, code))
                     self.assertTrue(body["error"]["message"].startswith(error_start))
-            with self.assertLogs(level="WARNING") as logs:
-                unknown = await request("events/unknown")
-            self.assertIn("Failed to validate request", logs.output[0])
+            unknown = await http.post("/mcp", headers=headers, json={
+                "jsonrpc": "2.0", "id": "request-id", "method": "events/unknown",
+            })
             self.assertEqual(unknown.status_code, 200)
             self.assertEqual(unknown.json(), {
                 "jsonrpc": "2.0", "id": "request-id",
-                "error": {"code": -32602, "message": "Invalid request parameters", "data": ""},
+                "error": {"code": -32601, "message": "Method not found", "data": "events/unknown"},
             })
 
             for envelope in (
