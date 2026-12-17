@@ -1196,14 +1196,24 @@ class EventSubscriptionsTests(unittest.IsolatedAsyncioTestCase):
                 "jsonrpc": "2.0", "id": "duplicate-id", "method": "events/subscribe",
                 "params": {**params(), "_meta": meta},
             }
-            for versions in (
-                (("MCP-Protocol-Version", "2025-11-25"), ("MCP-Protocol-Version", "2026-07-28")),
-                (("MCP-Protocol-Version", "2026-07-28"), ("MCP-Protocol-Version", "2025-11-25")),
-            ):
-                with self.subTest(versions=versions):
+            duplicate_cases = (
+                ("modern", (
+                    ("MCP-Method", "events/subscribe"), ("MCP-Protocol-Version", "2025-11-25"),
+                    ("MCP-Protocol-Version", "2026-07-28"),
+                )),
+                ("modern-reversed", (
+                    ("MCP-Method", "events/subscribe"), ("MCP-Protocol-Version", "2026-07-28"),
+                    ("MCP-Protocol-Version", "2025-11-25"),
+                )),
+                ("legacy-only", (
+                    ("MCP-Protocol-Version", "2025-11-25"), ("MCP-Protocol-Version", "2025-11-25"),
+                )),
+            )
+            for name, routing_headers in duplicate_cases:
+                with self.subTest(name=name):
                     raw_headers = [
                         ("Authorization", f"Bearer {TOKEN}"), ("Accept", "application/json"),
-                        ("Content-Type", "application/json"), ("MCP-Method", "events/subscribe"), *versions,
+                        ("Content-Type", "application/json"), *routing_headers,
                     ]
                     with patch.object(self.events, "subscribe") as subscribe:
                         duplicated = await http.post("/mcp", headers=raw_headers, json=subscribe_payload)
