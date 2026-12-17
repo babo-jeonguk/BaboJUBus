@@ -17,6 +17,7 @@ from typing import Any, Literal, cast
 from ._delivery import Notice, Outcome
 from ._encoding import encoded
 from ._storage import _Store
+from .errors import BridgeRejection
 from ._webhook import Callback, Clock, PreparedEvent, SendEvent, _callback_url, post_callback
 
 
@@ -54,13 +55,13 @@ def _subscription_id(worker: str, url: str) -> str:
 
 def _signing_key(value: object) -> bytes:
     if not isinstance(value, str) or not value.startswith("whsec_") or len(value) > 100:
-        raise ValueError("Expected a Standard Webhooks signing secret.")
+        raise BridgeRejection("Expected a Standard Webhooks signing secret.")
     try:
         secret = base64.b64decode(value[6:], validate=True)
     except ValueError:
-        raise ValueError("Invalid webhook signing secret.") from None
+        raise BridgeRejection("Invalid webhook signing secret.") from None
     if not 24 <= len(secret) <= 64:
-        raise ValueError("Webhook signing secret must contain 24–64 bytes.")
+        raise BridgeRejection("Webhook signing secret must contain 24–64 bytes.")
     return secret
 
 
@@ -98,7 +99,7 @@ class EventSubscriptions:
         subscription_id = _subscription_id(worker, url)
         key = _signing_key(secret)
         if ttl_ms is not None and (not isinstance(ttl_ms, int) or isinstance(ttl_ms, bool) or ttl_ms <= 0):
-            raise ValueError("ttlMs must be a positive integer or null.")
+            raise BridgeRejection("ttlMs must be a positive integer or null.")
         ttl = TTL_SECONDS if ttl_ms is None else min(TTL_SECONDS, max(1, ttl_ms // 1000))
         expires_at = await self._subscribe(worker, subscription_id, url, key, ttl)
         return Subscription(subscription_id, expires_at)
@@ -168,7 +169,7 @@ class EventSubscriptions:
                 return now + ttl
             db.execute("DELETE FROM event_verifications WHERE created_at <= ?", (now - VERIFY_CACHE_SECONDS,))
             if not _has_capacity(db, worker, subscription_id, now):
-                raise ValueError(_QUOTA_ERROR)
+                raise BridgeRejection(_QUOTA_ERROR)
             db.execute(
                 "INSERT INTO event_verifications(ticket, worker, subscription_id, created_at) VALUES (?, ?, ?, ?)",
                 (ticket, worker, subscription_id, now),
@@ -188,7 +189,7 @@ class EventSubscriptions:
                 (ticket, worker, subscription_id),
             ).rowcount
             if consumed != 1:
-                raise ValueError("Subscription verification was superseded. Subscribe again.")
+                raise BridgeRejection("Subscription verification was superseded. Subscribe again.")
             now = int(self._clock())
             expires_at = now + ttl
             db.execute("DELETE FROM event_subscriptions WHERE expires_at <= ?", (now,))
@@ -204,7 +205,7 @@ class EventSubscriptions:
                     (subscription_id, worker, url, secret, now, expires_at, now + ROTATION_SECONDS),
                 )
         if not admitted:
-            raise ValueError(_QUOTA_ERROR)
+            raise BridgeRejection(_QUOTA_ERROR)
         return expires_at
 
     def _active_ids(self, worker: str) -> tuple[str, ...]:

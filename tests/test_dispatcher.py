@@ -17,10 +17,11 @@ from babojubus._storage import _Store
 from babojubus.config import Config
 from babojubus.dispatcher import Dispatcher
 from babojubus.doorbell import Doorbell
+from babojubus.errors import BridgeRejection
 from babojubus.mcp_events import EventSubscriptions
 from babojubus.queue import Queue, Result
 from test_doorbell import INBOX, PASSWORD_ENV, SENDER, TASK, ScriptedSMTPFactory
-from babojubus.server import dispatcher_server
+from babojubus.server import bridge_call, dispatcher_server
 from test_mcp_events import URL, ScriptedCallback, during_reserved_write, signing_secret
 
 
@@ -512,6 +513,59 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
                 "updated_at": self.now, "attempts": [],
             }],
         })
+
+    async def test_bridge_call_exposes_only_public_rejections(self):
+        from mcp.server.mcpserver.exceptions import ToolError
+
+        async def public_async():
+            raise BridgeRejection("Public async rejection.")
+
+        def public_sync():
+            raise BridgeRejection("Public sync rejection.")
+
+        def public_thread():
+            raise BridgeRejection("Public thread rejection.")
+
+        async def internal_async():
+            raise ValueError("sensitive internal detail")
+
+        def internal_sync():
+            raise ValueError("sensitive internal detail")
+
+        for call, message in (
+            (lambda: bridge_call(public_async), "Public async rejection."),
+            (lambda: bridge_call(public_sync), "Public sync rejection."),
+            (lambda: bridge_call(asyncio.to_thread, public_thread), "Public thread rejection."),
+        ):
+            with self.subTest(message=message):
+                with self.assertRaises(ToolError) as caught:
+                    await call()
+                self.assertEqual(str(caught.exception), message)
+        for call in (
+            lambda: bridge_call(internal_async),
+            lambda: bridge_call(internal_sync),
+            lambda: bridge_call(asyncio.to_thread, internal_sync),
+        ):
+            with self.subTest(call=call):
+                with self.assertRaises(ValueError) as caught:
+                    await call()
+                self.assertNotIsInstance(caught.exception, ToolError)
+                self.assertEqual(str(caught.exception), "sensitive internal detail")
+
+        server = dispatcher_server(self.dispatcher)
+        arguments = {
+            "batch_id": "error-map", "worker": "dot", "tasks": [TASK.model_dump()], "channel": "none",
+        }
+        async with Client(server, mode="legacy") as client:
+            with patch.object(self.dispatcher, "batch_send", side_effect=BridgeRejection("Public rejection.")):
+                public = await client.call_tool("bridge_batch_send", arguments)
+            self.assertTrue(public.is_error)
+            self.assertIn("Public rejection.", public.content[0].text)
+            with patch.object(self.dispatcher, "batch_send", side_effect=ValueError("sensitive internal detail")):
+                internal = await client.call_tool("bridge_batch_send", arguments)
+            self.assertTrue(internal.is_error)
+            self.assertNotIn("sensitive internal detail", internal.content[0].text)
+            self.assertIn("Error executing tool bridge_batch_send", internal.content[0].text)
 
     async def test_cli_and_mcp_share_auto_default_and_reject_changed_channel(self):
         config_path = self.root / "config.json"

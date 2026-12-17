@@ -7,6 +7,7 @@ from typing import Literal, Protocol, TypedDict, TypeVar
 from ._delivery import Notice, Outcome
 from ._storage import _Store
 from .config import Worker
+from .errors import BridgeRejection
 
 
 Transport = Literal["mcp-events", "smtp"]
@@ -63,7 +64,7 @@ def replay_ring(db: sqlite3.Connection, *, event: str, batch: str, worker: str, 
     if row is None:
         return None
     if (row["batch"], row["worker"], row["channel"]) != (batch, worker, channel):
-        raise ValueError("This ring request ID was already used.")
+        raise BridgeRejection("This ring request ID was already used.")
     return row["id"]
 
 

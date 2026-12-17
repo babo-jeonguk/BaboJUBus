@@ -3,7 +3,6 @@ import json
 import logging
 from typing import Any, Literal, TypedDict, cast
 
-from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.middleware.bearer_auth import RequireAuthMiddleware
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import (
@@ -11,12 +10,20 @@ from mcp.server.transport_security import (
     RequestBodyLimitMiddleware,
     TransportSecurityMiddleware,
 )
-from mcp.types import JSONRPCRequest
+from mcp.shared.inbound import (
+    ERROR_CODE_HTTP_STATUS,
+    InboundLadderRejection,
+    classify_inbound_request,
+    find_duplicated_routing_header,
+)
+from mcp.types import HEADER_MISMATCH, JSONRPCRequest
+from mcp.types.version import MODERN_PROTOCOL_VERSIONS
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from ._delivery import EventOutcome as EventOutcome
 from ._encoding import encoded
+from ._identity import authenticated_worker
 from ._subscriptions import (
     EVENT as EVENT,
     CallbackError as CallbackError,
@@ -31,6 +38,7 @@ from ._webhook import (
     SendEvent as SendEvent,
     post_callback as post_callback,
 )
+from .errors import BridgeRejection
 
 
 EVENT_DEFINITION = {
@@ -67,14 +75,34 @@ class UnsubscribeReceipt(TypedDict):
 
 EventResult = EventCatalog | SubscriptionReceipt | UnsubscribeReceipt
 
+MAX_ADVERTISED_RESPONSE_BYTES = 1024 * 1024
+
 
 class EventRequests:
     """Handle the draft event methods outside the SDK's fixed JSON-RPC method set."""
 
-    def __init__(self, app, events: EventSubscriptions, security):
+    def __init__(
+        self, app, events: EventSubscriptions, security, *,
+        max_advertised_response_bytes: int = MAX_ADVERTISED_RESPONSE_BYTES,
+    ):
         self.app = app
         self.events = events
         self.security = TransportSecurityMiddleware(security)
+        self.max_advertised_response_bytes = max_advertised_response_bytes
+
+    @staticmethod
+    def _content_type(start: dict[str, Any]) -> str:
+        for key, value in start.get("headers", ()):
+            if key.lower() == b"content-type":
+                return value.decode("latin-1").split(";", 1)[0].strip().lower()
+        return ""
+
+    @staticmethod
+    def _is_encoded(start: dict[str, Any]) -> bool:
+        for key, value in start.get("headers", ()):
+            if key.lower() == b"content-encoding" and value.strip().lower() not in (b"", b"identity"):
+                return True
+        return False
 
     async def __call__(self, scope, receive, send):
         if scope["method"] != "POST":
@@ -102,35 +130,111 @@ class EventRequests:
         if method not in ("initialize", "server/discover"):
             return await self.app(scope, replay, send)
 
-        async def advertise(message):
-            if message["type"] == "http.response.start":
-                start.update(message)
-                return
-            data = message.get("body", b"")
-            if start["status"] == 200:
-                result = json.loads(data)
-                capabilities = result.get("result", {}).get("capabilities")
-                if capabilities is not None:
-                    capabilities["events"] = {}
-                    data = encoded(result).encode()
-                    start["headers"] = [
-                        (key, value) for key, value in start["headers"] if key != b"content-length"
-                    ] + [(b"content-length", str(len(data)).encode())]
-            await send(start)
-            await send({**message, "body": data})
+        start: dict[str, Any] | None = None
+        chunks: list[dict[str, Any]] = []
+        buffered = 0
+        buffering = False
+        passthrough = False
 
-        start = {}
-        await self.app(scope, replay, advertise)
+        async def flush_original():
+            nonlocal start, buffered, buffering, passthrough
+            original_start = start
+            pending = list(chunks)
+            start = None
+            chunks.clear()
+            buffered = 0
+            buffering = False
+            passthrough = True
+            if original_start is not None:
+                await send(original_start)
+            for chunk in pending:
+                await send(chunk)
+
+        async def advertise(message):
+            nonlocal start, buffered, buffering, passthrough
+            if message["type"] == "http.response.start":
+                if passthrough:
+                    await send(message)
+                    return
+                start = message
+                if (
+                    message.get("status") != 200
+                    or self._content_type(message) != "application/json"
+                    or self._is_encoded(message)
+                ):
+                    buffering = False
+                    passthrough = True
+                    original_start, start = start, None
+                    assert original_start is not None
+                    await send(original_start)
+                else:
+                    buffering = True
+                return
+            if message["type"] != "http.response.body" or not buffering:
+                await send(message)
+                return
+            chunk_body = message.get("body", b"")
+            if buffered + len(chunk_body) > self.max_advertised_response_bytes:
+                await flush_original()
+                await send(message)
+                return
+            chunks.append(message)
+            buffered += len(chunk_body)
+            if message.get("more_body", False):
+                return
+            original_start = start
+            pending = list(chunks)
+            start = None
+            chunks.clear()
+            buffered = 0
+            buffering = False
+            assert original_start is not None
+            data = b"".join(part.get("body", b"") for part in pending)
+            replacement = None
+            try:
+                document = json.loads(data)
+            except (ValueError, UnicodeError):
+                document = None
+            if isinstance(document, dict):
+                result = document.get("result")
+                capabilities = result.get("capabilities") if isinstance(result, dict) else None
+                if isinstance(capabilities, dict):
+                    capabilities["events"] = {}
+                    data = encoded(document).encode()
+                    headers = [
+                        (key, value) for key, value in original_start.get("headers", [])
+                        if key.lower() not in (b"content-length", b"transfer-encoding")
+                    ] + [(b"content-length", str(len(data)).encode())]
+                    replacement = {**original_start, "headers": headers}
+            if replacement is None:
+                await send(original_start)
+                for chunk in pending:
+                    await send(chunk)
+            else:
+                await send(replacement)
+                await send({"type": "http.response.body", "body": data, "more_body": False})
+
+        try:
+            await self.app(scope, replay, advertise)
+        finally:
+            if start is not None:
+                pending_start = start
+                pending_chunks = list(chunks)
+                start = None
+                chunks.clear()
+                await send(pending_start)
+                for chunk in pending_chunks:
+                    await send(chunk)
 
     async def _dispatch(self, worker: str, method: EventMethod, params: dict[str, Any] | None) -> EventResult:
         if method == "events/list":
             return {"events": [EVENT_DEFINITION]}
         params = params or {}
         if params.get("name") != EVENT or params.get("arguments", {}) != {}:
-            raise ValueError("Expected the worker's bridge.work_available event without filters.")
+            raise BridgeRejection("Expected the worker's bridge.work_available event without filters.")
         delivery = params.get("delivery")
         if not isinstance(delivery, dict) or delivery.get("mode") != "webhook":
-            raise ValueError("Expected webhook delivery.")
+            raise BridgeRejection("Expected webhook delivery.")
         url = delivery.get("url")
         if method == "events/unsubscribe":
             await asyncio.to_thread(self.events.unsubscribe, worker, url=url)
@@ -143,19 +247,54 @@ class EventRequests:
             "cursor": None, "truncated": False,
         }
 
+    def _modern_rejection(self, request, raw: dict[str, Any]) -> JSONResponse | None:
+        headers = {key.lower(): value for key, value in request.headers.items()}
+        if (
+            "mcp-method" not in headers
+            and headers.get("mcp-protocol-version") not in MODERN_PROTOCOL_VERSIONS
+        ):
+            return None
+        request_id = raw.get("id") if isinstance(raw.get("id"), (str, int)) else None
+        raw_headers = [
+            (key.decode("latin-1"), value.decode("latin-1"))
+            for key, value in request.scope.get("headers", ())
+        ]
+        if duplicated := find_duplicated_routing_header(raw_headers):
+            rejection = InboundLadderRejection(
+                code=HEADER_MISMATCH, message=f"{duplicated} header appears more than once",
+            )
+        else:
+            rejection = classify_inbound_request(raw, headers=headers)
+        if isinstance(rejection, InboundLadderRejection):
+            error = {"code": rejection.code, "message": rejection.message}
+            if rejection.data is not None:
+                error["data"] = rejection.data
+            return JSONResponse(
+                {"jsonrpc": "2.0", "id": request_id, "error": error},
+                status_code=ERROR_CODE_HTTP_STATUS.get(rejection.code, 400),
+            )
+        return None
+
     async def respond(self, request, raw):
         error = await self.security.validate_request(request, is_post=True)
         if error is not None:
             return error
         if "application/json" not in request.headers.get("accept", ""):
             return JSONResponse({"error": "Client must accept application/json."}, status_code=406)
+        modern = self._modern_rejection(request, raw)
+        if modern is not None:
+            return modern
         response = {"jsonrpc": "2.0", "id": None}
         try:
             call = JSONRPCRequest.model_validate(raw)
             response["id"] = call.id
-            response["result"] = await self._dispatch(get_access_token().subject, cast(EventMethod, call.method), call.params)
-        except ValueError as error:
-            response["error"] = {"code": -32602, "message": str(error) if type(error) is ValueError else "Invalid request."}
+            response["result"] = await self._dispatch(
+                authenticated_worker(), cast(EventMethod, call.method), call.params,
+            )
+        except BridgeRejection as error:
+            response["error"] = {"code": -32602, "message": str(error)}
+        except ValueError:
+            response["error"] = {"code": -32602, "message": "Invalid request."}
         except CallbackError as error:
             logger.warning("MCP event webhook verification failed: %s", error)
             response["error"] = {

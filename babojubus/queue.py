@@ -9,7 +9,7 @@ from typing import Annotated, Any, Final, Literal, NamedTuple, TypedDict, get_ar
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
-from .errors import BridgeError
+from .errors import BridgeError, BridgeRejection
 
 from . import _notifications
 from ._encoding import encoded as encoded
@@ -243,23 +243,23 @@ class _Claims:
     def finish(self, worker: str, task_id: str, token: str, revision: int, result: Result) -> SubmitReceipt:
         task = self._owned(worker, task_id, token, allow_terminal=True)
         if revision != task["revision"]:
-            raise ValueError("Task revision changed. Read the task again and incorporate the latest instructions.")
+            raise BridgeRejection("Task revision changed. Read the task again and incorporate the latest instructions.")
         body = encoded(result.model_dump())
         if task["result"] is not None:
             if body == task["result"]:
                 return {"task_id": task_id, "state": task["state"]}
-            raise ValueError("A different result was already submitted.")
+            raise BridgeRejection("A different result was already submitted.")
         requested = json.loads(task["payload"])
         matching = (
             result.model == requested["model"] and result.effort == requested["effort"] and bool(result.run_reference)
         )
         if result.outcome == "completed" and not matching:
-            raise ValueError(
+            raise BridgeRejection(
                 "Completed reviews need the requested model, effort and a run reference. "
                 "Report unverified if an answer was produced, or blocked if not."
             )
         if result.outcome == "unverified" and matching:
-            raise ValueError(
+            raise BridgeRejection(
                 "Unverified reviews cannot include complete matching execution evidence. "
                 "Report completed if verified, or omit unverifiable fields."
             )
@@ -273,15 +273,15 @@ class _Claims:
         self, task_id: str, request_id: str, operation: Literal["instruction", "reassign"], value: str,
     ) -> _Changed | None:
         if operation not in ("instruction", "reassign"):
-            raise ValueError("Unknown task change operation.")
+            raise BridgeRejection("Unknown task change operation.")
         previous = self._db.execute("SELECT * FROM changes WHERE request_id = ?", (request_id,)).fetchone()
         if previous:
             if (previous["task"], previous["operation"], previous["value"]) != (task_id, operation, value):
-                raise ValueError("This change request ID was already used.")
+                raise BridgeRejection("This change request ID was already used.")
             return None
         task = self._db.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
         if not task or task["state"] not in ("queued", "claimed"):
-            raise ValueError("Expected an active task.")
+            raise BridgeRejection("Expected an active task.")
         revision = task["revision"] + 1
         self._db.execute(
             "INSERT INTO changes VALUES (?, ?, ?, ?, ?, ?)",
@@ -289,7 +289,7 @@ class _Claims:
         )
         if operation == "reassign":
             if task["worker"] == value:
-                raise ValueError("The task is already assigned to that worker.")
+                raise BridgeRejection("The task is already assigned to that worker.")
             self._db.execute(
                 """UPDATE tasks SET worker = ?, revision = ?, state = 'queued', claim_token = NULL,
                        claimed_at = NULL, lease_until = NULL, progress = NULL WHERE id = ?""",
@@ -312,7 +312,7 @@ class _Claims:
             or (allow_terminal and task["state"] in TERMINAL_STATES)
         ):
             return task
-        raise ValueError("Task claim is invalid, reassigned, expired, or already finished.")
+        raise BridgeRejection("Task claim is invalid, reassigned, expired, or already finished.")
 
     def _live(self, task: sqlite3.Row) -> bool:
         return task["state"] == "claimed" and task["lease_until"] > self._now
@@ -328,7 +328,7 @@ class Queue:
     def enqueue(self, batch: str, worker: str, tasks: list[Task], channel: str) -> str:
         identifier(batch)
         if not 1 <= len(tasks) <= Parallelism:
-            raise ValueError("A batch must contain 1–6 tasks.")
+            raise BridgeRejection("A batch must contain 1–6 tasks.")
         payloads = [task.model_dump() for task in tasks]
         fingerprint = hashlib.sha256(encoded([worker, payloads, channel]).encode()).hexdigest()
         with self._store.transaction() as db:
@@ -359,7 +359,7 @@ class Queue:
                 "SELECT 1 FROM tasks WHERE batch = ? AND worker = ? AND state IN ('queued', 'claimed')",
                 (batch, worker),
             ).fetchone():
-                raise ValueError("No active tasks in this batch for the specified worker.")
+                raise BridgeRejection("No active tasks in this batch for the specified worker.")
             return _notifications.reserve(
                 db, now=now, event=event, batch=batch, worker=worker, kind="manual", channel=channel,
             )
@@ -387,7 +387,7 @@ class Queue:
 
     def claim(self, worker: str, limit: int, batch: str | None = None) -> list[Claim]:
         if not 1 <= limit <= Parallelism:
-            raise ValueError("Claim 1–6 tasks at a time.")
+            raise BridgeRejection("Claim 1–6 tasks at a time.")
         with self._store.transaction() as db:
             now = int(self._clock())
             return _Claims(db, now, self.lease_seconds).acquire(worker, limit, batch)

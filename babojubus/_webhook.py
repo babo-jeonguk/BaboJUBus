@@ -13,6 +13,7 @@ from urllib.parse import SplitResult, urlsplit
 
 from ._delivery import EventOutcome
 from ._encoding import encoded
+from .errors import BridgeRejection
 
 
 CALLBACK_TIMEOUT = 5
@@ -32,20 +33,20 @@ def _callback_url(value: object) -> SplitResult:
     if not isinstance(value, str) or len(value) > 4096 or any(
         char.isspace() or ord(char) < 32 or 127 <= ord(char) <= 159 for char in value
     ):
-        raise ValueError("Expected an HTTPS webhook URL.")
+        raise BridgeRejection("Expected an HTTPS webhook URL.")
     try:
         target = urlsplit(value)
         port = target.port
         value.encode()
     except ValueError:
-        raise ValueError("Invalid webhook URL.") from None
+        raise BridgeRejection("Invalid webhook URL.") from None
     if (
         target.scheme != "https" or not target.hostname or "#" in value
         or target.username is not None or target.password is not None
     ):
-        raise ValueError("Expected an HTTPS webhook URL without credentials or a fragment.")
+        raise BridgeRejection("Expected an HTTPS webhook URL without credentials or a fragment.")
     if port == 0 or target.netloc.endswith(":"):
-        raise ValueError("Invalid webhook port.")
+        raise BridgeRejection("Invalid webhook port.")
     return target
 
 
@@ -96,7 +97,7 @@ class PublicHTTPSConnection(http.client.HTTPSConnection):
         for _, _, _, _, address in addresses:
             ip = ipaddress.ip_address(address[0])
             if not ip.is_global or ip.is_multicast or ip.is_reserved:
-                raise ValueError("Webhook address must resolve only to public IP addresses.")
+                raise BridgeRejection("Webhook address must resolve only to public IP addresses.")
         last_error = OSError("No webhook addresses found.")
         for family, socktype, proto, _, address in addresses:
             _remaining(self._deadline)

@@ -5,7 +5,6 @@ from typing import Annotated, Any
 from urllib.parse import urlsplit
 
 import jwt
-from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver import MCPServer
@@ -14,10 +13,12 @@ from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from pydantic import AnyHttpUrl, Field
 
+from ._identity import authenticated_worker
 from ._subscriptions import EventSubscriptions
 from .config import Config, oauth_workers, worker_tokens
 from .dispatcher import Dispatcher
 from .doorbell import Channel
+from .errors import BridgeRejection
 from .mcp_events import EventsMCPServer
 from .queue import Instruction, Queue, Result, Task
 
@@ -84,7 +85,7 @@ async def bridge_call(function, *args: Any, **kwargs: Any) -> Any:
         if inspect.isawaitable(result):
             result = await result
         return result
-    except ValueError as error:
+    except BridgeRejection as error:
         raise ToolError(str(error)) from error
 
 
@@ -242,10 +243,10 @@ def worker_server(
     metadata = {"securitySchemes": [{"type": "oauth2", "scopes": [scope]}]} if scope else None
 
     def worker_identity() -> str:
-        token = get_access_token()
-        if token is None or token.subject is None:
-            raise ToolError("Worker authentication required.")
-        return token.subject
+        try:
+            return authenticated_worker()
+        except BridgeRejection as error:
+            raise ToolError(str(error)) from error
 
     @server.tool(annotations=LOCAL_DESTRUCTIVE_WRITE, meta=metadata)
     async def bridge_claim_tasks(

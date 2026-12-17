@@ -101,6 +101,7 @@ The CLI composes one `_Store` and clock per invocation and passes both to `Queue
 | `babojubus/_storage.py` | SQLite schema, connection lifetime, and read/write transaction modes. |
 | `babojubus/_notifications.py` | Reservation, replay checks, and status projection within the caller's transaction. |
 | `babojubus/_delivery.py` | Shared delivery data types (`Notice`, `Outcome`, `EventOutcome`). |
+| `babojubus/_identity.py` | Shared authenticated worker-subject lookup and rejection for HTTP event and MCP tool surfaces. |
 | `babojubus/_encoding.py` | Canonical JSON encoding for fingerprints, subscription IDs, and webhook signatures. |
 | `skills/ask-babo/` | Explicit help and read-only diagnosis using local checks. |
 | `skills/babojubus/` | Self-contained operational agent skill bundle (`SKILL.md` and `references/`) teaching local coding agents the `prepare` → dispatch → status workflow. |
