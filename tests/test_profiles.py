@@ -1,8 +1,9 @@
 import json
 import os
 import stat
+import subprocess
+import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -119,10 +120,24 @@ class ProfileTests(unittest.TestCase):
         if hasattr(os, "mkfifo"):
             fifo = self.directory / "fifo"
             os.mkfifo(fifo, 0o600)
-            started = time.monotonic()
-            with self.assertRaisesRegex(ValueError, "regular file"):
-                load_catalog(fifo)
-            self.assertLess(time.monotonic() - started, 0.5)
+            script = (
+                "import sys\n"
+                "from babojubus.profiles import load_catalog\n"
+                "try:\n"
+                "    load_catalog(sys.argv[1])\n"
+                "except ValueError as error:\n"
+                "    assert 'regular file' in str(error), error\n"
+                "    print('rejected')\n"
+                "else:\n"
+                "    raise SystemExit(2)\n"
+            )
+            completed = subprocess.run(
+                [sys.executable, "-c", script, str(fifo)],
+                capture_output=True, text=True, timeout=5,
+            )
+            self.assertEqual(
+                (completed.returncode, completed.stdout.strip()), (0, "rejected"), completed.stderr,
+            )
 
     def test_loader_rejects_oversize_invalid_utf8_and_json(self):
         self.path.write_bytes(b"x" * (MAX_PROFILES_BYTES + 1))
