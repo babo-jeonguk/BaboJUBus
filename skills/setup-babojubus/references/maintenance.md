@@ -28,7 +28,7 @@ WantedBy=default.target
 ```
 
 - Never put SMTP credentials on the worker service (they belong only on `dispatch` / `dispatcher`). For local bearer mode without `--oauth`, load tokens via a mode-`0600` `EnvironmentFile`.
-- Configure a companion user unit (for example `babojubus-tunnel.service` with `After=babojubus-worker.service`) for your HTTPS reverse proxy or tunnel forwarding to `http://127.0.0.1:8731`.
+- Configure a companion user unit (for example `babojubus-tunnel.service` with `After=babojubus-worker.service`) for your HTTPS reverse proxy or tunnel. The unit above binds the default loopback backend; a same-host proxy can forward to `http://127.0.0.1:8731`. For a separate host, choose an appropriate `--host`/`--port` bind, terminate TLS at the proxy, and restrict access to the worker port; see [Connection](connection.md).
 - Enable and inspect logs:
 
 ```sh

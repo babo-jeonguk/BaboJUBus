@@ -93,13 +93,13 @@ JSON
 
 Replace the placeholders with your OAuth provider details and your ChatGPT account's stable `sub` claim. For this breaking v2 release, start on a fresh `database` path; a legacy or unknown database sentinel is refused before schema writes. Edit existing configs explicitly rather than overwriting them, and avoid shared directories or symlinked destinations. (`config.example.json` in the repo is a local bearer-token example for offline testing, not an OAuth template—see [Local bearer-token mode](docs/reference.md#local-bearer-token-mode-without-oauth--dot).)
 
-Start the worker in OAuth mode. It listens locally on `http://127.0.0.1:8731` (change with `--port`):
+Start the worker in OAuth mode. It listens on `http://127.0.0.1:8731` by default (change with `--port`); a non-loopback `--host` requires `--oauth`:
 
 ```sh
 "$cli" --config "$config" worker --oauth
 ```
 
-Forward `/mcp` and `/.well-known/oauth-protected-resource/mcp` on your public HTTPS reverse proxy or tunnel to `http://127.0.0.1:8731`, then install the custom MCP plugin in ChatGPT with OAuth selected.
+Forward `/mcp` and `/.well-known/oauth-protected-resource/mcp` on your public HTTPS reverse proxy or tunnel to `http://127.0.0.1:8731`, then install the custom MCP plugin in ChatGPT with OAuth selected. For a remote proxy, forward the configured `resource_url` Host authority, terminate TLS at the proxy, and restrict access to the plain-HTTP worker port.
 
 ### 2. Add Dot custom instructions
 

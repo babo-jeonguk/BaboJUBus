@@ -38,7 +38,7 @@ Use a fresh private `database` path for the v2 release; v2 rejects legacy or unk
 }
 ```
 
-When no worker service is already running for `$config`, start the worker on loopback (`127.0.0.1:8731`, override with `--port`):
+When no worker service is already running for `$config`, start the OAuth worker. It defaults to `127.0.0.1:8731`; use `--host` and `--port` to select another bind. Pass IPv6 addresses bare, for example `--host ::1`:
 
 ```sh
 "$cli" --config "$config" worker --oauth
@@ -47,8 +47,8 @@ When no worker service is already running for `$config`, start the worker on loo
 ### HTTPS reverse proxy or tunnel (explicit user approval required)
 
 Obtain explicit user approval before exposing endpoints publicly:
-- Forward both `/mcp` and `/.well-known/oauth-protected-resource/mcp` on your public HTTPS reverse proxy or tunnel to `http://127.0.0.1:8731`.
-- Ensure the proxy forwards a `Host` header allowed by DNS rebinding protection (`127.0.0.1:<port>`, `localhost:<port>`, or the `oauth.resource_url` host) to avoid `421` errors.
+- Forward both `/mcp` and `/.well-known/oauth-protected-resource/mcp` on your public HTTPS reverse proxy or tunnel. The `http://127.0.0.1:8731` backend is the same-host/default-bind example; for a separate host, terminate TLS at the proxy and restrict access to the worker port.
+- Ensure the proxy forwards an allowed `Host` authority. Allowed HTTP `Host` authorities are `127.0.0.1:<port>`, `localhost:<port>`, a concrete bind's canonical authority (`host:<port>` for IPv4/DNS, `[address]:<port>` for IPv6), and, in OAuth mode, the `oauth.resource_url` authority including any explicit port. Wildcard binds add no authority. A remote proxy should forward the configured resource authority.
 - Install the custom MCP plugin in ChatGPT with OAuth selected.
 - For Dot custom instructions, preserve any existing instructions and apply or merge [dot-instructions.md](dot-instructions.md) only with explicit user approval. Do not broaden repository access or saved access scope unless the owner separately requests and approves it.
 

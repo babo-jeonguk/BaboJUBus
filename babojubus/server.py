@@ -1,5 +1,8 @@
 import asyncio
 import inspect
+import ipaddress
+import re
+from dataclasses import dataclass
 from hmac import compare_digest
 from typing import Annotated, Any
 from urllib.parse import urlsplit
@@ -219,11 +222,58 @@ def dispatcher_server(dispatcher: Dispatcher) -> MCPServer:
     return server
 
 
+_BIND_HOST_ERROR = "Worker host must be a bare IP address or ASCII hostname"
+_DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
+_NUMERIC_LABEL = re.compile(r"(?:0x[0-9a-f]+|[0-9]+)\Z")
+_LOOPBACK_IPS = ("127.0.0.1", "::1")
+
+
+@dataclass(frozen=True)
+class _BindHost:
+    host: str
+    requires_oauth: bool
+    authority: str | None
+
+
+def _classify_bind_host(value: str, port: int) -> _BindHost:
+    if not value.strip() or any(c.isspace() for c in value):
+        raise ValueError(f"{_BIND_HOST_ERROR} without whitespace.")
+    if not value.isascii() or "%" in value:
+        raise ValueError(f"{_BIND_HOST_ERROR}.")
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError:
+        address = None
+    if address is not None:
+        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+            raise ValueError(f"{_BIND_HOST_ERROR} without IPv4-mapped IPv6.")
+        canonical = str(address)
+        if address.is_unspecified:
+            return _BindHost(canonical, True, None)
+        authority = f"[{canonical}]:{port}" if address.version == 6 else f"{canonical}:{port}"
+        return _BindHost(canonical, canonical not in _LOOPBACK_IPS, authority)
+    lowered = value.lower()
+    labels = lowered.split(".")
+    if (
+        len(lowered) > 253
+        or any(not _DNS_LABEL.fullmatch(label) for label in labels)
+        or all(_NUMERIC_LABEL.fullmatch(label) for label in labels)
+    ):
+        raise ValueError(f"{_BIND_HOST_ERROR} with valid DNS labels.")
+    return _BindHost(lowered, lowered != "localhost", f"{lowered}:{port}")
+
+
 def worker_server(
     queue: Queue, config: Config, port: int, *, events: EventSubscriptions, oauth: bool = False,
+    host: str = "127.0.0.1",
 ) -> EventsMCPServer:
+    bind = _classify_bind_host(host, port)
+    if bind.requires_oauth and not oauth:
+        raise ValueError("Bind a non-loopback worker host only in OAuth mode (--oauth).")
     settings = {}
     hosts = [f"127.0.0.1:{port}", f"localhost:{port}"]
+    if bind.authority is not None:
+        hosts.append(bind.authority)
     scope = None
     if oauth:
         if not config.oauth:
@@ -244,8 +294,9 @@ def worker_server(
             "token_verifier": BearerVerifier(config),
             "auth": AuthSettings(issuer_url=AnyHttpUrl(f"http://127.0.0.1:{port}"), resource_server_url=None),
         }
+    hosts = list(dict.fromkeys(hosts))
     server = EventsMCPServer(
-        "dot-bridge worker", host="127.0.0.1", port=port, stateless_http=True, json_response=True,
+        "dot-bridge worker", host=bind.host, port=port, stateless_http=True, json_response=True,
         events=events, instructions=WORKER_INSTRUCTIONS,
         max_request_body_size=1024 * 1024,
         transport_security=TransportSecuritySettings(
