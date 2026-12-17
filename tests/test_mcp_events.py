@@ -972,10 +972,10 @@ class EventSubscriptionsTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(headers["webhook-signature"], "v1," + signature)
 
     async def test_event_capability_advertisement_buffers_complete_json_response(self):
-        async def run(inner, method="initialize", *, body=b"", cap=1024 * 1024):
+        async def run(inner, method="initialize", *, body=b"", cap=1024 * 1024, chunk_cap=256):
             app = EventRequests(
                 inner, self.events, TransportSecuritySettings(enable_dns_rebinding_protection=False),
-                max_advertised_response_bytes=cap,
+                max_advertised_response_bytes=cap, max_advertised_response_chunks=chunk_cap,
             )
             payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": {}}).encode()
             delivered = False
@@ -1069,6 +1069,16 @@ class EventSubscriptionsTests(unittest.IsolatedAsyncioTestCase):
             {"type": "http.response.body", "body": document[3:], "more_body": False},
         ]
         self.assertEqual(await run(inner_for(oversized), cap=8), oversized)
+
+        many_chunks = [
+            {"type": "http.response.start", "status": 200,
+             "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(document)).encode())]},
+            {"type": "http.response.body", "body": b"", "more_body": True},
+            {"type": "http.response.body", "body": b"", "more_body": True},
+            {"type": "http.response.body", "body": document, "more_body": True},
+            {"type": "http.response.body", "body": b"", "more_body": False},
+        ]
+        self.assertEqual(await run(inner_for(many_chunks), chunk_cap=2), many_chunks)
 
     async def test_event_auth_and_error_classification(self):
         for token in (
@@ -1181,6 +1191,36 @@ class EventSubscriptionsTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(unsupported.status_code, 400)
             self.assertEqual(unsupported.json()["error"]["code"], -32022)
+
+            subscribe_payload = {
+                "jsonrpc": "2.0", "id": "duplicate-id", "method": "events/subscribe",
+                "params": {**params(), "_meta": meta},
+            }
+            for versions in (
+                (("MCP-Protocol-Version", "2025-11-25"), ("MCP-Protocol-Version", "2026-07-28")),
+                (("MCP-Protocol-Version", "2026-07-28"), ("MCP-Protocol-Version", "2025-11-25")),
+            ):
+                with self.subTest(versions=versions):
+                    raw_headers = [
+                        ("Authorization", f"Bearer {TOKEN}"), ("Accept", "application/json"),
+                        ("Content-Type", "application/json"), ("MCP-Method", "events/subscribe"), *versions,
+                    ]
+                    with patch.object(self.events, "subscribe") as subscribe:
+                        duplicated = await http.post("/mcp", headers=raw_headers, json=subscribe_payload)
+                        subscribe.assert_not_called()
+                    self.assertEqual(duplicated.status_code, 400)
+                    self.assertEqual(duplicated.json(), {
+                        "jsonrpc": "2.0", "id": "duplicate-id",
+                        "error": {
+                            "code": -32020,
+                            "message": "mcp-protocol-version header appears more than once",
+                        },
+                    })
+            with closing(sqlite3.connect(self.store.database)) as db:
+                active = db.execute(
+                    "SELECT COUNT(*) FROM event_subscriptions WHERE expires_at > ?", (self.now,),
+                ).fetchone()[0]
+            self.assertEqual(active, 0)
 
     async def test_worker_event_adapter_startup_checks_authenticated_route(self):
         server = EventsMCPServer("missing-auth", events=self.events)

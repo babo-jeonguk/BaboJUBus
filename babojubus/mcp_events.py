@@ -76,6 +76,7 @@ class UnsubscribeReceipt(TypedDict):
 EventResult = EventCatalog | SubscriptionReceipt | UnsubscribeReceipt
 
 MAX_ADVERTISED_RESPONSE_BYTES = 1024 * 1024
+MAX_ADVERTISED_RESPONSE_CHUNKS = 256
 
 
 class EventRequests:
@@ -84,11 +85,13 @@ class EventRequests:
     def __init__(
         self, app, events: EventSubscriptions, security, *,
         max_advertised_response_bytes: int = MAX_ADVERTISED_RESPONSE_BYTES,
+        max_advertised_response_chunks: int = MAX_ADVERTISED_RESPONSE_CHUNKS,
     ):
         self.app = app
         self.events = events
         self.security = TransportSecurityMiddleware(security)
         self.max_advertised_response_bytes = max_advertised_response_bytes
+        self.max_advertised_response_chunks = max_advertised_response_chunks
 
     @staticmethod
     def _content_type(start: dict[str, Any]) -> str:
@@ -174,7 +177,10 @@ class EventRequests:
                 await send(message)
                 return
             chunk_body = message.get("body", b"")
-            if buffered + len(chunk_body) > self.max_advertised_response_bytes:
+            if (
+                len(chunks) >= self.max_advertised_response_chunks
+                or buffered + len(chunk_body) > self.max_advertised_response_bytes
+            ):
                 await flush_original()
                 await send(message)
                 return
@@ -247,32 +253,43 @@ class EventRequests:
             "cursor": None, "truncated": False,
         }
 
-    def _modern_rejection(self, request, raw: dict[str, Any]) -> JSONResponse | None:
-        headers = {key.lower(): value for key, value in request.headers.items()}
-        if (
-            "mcp-method" not in headers
-            and headers.get("mcp-protocol-version") not in MODERN_PROTOCOL_VERSIONS
-        ):
-            return None
+    @staticmethod
+    def _modern_error(
+        raw: dict[str, Any], code: int, message: str, data: Any = None,
+    ) -> JSONResponse:
         request_id = raw.get("id") if isinstance(raw.get("id"), (str, int)) else None
+        error = {"code": code, "message": message}
+        if data is not None:
+            error["data"] = data
+        return JSONResponse(
+            {"jsonrpc": "2.0", "id": request_id, "error": error},
+            status_code=ERROR_CODE_HTTP_STATUS.get(code, 400),
+        )
+
+    def _modern_rejection(self, request, raw: dict[str, Any]) -> JSONResponse | None:
         raw_headers = [
             (key.decode("latin-1"), value.decode("latin-1"))
             for key, value in request.scope.get("headers", ())
         ]
         if duplicated := find_duplicated_routing_header(raw_headers):
-            rejection = InboundLadderRejection(
-                code=HEADER_MISMATCH, message=f"{duplicated} header appears more than once",
+            return self._modern_error(
+                raw, HEADER_MISMATCH, f"{duplicated} header appears more than once",
             )
-        else:
-            rejection = classify_inbound_request(raw, headers=headers)
+        headers: dict[str, str] = {}
+        protocol_versions: list[str] = []
+        has_method = False
+        for key, value in raw_headers:
+            lower = key.lower()
+            headers[lower] = value
+            if lower == "mcp-protocol-version":
+                protocol_versions.append(value)
+            elif lower == "mcp-method":
+                has_method = True
+        if not has_method and not any(version in MODERN_PROTOCOL_VERSIONS for version in protocol_versions):
+            return None
+        rejection = classify_inbound_request(raw, headers=headers)
         if isinstance(rejection, InboundLadderRejection):
-            error = {"code": rejection.code, "message": rejection.message}
-            if rejection.data is not None:
-                error["data"] = rejection.data
-            return JSONResponse(
-                {"jsonrpc": "2.0", "id": request_id, "error": error},
-                status_code=ERROR_CODE_HTTP_STATUS.get(rejection.code, 400),
-            )
+            return self._modern_error(raw, rejection.code, rejection.message, rejection.data)
         return None
 
     async def respond(self, request, raw):

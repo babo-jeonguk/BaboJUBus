@@ -17,7 +17,7 @@ from babojubus._storage import _Store
 from babojubus.config import Config
 from babojubus.dispatcher import Dispatcher
 from babojubus.doorbell import Doorbell
-from babojubus.errors import BridgeRejection
+from babojubus.errors import BridgeError, BridgeRejection, PublicBridgeError
 from babojubus.mcp_events import EventSubscriptions
 from babojubus.queue import Queue, Result
 from test_doorbell import INBOX, PASSWORD_ENV, SENDER, TASK, ScriptedSMTPFactory
@@ -521,7 +521,7 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
             raise BridgeRejection("Public async rejection.")
 
         def public_sync():
-            raise BridgeRejection("Public sync rejection.")
+            raise PublicBridgeError("UNKNOWN_WORKER", "Unknown worker.")
 
         def public_thread():
             raise BridgeRejection("Public thread rejection.")
@@ -532,25 +532,32 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
         def internal_sync():
             raise ValueError("sensitive internal detail")
 
+        def cli_only():
+            raise BridgeError("CONFIG_INVALID", "/private/config.json is invalid.")
+
         for call, message in (
             (lambda: bridge_call(public_async), "Public async rejection."),
-            (lambda: bridge_call(public_sync), "Public sync rejection."),
+            (lambda: bridge_call(public_sync), "Unknown worker."),
             (lambda: bridge_call(asyncio.to_thread, public_thread), "Public thread rejection."),
         ):
             with self.subTest(message=message):
                 with self.assertRaises(ToolError) as caught:
                     await call()
                 self.assertEqual(str(caught.exception), message)
-        for call in (
-            lambda: bridge_call(internal_async),
-            lambda: bridge_call(internal_sync),
-            lambda: bridge_call(asyncio.to_thread, internal_sync),
+        for call, expected in (
+            (lambda: bridge_call(internal_async), ValueError),
+            (lambda: bridge_call(internal_sync), ValueError),
+            (lambda: bridge_call(asyncio.to_thread, internal_sync), ValueError),
+            (lambda: bridge_call(cli_only), BridgeError),
         ):
             with self.subTest(call=call):
-                with self.assertRaises(ValueError) as caught:
+                with self.assertRaises(expected) as caught:
                     await call()
                 self.assertNotIsInstance(caught.exception, ToolError)
-                self.assertEqual(str(caught.exception), "sensitive internal detail")
+                if expected is ValueError:
+                    self.assertEqual(str(caught.exception), "sensitive internal detail")
+                else:
+                    self.assertIn("/private/config.json", str(caught.exception))
 
         server = dispatcher_server(self.dispatcher)
         arguments = {
