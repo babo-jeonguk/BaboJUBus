@@ -16,8 +16,9 @@ from .doctor import diagnose, render_text
 from .errors import BridgeError
 from .doorbell import Channel, Doorbell
 from .manifest import create_manifest, load_approved_manifest
+from .model_catalog import load_bundled_catalog, visible_models
 from .prepare import GitSource, load_task_specs, prepare_task, prepare_tasks, require_private_workspace, save_workspace
-from .profiles import Effort, Role
+from .profiles import Role
 from .queue import Queue, Task, parse_task_json, task_wire_payload
 from .server import dispatcher_server, worker_server
 
@@ -61,6 +62,9 @@ def main():
     doctor = commands.add_parser("doctor", help="Inspect local configuration without opening the queue")
     doctor.add_argument("--json", action="store_true", help="Print machine-readable checks")
     doctor.add_argument("--profiles", action="store_true", help="Also validate the profiles catalog without exposing values")
+    models = commands.add_parser("models", help="List bundled Codex model/effort catalog without opening the queue")
+    models.add_argument("--json", action="store_true", help="Print machine-readable catalog")
+    models.add_argument("--include-hidden", action="store_true", help="Include hidden Codex models")
     commands.add_parser("dispatcher", help="Serve the local dispatcher tools on MCP stdio")
     worker = commands.add_parser("worker", help="Serve the worker tools over Streamable HTTP on loopback")
     worker.add_argument("--port", type=int, default=8731)
@@ -86,8 +90,9 @@ def main():
     prepare.add_argument("--tasks-file", type=Path, help="Ordered JSON task specs; requires --output-workspace")
     prepare.add_argument("--project")
     prepare.add_argument("--profile", help="Named profile from profiles.json or a built-in profile")
+    prepare.add_argument("--model", help="Listed Codex model ID; defaults role reviewer and the model's default effort")
     prepare.add_argument("--role", choices=get_args(Role))
-    prepare.add_argument("--effort", choices=get_args(Effort))
+    prepare.add_argument("--effort", help="Reasoning effort ID validated against the selected model's Codex catalog entry")
     prepare.add_argument("--instruction-file", type=Path)
     prepare.add_argument("--base", required=True)
     prepare.add_argument("--head", default="HEAD")
@@ -113,7 +118,7 @@ def main():
     submit.add_argument("--dry-run", action="store_true", help="Validate the approved manifest and task payloads without dispatching")
     args = parser.parse_args()
     try:
-        if args.command in ("doctor", "prepare", "dispatch", "status", "manifest", "submit") and hasattr(sys.stdout, "reconfigure"):
+        if args.command in ("doctor", "models", "prepare", "dispatch", "status", "manifest", "submit") and hasattr(sys.stdout, "reconfigure"):
             sys.stdout.reconfigure(encoding="utf-8")
         if args.command == "doctor":
             report = diagnose(args.config, include_profiles=args.profiles, profiles_file=args.profiles_file)
@@ -124,18 +129,50 @@ def main():
             if not report["ok"]:
                 parser.exit(1)
             return
+        if args.command == "models":
+            catalog = load_bundled_catalog()
+            entries = []
+            for model in visible_models(catalog, include_hidden=args.include_hidden):
+                entry = {
+                    "id": model.id,
+                    "visibility": model.visibility,
+                    "default_effort": model.default_effort,
+                    "supported_efforts": list(model.supported_efforts),
+                }
+                if model.priority is not None:
+                    entry["priority"] = model.priority
+                entries.append(entry)
+            if args.json:
+                print(json.dumps({
+                    "schema_version": catalog.schema_version,
+                    "source": catalog.source.model_dump(),
+                    "models": entries,
+                }, ensure_ascii=False, indent=2))
+            else:
+                print(f"Catalog: {catalog.describe()} (schema {catalog.schema_version})")
+                for entry in entries:
+                    line = (
+                        f"{entry['id']}\t{entry['visibility']}\tdefault={entry['default_effort']}\t"
+                        f"efforts={','.join(entry['supported_efforts'])}"
+                    )
+                    if "priority" in entry:
+                        line += f"\tpriority={entry['priority']}"
+                    print(line)
+            return
         if args.command == "prepare":
             required = ("project", "instruction_file", "include")
             if args.tasks_file is not None:
-                if any(getattr(args, name) is not None for name in (*required, "role", "effort", "profile", "artifact")):
+                if any(getattr(args, name) is not None for name in (*required, "role", "model", "effort", "profile", "artifact")):
                     prepare.error("--tasks-file cannot be combined with single-task options.")
                 if not args.output_workspace:
                     prepare.error("--tasks-file requires --output-workspace.")
             else:
-                if args.profile is not None and (args.role is not None or args.effort is not None):
-                    prepare.error("--profile cannot be combined with --role or --effort.")
-                if args.profile is None and args.role is None:
-                    prepare.error("the following arguments are required: --role or --profile")
+                if args.profile is not None and (args.role is not None or args.model is not None or args.effort is not None):
+                    prepare.error("--profile cannot be combined with --role, --model, or --effort.")
+                if args.profile is None and args.role is None and args.model is None:
+                    if args.effort is not None:
+                        prepare.error("--effort requires --role, --model, or --profile.")
+                    prepare.error("the following arguments are required: --role, --model, or --profile")
                 missing = ["--" + name.replace("_", "-") for name in required if getattr(args, name) is None]
                 if missing:
                     prepare.error("the following arguments are required: " + ", ".join(missing))
@@ -150,7 +187,7 @@ def main():
                 tasks = (prepare_task(
                     args.repo, args.role, args.project, args.effort, args.instruction_file,
                     args.base, args.head, args.include, attachments=args.artifact, profile=args.profile,
-                    profiles_file=args.profiles_file, config=args.config,
+                    model=args.model, profiles_file=args.profiles_file, config=args.config,
                 ),)
             if args.output_workspace:
                 files = save_workspace(tasks)

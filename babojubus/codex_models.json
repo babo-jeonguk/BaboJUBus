@@ -1,0 +1,216 @@
+{
+  "schema_version": 1,
+  "source": {
+    "kind": "codex-bundled",
+    "version": "0.178.0",
+    "artifact_sha256": "64d913c365e4aeceadf0e7325df540e98b3bf926237c77e2304c54c03685fcac"
+  },
+  "models": [
+    {
+      "id": "codex-auto-review",
+      "visibility": "hide",
+      "default_effort": "medium",
+      "supported_efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "priority": 43
+    },
+    {
+      "id": "gpt-5.5",
+      "visibility": "list",
+      "default_effort": "medium",
+      "supported_efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ],
+      "priority": 14
+    },
+    {
+      "id": "gpt-5.6-luna",
+      "visibility": "list",
+      "default_effort": "medium",
+      "supported_efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "priority": 11
+    },
+    {
+      "id": "gpt-5.6-sol",
+      "visibility": "list",
+      "default_effort": "low",
+      "supported_efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra"
+      ],
+      "priority": 9
+    },
+    {
+      "id": "gpt-5.6-terra",
+      "visibility": "list",
+      "default_effort": "medium",
+      "supported_efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra"
+      ],
+      "priority": 10
+    },
+    {
+      "id": "gpt-6-astra",
+      "visibility": "list",
+      "default_effort": "low",
+      "supported_efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra"
+      ],
+      "priority": 6
+    },
+    {
+      "id": "gpt-6-luna",
+      "visibility": "list",
+      "default_effort": "medium",
+      "supported_efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "priority": 8
+    },
+    {
+      "id": "gpt-6-sol",
+      "visibility": "list",
+      "default_effort": "medium",
+      "supported_efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra"
+      ],
+      "priority": 7
+    },
+    {
+      "id": "gpt-6.1-sol",
+      "visibility": "list",
+      "default_effort": "low",
+      "supported_efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra"
+      ],
+      "priority": 5
+    },
+    {
+      "id": "gpt-6.1-terra",
+      "visibility": "list",
+      "default_effort": "low",
+      "supported_efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra"
+      ],
+      "priority": 4
+    },
+    {
+      "id": "gpt-6.2-astra",
+      "visibility": "list",
+      "default_effort": "low",
+      "supported_efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra"
+      ],
+      "priority": 3
+    },
+    {
+      "id": "gpt-6.2-sol",
+      "visibility": "list",
+      "default_effort": "low",
+      "supported_efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra"
+      ],
+      "priority": 2
+    },
+    {
+      "id": "gpt-6.3-astra",
+      "visibility": "list",
+      "default_effort": "low",
+      "supported_efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra",
+        "persistent"
+      ],
+      "priority": 1
+    },
+    {
+      "id": "gpt-daybreak-blue-latest",
+      "visibility": "hide",
+      "default_effort": "low",
+      "supported_efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra"
+      ],
+      "priority": 12
+    },
+    {
+      "id": "gpt-daybreak-red-latest",
+      "visibility": "hide",
+      "default_effort": "medium",
+      "supported_efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra"
+      ],
+      "priority": 13
+    }
+  ]
+}

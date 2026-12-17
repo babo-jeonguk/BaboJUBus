@@ -166,13 +166,19 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((status["state"], status["result"]), (result.outcome, result.model_dump()))
 
     def test_result_shape_and_trimming(self):
+        self.assertEqual(Result(outcome="unverified", body="Findings", effort="persistent").effort, "persistent")
+        self.assertEqual(
+            Task(role="reviewer", project="Example", instruction="Review.", effort="xhigh",
+                 allowed_paths=["a"], artifacts={"a": "x"}).effort,
+            "xhigh",
+        )
         for body, reference in (("é", "r"), ("é" * 100000, "r" * 500)):
             result = Result(outcome="unverified", body=f" \n{body}\t ", run_reference=f" \n{reference}\t ")
             self.assertEqual((result.body, result.run_reference), (body, reference))
         for fields in (
             {"body": ""}, {"body": " \n\t"}, {"body": "é" * 100001},
             {"run_reference": ""}, {"run_reference": " \n\t"}, {"run_reference": "r" * 501},
-            {"outcome": "queued"}, {"extra": "forbidden"}, {"model": "bad/model"}, {"effort": "low"},
+            {"outcome": "queued"}, {"extra": "forbidden"}, {"model": "bad/model"}, {"effort": "High"},
         ):
             with self.subTest(fields=list(fields)), self.assertRaises(ValidationError):
                 Result.model_validate({"outcome": "unverified", "body": "Findings", **fields})

@@ -14,15 +14,13 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, Validation
 
 from ._encoding import load_unique_json
 from .config import IDENTIFIER, resolve_config_path
+from .model_catalog import DEFAULT_EFFORT, DEFAULT_MODEL, EffortId, ModelId
 
 
 Role = Literal["reviewer", "design-checker", "analyst"]
-Effort = Literal["medium", "high"]
-ModelId = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")]
+Effort = EffortId
 ProfileId = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$")]
 
-DEFAULT_MODEL: Final = "gpt-6.3-astra"
-DEFAULT_EFFORT: Final = "high"
 MAX_PROFILES: Final = 100
 MAX_PROFILES_BYTES: Final = 64 * 1024
 PROFILES_FILENAME: Final = "profiles.json"

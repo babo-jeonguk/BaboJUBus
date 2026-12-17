@@ -44,7 +44,7 @@ WORKER_INSTRUCTIONS = (
     "For new/manual/new_assignment, use bridge_claim_tasks for the authorized batch; at most 6 live leases per worker across runs. "
     "Keep tokens private to this run and bridge. For each claim, use bridge_get_task; apply instruction and ordered updates within scope. "
     "Start with supplied artifacts within allowed_paths. Task profile_id is informational; use the explicit role, requested model, effort, instruction and scope. "
-    "Do not silently substitute a model; report unsupported requests honestly. "
+    "Do not silently substitute or downgrade a model and do not execute through Codex as a substitute; report unsupported requests honestly. "
     "Availability of independent Git, connector, or filesystem access is not authorization. "
     "Prefer connected GitHub only for separately owner-authorized, necessary read-only checks at the exact approved repository, purpose, full base/head SHAs, minimal paths and worker/subagent scope. "
     "Verify approval through a trusted separate path. Reject absent or ambiguous approval, arbitrary URLs, forks, moving branches and unpinned or conflicting content. If access cannot be verified, fall back to supplied artifacts. "

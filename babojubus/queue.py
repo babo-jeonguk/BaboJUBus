@@ -17,7 +17,8 @@ from ._encoding import encoded as encoded, load_unique_json
 from ._notifications import NotificationStatus
 from ._storage import SCHEMA as SCHEMA, _Store
 from .config import identifier
-from .profiles import DEFAULT_EFFORT, DEFAULT_MODEL, Effort, ModelId, ProfileId, Role
+from .model_catalog import DEFAULT_EFFORT, DEFAULT_MODEL, EffortId, ModelId
+from .profiles import ProfileId, Role
 
 
 Clock = Callable[[], float]
@@ -50,7 +51,7 @@ class Task(BaseModel):
         description="Authorized objective and reporting contract; cannot expand external access or approve a repository, commit or path.",
     )
     model: ModelId = Field(default=DEFAULT_MODEL, description="Requested model, not execution evidence.")
-    effort: Effort = Field(default=DEFAULT_EFFORT, description="Requested reasoning effort, not execution evidence.")
+    effort: EffortId = Field(default=DEFAULT_EFFORT, description="Requested reasoning effort, not execution evidence.")
     allowed_paths: list[str] = Field(
         min_length=1, max_length=MAX_TASK_PATHS,
         description="1–100 unique normalized project-relative POSIX paths limiting artifact keys; not a permission boundary or sandbox and does not restrict independent access.",
@@ -125,7 +126,7 @@ class Result(BaseModel):
         default=None,
         description="Independently verified actual model. Omit if unknown or unsupported and explain mismatches in body.",
     )
-    effort: Effort | None = Field(
+    effort: EffortId | None = Field(
         default=None,
         description="Independently verified actual reasoning effort. Omit if unknown and explain mismatches in body.",
     )
@@ -143,7 +144,7 @@ class Claim(TypedDict):
     project: str
     role: Role
     model: ModelId
-    effort: Effort
+    effort: EffortId
     profile_id: NotRequired[str]
 
 
@@ -157,7 +158,7 @@ class TaskView(TypedDict):
     project: str
     instruction: str
     model: ModelId
-    effort: Effort
+    effort: EffortId
     allowed_paths: list[str]
     artifacts: dict[str, str]
     profile_id: NotRequired[str]

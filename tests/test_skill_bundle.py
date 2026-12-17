@@ -512,6 +512,7 @@ class SkillBundleTests(unittest.TestCase):
                 "approved-sha256",
                 "--dry-run",
                 "--profile",
+                "--model",
                 "profiles.json",
                 "profile_id",
             ]

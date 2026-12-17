@@ -541,7 +541,10 @@ class CliScenarios(unittest.TestCase):
         for invalid in (
             {"profile": "fast-review", "role": "reviewer"},
             {"profile": "fast-review", "effort": "high"},
+            {"profile": "fast-review", "model": "gpt-6.2-astra"},
             {"profile": None},
+            {"model": None},
+            {"effort": "high"},
             {},
         ):
             with self.subTest(invalid=invalid):
@@ -668,10 +671,171 @@ class CliScenarios(unittest.TestCase):
         }), encoding="utf-8")
         profiles_path.chmod(0o600)
         submit = ("submit", "profile-batch", *common, "--approved-sha256", receipt["sha256"])
-        with patch("babojubus.profiles.load_catalog", side_effect=AssertionError("Read catalog during submit")):
+        with patch("babojubus.profiles.load_catalog", side_effect=AssertionError("Read catalog during submit")), \
+                patch("babojubus.model_catalog.load_bundled_catalog",
+                      side_effect=AssertionError("Read model catalog during submit")):
             dry = self.cli(*submit, "--dry-run")
             self.assertEqual(dry["tasks"][0]["model"], "custom-model-v2")
             self.assertEqual(dry["tasks"][0]["profile_id"], "fast-review")
             self.cli(*submit)
         status = self.cli("status", "profile-batch")
         self.assertEqual(status["tasks"][0]["state"], "queued")
+
+    def test_models_command_lists_catalog_without_config(self):
+        with patch("babojubus.__main__._Store", side_effect=AssertionError("Opened queue")):
+            report = self.cli("models", "--json")
+        self.assertEqual(report["source"]["kind"], "codex-bundled")
+        self.assertEqual(report["source"]["version"], "0.178.0")
+        self.assertEqual(len(report["models"]), 12)
+        self.assertTrue(all(model["visibility"] == "list" for model in report["models"]))
+        self.assertIn("gpt-6.2-astra", [model["id"] for model in report["models"]])
+        self.assertNotIn("codex-auto-review", [model["id"] for model in report["models"]])
+        self.assertIn("supported_efforts", report["models"][0])
+        hidden = self.cli("models", "--json", "--include-hidden")
+        self.assertEqual(len(hidden["models"]), 15)
+        self.assertIn("codex-auto-review", [model["id"] for model in hidden["models"]])
+        self.assertFalse(self.config.exists())
+        self.assertFalse(self.database.exists())
+
+    @unittest.skipUnless(os.name == "posix", "POSIX profile permissions")
+    def test_prepare_direct_model_matrix_legacy_efforts_and_errors(self):
+        repo = _init_tiny_repo(self.root)
+        request = self.root / "review.md"
+        request.write_text("Review.", encoding="utf-8")
+        common = ("prepare", "--repo", repo, "--project", "example", "--instruction-file", request,
+                  "--base", "HEAD", "--head", "HEAD", "--include", "app.py")
+        for selector, expected in (
+            (("--model", "gpt-6.2-astra"), ("reviewer", "gpt-6.2-astra", "low", None)),
+            (("--model", "gpt-6.2-astra", "--role", "design-checker", "--effort", "max"),
+             ("design-checker", "gpt-6.2-astra", "max", None)),
+            (("--model", "gpt-6.3-astra", "--effort", "persistent"),
+             ("reviewer", "gpt-6.3-astra", "persistent", None)),
+            (("--role", "reviewer", "--effort", "low"), ("reviewer", "gpt-6.3-astra", "low", None)),
+            (("--role", "reviewer", "--effort", "high"), ("reviewer", "gpt-6.3-astra", "high", None)),
+            (("--role", "analyst"), ("analyst", "gpt-6.3-astra", "high", None)),
+        ):
+            with self.subTest(selector=selector):
+                task = self.cli(*common, *selector)
+                self.assertEqual(
+                    (task["role"], task["model"], task["effort"], task.get("profile_id")), expected,
+                )
+        for args, message in (
+            (("--model", "gpt-5.5", "--effort", "persistent"), "valid efforts: low, medium, high, xhigh"),
+            (("--model", "gpt-6.2-astra", "--effort", "HIGH"), "String should match pattern"),
+            (("--model", "codex-auto-review"), "hidden in catalog codex-bundled 0.178.0"),
+            (("--model", "missing-model"), "Unknown model 'missing-model' in catalog codex-bundled 0.178.0"),
+            (("--role", "reviewer", "--effort", "bogus"), "valid efforts: low, medium, high, xhigh, max, ultra, persistent"),
+        ):
+            with self.subTest(args=args):
+                diagnostic = self.cli(*common, *args, exit_code=2, json_errors=False)
+                self.assertIn(message, diagnostic)
+        for args in (
+            ("--effort", "high"),
+            ("--model", "gpt-6.2-astra", "--profile", "reviewer"),
+            ("--profile", "reviewer", "--model", "gpt-6.2-astra"),
+            ("--profile", "reviewer", "--role", "reviewer"),
+            ("--profile", "reviewer", "--effort", "high"),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(
+                    self.cli(*common, *args, exit_code=2)["error"]["code"], "INVALID_ARGUMENTS",
+                )
+        spec = self.root / "tasks.json"
+        spec.write_text(json.dumps([{
+            "project": "example", "model": "gpt-6.2-astra", "role": "reviewer", "effort": "low",
+            "instruction_file": "review.md", "include": ["app.py"],
+        }]), encoding="utf-8")
+        self.assertEqual(
+            self.cli("prepare", "--repo", repo, "--base", "HEAD", "--tasks-file", spec, "--model", "gpt-6.2-astra",
+                     "--output-workspace", exit_code=2)["error"]["code"],
+            "INVALID_ARGUMENTS",
+        )
+        self.assertFalse(self.database.exists())
+        self.assertFalse(self.config.exists())
+
+    @unittest.skipUnless(os.name == "posix", "POSIX profile permissions")
+    def test_prepare_profile_catalog_validation_and_escape_hatches(self):
+        repo = _init_tiny_repo(self.root)
+        request = self.root / "review.md"
+        request.write_text("Review.", encoding="utf-8")
+        self.write_profiles({
+            "known-ok": {"role": "reviewer", "model": "gpt-6.2-astra", "effort": "max"},
+            "known-bad": {"role": "reviewer", "model": "gpt-5.5", "effort": "persistent"},
+            "known-legacy": {"role": "reviewer", "model": "gpt-5.5", "effort": "medium"},
+            "unknown-custom": {"role": "analyst", "model": "unknown-custom-model", "effort": "future_effort"},
+            "hidden-private": {"role": "design-checker", "model": "codex-auto-review", "effort": "max"},
+        })
+        common = ("prepare", "--repo", repo, "--project", "example", "--instruction-file", request,
+                  "--base", "HEAD", "--include", "app.py")
+        for profile, expected in (
+            ("known-ok", ("reviewer", "gpt-6.2-astra", "max", "known-ok")),
+            ("known-legacy", ("reviewer", "gpt-5.5", "medium", "known-legacy")),
+            ("unknown-custom", ("analyst", "unknown-custom-model", "future_effort", "unknown-custom")),
+            ("hidden-private", ("design-checker", "codex-auto-review", "max", "hidden-private")),
+        ):
+            with self.subTest(profile=profile):
+                task = self.cli(*common, "--profile", profile)
+                self.assertEqual(
+                    (task["role"], task["model"], task["effort"], task["profile_id"]), expected,
+                )
+        diagnostic = self.cli(*common, "--profile", "known-bad", exit_code=2, json_errors=False)
+        self.assertIn("valid efforts: low, medium, high, xhigh", diagnostic)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX profile and workspace permissions")
+    def test_prepare_batch_mixed_model_selectors_and_fails_before_source_reads(self):
+        repo = _init_tiny_repo(self.root)
+        request = self.root / "review.md"
+        request.write_text("Review.", encoding="utf-8")
+        self.write_profiles({"custom": {"role": "design-checker", "model": "custom-model-v2", "effort": "medium"}})
+        spec = self.root / "tasks.json"
+        spec.write_text(json.dumps([
+            {"project": "example", "model": "gpt-6.2-astra", "instruction_file": "review.md", "include": ["app.py"]},
+            {"project": "example", "profile": "custom", "instruction_file": "review.md", "include": ["app.py"]},
+            {"project": "example", "role": "reviewer", "effort": "low",
+             "instruction_file": "review.md", "include": ["app.py"]},
+        ]), encoding="utf-8")
+        with patch.object(tempfile, "tempdir", str(self.root)):
+            workspace = self.cli("prepare", "--repo", repo, "--base", "HEAD", "--tasks-file", spec, "--output-workspace")
+        tasks = [json.loads(Path(path).read_text(encoding="utf-8")) for path in workspace["tasks"]]
+        self.assertEqual(
+            [(task["role"], task["model"], task["effort"], task.get("profile_id")) for task in tasks],
+            [
+                ("reviewer", "gpt-6.2-astra", "low", None),
+                ("design-checker", "custom-model-v2", "medium", "custom"),
+                ("reviewer", "gpt-6.3-astra", "low", None),
+            ],
+        )
+
+        invalid_spec = self.root / "invalid-tasks.json"
+        invalid_spec.write_text(json.dumps([
+            {"project": "example", "model": "gpt-6.2-astra", "instruction_file": "review.md", "include": ["app.py"]},
+            {"project": "example", "model": "gpt-5.5", "effort": "persistent",
+             "instruction_file": "review.md", "include": ["app.py"]},
+        ]), encoding="utf-8")
+        catalog = __import__("babojubus.model_catalog", fromlist=["load_bundled_catalog"]).load_bundled_catalog()
+        with patch("babojubus.prepare.load_bundled_catalog", return_value=catalog), \
+                patch("babojubus.prepare._PinnedSource", side_effect=AssertionError("Read Git source")), \
+                patch.object(Path, "read_text", side_effect=AssertionError("Read instruction or attachment")), \
+                patch("babojubus.prepare.subprocess.run", side_effect=AssertionError("Ran Git")):
+            diagnostic = self.cli(
+                "prepare", "--repo", repo, "--base", "HEAD", "--tasks-file", invalid_spec,
+                "--output-workspace", exit_code=2, json_errors=False,
+            )
+        self.assertIn("Unsupported effort 'persistent' for model 'gpt-5.5'", diagnostic)
+        self.assertIn("codex-bundled 0.178.0", diagnostic)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX workspace preparation")
+    def test_prepare_fails_explicitly_when_bundled_catalog_is_invalid(self):
+        repo = _init_tiny_repo(self.root)
+        request = self.root / "review.md"
+        request.write_text("Review.", encoding="utf-8")
+        with patch("babojubus.prepare.load_bundled_catalog",
+                   side_effect=ValueError("The bundled Codex model catalog is invalid: Model catalog is empty.")):
+            self.assertEqual(
+                self.cli("prepare", "--repo", repo, "--project", "example", "--model", "gpt-6.2-astra",
+                         "--instruction-file", request, "--base", "HEAD", "--include", "app.py", exit_code=2)[
+                    "error"]["code"],
+                "INVALID_INPUT",
+            )
+        with patch("babojubus.__main__.load_bundled_catalog", side_effect=ValueError("Invalid catalog")):
+            self.assertEqual(self.cli("models", "--json", exit_code=2)["error"]["code"], "INVALID_INPUT")
