@@ -19,7 +19,7 @@ from .manifest import create_manifest, load_approved_manifest
 from .model_catalog import load_bundled_catalog, visible_models
 from .prepare import GitSource, load_task_specs, prepare_task, prepare_tasks, require_private_workspace, save_workspace
 from .profiles import Role
-from .queue import Queue, Task, parse_task_json, task_wire_payload
+from .queue import Queue, Task, parse_task_json
 from .server import dispatcher_server, worker_server
 
 
@@ -215,7 +215,7 @@ def main():
             )
             send_args = approved.send_args()
             if args.dry_run:
-                payloads = [task_wire_payload(task) for task in send_args["tasks"]]
+                payloads = [task.model_dump(mode="json") for task in send_args["tasks"]]
                 print(json.dumps(
                     {"verified": True, "tasks": payloads, "send_args": {**send_args, "tasks": payloads}},
                     ensure_ascii=False, indent=2,

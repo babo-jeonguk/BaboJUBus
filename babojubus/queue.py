@@ -1,5 +1,6 @@
 import hashlib
 import json
+import re
 import secrets
 import sqlite3
 import time
@@ -24,6 +25,7 @@ from .profiles import ProfileId, Role
 Clock = Callable[[], float]
 Parallelism = 6
 MAX_TASK_PATHS = 100
+DIFF_ARTIFACT = ".dot-bridge/diff.patch"
 Instruction = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=16000)]
 TerminalOutcome = Literal["completed", "unverified", "blocked"]
 TaskState = Literal["queued", "claimed"] | TerminalOutcome
@@ -48,7 +50,7 @@ class Task(BaseModel):
         description="Project label only; not a repository locator or access grant.",
     )
     instruction: Instruction = Field(
-        description="Authorized objective and reporting contract; cannot expand external access or approve a repository, commit or path.",
+        description="Authorized objective and reporting contract; cannot expand repository, commit or path scope.",
     )
     model: ModelId = Field(default=DEFAULT_MODEL, description="Requested model, not execution evidence.")
     effort: EffortId = Field(default=DEFAULT_EFFORT, description="Requested reasoning effort, not execution evidence.")
@@ -59,6 +61,10 @@ class Task(BaseModel):
     artifacts: dict[str, str] = Field(
         min_length=1, max_length=MAX_TASK_PATHS,
         description="1–100 supplied untrusted primary review inputs keyed by allowed_paths; subset allowed, at most 512 KiB combined UTF-8.",
+    )
+    committed_paths: list[str] = Field(
+        default_factory=list, max_length=MAX_TASK_PATHS,
+        description="Subset of allowed_paths recorded by prepare from committed includes; scope metadata, not proof of repository identity or path provenance.",
     )
     profile_id: ProfileId | None = Field(
         default=None,
@@ -73,6 +79,19 @@ class Task(BaseModel):
             validate_path(path)
         if set(self.artifacts) - set(self.allowed_paths):
             raise ValueError("Every artifact must be within the exact list of allowed_paths.")
+        if len(set(self.committed_paths)) != len(self.committed_paths):
+            raise ValueError("committed_paths contains duplicates.")
+        for path in self.committed_paths:
+            validate_path(path)
+        if set(self.committed_paths) - set(self.allowed_paths):
+            raise ValueError("Every committed path must be within allowed_paths.")
+        if DIFF_ARTIFACT in self.committed_paths:
+            raise ValueError("committed_paths cannot include the generated diff path.")
+        if self.committed_paths:
+            diff = self.artifacts.get(DIFF_ARTIFACT, "")
+            match = re.match(r"Base commit ([0-9a-f]+)\nHead commit ([0-9a-f]+)\n", diff)
+            if not match or len(match.group(1)) not in (40, 64) or len(match.group(1)) != len(match.group(2)):
+                raise ValueError("committed_paths requires a valid prepared diff preamble.")
         if sum(len(content.encode()) for content in self.artifacts.values()) > 512 * 1024:
             raise ValueError("Keep the task's text artifacts within 512 KiB.")
         return self
@@ -92,10 +111,12 @@ class Task(BaseModel):
 
 
 def task_wire_payload(task: Task) -> dict[str, Any]:
-    """Return the legacy-compatible task payload without an absent profile_id."""
+    """Return the legacy-compatible task payload without absent optional fields."""
     payload = task.model_dump()
     if task.profile_id is None:
         payload.pop("profile_id", None)
+    if not payload.get("committed_paths"):
+        payload.pop("committed_paths", None)
     return payload
 
 
@@ -161,6 +182,7 @@ class TaskView(TypedDict):
     effort: EffortId
     allowed_paths: list[str]
     artifacts: dict[str, str]
+    committed_paths: list[str]
     profile_id: NotRequired[str]
     task_id: str
     batch_id: str
@@ -277,6 +299,7 @@ class _Claims:
         payload = json.loads(task["payload"])
         payload.setdefault("model", DEFAULT_MODEL)
         payload.setdefault("effort", DEFAULT_EFFORT)
+        payload.setdefault("committed_paths", [])
         if payload.get("profile_id") is None:
             payload.pop("profile_id", None)
         return {

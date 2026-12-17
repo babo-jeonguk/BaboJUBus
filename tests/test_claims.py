@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import sqlite3
 import tempfile
@@ -10,6 +11,7 @@ from unittest.mock import Mock
 
 from pydantic import ValidationError
 
+from babojubus._encoding import encoded
 from babojubus._storage import _Store
 from babojubus.queue import Queue, Result, Task, parse_task_json, task_wire_payload
 from test_doorbell import TASK
@@ -77,6 +79,25 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
             "task_id": task, "worker": "dot", "state": "queued", "revision": 1,
             "claimed_at": 1000, "lease_until": None, "progress": None, "result": None,
         })
+
+    def test_legacy_batch_replay_preserves_fingerprint_and_defaults_committed_paths(self):
+        legacy_payload = TASK.model_dump()
+        legacy_payload.pop("committed_paths", None)
+        legacy_hash = hashlib.sha256(encoded(["dot", [legacy_payload], "none"]).encode()).hexdigest()
+        with self.queue._store.transaction() as db:
+            db.execute("INSERT INTO batches VALUES (?, ?, ?)", ("legacy", legacy_hash, 1000))
+            db.execute(
+                "INSERT INTO tasks(id, batch, worker, payload) VALUES (?, ?, ?, ?)",
+                ("legacy:1", "legacy", "dot", encoded(legacy_payload)),
+            )
+        self.queue.enqueue("legacy", "dot", [TASK], "none")
+        claim, = self.queue.claim("dot", 1, "legacy")
+        view = self.queue.get_task("dot", claim["task_id"], claim["claim_token"])
+        self.assertEqual(view["committed_paths"], [])
+        self.assertEqual(view["task_id"], "legacy:1")
+        changed = TASK.model_copy(update={"committed_paths": ["main.py"]})
+        with self.assertRaisesRegex(Exception, "already used for a different submission"):
+            self.queue.enqueue("legacy", "dot", [changed], "none")
 
     def test_reclaim_replaces_token_and_preserves_revision(self):
         first = self.claim_one()

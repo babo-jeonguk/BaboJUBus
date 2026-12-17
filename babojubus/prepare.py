@@ -22,10 +22,9 @@ from .model_catalog import (
     validate_profile_selection,
 )
 from .profiles import ProfileId, Role, resolve_profiles
-from .queue import MAX_TASK_PATHS, Instruction, Parallelism, Task, validate_path
+from .queue import DIFF_ARTIFACT, MAX_TASK_PATHS, Instruction, Parallelism, Task, validate_path
 
 
-DIFF_ARTIFACT = ".dot-bridge/diff.patch"
 POSIX = os.name == "posix"
 _DIFF_MISMATCH = "Git diff did not match the selected regular files."
 _instruction_adapter = TypeAdapter(Instruction)
@@ -255,16 +254,14 @@ def prepare_tasks(
         artifacts = pinned.artifacts(spec.include)
         for attachment in spec.artifacts:
             artifacts[attachment.path] = attachment.file.read_text(encoding="utf-8")
+        kwargs = {
+            "role": selection.role, "model": selection.model, "effort": selection.effort,
+            "project": spec.project, "instruction": instruction, "allowed_paths": paths,
+            "artifacts": artifacts, "committed_paths": list(spec.include),
+        }
         if selection.profile_id is not None:
-            tasks.append(Task(
-                role=selection.role, model=selection.model, effort=selection.effort, profile_id=selection.profile_id,
-                project=spec.project, instruction=instruction, allowed_paths=paths, artifacts=artifacts,
-            ))
-        else:
-            tasks.append(Task(
-                role=selection.role, model=selection.model, effort=selection.effort,
-                project=spec.project, instruction=instruction, allowed_paths=paths, artifacts=artifacts,
-            ))
+            kwargs["profile_id"] = selection.profile_id
+        tasks.append(Task(**kwargs))
     return tuple(tasks)
 
 
