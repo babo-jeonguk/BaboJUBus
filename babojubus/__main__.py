@@ -12,9 +12,11 @@ from ._storage import _Store
 from ._subscriptions import EventSubscriptions
 from .config import Config, resolve_config_path
 from .dispatcher import Dispatcher
+from .doctor import diagnose
+from .errors import BridgeError
 from .doorbell import Channel, Doorbell
 from .manifest import create_manifest, load_approved_manifest
-from .prepare import prepare_task
+from .prepare import prepare_task, save_workspace
 from .queue import Queue, Task
 from .server import dispatcher_server, worker_server
 
@@ -32,13 +34,27 @@ async def dispatch(args, dispatcher: Dispatcher):
     return await dispatcher.batch_send(args.batch_id, args.worker, tasks, channel=args.channel)
 
 
+def error_json(code: str) -> str:
+    return json.dumps({"error": {"code": code, "retryable": False}})
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        if "--json-errors" in sys.argv[1:]:
+            self.exit(2, error_json("INVALID_ARGUMENTS") + "\n")
+        super().error(message)
+
+
 def main():
-    parser = argparse.ArgumentParser(description="MCP task bridge and doorbell for read-only code reviews and design checks")
+    parser = Parser(description="MCP task bridge and doorbell for read-only code reviews and design checks")
     parser.add_argument(
         "--config", default=None, metavar="PATH",
         help="Config file path (defaults to BABOJUBUS_CONFIG or the platform's per-user config path)",
     )
+    parser.add_argument("--json-errors", action="store_true", help="Emit structured CLI errors on stderr")
     commands = parser.add_subparsers(dest="command", required=True)
+    doctor = commands.add_parser("doctor", help="Inspect local configuration without opening the queue")
+    doctor.add_argument("--json", action="store_true", help="Print machine-readable checks")
     commands.add_parser("dispatcher", help="Serve the local dispatcher tools on MCP stdio")
     worker = commands.add_parser("worker", help="Serve the worker tools over Streamable HTTP on loopback")
     worker.add_argument("--port", type=int, default=8731)
@@ -59,6 +75,7 @@ def main():
     status.add_argument("batch_id")
     status.add_argument("--wait", type=int, default=0, metavar="SECONDS", help="Wait up to this long for task results")
     prepare = commands.add_parser("prepare", help="Create a snapshot review task as JSON from selected committed Git files")
+    prepare.add_argument("--output-workspace", action="store_true", help="Save a private POSIX task file and print its paths as JSON")
     prepare.add_argument("--repo", type=Path, required=True)
     prepare.add_argument("--project", required=True)
     prepare.add_argument("--role", choices=["reviewer", "design-checker"], required=True)
@@ -88,14 +105,27 @@ def main():
     submit.add_argument("--dry-run", action="store_true", help="Validate the approved manifest and task payloads without dispatching")
     args = parser.parse_args()
     try:
-        if args.command in ("prepare", "dispatch", "status", "manifest", "submit") and hasattr(sys.stdout, "reconfigure"):
+        if args.command in ("doctor", "prepare", "dispatch", "status", "manifest", "submit") and hasattr(sys.stdout, "reconfigure"):
             sys.stdout.reconfigure(encoding="utf-8")
+        if args.command == "doctor":
+            report = diagnose(args.config)
+            if args.json:
+                print(json.dumps(report, indent=2))
+            else:
+                print("Config:", report["config"])
+                print("Workers:", ", ".join(report["workers"]) or "unknown")
+                print("OAuth workers:", ", ".join(report["oauth_workers"]) or "none confirmed")
+                for check in report["checks"]:
+                    print(check["status"], check["code"])
+            if not report["ok"]:
+                parser.exit(1)
+            return
         if args.command == "prepare":
             task = prepare_task(
                 args.repo, args.role, args.project, args.effort, args.instruction_file,
                 args.base, args.head, args.include, attachments=args.artifact,
             )
-            print(task.model_dump_json(indent=2))
+            print(json.dumps(save_workspace(task)) if args.output_workspace else task.model_dump_json(indent=2))
             return
         if args.command == "manifest":
             if args.config is None:
@@ -145,6 +175,20 @@ def main():
                 status = dispatcher.batch_status(args.batch_id, wait=args.wait)
                 print(json.dumps(status, ensure_ascii=False, indent=2))
     except (OSError, ValueError, sqlite3.Error, subprocess.TimeoutExpired) as error:
+        if args.json_errors:
+            if isinstance(error, BridgeError):
+                code = error.code
+            elif isinstance(error, sqlite3.Error):
+                code = "DATABASE_ERROR"
+            elif isinstance(error, subprocess.TimeoutExpired):
+                code = "GIT_TIMEOUT"
+            elif isinstance(error, OSError):
+                code = "IO_ERROR"
+            elif args.command in ("manifest", "submit"):
+                code = "INVALID_SUBMISSION"
+            else:
+                code = "INVALID_INPUT"
+            parser.exit(2, error_json(code) + "\n")
         parser.exit(2, f"{error}\n")
 
 

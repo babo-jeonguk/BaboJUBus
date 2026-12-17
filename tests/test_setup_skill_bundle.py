@@ -216,8 +216,8 @@ class SetupSkillBundleTests(unittest.TestCase):
                     "config": cfg_path,
                     "repo_root": str(repo),
                     "project": "BaboJUBus",
-                    "base": head_sha,
-                    "head": head_sha,
+                    "GIT_CONFIG_COUNT": "invalid",
+                    "GIT_DIR": str(tmp_path / "wrong-repo"),
                     "test_file": "app.py",
                     "work": str(work_dir),
                     "batch_id": batch_id,
@@ -232,6 +232,10 @@ class SetupSkillBundleTests(unittest.TestCase):
                 prepared_payload = (work_dir / "task-1.json").read_text(encoding="utf-8")
                 calls = [json.loads(line) for line in (state_dir / "calls.jsonl").read_text(encoding="utf-8").splitlines()]
                 self.assertEqual([c["cmd"] for c in calls], ["prepare"])
+
+                args = calls[0]["args"]
+                for flag in ("--base", "--head"):
+                    self.assertEqual(args[args.index(flag) + 1], head_sha)
 
                 # 2. Dispatch sends the exact prepared file with the pinned config, worker, channel, and batch_id.
                 disp_res = subprocess.run(["sh", "-eu", "-c", dispatch_cmd], env=env, capture_output=True, text=True)

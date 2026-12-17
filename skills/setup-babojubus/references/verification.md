@@ -4,45 +4,48 @@ Verification layers and failure diagnostics bundled with [SKILL.md](../SKILL.md)
 
 ## Layer 1a: Static inspection and CLI help check
 
+Run `PYTHONDONTWRITEBYTECODE=1 "$cli" --json-errors --config "$config" doctor --json` with the trusted installed CLI. Omit the config option to discover the runtime default. Exit 1 returns failed checks. Verify the path and static checks. For OAuth, confirm the target ID appears in `oauth_workers`. Inspect only gaps separately. SMTP presence describes the current process, and skipped checks require separate verification.
+
 1. **Read-only filesystem & config inspection (zero writes):** Verify `$config` exists at the intended canonical absolute path, has no symlinked ancestors, is not in a shared directory, is a regular user-owned `0600` file inside a user-owned `0700` directory (or Windows user-only ACL), validates against the config schema, keeps SMTP secrets off the worker side, and check whether `babojubus worker` or the HTTPS proxy/tunnel is already running (never start a duplicate worker instance against the same config/port).
 2. **CLI launcher check (process execution):** Confirm `$cli` is the pinned absolute binary at the expected revision and run `PYTHONDONTWRITEBYTECODE=1 "$cli" --help` (avoiding `.pyc` writes while confirming the CLI entry point).
 
 ## Layer 1b: Local worker startup check (stateful)
 
-Starting `babojubus worker` opens the configured SQLite database and creates the database file/schema if absent. Run this check only when no worker service is already running and DB initialization is intended: confirm `"$cli" --config "$config" worker --oauth` (or bearer mode for local tests) starts cleanly on `127.0.0.1:<port>` without config or auth-verifier errors.
+Starting `babojubus worker` opens the configured SQLite database and creates the database file/schema if absent. Run this check only when no worker service is already running and DB initialization is intended: confirm `"$cli" --json-errors --config "$config" worker --oauth` (or bearer mode for local tests) starts cleanly on `127.0.0.1:<port>` without config or auth-verifier errors.
 
 ## Layer 2 & Layer 3: Authorized live connection tests
 
-`channel="none"` is **not** a dry-run: it writes and queues a real task in SQLite while suppressing notification delivery. Likewise, `status` is a write operation (`readOnlyHint=False`) that expires stale claims globally.
+`channel="none"` is not a dry-run. It writes and queues a real task in SQLite while suppressing notification delivery. Likewise, `status` is a write operation (`readOnlyHint=False`) that expires stale claims globally.
 
 Keep one frozen set of trusted bindings (`$cli`, `$config`, `$worker`, fresh non-sensitive `$batch_id`, approved `$channel`) across preparation, inspection, dispatch, and status checks—and strictly separate preparation from external dispatch:
 
 1. **Prepare in a private directory (no dispatch):**
-   - Clear inherited Git override variables (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`, `GIT_COMMON_DIR`, `GIT_NAMESPACE`, `GIT_PREFIX`), pin exact `$repo_root` and commit SHAs (`--no-replace-objects` + `--end-of-options`), and create a private temp directory (`umask 077`, `0700` on POSIX / user-only ACL on Windows).
+   - Choose the authorized worktree root `$repo_root` and create a private temp directory (`umask 077`, `0700` on POSIX / user-only ACL on Windows).
    - Pick one committed, non-sensitive regular file (`$test_file`) in the authorized test repository (`$project`) and write a short read-only UTF-8 instruction to `$work/task-1.md`.
    - Prepare the task JSON (abort without dispatching if `prepare` fails) and record the frozen bindings in a plain-data manifest (`bindings.txt`, rejecting embedded CR/LF and never sourced or executed):
      ```sh
-     "$cli" prepare --repo "$repo_root" --project "$project" \
+     head="$(env -i PATH="$PATH" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 git --no-replace-objects -C "$repo_root" rev-parse --verify --end-of-options 'HEAD^{commit}')" || exit 1
+     "$cli" --json-errors prepare --repo "$repo_root" --project "$project" \
        --role reviewer --effort medium --instruction-file "$work/task-1.md" \
-       --base "$base" --head "$head" --include="$test_file" > "$work/task-1.json"
+       --base "$head" --head "$head" --include="$test_file" > "$work/task-1.json"
      ```
 2. **Pre-dispatch inspection (required before sending):**
-   - Inspect `$work/task-1.json` (selected file snapshot, deleted diff lines, instruction text) and the frozen bindings (`$batch_id`, `$worker`, `$channel`, `$config`) to verify zero secrets, credentials, tokens, configs, DBs, or logs are included.
+   - Inspect `$work/task-1.json` (selected file snapshot, identical base and head SHAs, instruction text) and the frozen bindings (`$batch_id`, `$worker`, `$channel`, `$config`) to verify zero secrets, credentials, tokens, configs, DBs, or logs are included.
    - Verify the exact inspected file (`$work/task-1.json`) and trusted bindings are unchanged before dispatching (for example by checking its path/digest if crossing steps).
 3. **Dispatch and verify status with the same pinned bindings:**
    ```sh
-   "$cli" --config "$config" dispatch "$batch_id" --worker "$worker" \
+   "$cli" --json-errors --config "$config" dispatch "$batch_id" --worker "$worker" \
      --channel "$channel" --task "$work/task-1.json"
    ```
    Remove `$work` only after dispatch succeeds; preserve `$work` and its manifest on any unresolved failure.
    - **Layer 2 (`channel="none"`):** Run Steps 1–3 with explicit approval, a fresh `$batch_id`, and `channel="none"`. Confirm `notification.state == "disabled"` (zero transport attempts), ask Dot directly to claim `"$batch_id"` over MCP, then poll boundedly with the same pinned `$cli`, `$config`, and `$batch_id` (fast workers may transition past intermediate `queued`/`claimed` states before a poll):
      ```sh
-     "$cli" --config "$config" status "$batch_id"
+     "$cli" --json-errors --config "$config" status "$batch_id"
      ```
      Read `result.body` once terminal (`completed`, `unverified`, or `blocked`). Separate MCP claim/response verification from task outcome—proceed to Layer 3 only after confirming Dot claimed the batch and returned a valid MCP response (and resolve any blocker if the task ended `blocked` due to auth/access errors).
    - **Layer 3 (`channel="auto"`):** Only after Layer 2 succeeds and with explicit approval, repeat Steps 1–3 with a **new** `$batch_id` and `channel="auto"` (never reuse Layer 2's ID), then wait boundedly using the same pinned `$cli`, `$config`, and `$batch_id`:
      ```sh
-     "$cli" --config "$config" status "$batch_id" --wait 120
+     "$cli" --json-errors --config "$config" status "$batch_id" --wait 120
      ```
      Confirm `notifications` records the expected transport attempt (`smtp` or `mcp-events`) separately from task completion and `result.body`.
 

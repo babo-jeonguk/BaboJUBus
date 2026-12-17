@@ -19,7 +19,9 @@ SKILL_SOURCE = SKILLS_ROOT / "babojubus"
 LINK_PATTERN = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
 BASH_BLOCK_PATTERN = re.compile(r"```bash\n(.*?)\n```", re.DOTALL)
 BUNDLES = (
-    ("babojubus", ("references/workflow.md",)),
+    ("babojubus", tuple(f"references/{name}.md" for name in
+                        ("prepare", "workflow", "bindings", "dispatch", "status", "follow-up", "recovery"))),
+    ("ask-babo", ("references/concepts.md", "references/troubleshooting.md")),
     (
         "setup-babojubus",
         (
@@ -119,6 +121,8 @@ def _write_fake_cli(root: Path) -> Path:
             state_dir = Path(os.environ["FAKE_STATE_DIR"])
             log_file = state_dir / "calls.jsonl"
             args = sys.argv[1:]
+            if args[:1] == ["--json-errors"]:
+                args.pop(0)
 
             def record(entry):
                 with log_file.open("a", encoding="utf-8") as handle:
@@ -160,6 +164,9 @@ def _write_fake_cli(root: Path) -> Path:
                 approved = args[args.index("--approved-sha256") + 1]
                 manifest = json.loads((work / "manifest.json").read_text(encoding="utf-8"))
                 payloads = [Path(entry["path"]).read_text(encoding="utf-8") for entry in manifest["tasks"]]
+                if "--dry-run" in args:
+                    print(json.dumps({"verified": True, "tasks": len(payloads)}))
+                    sys.exit(0)
                 record({
                     "cmd": "submitted_payloads", "batch_id": args[3], "approved": approved,
                     "payloads": payloads, "args": args,
@@ -169,15 +176,12 @@ def _write_fake_cli(root: Path) -> Path:
                     notice = {"state": "disabled", "detail": "Notification suppressed by channel=none."}
                 else:
                     notice = {"state": "accepted", "transport": "mcp-events"}
-                if "--dry-run" in args:
-                    print(json.dumps({"verified": True, "tasks": len(payloads)}))
-                else:
-                    print(json.dumps({"batch_id": args[3], "notification": notice}))
+                print(json.dumps({"batch_id": args[3], "notification": notice}))
                 sys.exit(0)
 
             if subcommand == "dispatch":
                 count_file = state_dir / "dispatch_count"
-                attempt = int(count_file.read_text()) + 1 if count_file.exists() else 1
+                attempt = int(count_file.read_text(encoding="utf-8")) + 1 if count_file.exists() else 1
                 count_file.write_text(str(attempt))
                 task_payloads = []
                 idx = 0
@@ -268,6 +272,14 @@ class SkillBundleTests(unittest.TestCase):
                 self.assertIsNotNone(re.fullmatch(r"[a-z0-9-]{1,64}", frontmatter["name"]))
                 self.assertTrue(1 <= len(frontmatter["description"]) <= 1024)
 
+                self.assertNotIn("user-invocable", frontmatter)
+                policy = bundle / "agents" / "openai.yaml"
+                if skill_name == "babojubus":
+                    self.assertNotIn("disable-model-invocation", frontmatter)
+                    self.assertFalse(policy.exists())
+                else:
+                    self.assertEqual(frontmatter.get("disable-model-invocation"), "true")
+                    self.assertEqual(policy.read_text(encoding="utf-8").strip(), "policy:\n  allow_implicit_invocation: false")
                 bundle_root = bundle.resolve()
                 for md_file in bundle.rglob("*.md"):
                     content = md_file.read_text(encoding="utf-8")
@@ -306,7 +318,7 @@ class SkillBundleTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             bundle = _copy_skill(Path(tmp))
             skill_text = (bundle / "SKILL.md").read_text(encoding="utf-8")
-            workflow_text = (bundle / "references" / "workflow.md").read_text(encoding="utf-8")
+            workflow_text = (bundle / "references" / "recovery.md").read_text(encoding="utf-8")
             combined = "\n".join(p.read_text(encoding="utf-8") for p in sorted(bundle.rglob("*.md")))
 
             self.assertNotIn("```bash", skill_text)
@@ -364,12 +376,12 @@ class SkillBundleTests(unittest.TestCase):
 
             terminal_outcomes = "`completed`, `unverified`, or `blocked`"
             legacy_findings = "Legacy `blocked` results may contain full findings."
-            step_four = skill_text.partition("\n## 4. ")[2].partition("\n## 5. ")[0]
+            step_four = (bundle / "references/status.md").read_text(encoding="utf-8")
             self.assertIn(f"**Done when** every task has reached {terminal_outcomes}", step_four)
             self.assertIn("Read `result.body` for all three outcomes.", step_four)
             self.assertIn(legacy_findings, step_four)
 
-            delivery_states = workflow_text.partition("\n## 4. Delivery states and error recovery\n")[2]
+            delivery_states = workflow_text.partition("\n## Delivery states and error recovery\n")[2]
             expected_rows = {
                 '`notification.state == "accepted"`': f"Poll task `state` until {terminal_outcomes}",
                 'Task `state == "completed"`': "Worker reports an answer with verified matching execution evidence.",
@@ -388,6 +400,7 @@ class SkillBundleTests(unittest.TestCase):
             "docs/architecture.md": (REPO_ROOT / "docs" / "architecture.md").read_text(encoding="utf-8"),
             "docs/reference.md": (REPO_ROOT / "docs" / "reference.md").read_text(encoding="utf-8"),
             "skills/babojubus/SKILL.md": (SKILL_SOURCE / "SKILL.md").read_text(encoding="utf-8"),
+            "dispatch": (SKILL_SOURCE / "references/dispatch.md").read_text(encoding="utf-8"),
             "skills/babojubus/references/workflow.md": (SKILL_SOURCE / "references" / "workflow.md").read_text(encoding="utf-8"),
             "dot-instructions.md": (REPO_ROOT / "dot-instructions.md").read_text(encoding="utf-8"),
         }
@@ -409,49 +422,37 @@ class SkillBundleTests(unittest.TestCase):
             ("docs/reference.md", "not a Git or filesystem permission boundary"),
             ("skills/babojubus/SKILL.md", "Scoped payloads, independent permissions"),
             ("skills/babojubus/SKILL.md", "no automatic scanner"),
-            ("skills/babojubus/references/workflow.md", "Inspect the exact frozen task JSON files"),
-            ("skills/babojubus/references/workflow.md", "destination approval"),
+            ("dispatch", "Inspect the exact frozen task JSON files"),
+            ("dispatch", "destination approval"),
             ("skills/babojubus/references/workflow.md", "Preparation and submission are **separate steps**"),
         ):
             self.assertIn(phrase, texts[name], f"Missing independent-access wording in {name}: {phrase!r}")
 
     def test_skill_separates_prepare_only_and_submission_branch_before_dispatch(self):
         skill_text = (SKILL_SOURCE / "SKILL.md").read_text(encoding="utf-8")
-        step_three = skill_text.partition("\n## 3. ")[2].partition("\n## 4. ")[0]
-        self.assertTrue(step_three, "Expected Step 3 in SKILL.md")
-        local_heading = "### Local preparation (all requests)"
-        submission_heading = "### Submission branch (required before either CLI or MCP dispatch)"
-        self.assertIn(local_heading, step_three)
-        self.assertIn(submission_heading, step_three)
-        local_branch, separator, submission_branch = step_three.partition(submission_heading)
-        self.assertTrue(separator)
-        local_only = local_branch.partition(local_heading)[2]
-        for token in (
-            "Requires only `$cli`",
-            "`$config`, `$worker`, `$channel`, `batch_id`, destination approval, and notice checks are not required yet",
-            "If the request is `prepare`-only, stop here",
-        ):
-            self.assertIn(token, local_only)
-        screening = submission_branch.find("Pre-dispatch screening and approval")
-        validation = submission_branch.find("Record and validate manifest")
-        cli_dispatch = submission_branch.find("Before CLI dispatch")
-        mcp_dispatch = submission_branch.find("Before MCP dispatch")
-        self.assertGreaterEqual(screening, 0)
-        self.assertGreater(validation, screening)
-        self.assertGreater(cli_dispatch, validation)
-        self.assertGreater(mcp_dispatch, validation)
-        self.assertIn("validates the approved manifest digest", submission_branch[validation:mcp_dispatch])
-        dry_run = submission_branch.find("--dry-run")
-        mcp_call = submission_branch.find("bridge_batch_send")
-        self.assertGreater(dry_run, validation)
-        self.assertGreater(mcp_call, dry_run)
+        local, submission = skill_text.split("2. For submission")
+        self.assertIn("report the paths and stop without resolving a worker or queue", local)
+        self.assertIn("Confirm approval for the destination and manifest before sending", submission)
+        refs = SKILL_SOURCE / "references"
+        prepare = (refs / "prepare.md").read_text(encoding="utf-8")
+        self.assertIn("--output-workspace", prepare)
+        self.assertNotIn("--config", prepare)
+        dispatch = (refs / "dispatch.md").read_text(encoding="utf-8")
+        steps = ['"$config" manifest ', "destination approval", '"$config" submit ', "--dry-run", "bridge_batch_send", "### CLI dispatch"]
+        positions = [dispatch.index(step) for step in steps]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn("existing absolute local `$config`", (refs / "bindings.md").read_text(encoding="utf-8"))
 
     @unittest.skipIf(sys.platform == "win32" or shutil.which("bash") is None, "Bash recipe test requires POSIX bash")
     def test_workflow_recipes_prepare_manifest_and_submit_after_approval(self):
         workflow_text = (SKILL_SOURCE / "references" / "workflow.md").read_text(encoding="utf-8")
+        workflow_text += (SKILL_SOURCE / "references/dispatch.md").read_text(encoding="utf-8")
         blocks = BASH_BLOCK_PATTERN.findall(workflow_text)
-        self.assertEqual(len(blocks), 3, "Expected separate prepare, manifest, and submit ```bash blocks")
-        prepare_recipe, manifest_recipe, submit_recipe = blocks
+        prepare_recipe, manifest_recipe, validate_recipe, submit_recipe = blocks
+        for block in blocks:
+            self.assertIn("--json-errors", block)
+        self.assertIn("--dry-run", validate_recipe)
+        self.assertNotIn("--dry-run", submit_recipe)
         self.assertNotIn("manifest", prepare_recipe)
         self.assertNotIn("--config", prepare_recipe)
         self.assertIn(" manifest ", manifest_recipe)
@@ -524,6 +525,12 @@ class SkillBundleTests(unittest.TestCase):
             self.assertTrue((work / "task-1.json").exists())
 
             submit_env = {**manifest_env, "manifest_sha256": digest}
+            validated = subprocess.run(
+                ["bash", "-c", validate_recipe], env=submit_env, capture_output=True, text=True,
+            )
+            self.assertEqual(validated.returncode, 0, validated.stderr)
+            self.assertTrue(json.loads(validated.stdout)["verified"])
+            self.assertNotIn("submitted_payloads", (state_dir / "calls.jsonl").read_text(encoding="utf-8"))
             submitted = subprocess.run(
                 ["bash", "-c", submit_recipe], env=submit_env, capture_output=True, text=True,
             )
@@ -626,6 +633,7 @@ class SkillBundleTests(unittest.TestCase):
                     "FAKE_STATE_DIR": str(state_dir),
                     "FAKE_MODE": "ok",
                 })
+                env.update(GIT_CONFIG_COUNT="invalid", GIT_DIR=str(tmp_path / "wrong-repo"))
                 env.pop("cli", None)
                 env.pop("config", None)
                 prepared = subprocess.run(["bash", "-c", render(prepare_block)], env=env, capture_output=True, text=True)
@@ -638,6 +646,12 @@ class SkillBundleTests(unittest.TestCase):
                 approved_payloads = [(preserved / task).read_text(encoding="utf-8") for task in tasks]
                 calls_after_prepare = read_calls()
                 self.assertEqual([c["cmd"] for c in calls_after_prepare], ["prepare"] * len(tasks))
+                for flag, ref in (("--base", "HEAD~1"), ("--head", "HEAD")):
+                    sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", ref],
+                                                  env=_isolated_git_env(), text=True).strip()
+                    for call in calls_after_prepare:
+                        args = call["args"]
+                        self.assertEqual(args[args.index(flag) + 1], sha)
                 self.assertFalse((preserved / "manifest.json").exists())
 
                 manifest_env = {
@@ -730,6 +744,7 @@ class SkillBundleTests(unittest.TestCase):
                 # Feed poisoned GIT_* variables directly into the real recipe environment.
                 env = _isolated_git_env({
                     **poisoned_env,
+                    "GIT_CONFIG_COUNT": "invalid",
                     "TMPDIR": str(work_root),
                     "FAKE_STATE_DIR": str(state_dir),
                     "FAKE_MODE": "ok",
