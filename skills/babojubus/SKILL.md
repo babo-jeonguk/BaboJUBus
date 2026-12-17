@@ -17,7 +17,7 @@ Use an existing bridge when the user requests Dot delegation or BaboJUBus operat
 
 Start at the requested operation. Existing batches skip local preparation.
 
-1. For a new task, follow [prepare](references/prepare.md) to select authorized inputs and save a private snapshot. For preparation alone, report the paths and stop without resolving a worker or queue.
+1. For a new task, follow [prepare](references/prepare.md) to select authorized inputs and save a private snapshot. For multiple tasks, prepare the [ordered specs](references/workflow.md) together. For preparation alone, report the paths and stop without resolving a worker or queue.
 2. For submission, follow [dispatch](references/dispatch.md). Inspect the frozen payload including deleted diff lines and attachments. Confirm approval for the destination and manifest before sending. Stop on any mismatch. Report the batch ID and notification state separately.
 3. For progress or results, follow [status](references/status.md). A lookup expires stale claims globally. Report all available answers, evidence gaps and pending work within a bounded wait.
 4. For instructions, reassignment or reminders, follow [follow-up](references/follow-up.md) on the original dispatcher. Reassignment needs separate approval because prior disclosures cannot be recalled. Report the action and notice outcome.

@@ -1,4 +1,6 @@
+import asyncio
 import hashlib
+import io
 import json
 import os
 import stat
@@ -6,9 +8,12 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
+from babojubus import __main__ as cli
+from babojubus.dispatcher import Dispatcher
 from babojubus.manifest import (
     MANIFEST_NAME,
     MAX_MANIFEST_BYTES,
@@ -17,6 +22,7 @@ from babojubus.manifest import (
     load_approved_manifest,
 )
 from babojubus.queue import Task
+from babojubus.server import dispatcher_server
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -94,8 +100,11 @@ class ManifestTests(unittest.TestCase):
         manifest = json.loads((self.work / MANIFEST_NAME).read_text(encoding="utf-8"))
         self.assertEqual(manifest["work"], str(self.work.resolve()))
         self.assertEqual(len(manifest["tasks"]), 2)
-        tasks = self.load(created["sha256"])
-        self.assertEqual([task.instruction for task in tasks], ["Review task 1.", "Review task 2."])
+        approved = self.load(created["sha256"])
+        self.assertEqual(approved.tasks, (_task(1), _task(2)))
+        self.assertEqual(approved.bindings.work, self.work)
+        self.assertEqual(approved.bindings.cli, str(self.cli))
+        self.assertEqual(approved.bindings.config, str(self.config))
 
         other_cli = self.tmp / "other-cli"
         other_cli.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
@@ -135,7 +144,7 @@ class ManifestTests(unittest.TestCase):
         self.assertNotEqual(new_digest, created["sha256"])
         with self.assertRaisesRegex(ValueError, "Approved manifest SHA-256 does not match"):
             self.load(created["sha256"])
-        self.assertEqual(len(self.load(new_digest)), 2)
+        self.assertEqual(len(self.load(new_digest).tasks), 2)
 
     def test_rejects_nonprivate_or_symlinked_work_directory(self):
         created = self.create()
@@ -215,7 +224,68 @@ class ManifestTests(unittest.TestCase):
         digest = self.rewrite_manifest(
             lambda data: data["tasks"][0].update(sha256=hashlib.sha256(self.task_paths[0].read_bytes()).hexdigest()),
         )
-        self.assertEqual(len(self.load(digest)), 2)
+        self.assertEqual(len(self.load(digest).tasks), 2)
+
+    def test_changed_manifest_order_requires_approval_and_new_order_is_preserved(self):
+        original = self.create()
+        reordered = self.rewrite_manifest(lambda data: data["tasks"].reverse())
+        with self.assertRaisesRegex(ValueError, "Approved manifest SHA-256 does not match"):
+            self.load(original["sha256"])
+        self.assertEqual(self.load(reordered).tasks, (_task(2), _task(1)))
+
+    def test_cli_and_mcp_use_verified_values_after_files_and_flags_change(self):
+        digest = self.create()["sha256"]
+        argv = [
+            "babojubus", "--config", str(self.config), "submit", "batch-1",
+            "--worker", "personal-dot", "--channel", "none", "--cli", str(self.cli),
+            "--work", str(self.work), "--approved-sha256", digest,
+        ]
+        dry_stdout = io.StringIO()
+        with patch.object(sys, "argv", [*argv, "--dry-run"]), redirect_stdout(dry_stdout), \
+                patch.object(cli.Config, "load", side_effect=AssertionError("Dry run loaded config")), \
+                patch.object(cli, "_Store", side_effect=AssertionError("Dry run opened a queue")):
+            cli.main()
+        projection = json.loads(dry_stdout.getvalue())["send_args"]
+
+        send = AsyncMock(return_value={"batch_id": "batch-1"})
+        adapter = Mock(spec=Dispatcher, batch_send=send)
+        server = dispatcher_server(adapter)
+        asyncio.run(server.call_tool("bridge_batch_send", projection))
+        send.assert_awaited_once_with("batch-1", "personal-dot", [_task(1), _task(2)], channel="none")
+
+        load_config = cli.Config.load
+        parse_args = cli.Parser.parse_args
+        args = None
+
+        def keep_args(parser):
+            nonlocal args
+            args = parse_args(parser)
+            return args
+
+        def load_after_changes(path):
+            self.task_paths[0].write_text("{}", encoding="utf-8")
+            args.config = str(self.tmp / "wrong.json")
+            args.batch_id, args.worker, args.channel = "changed", "other", "events"
+            return load_config(path)
+
+        with patch.object(sys, "argv", argv), redirect_stdout(io.StringIO()), \
+                patch.object(cli.Parser, "parse_args", keep_args), \
+                patch.object(cli.Config, "load", side_effect=load_after_changes) as load, \
+                patch.object(cli.Dispatcher, "batch_send", new_callable=AsyncMock) as dispatch:
+            dispatch.return_value = {"batch_id": "batch-1"}
+            cli.main()
+        load.assert_called_once_with(self.config)
+        dispatch.assert_awaited_once_with(
+            batch_id="batch-1", worker="personal-dot", tasks=[_task(1), _task(2)], channel="none",
+        )
+
+    def test_approved_tasks_own_nested_values(self):
+        approved = self.load(self.create()["sha256"])
+        projected = approved.send_args()
+        projected["tasks"][0].artifacts["main.py"] = "changed"
+        projected["tasks"][0].allowed_paths.clear()
+        self.task_paths[0].unlink()
+        self.assertEqual(approved.send_args()["tasks"], [_task(1), _task(2)])
 
     def test_cli_manifest_dry_run_and_submit_preserve_files(self):
         base = [
@@ -240,6 +310,10 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(json.loads(dry.stdout), {
             "verified": True,
             "tasks": [_task(1).model_dump()],
+            "send_args": {
+                "batch_id": "batch-1", "worker": "personal-dot", "channel": "none",
+                "tasks": [_task(1).model_dump()],
+            },
         })
         self.assertFalse((self.tmp / "state.sqlite3").exists())
 
@@ -266,6 +340,11 @@ class ManifestTests(unittest.TestCase):
         self.assertTrue((self.work / "task-1.json").exists())
         self.assertTrue((self.work / MANIFEST_NAME).exists())
         self.assertTrue((self.tmp / "state.sqlite3").exists())
+
+        replay = subprocess.run(
+            submitted.args, cwd=REPO_ROOT, capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(json.loads(replay.stdout), output)
 
         status = subprocess.run(
             [*base, "status", "batch-1"], cwd=REPO_ROOT, capture_output=True, text=True,

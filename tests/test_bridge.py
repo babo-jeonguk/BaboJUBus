@@ -1,13 +1,11 @@
 import asyncio
 import json
 import os
-import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
-from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -435,19 +433,20 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         ).stdout)
         self.assertEqual(dispatched["notification"]["state"], "disabled")
         self.assertEqual(dispatched["notification"]["detail"], "Notification suppressed by channel=none.")
-        current, legacy = self.queue.claim("dot", 2, "cli-test")
+        current, blocked = self.queue.claim("dot", 2, "cli-test")
         unverified_body = "No defects found. Execution metadata unavailable."
         self.queue.submit(
             "dot", current["task_id"], current["claim_token"], current["revision"],
             Result(outcome="unverified", body=unverified_body),
         )
-        historical = '{"body":"Full legacy findings.","effort":null,"model":null,"outcome":"blocked","run_reference":null}'
-        with closing(sqlite3.connect(self.config.database)) as db, db:
-            db.execute("UPDATE tasks SET state = 'blocked', result = ?, lease_until = NULL WHERE id = ?",
-                       (historical, legacy["task_id"]))
+        blocked_body = "The required snapshot is missing."
+        self.queue.submit(
+            "dot", blocked["task_id"], blocked["claim_token"], blocked["revision"],
+            Result(outcome="blocked", body=blocked_body),
+        )
         queried = json.loads(invoke("status", "cli-test", "--wait", "60").stdout)
         self.assertEqual([(task["state"], task["result"]["body"]) for task in queried["tasks"]],
-                         [("unverified", unverified_body), ("blocked", "Full legacy findings.")])
+                         [("unverified", unverified_body), ("blocked", blocked_body)])
         bad_wait = invoke("status", "cli-test", "--wait", "-1", check=False)
         self.assertEqual(bad_wait.returncode, 2)
         self.assertIn("--wait must be zero or a positive number of seconds.", bad_wait.stderr)

@@ -2,16 +2,38 @@
 import os
 import stat
 from pathlib import Path
+from typing import Literal, TypedDict
 
-from .config import Config, resolve_config_path
+from .config import Config, oauth_workers, resolve_config_path, smtp_facts
 
 
-def diagnose(explicit: str | None) -> dict:
-    checks = []
-    report = {"ok": True, "config": None, "workers": [], "oauth_workers": [], "checks": checks}
+class _Check(TypedDict):
+    code: str
+    status: Literal["passed", "failed", "skipped"]
 
-    def check(code: str, status: str = "passed"):
-        checks.append({"code": code, "status": status})
+
+class DoctorReport(TypedDict):
+    ok: bool
+    config: str | None
+    workers: list[str]
+    oauth_workers: list[str]
+    checks: list[_Check]
+
+
+def render_text(report: DoctorReport) -> str:
+    return "\n".join((
+        f"Config: {report['config']}",
+        "Workers: " + (", ".join(report["workers"]) or "unknown"),
+        "OAuth workers: " + (", ".join(report["oauth_workers"]) or "none confirmed"),
+        *(f"{check['status']} {check['code']}" for check in report["checks"]),
+    ))
+
+
+def diagnose(explicit: str | None) -> DoctorReport:
+    report: DoctorReport = {"ok": True, "config": None, "workers": [], "oauth_workers": [], "checks": []}
+
+    def check(code: str, status: Literal["passed", "failed", "skipped"] = "passed"):
+        report["checks"].append({"code": code, "status": status})
         if status == "failed":
             report["ok"] = False
 
@@ -48,7 +70,7 @@ def diagnose(explicit: str | None) -> dict:
     check("CONFIG_VALID")
     report["workers"] = sorted(config.workers)
     if config.oauth:
-        report["oauth_workers"] = [key for key in report["workers"] if config.workers[key].oauth_subject]
+        report["oauth_workers"] = sorted(worker.worker_id for worker in oauth_workers(config) if worker.subject)
         if report["oauth_workers"]:
             check("OAUTH_CONFIGURED" if report["oauth_workers"] == report["workers"] else "OAUTH_PARTIAL")
         else:
@@ -56,12 +78,12 @@ def diagnose(explicit: str | None) -> dict:
     else:
         check("OAUTH", "skipped")
 
-    senders = {w.owner_email.lower() for w in config.workers.values() if w.owner_email}
-    if config.smtp and senders:
-        variables = config.smtp.password_env_by_sender
-        if senders - variables.keys():
+    mail = (smtp_facts(config, worker) for worker in config.workers.values())
+    senders = {facts.password_env: facts for facts in mail if facts.config and facts.sender}
+    if senders:
+        if None in senders:
             check("SMTP_SENDER_MISSING", "failed")
-        elif not all(os.environ.get(variables[s]) for s in senders):
+        elif not all(facts.credential(os.environ) for facts in senders.values()):
             check("SMTP_PASSWORD_MISSING", "failed")
         else:
             check("SMTP_PASSWORD_PRESENT")

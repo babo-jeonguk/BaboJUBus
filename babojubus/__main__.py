@@ -12,11 +12,11 @@ from ._storage import _Store
 from ._subscriptions import EventSubscriptions
 from .config import Config, resolve_config_path
 from .dispatcher import Dispatcher
-from .doctor import diagnose
+from .doctor import diagnose, render_text
 from .errors import BridgeError
 from .doorbell import Channel, Doorbell
 from .manifest import create_manifest, load_approved_manifest
-from .prepare import prepare_task, save_workspace
+from .prepare import GitSource, load_task_specs, prepare_task, prepare_tasks, require_private_workspace, save_workspace
 from .queue import Queue, Task
 from .server import dispatcher_server, worker_server
 
@@ -74,16 +74,17 @@ def main():
     status = commands.add_parser("status", help=status_help, description=status_help)
     status.add_argument("batch_id")
     status.add_argument("--wait", type=int, default=0, metavar="SECONDS", help="Wait up to this long for task results")
-    prepare = commands.add_parser("prepare", help="Create a snapshot review task as JSON from selected committed Git files")
-    prepare.add_argument("--output-workspace", action="store_true", help="Save a private POSIX task file and print its paths as JSON")
+    prepare = commands.add_parser("prepare", help="Prepare one or more local review tasks from selected committed Git files")
+    prepare.add_argument("--output-workspace", action="store_true", help="Save private POSIX task files and print their paths as JSON")
     prepare.add_argument("--repo", type=Path, required=True)
-    prepare.add_argument("--project", required=True)
-    prepare.add_argument("--role", choices=["reviewer", "design-checker"], required=True)
-    prepare.add_argument("--effort", choices=["medium", "high"], default="high")
-    prepare.add_argument("--instruction-file", type=Path, required=True)
+    prepare.add_argument("--tasks-file", type=Path, help="Ordered JSON task specs; requires --output-workspace")
+    prepare.add_argument("--project")
+    prepare.add_argument("--role", choices=["reviewer", "design-checker"])
+    prepare.add_argument("--effort", choices=["medium", "high"])
+    prepare.add_argument("--instruction-file", type=Path)
     prepare.add_argument("--base", required=True)
     prepare.add_argument("--head", default="HEAD")
-    prepare.add_argument("--include", action="append", required=True, metavar="FILE")
+    prepare.add_argument("--include", action="append", metavar="FILE")
     prepare.add_argument(
         "--artifact", action="append", metavar="ARTIFACT_PATH=LOCAL_FILE",
         help="Attach an explicitly selected UTF-8 file, including an uncommitted review document",
@@ -112,22 +113,37 @@ def main():
             if args.json:
                 print(json.dumps(report, indent=2))
             else:
-                print("Config:", report["config"])
-                print("Workers:", ", ".join(report["workers"]) or "unknown")
-                # Display only registered IDs, keeping authentication data out of text output.
-                eligible = sorted(set(report["workers"]).intersection(report["oauth_workers"]))
-                print("OAuth workers:", ", ".join(eligible) or "none confirmed")
-                for check in report["checks"]:
-                    print(check["status"], check["code"])
+                print(render_text(report))
             if not report["ok"]:
                 parser.exit(1)
             return
         if args.command == "prepare":
-            task = prepare_task(
-                args.repo, args.role, args.project, args.effort, args.instruction_file,
-                args.base, args.head, args.include, attachments=args.artifact,
-            )
-            print(json.dumps(save_workspace(task)) if args.output_workspace else task.model_dump_json(indent=2))
+            singleton = ("project", "role", "instruction_file", "include")
+            if args.tasks_file is not None:
+                if any(getattr(args, name) is not None for name in (*singleton, "effort", "artifact")):
+                    prepare.error("--tasks-file cannot be combined with single-task options.")
+                if not args.output_workspace:
+                    prepare.error("--tasks-file requires --output-workspace.")
+            else:
+                missing = ["--" + name.replace("_", "-") for name in singleton if getattr(args, name) is None]
+                if missing:
+                    prepare.error("the following arguments are required: " + ", ".join(missing))
+            if args.output_workspace:
+                require_private_workspace()
+            if args.tasks_file is not None:
+                tasks = prepare_tasks(GitSource(args.repo, args.base, args.head), load_task_specs(args.tasks_file))
+            else:
+                tasks = (prepare_task(
+                    args.repo, args.role, args.project, args.effort or "high", args.instruction_file,
+                    args.base, args.head, args.include, attachments=args.artifact,
+                ),)
+            if args.output_workspace:
+                files = save_workspace(tasks)
+                work = str(files[0].parent)
+                paths = {"tasks": [str(path) for path in files]} if args.tasks_file is not None else {"task": str(files[0])}
+                print(json.dumps({"work": work, **paths}))
+            else:
+                print(tasks[0].model_dump_json(indent=2))
             return
         if args.command == "manifest":
             if args.config is None:
@@ -138,21 +154,25 @@ def main():
             )
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return
-        tasks = None
         if args.command == "submit":
             if args.config is None:
                 raise ValueError("Pass --config PATH before submit.")
-            tasks = load_approved_manifest(
+            approved = load_approved_manifest(
                 args.work, args.approved_sha256, cli=args.cli, config=args.config,
                 batch_id=args.batch_id, worker=args.worker, channel=args.channel,
             )
+            send_args = approved.send_args()
             if args.dry_run:
+                payloads = [task.model_dump(mode="json") for task in send_args["tasks"]]
                 print(json.dumps(
-                    {"verified": True, "tasks": [task.model_dump() for task in tasks]},
+                    {"verified": True, "tasks": payloads, "send_args": {**send_args, "tasks": payloads}},
                     ensure_ascii=False, indent=2,
                 ))
                 return
-        config = Config.load(Path(resolve_config_path(args.config)))
+            config_path = Path(approved.bindings.config)
+        else:
+            config_path = Path(resolve_config_path(args.config))
+        config = Config.load(config_path)
         clock = time.time
         store = _Store(config.database)
         queue = Queue(store, config.lease_seconds, clock=clock)
@@ -170,7 +190,7 @@ def main():
                 print(json.dumps(asyncio.run(dispatch(args, dispatcher)), ensure_ascii=False, indent=2))
             elif args.command == "submit":
                 print(json.dumps(
-                    asyncio.run(dispatcher.batch_send(args.batch_id, args.worker, tasks, channel=args.channel)),
+                    asyncio.run(dispatcher.batch_send(**send_args)),
                     ensure_ascii=False, indent=2,
                 ))
             else:

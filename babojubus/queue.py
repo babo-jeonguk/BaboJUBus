@@ -20,6 +20,7 @@ from .config import identifier
 
 Clock = Callable[[], float]
 Parallelism = 6
+MAX_TASK_PATHS = 100
 Instruction = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=16000)]
 Effort = Literal["medium", "high"]
 TerminalOutcome = Literal["completed", "unverified", "blocked"]
@@ -50,11 +51,11 @@ class Task(BaseModel):
     model: Literal["gpt-6.3-astra"] = Field(default="gpt-6.3-astra", description="Requested model, not execution evidence.")
     effort: Effort = Field(default="high", description="Requested reasoning effort, not execution evidence.")
     allowed_paths: list[str] = Field(
-        min_length=1, max_length=100,
+        min_length=1, max_length=MAX_TASK_PATHS,
         description="1–100 unique normalized project-relative POSIX paths limiting artifact keys; not a Git or filesystem permission boundary.",
     )
     artifacts: dict[str, str] = Field(
-        min_length=1, max_length=100,
+        min_length=1, max_length=MAX_TASK_PATHS,
         description="1–100 supplied untrusted text artifacts keyed by allowed_paths; subset allowed, at most 512 KiB combined UTF-8.",
     )
 
@@ -167,7 +168,7 @@ class _Claims:
         self._lease_seconds = lease_seconds
 
     def acquire(self, worker: str, limit: int, batch: str | None) -> list[Claim]:
-        self.expire(worker)
+        self._expire(worker)
         active = self._db.execute(
             "SELECT count(*) FROM tasks WHERE worker = ? AND state = 'claimed'", (worker,)
         ).fetchone()[0]
@@ -196,7 +197,22 @@ class _Claims:
             })
         return claims
 
-    def expire(self, worker: str | None = None) -> None:
+    def status(self, batch: str) -> list[TaskStatus]:
+        self._expire()
+        return [
+            TaskStatus(
+                task_id=row["task_id"], worker=row["worker"], state=row["state"], revision=row["revision"],
+                claimed_at=row["claimed_at"], lease_until=row["lease_until"], progress=row["progress"],
+                result=json.loads(row["result"]) if row["result"] else None,
+            )
+            for row in self._db.execute(
+                """SELECT id AS task_id, worker, state, revision, claimed_at, lease_until, progress, result
+                   FROM tasks WHERE batch = ? ORDER BY rowid""",
+                (batch,),
+            )
+        ]
+
+    def _expire(self, worker: str | None = None) -> None:
         self._db.execute(
             """UPDATE tasks SET state = 'queued', claim_token = NULL, lease_until = NULL, progress = NULL
                WHERE state = 'claimed' AND lease_until <= ? AND (? IS NULL OR worker = ?)""",
@@ -256,6 +272,8 @@ class _Claims:
     def change(
         self, task_id: str, request_id: str, operation: Literal["instruction", "reassign"], value: str,
     ) -> _Changed | None:
+        if operation not in ("instruction", "reassign"):
+            raise ValueError("Unknown task change operation.")
         previous = self._db.execute("SELECT * FROM changes WHERE request_id = ?", (request_id,)).fetchone()
         if previous:
             if (previous["task"], previous["operation"], previous["value"]) != (task_id, operation, value):
@@ -394,17 +412,5 @@ class Queue:
             if not db.execute("SELECT 1 FROM batches WHERE id = ?", (batch,)).fetchone():
                 raise BridgeError("UNKNOWN_BATCH", "Unknown batch.")
             now = int(self._clock())
-            _Claims(db, now, self.lease_seconds).expire()
-            tasks = [
-                TaskStatus(
-                    task_id=row["task_id"], worker=row["worker"], state=row["state"], revision=row["revision"],
-                    claimed_at=row["claimed_at"], lease_until=row["lease_until"], progress=row["progress"],
-                    result=json.loads(row["result"]) if row["result"] else None,
-                )
-                for row in db.execute(
-                    """SELECT id AS task_id, worker, state, revision, claimed_at, lease_until, progress, result
-                       FROM tasks WHERE batch = ? ORDER BY rowid""",
-                    (batch,),
-                )
-            ]
+            tasks = _Claims(db, now, self.lease_seconds).status(batch)
             return {"batch_id": batch, "tasks": tasks, "notifications": _notifications.project(db, batch)}

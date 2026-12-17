@@ -13,7 +13,7 @@ from mcp.types import ToolAnnotations
 from pydantic import AnyHttpUrl, Field
 
 from ._subscriptions import EventSubscriptions
-from .config import Config, worker_tokens
+from .config import Config, oauth_workers, worker_tokens
 from .dispatcher import Dispatcher
 from .doorbell import Channel
 from .mcp_events import EventsFastMCP
@@ -91,8 +91,7 @@ class OAuthVerifier:
     def __init__(self, config: Config):
         self.oauth = config.oauth
         self.workers = {
-            worker.oauth_subject: worker_id
-            for worker_id, worker in config.workers.items() if worker.oauth_subject
+            worker.subject: worker.worker_id for worker in oauth_workers(config) if worker.subject
         }
         if not self.workers:
             raise ValueError("Register at least one worker with an oauth_subject.")

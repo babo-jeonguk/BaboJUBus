@@ -3,7 +3,7 @@ import os
 import re
 import sys
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from urllib.parse import urlsplit
 
@@ -242,6 +242,37 @@ class Config(BaseModel):
         if worker_id not in self.workers:
             raise BridgeError("UNKNOWN_WORKER", "Unknown worker.")
         return self.workers[worker_id]
+
+
+@dataclass(frozen=True)
+class OAuthWorker:
+    worker_id: str
+    subject: str | None = field(repr=False)
+
+
+def oauth_workers(config: Config) -> tuple[OAuthWorker, ...]:
+    return tuple(
+        OAuthWorker(worker_id, worker.oauth_subject if config.oauth else None)
+        for worker_id, worker in config.workers.items()
+    )
+
+
+@dataclass(frozen=True)
+class SmtpFacts:
+    config: Smtp | None
+    sender: str | None
+    recipient: str | None
+    password_env: str | None
+
+    def credential(self, env: Mapping[str, str]) -> str | None:
+        return (env.get(self.password_env) or None) if self.password_env else None
+
+
+def smtp_facts(config: Config, worker: Worker) -> SmtpFacts:
+    smtp = config.smtp
+    sender = worker.owner_email or None
+    password_env = smtp.password_env_by_sender.get(sender.lower()) if smtp and sender else None
+    return SmtpFacts(smtp, sender, worker.dot_email or None, password_env)
 
 
 @dataclass(frozen=True)

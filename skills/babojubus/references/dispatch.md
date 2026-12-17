@@ -38,7 +38,7 @@ Verify the dispatcher queue separately. Validate locally without dispatching.
   --approved-sha256 "$manifest_sha256"
 ```
 
-Only on success, pass the returned ordered tasks directly to `bridge_batch_send(batch_id=batch_id, worker=worker, tasks=validated_tasks, channel=channel)` without rereading files. Stop here and inspect notification state.
+Only on success, forward the entire returned `send_args` object unchanged as the arguments to `bridge_batch_send`. The object contains the approved batch ID, worker, channel, and ordered tasks. Stop here and inspect notification state.
 
 ### CLI dispatch
 
