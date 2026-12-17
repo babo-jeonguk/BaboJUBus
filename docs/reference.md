@@ -4,7 +4,7 @@ This document covers configuration options, local bearer-token mode, CLI command
 
 ## Configuration (`config.json`)
 
-Config path resolution follows one deterministic order across `dispatcher`, `worker`, `dispatch`, and `status` (`prepare` and `--help` do not load a config):
+Except for `submit`, which requires an explicit literal absolute `--config` matching the approved manifest, config path resolution follows one deterministic order across `dispatcher`, `worker`, `dispatch`, and `status` (`prepare`, `manifest`, and `--help` do not load a config):
 
 1. Explicit global `--config PATH` (before the subcommand). Relative paths are anchored once to the caller's working directory without dereferencing symlinks.
 2. `BABOJUBUS_CONFIG` environment variable (must be an absolute path after optional current-user `~` expansion; no `~user` expansion, blank values, or shell interpolation).
@@ -151,19 +151,22 @@ Global option (must appear before the subcommand): `--config PATH` (overrides `B
 
 ### `prepare`
 
-Build one read-only task JSON object from selected Git files and optional local UTF-8 files.
+Build a snapshot task from selected committed Git files, a scoped diff and optional local UTF-8 attachments. This does not configure worker permissions.
 
 - `--repo` must be the exact Git worktree root.
 - `--role` accepts `reviewer` or `design-checker`. `--effort` accepts `medium` or `high` (default `high`).
 - `--base` and `--head` are pinned to commit SHAs with Git object replacements disabled. `--head` defaults to `HEAD`. Pass the same SHA to both for a pre-implementation design check.
-- Repeat `--include` for one or more distinct, normalized paths relative to the worktree root. Each path must name a regular Git file in at least one commit. Both entries are checked, so symlinks, directories, and gitlinks are rejected even if the other revision contains a regular file. Deleted files stay on the allowlist and appear in the patch without a head snapshot.
+- Repeat `--include` for one or more distinct, normalized paths relative to the worktree root. Each path must name a regular Git file in at least one commit. Both entries are checked, so symlinks, directories, and gitlinks are rejected even if the other revision contains a regular file. Deleted files stay on the allowlist and appear in the patch without a head snapshot; unchanged selected files are supplied from the head commit.
 - `--instruction-file` supplies the UTF-8 task instruction, which must contain 1–16,000 characters after trimming. `.dot-bridge/diff.patch` starts with the base and head SHAs and has zero hunks for unchanged paths. Git's raw diff records must match the selected files exactly.
 - Repeat `--artifact "ARTIFACT_PATH=LOCAL_FILE"` to attach uncommitted UTF-8 files. Destination paths must be distinct from the includes and the reserved diff path.
-- Each task allows up to 100 paths and 512 KiB of UTF-8 artifacts, including snapshots, the diff and its preamble, and explicit attachments.
+- Each task allows up to 100 paths (including the generated diff path and attachment destinations) and 512 KiB of combined UTF-8 artifact content, including snapshots, the diff and its preamble, and explicit attachments. The limit applies to artifact content, not the JSON wire size.
+- `allowed_paths` is a payload allowlist for artifact keys, not a Git or filesystem permission boundary. Dot and its subagents may have independent Git, connector, or filesystem access in their own environment; BaboJUBus neither grants nor restricts it. Review policy permits using only the supplied task materials and is not a sandbox.
 
-### `dispatch`
+### `dispatch`, `manifest`, and `submit`
 
-Register 1–6 ordered task payloads and request a notification. For both single-task and multi-task submissions, write prepared task JSON and frozen submission bindings (`cli`, `config`, `batch_id`, `worker`, `channel`, ordered task files) into a private directory (`umask 077`, `chmod 700`) and print its path early. Remove the directory only after `dispatch` succeeds; on an unresolved failure, retain it so you can replay the exact original files without regenerating payloads for the same `batch_id`.
+Register 1–6 ordered task payloads and request a notification. Before dispatching, verify destination approval, confirm any independent permissions in the worker's environment, and screen the exact frozen package—selected sources, deleted/context diff lines, instructions, identifiers, updates, and attachments—for secrets; `prepare`, `manifest`, and `submit` do not scan payloads. Preparation and submission are separate steps: inspect the frozen payload and manifest before dispatching, and do not submit on cancellation. `manifest` and `submit` are POSIX-only consistency checks that verify the complete approved manifest digest, bindings, private directory permissions, ordered task paths, and payload hashes before using the existing queue dispatch; they are local guardrails, not a sandbox, and they never delete files. On an unresolved failure, retain the directory so you can replay the exact original files without regenerating payloads for the same `batch_id`. A reassignment requires separate approval for the destination worker because revocation cannot recall prior disclosures.
+
+Prepare locally first (no dispatch):
 
 ```bash
 cli="/absolute/path/to/babojubus"
@@ -177,9 +180,6 @@ config="/absolute/private/path/to/config.json"
   echo "Prepared task directory: $work" >&2
 
   repo="/path/to/repo"
-  worker="personal-dot"
-  batch_id="review-round-1"
-  channel="auto"
   base="$(git --no-replace-objects -C "$repo" rev-parse --verify --end-of-options 'HEAD~1^{commit}')"
   head="$(git --no-replace-objects -C "$repo" rev-parse --verify --end-of-options 'HEAD^{commit}')"
 
@@ -191,23 +191,31 @@ config="/absolute/private/path/to/config.json"
   "$cli" prepare --repo "$repo" --project my-project \
     --role reviewer --instruction-file "$work/tests.md" \
     --base "$base" --head "$head" --include="tests/test_app.py" > "$work/tests.json"
-
-  printf 'cli=%s\nconfig=%s\nbatch_id=%s\nworker=%s\nchannel=%s\ntask=%s\ntask=%s\n' \
-    "$cli" "$config" "$batch_id" "$worker" "$channel" "$work/app.json" "$work/tests.json" > "$work/bindings.txt"
-
-  if "$cli" --config "$config" dispatch "$batch_id" --worker "$worker" \
-    --channel "$channel" --task "$work/app.json" --task "$work/tests.json"; then
-    rm -rf "$work"
-  else
-    echo "Dispatch unresolved; preserved original payloads and bindings in $work for identical retry or manual cleanup." >&2
-    exit 1
-  fi
 )
 ```
 
-- Omit `--task` or pass `--task -` to read one task JSON from stdin (note: piping directly does not retain the payload for retry if `dispatch` ends uncertainly). Repeat `--task FILE` up to six times, in submission order.
+Set `work` to the printed directory and record the intended bindings and ordered task hashes with `manifest`; it writes `manifest.json` (`0600`) and prints its path and SHA-256 without dispatching or deleting files:
+
+```bash
+"$cli" --config "$config" manifest --work "$work" --cli "$cli" \
+  --batch-id "review-round-1" --worker "personal-dot" --channel "auto" \
+  --task "$work/app.json" --task "$work/tests.json"
+```
+
+Inspect the exact frozen task JSON files and `manifest.json` for secrets and confirm destination approval; record the printed digest as `manifest_sha256`. After approval, submit the exact approved manifest:
+
+```bash
+"$cli" --config "$config" submit "review-round-1" --worker "personal-dot" \
+  --channel "auto" --cli "$cli" --work "$work" \
+  --approved-sha256 "$manifest_sha256"
+```
+
+- `manifest` requires literal absolute `--config`, `--cli`, and `--work` paths, a user-owned POSIX work directory without group/other permissions (not a symlink), and 1–6 unique regular task JSON files directly inside it. It refuses to overwrite an existing `manifest.json`. On platforms without POSIX permission verification it fails closed; use directly inspected `dispatch` or a POSIX/WSL workflow there.
+- `submit` compares the manifest SHA-256 digest in constant time, parses the complete UTF-8/JSON manifest with byte-level checks and duplicate-key rejection, compares all bindings against the supplied approved values, verifies task containment and hashes, then dispatches the parsed task objects through the same queue path as `dispatch`. `--dry-run` performs the same validation without loading config or touching the queue and prints the exact validated ordered task objects for direct use with `bridge_batch_send`; confirm the trusted MCP server/queue identity separately, since the manifest digest does not attest MCP server identity. Any validation failure exits with status 2 before queue mutation or file deletion.
+- Files are never deleted automatically. Remove the work directory manually only after confirmed success or explicit abandonment; never regenerate payloads under the same `batch_id` if originals are lost.
+- Direct `dispatch` remains available when you do not need a manifest: omit `--task` or pass `--task -` to read one task JSON from stdin (piping does not retain the payload for retry), or repeat `--task FILE` up to six times in submission order.
 - `--channel` defaults to `auto`, as does MCP `bridge_batch_send`.
-- After an uncertain response, never regenerate task payloads for the same `batch_id`: replay `dispatch` with the exact original task files in their original order, the same `config`, `worker`, `channel`, and `batch_id` so the server verifies `submission_hash`. Changed inputs fail with a conflict. Pass `--channel events` when retrying a batch submitted under the previous CLI default of `events`.
+- After an uncertain response, never regenerate task payloads for the same `batch_id`: replay the exact original command/manifest with the same `config`, `worker`, `channel`, and `batch_id` so the server verifies `submission_hash`. Changed inputs fail with a conflict. Pass `--channel events` when retrying a batch submitted under the previous CLI default of `events`.
 
 ### `status`
 
@@ -234,10 +242,10 @@ MCP database operations run off the async event loop. `bridge_get_task` uses a r
 
 | Tool | Purpose |
 | --- | --- |
-| `bridge_batch_send` | Queue 1–6 ordered tasks for a worker and request notification (`channel` defaults to `auto`). Reuse `batch_id` on identical retry. |
+| `bridge_batch_send` | Register 1–6 ordered, authorized snapshot reviews for a worker and request notification (`channel` defaults to `auto`). Screen before sending; this does not restrict independent worker permissions. Reuse `batch_id` on identical retry. |
 | `bridge_ring_doorbell` | Manually re-notify a worker that has active tasks in a batch without creating work. Reuse `request_id` on identical retry. |
-| `bridge_add_instruction` | Append a follow-up instruction to an active task, increment its `revision`, and request automatic notification. Shares the `request_id` change namespace with `bridge_reassign_task`. |
-| `bridge_reassign_task` | Cancel an active task's current claim, increment its `revision`, move it to another worker's queue, and notify affected workers. Shares the `request_id` change namespace with `bridge_add_instruction`. |
+| `bridge_add_instruction` | Append an authorized in-scope follow-up instruction to an active task, increment its `revision`, and request automatic notification. It is not an access grant; artifacts and `allowed_paths` are unchanged, and expanded scope requires a new batch. Shares the `request_id` change namespace with `bridge_reassign_task`. |
+| `bridge_reassign_task` | Cancel an active task's current claim, increment its `revision`, move it to a different worker's queue, and notify affected workers. The destination worker must be separately approved for the original task and updates; revocation cannot recall prior disclosures. Shares the `request_id` change namespace with `bridge_add_instruction`. |
 | `bridge_batch_status` | Return task states, claims, progress, results, and notification attempts for a batch. Also requeues expired claims globally and clears their progress (`readOnlyHint=False`). |
 
 ### Worker (`babojubus worker`, Streamable HTTP)
@@ -245,7 +253,7 @@ MCP database operations run off the async event loop. `bridge_get_task` uses a r
 | Tool | Purpose |
 | --- | --- |
 | `bridge_claim_tasks` | Lease up to 6 queued tasks (optionally filtered by `batch_id`), subject to the 6-active-lease cap per worker. Non-idempotent: repeating a lost response can claim additional tasks. |
-| `bridge_get_task` | Read a live claim's instructions, `allowed_paths`, read-only artifacts, `revision`, lease expiry, and follow-up `updates` without renewing the lease (`readOnlyHint=True`). |
+| `bridge_get_task` | Read a live claim's original instruction, ordered updates, `allowed_paths`, supplied artifacts, `revision`, and lease expiry without renewing the lease (`readOnlyHint=True`). Missing artifacts are not permission to fetch them. |
 | `bridge_report_progress` | Replace progress text and renew the live claim lease by `lease_seconds`. Compare the returned `revision` against the reviewed revision. |
 | `bridge_submit_result` | Submit `completed`, `unverified`, or `blocked` for the reviewed `revision` (`body` up to 100,000 chars). Report run start, answer, and evidence verification separately in `body`. Identical `(claim_token, revision, result)` replays are idempotent. |
 
@@ -302,6 +310,6 @@ The queue commits before notification delivery. Tasks remain queued when a notic
 
 ## Rolling upgrade
 
-Upgrade status readers, the CLI and dispatcher (reconnect stdio sessions), and the installed agent skill before enabling `unverified` writes. Older CLI versions can display the state but may wait until timeout because they recognize only `completed` and `blocked` as terminal. Then restart `babojubus worker`, refresh the ChatGPT MCP plugin to load the updated schema, and update Dot's custom instructions.
+Upgrade status readers, the CLI and dispatcher (reconnect stdio sessions), and the installed agent skills before enabling `unverified` writes. Older CLI versions can display the state but may wait until timeout because they recognize only `completed` and `blocked` as terminal. Then restart `babojubus worker`, refresh the ChatGPT MCP plugin to load the updated tool metadata, and have the owner update saved Dot custom instructions and separate automation handoffs. Use a nonsensitive smoke test and review already queued sensitive work separately.
 
 SQLite needs no migration or backfill. Existing results, including legacy `blocked` rows, retain their stored state and result JSON. During rollout, read the body of any `blocked` result for the available findings.

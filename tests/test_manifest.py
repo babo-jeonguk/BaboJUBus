@@ -1,0 +1,332 @@
+import hashlib
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from babojubus.manifest import (
+    MANIFEST_NAME,
+    MAX_MANIFEST_BYTES,
+    MAX_TASK_BYTES,
+    create_manifest,
+    load_approved_manifest,
+)
+from babojubus.queue import Task
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _task(index: int) -> Task:
+    return Task(
+        role="reviewer",
+        project="Example",
+        instruction=f"Review task {index}.",
+        allowed_paths=["main.py"],
+        artifacts={"main.py": "pass\n"},
+    )
+
+
+@unittest.skipUnless(os.name == "posix", "Requires POSIX private directory verification")
+class ManifestTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.work = self.tmp / "work"
+        self.work.mkdir(mode=0o700)
+        os.chmod(self.work, 0o700)
+        self.cli = self.tmp / "babojubus"
+        self.cli.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        self.cli.chmod(0o700)
+        self.config = self.tmp / "config.json"
+        self.config.write_text(json.dumps({
+            "database": str(self.tmp / "state.sqlite3"),
+            "workers": {"personal-dot": {"token_env": "BABOJUBUS_TEST_TOKEN"}},
+        }), encoding="utf-8")
+        self.task_paths = []
+        for index in (1, 2):
+            path = self.work / f"task-{index}.json"
+            path.write_text(_task(index).model_dump_json(indent=2), encoding="utf-8")
+            self.task_paths.append(path)
+
+    def create(self, *, tasks=None, worker="personal-dot", config=None, batch_id="batch-1"):
+        return create_manifest(
+            self.work,
+            cli=str(self.cli),
+            config=str(config or self.config),
+            batch_id=batch_id,
+            worker=worker,
+            channel="none",
+            tasks=self.task_paths if tasks is None else tasks,
+        )
+
+    def load(self, digest, **overrides):
+        args = {
+            "cli": str(self.cli),
+            "config": str(self.config),
+            "batch_id": "batch-1",
+            "worker": "personal-dot",
+            "channel": "none",
+        }
+        args.update(overrides)
+        return load_approved_manifest(self.work, digest, **args)
+
+    def rewrite_manifest(self, mutate):
+        path = self.work / MANIFEST_NAME
+        data = json.loads(path.read_text(encoding="utf-8"))
+        mutate(data)
+        raw = (json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        path.write_bytes(raw)
+        return hashlib.sha256(raw).hexdigest()
+
+    def write_raw_manifest(self, raw: bytes) -> str:
+        (self.work / MANIFEST_NAME).write_bytes(raw)
+        return hashlib.sha256(raw).hexdigest()
+
+    def test_roundtrip_and_binding_checks(self):
+        created = self.create()
+        self.assertEqual(created["manifest"], str(self.work / MANIFEST_NAME))
+        self.assertEqual(stat.S_IMODE((self.work / MANIFEST_NAME).stat().st_mode), 0o600)
+        manifest = json.loads((self.work / MANIFEST_NAME).read_text(encoding="utf-8"))
+        self.assertEqual(manifest["work"], str(self.work.resolve()))
+        self.assertEqual(len(manifest["tasks"]), 2)
+        tasks = self.load(created["sha256"])
+        self.assertEqual([task.instruction for task in tasks], ["Review task 1.", "Review task 2."])
+
+        other_cli = self.tmp / "other-cli"
+        other_cli.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        other_cli.chmod(0o700)
+        other_config = self.tmp / "other.json"
+        other_config.write_text("{}\n", encoding="utf-8")
+        other_work = self.tmp / "other-work"
+        other_work.mkdir(mode=0o700)
+        os.chmod(other_work, 0o700)
+        (other_work / MANIFEST_NAME).write_text((self.work / MANIFEST_NAME).read_text(encoding="utf-8"), encoding="utf-8")
+        for overrides, message in (
+            ({"cli": str(other_cli)}, "Approved cli does not match"),
+            ({"config": str(other_config)}, "Approved config does not match"),
+            ({"batch_id": "batch-2"}, "Approved batch_id does not match"),
+            ({"worker": "other-dot"}, "Approved worker does not match"),
+            ({"channel": "auto"}, "Approved channel does not match"),
+        ):
+            with self.subTest(overrides=overrides):
+                with self.assertRaisesRegex(ValueError, message):
+                    self.load(created["sha256"], **overrides)
+        with self.assertRaisesRegex(ValueError, "Approved work directory does not match"):
+            load_approved_manifest(
+                other_work, created["sha256"], cli=str(self.cli), config=str(self.config),
+                batch_id="batch-1", worker="personal-dot", channel="none",
+            )
+
+    def test_rejects_changed_payload_and_consistent_replacement_manifest(self):
+        created = self.create()
+        self.task_paths[0].write_text(self.task_paths[0].read_text(encoding="utf-8") + " ", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "does not match the approved SHA-256"):
+            self.load(created["sha256"])
+
+        def replace(data):
+            data["tasks"][0]["sha256"] = hashlib.sha256(self.task_paths[0].read_bytes()).hexdigest()
+
+        new_digest = self.rewrite_manifest(replace)
+        self.assertNotEqual(new_digest, created["sha256"])
+        with self.assertRaisesRegex(ValueError, "Approved manifest SHA-256 does not match"):
+            self.load(created["sha256"])
+        self.assertEqual(len(self.load(new_digest)), 2)
+
+    def test_rejects_nonprivate_or_symlinked_work_directory(self):
+        created = self.create()
+        os.chmod(self.work, 0o755)
+        with self.assertRaisesRegex(ValueError, "must not grant group or other permissions"):
+            self.load(created["sha256"])
+        self.assertTrue((self.work / MANIFEST_NAME).exists())
+
+        os.chmod(self.work, 0o700)
+        link = self.tmp / "link"
+        link.symlink_to(self.work, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "must not be a symlink"):
+            create_manifest(
+                link, cli=str(self.cli), config=str(self.config), batch_id="batch-2",
+                worker="personal-dot", channel="none", tasks=self.task_paths,
+            )
+        with patch("babojubus.manifest.POSIX", False):
+            with self.assertRaisesRegex(ValueError, "only supported on POSIX"):
+                self.load(created["sha256"])
+
+    def test_rejects_byte_malformed_and_schema_invalid_manifests(self):
+        self.create()
+        original = (self.work / MANIFEST_NAME).read_text(encoding="utf-8")
+        cases = {
+            "missing-newline": original.rstrip("\n").encode("utf-8"),
+            "nul-byte": original.encode("utf-8").replace(b"\n", b"\x00\n", 1),
+            "carriage-return": original.replace("\n", "\r\n", 1).encode("utf-8"),
+            "duplicate-key": original.replace('"version": 1,', '"version": 1,\n  "version": 1,', 1).encode("utf-8"),
+            "invalid-utf8": original.encode("utf-8") + b"\xff\n",
+            "not-json": b"{not json}\n",
+            "extra-key": (json.dumps({
+                **json.loads(original), "extra": True,
+            }, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+        }
+        invalid_object = json.loads(original)
+        invalid_object["version"] = 2
+        cases["wrong-version"] = (json.dumps(invalid_object, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        invalid_object = json.loads(original)
+        invalid_object["tasks"] = []
+        cases["empty-tasks"] = (json.dumps(invalid_object, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        for name, raw in cases.items():
+            with self.subTest(case=name):
+                digest = self.write_raw_manifest(raw)
+                with self.assertRaises(ValueError):
+                    self.load(digest)
+                self.assertTrue((self.work / MANIFEST_NAME).exists())
+
+    def test_rejects_path_escape_symlink_and_task_manifest_errors(self):
+        external = self.tmp / "external.json"
+        external.write_text(self.task_paths[0].read_text(encoding="utf-8"), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "directly inside"):
+            self.create(tasks=[external])
+        link = self.work / "link.json"
+        link.symlink_to(self.task_paths[0])
+        with self.assertRaisesRegex(ValueError, "must not be symlinks"):
+            self.create(tasks=[link])
+
+        with self.assertRaisesRegex(ValueError, "1–6 task files"):
+            self.create(tasks=[])
+        with self.assertRaisesRegex(ValueError, "1–6 task files"):
+            self.create(tasks=[self.task_paths[0]] * 7)
+        with self.assertRaisesRegex(ValueError, "unique"):
+            self.create(tasks=[self.task_paths[0], self.task_paths[0]])
+
+        created = self.create()
+        with self.assertRaisesRegex(ValueError, "already exists"):
+            self.create()
+
+        digest = self.rewrite_manifest(lambda data: data["tasks"][0].update(path=str(external)))
+        with self.assertRaisesRegex(ValueError, "outside the approved work directory"):
+            self.load(digest)
+        digest = self.rewrite_manifest(
+            lambda data: data["tasks"][0].update(path=str(self.task_paths[0]), sha256="0" * 64),
+        )
+        with self.assertRaisesRegex(ValueError, "does not match the approved SHA-256"):
+            self.load(digest)
+        digest = self.rewrite_manifest(
+            lambda data: data["tasks"][0].update(sha256=hashlib.sha256(self.task_paths[0].read_bytes()).hexdigest()),
+        )
+        self.assertEqual(len(self.load(digest)), 2)
+
+    def test_cli_manifest_dry_run_and_submit_preserve_files(self):
+        base = [
+            sys.executable, "-m", "babojubus", "--config", str(self.config),
+        ]
+        created = subprocess.run(
+            [*base, "manifest", "--work", str(self.work), "--cli", str(self.cli),
+             "--batch-id", "batch-1", "--worker", "personal-dot", "--channel", "none",
+             "--task", str(self.task_paths[0])],
+            cwd=REPO_ROOT, capture_output=True, text=True,
+        )
+        self.assertEqual(created.returncode, 0, created.stderr)
+        manifest_output = json.loads(created.stdout)
+        digest = manifest_output["sha256"]
+        self.assertEqual(manifest_output["manifest"], str(self.work / MANIFEST_NAME))
+        dry = subprocess.run(
+            [*base, "submit", "batch-1", "--worker", "personal-dot", "--channel", "none",
+             "--cli", str(self.cli), "--work", str(self.work), "--approved-sha256", digest, "--dry-run"],
+            cwd=REPO_ROOT, capture_output=True, text=True,
+        )
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        self.assertEqual(json.loads(dry.stdout), {
+            "verified": True,
+            "tasks": [_task(1).model_dump()],
+        })
+        self.assertFalse((self.tmp / "state.sqlite3").exists())
+
+        failed = subprocess.run(
+            [*base, "submit", "batch-1", "--worker", "personal-dot", "--channel", "none",
+             "--cli", str(self.cli), "--work", str(self.work), "--approved-sha256", "0" * 64],
+            cwd=REPO_ROOT, capture_output=True, text=True,
+        )
+        self.assertEqual(failed.returncode, 2)
+        self.assertIn("Approved manifest SHA-256 does not match", failed.stderr)
+        self.assertFalse((self.tmp / "state.sqlite3").exists())
+        self.assertTrue((self.work / "task-1.json").exists())
+        self.assertTrue((self.work / MANIFEST_NAME).exists())
+
+        submitted = subprocess.run(
+            [*base, "submit", "batch-1", "--worker", "personal-dot", "--channel", "none",
+             "--cli", str(self.cli), "--work", str(self.work), "--approved-sha256", digest],
+            cwd=REPO_ROOT, capture_output=True, text=True,
+        )
+        self.assertEqual(submitted.returncode, 0, submitted.stderr)
+        output = json.loads(submitted.stdout)
+        self.assertEqual(output["batch_id"], "batch-1")
+        self.assertEqual(output["notification"]["state"], "disabled")
+        self.assertTrue((self.work / "task-1.json").exists())
+        self.assertTrue((self.work / MANIFEST_NAME).exists())
+        self.assertTrue((self.tmp / "state.sqlite3").exists())
+
+        status = subprocess.run(
+            [*base, "status", "batch-1"], cwd=REPO_ROOT, capture_output=True, text=True,
+        )
+        self.assertEqual(status.returncode, 0, status.stderr)
+        self.assertEqual(json.loads(status.stdout)["tasks"][0]["state"], "queued")
+
+    def test_oversize_manifest_and_task_rejected_before_db_or_removal(self):
+        created = self.create(tasks=[self.task_paths[0]])
+        digest = created["sha256"]
+        manifest = self.work / MANIFEST_NAME
+        original_manifest = manifest.read_bytes()
+        base = [
+            sys.executable, "-m", "babojubus", "--config", str(self.config),
+        ]
+
+        manifest.write_bytes(b"x" * (MAX_MANIFEST_BYTES + 1))
+        manifest_digest = hashlib.sha256(manifest.read_bytes()).hexdigest()
+        result = subprocess.run(
+            [*base, "submit", "batch-1", "--worker", "personal-dot", "--channel", "none",
+             "--cli", str(self.cli), "--work", str(self.work), "--approved-sha256", manifest_digest],
+            cwd=REPO_ROOT, capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("Manifest exceeds the allowed size", result.stderr)
+        self.assertFalse((self.tmp / "state.sqlite3").exists())
+        self.assertTrue(manifest.exists())
+
+        manifest.write_bytes(original_manifest)
+        with self.task_paths[0].open("r+b") as handle:
+            handle.truncate(MAX_TASK_BYTES + 1)
+        result = subprocess.run(
+            [*base, "submit", "batch-1", "--worker", "personal-dot", "--channel", "none",
+             "--cli", str(self.cli), "--work", str(self.work), "--approved-sha256", digest],
+            cwd=REPO_ROOT, capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("Task 1 exceeds the allowed size", result.stderr)
+        self.assertFalse((self.tmp / "state.sqlite3").exists())
+        self.assertTrue(manifest.exists())
+        self.assertTrue(self.task_paths[0].exists())
+
+
+class NonPosixManifestTests(unittest.TestCase):
+    def test_non_posix_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / "work"
+            work.mkdir()
+            with patch("babojubus.manifest.POSIX", False):
+                with self.assertRaisesRegex(ValueError, "only supported on POSIX"):
+                    create_manifest(
+                        work, cli="/missing/cli", config="/missing/config.json",
+                        batch_id="batch-1", worker="personal-dot", channel="none",
+                        tasks=[Path("/missing/task.json")],
+                    )
+                with self.assertRaisesRegex(ValueError, "only supported on POSIX"):
+                    load_approved_manifest(
+                        work, "0" * 64, cli="/missing/cli", config="/missing/config.json",
+                        batch_id="batch-1", worker="personal-dot", channel="none",
+                    )
+
+
+if __name__ == "__main__":
+    unittest.main()

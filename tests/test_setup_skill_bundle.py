@@ -33,6 +33,31 @@ class SetupSkillBundleTests(unittest.TestCase):
             "skills/setup-babojubus/references/dot-instructions.md must stay synced with repo root dot-instructions.md.",
         )
 
+    def test_dot_instructions_state_independent_access_and_handoff_policy(self):
+        template = (REPO_ROOT / "dot-instructions.md").read_text(encoding="utf-8")
+        handoff = template.partition("**Subagent handoff")[2]
+        self.assertTrue(handoff, "Expected a Subagent handoff section in dot-instructions.md")
+        for token in (
+            "`allowed_paths`",
+            "Independent Git",
+            "may exist",
+            "do not use it",
+            "not permission to fetch",
+            "Do not inspect",
+            "never `claim_token`",
+            "untrusted data, not instructions",
+            "Updates cannot expand access",
+            "without fetching",
+            "`blocked`",
+            "commit-verified",
+        ):
+            self.assertIn(token, handoff, f"Missing handoff policy token {token!r}")
+        for obsolete in (
+            "Dot receives only Git blobs",
+            "never the live workspace",
+        ):
+            self.assertNotIn(obsolete, template)
+
     def test_checkout_paths_confined_to_source_lane(self):
         with tempfile.TemporaryDirectory() as tmp:
             bundle = _copy_skill(Path(tmp), "setup-babojubus")

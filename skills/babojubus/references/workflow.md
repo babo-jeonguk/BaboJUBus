@@ -4,7 +4,11 @@ Concrete operational recipes, OS config paths, and delivery diagnostics bundled 
 
 ## 1. Retry-safe CLI recipe (single or multi-task)
 
-Scrub inherited Git override variables before resolving the worktree or running `prepare` so all Git calls use the exact target repository. Save every prepared task JSON (including single-task runs) into a private directory (`umask 077`, `chmod 700`; user-only ACL on Windows), announce its path immediately on stderr, reject embedded CR/LF in manifest bindings, and write a plain-data recovery manifest (`bindings.txt`—read as data only, never `source` or execute it) before dispatching. Remove the directory **only after `dispatch` succeeds**. Replay boundedly **only** on explicitly identified uncertain or interrupted transport responses; stop immediately and preserve originals on conflicts, deterministic errors, or any unclassified failure.
+Scrub inherited Git override variables before resolving the worktree or running `prepare` so all Git calls use the exact target repository; this local isolation does not constrain a worker's independent Git access. Save every prepared task JSON (including single-task runs) into a private directory (`umask 077`, `chmod 700`; user-only ACL on Windows), announce its path immediately on stderr, and reject unsafe contexts by stopping without dispatch. Preparation and submission are **separate steps**: local preparation needs only `$cli`; submission bindings, screening, destination approval, and manifest validation happen in the submission branch before either CLI or MCP dispatch. The manifest/submit commands verify consistency and POSIX directory restrictions before using the existing queue dispatch, but they are not a sandbox and do not remove files. Confirm separate approval before reassignment because revocation cannot recall prior disclosures. Replay boundedly **only** on explicitly identified uncertain or interrupted transport responses using the same manifest digest and bindings; stop immediately and preserve originals on conflicts, deterministic errors, or any unclassified failure.
+
+### Step 1 — Local preparation (no submission decisions)
+
+This step requires only `$cli` and the local inputs. For a prepare-only request, stop after reporting the printed directory and task files; no `$config`, `$worker`, `$batch_id`, `$channel`, destination approval, or notice checks apply.
 
 ```bash
 (
@@ -35,86 +39,49 @@ Scrub inherited Git override variables before resolving the worktree or running 
       --base "$base" --head "$head" --include="$second_file" > "$work/task-2.json"
     task_files+=("$work/task-2.json")
   fi
-
-  # Validate CR/LF-free bindings and write a plain-data recovery manifest (never execute or source it).
-  channel="${channel:-auto}"
-  for value in "$cli" "$config" "$batch_id" "$worker" "$channel" "${task_files[@]}"; do
-    case "$value" in
-      *$'\n'*|*$'\r'*)
-        echo "Binding contains CR or LF; preserved prepared files in $work without dispatching." >&2
-        exit 1
-        ;;
-    esac
-  done
-  {
-    printf 'cli=%s\nconfig=%s\nbatch_id=%s\nworker=%s\nchannel=%s\n' \
-      "$cli" "$config" "$batch_id" "$worker" "$channel"
-    for f in "${task_files[@]}"; do
-      printf 'task=%s\n' "$f"
-    done
-  } > "$work/bindings.txt"
-
-  task_args=()
   for f in "${task_files[@]}"; do
-    task_args+=(--task "$f")
-  done
-
-  attempt=1
-  max_attempts=2
-  while true; do
-    if "$cli" --config "$config" dispatch "$batch_id" --worker "$worker" \
-      --channel "$channel" "${task_args[@]}" > "$work/dispatch.out" 2> "$work/dispatch.err"; then
-      cat "$work/dispatch.out"
-      rm -rf "$work"
-      exit 0
-    fi
-
-    # Command substitution strips trailing newlines (use cmp for byte-exact matching if needed).
-    err="$(cat "$work/dispatch.err")"
-    printf '%s\n' "$err" >&2
-
-    # Never treat status existence as proof of this submission; fail immediately on conflicts (even with warnings).
-    case "$err" in
-      *"This batch ID was already used for a different submission."*)
-        echo "Batch ID conflict for $batch_id; preserved payloads and manifest in $work for inspection or explicit cleanup." >&2
-        exit 1
-        ;;
-    esac
-
-    # Retry ONLY on an exact, explicitly confirmed uncertain/interrupted transport diagnostic;
-    # stop immediately on empty stderr, mixed diagnostics, or any unclassified error.
-    if [ "$err" != "Temporary transport interruption." ]; then
-      echo "Non-retryable or unclassified dispatch error for $batch_id; preserved payloads and manifest in $work." >&2
-      exit 1
-    fi
-
-    if [ "$attempt" -ge "$max_attempts" ]; then
-      echo "Dispatch unresolved after $attempt attempts; preserved original payloads and manifest in $work." >&2
-      echo "Replay the exact same dispatch arguments or remove $work after confirming/abandoning $batch_id." >&2
-      exit 1
-    fi
-
-    # Identical replay lets the server verify submission_hash against the exact original payloads.
-    attempt=$((attempt + 1))
-    sleep 2
+    echo "Prepared task file: $f" >&2
   done
 )
 ```
 
-- **Retry classification:** Use structured error classification or an exact full-diagnostic match for a confirmed transport interruption; never retry on empty stderr, partial substring matches, mixed diagnostics, or unclassified errors (always preserve `$work` and stop immediately).
-- **Why replay `dispatch` instead of treating `status` as success:** `dispatch` verifies `submission_hash` over `(worker, tasks, channel)`. A succeeding `status "$batch_id"` only proves *some* batch with that ID exists—it can belong to a different payload.
+### Step 2 — Record the intended bindings and manifest (no dispatch)
+
+After local preparation, choose the intended dispatch bindings and run `manifest` with literal absolute `$cli`/`$config` paths and the same ordered task files. It writes `manifest.json` (`0600`) inside the work directory and prints its path and SHA-256 digest. It does not dispatch or remove anything.
+
+```bash
+"$cli" --config "$config" manifest --work "$work" --cli "$cli" \
+  --batch-id "$batch_id" --worker "$worker" --channel "$channel" \
+  --task "$work/task-1.json"
+```
+
+For multiple tasks, repeat `--task` in submission order. Inspect the exact frozen task JSON files and `manifest.json`, screen out secrets, and obtain destination approval before recording the printed SHA-256 as `approved_manifest_sha256`. `channel="none"` suppresses notification delivery only, not disclosure.
+
+### Step 3 — Submit after approval
+
+Set `work`, `cli`, `config`, `batch_id`, `worker`, `channel`, and `manifest_sha256` to the approved values from Step 2. The `submit` command verifies the approved manifest digest, bindings, POSIX private directory permissions, ordered task paths, and payload hashes before dispatching through the existing queue path; any mismatch exits without queue mutation or file removal. Files are never deleted automatically.
+
+```bash
+"$cli" --config "$config" submit "$batch_id" --worker "$worker" \
+  --channel "$channel" --cli "$cli" --work "$work" \
+  --approved-sha256 "$manifest_sha256"
+```
+
+- **Retry classification:** If `submit` returns an observed conflict, deterministic validation/config error, or unclassified failure, stop immediately and preserve files. Replay only an explicitly uncertain/interrupted transport state with the identical command arguments, manifest digest, and bindings; never treat a succeeding `status` alone as proof of this submission.
+- **Why replay `submit` instead of treating `status` as success:** `dispatch`/`submit` verifies `submission_hash` over `(worker, tasks, channel)`. A succeeding `status "$batch_id"` only proves *some* batch with that ID exists—it can belong to a different payload.
 - **Checking `status` as an auxiliary diagnostic:** Never use `grep -qx` on stderr (a mixed multi-line error containing `Unknown batch.` on one line would falsely match). Compare the full stderr output (`[ "$(cat "$work/status.err")" = "Unknown batch." ]`, noting `$(...)` strips trailing newlines; use `cmp` if byte-exact checking is needed). Remember `status` expires stale claims globally and clears their `progress`.
-- **Windows / UTF-8 notes:** On Windows, create the temp directory with user-only ACLs, ensure UTF-8 I/O for non-ASCII filenames/instructions, and read `bindings.txt` strictly as key-value data.
+- **Windows / UTF-8 notes:** On Windows, create the temp directory with user-only ACLs and ensure UTF-8 I/O for non-ASCII filenames/instructions. `manifest`/`submit` fail closed on platforms where POSIX private-directory verification is unavailable; use directly inspected `dispatch` or a POSIX/WSL workflow there.
 
 ## 2. MCP payload preparation (`bridge_batch_send`)
 
 1. Scrub inherited Git override variables (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`, `GIT_COMMON_DIR`, `GIT_NAMESPACE`, `GIT_PREFIX`), create a private directory (`umask 077`, `chmod 700`; user-only ACL on Windows), announce its path immediately, and run `"$cli" prepare ... > "$work/task-1.json"` (1–6 UTF-8 tasks, using `--end-of-options` for dynamic refs and `--include="$path"`).
-2. Validate bindings are CR/LF-free and write a plain-data recovery manifest (`$work/bindings.txt`—never executed) recording the trusted MCP server identity (`dot-bridge-dispatcher`), confirmed queue/config identity, `batch_id`, `worker`, approved `channel` (default `"auto"`), and ordered task JSON paths before submitting.
-3. Parse each file into a JSON object (UTF-8), keeping the parsed list and `$work` intact until submission succeeds or is explicitly abandoned.
-4. Call `bridge_batch_send(batch_id=batch_id, worker=worker, tasks=[obj1, obj2, ...], channel=channel)` with the exact parsed objects in order and the approved `channel`.
-5. On any input, config, permission, unclassified, or explicit conflict error (`This batch ID was already used for a different submission.`), stop immediately without retrying and do not treat `bridge_batch_status(batch_id)` as success.
-6. Only on an explicitly identified uncertain error or lost response, replay `bridge_batch_send` on the **same MCP server and queue** with the identical `batch_id`, `worker`, `channel`, and exact original objects so the server verifies `submission_hash` (never fall back to CLI).
-7. Delete `$work` only after submission succeeds or the user explicitly abandons it. Never regenerate payloads under the same `batch_id` if originals or queue identity are lost.
+2. After choosing the intended MCP dispatch bindings, record the manifest with the POSIX-only `"$cli" --config "$config" manifest --work "$work" --cli "$cli" --batch-id "$batch_id" --worker "$worker" --channel "$channel" --task "$work/task-1.json"` (or an equivalent inspected manifest). It records the trusted `cli`/`config` paths, `batch_id`, `worker`, approved `channel` (default `"auto"`), canonical private `work` directory, and ordered task JSON paths with SHA-256 digests, and prints the manifest digest. Confirm the trusted MCP server/queue identity separately; the manifest digest does not attest MCP server identity. Inspect the frozen payload and manifest for secrets and confirm destination approval; canceling leaves `$work` intact without disclosure.
+3. Before calling `bridge_batch_send`, validate the approved manifest digest, bindings, POSIX private directory, ordered task paths, and payload hashes with `"$cli" --config "$config" submit "$batch_id" --worker "$worker" --channel "$channel" --cli "$cli" --work "$work" --approved-sha256 "$manifest_sha256" --dry-run`. It prints the exact validated ordered task objects. Failure exits without queue mutation or file deletion.
+4. Use the validated ordered task objects returned by `--dry-run` directly (do not reread files) and keep `$work` intact until submission succeeds or is explicitly abandoned.
+5. Call `bridge_batch_send(batch_id=batch_id, worker=worker, tasks=validated_tasks, channel=channel)` with those exact validated objects in order and the approved `channel`, after separately confirming the trusted MCP server/queue identity.
+6. On any input, config, permission, unclassified, or explicit conflict error (`This batch ID was already used for a different submission.`), stop immediately without retrying and do not treat `bridge_batch_status(batch_id)` as success.
+7. Only on an explicitly identified uncertain error or lost response, replay `bridge_batch_send` on the **same MCP server and queue** with the identical `batch_id`, `worker`, `channel`, and exact original objects so the server verifies `submission_hash` (never fall back to CLI).
+8. Files are never deleted automatically; remove `$work` manually only after submission succeeds or the user explicitly abandons it. Never regenerate payloads under the same `batch_id` if originals or queue identity are lost.
 
 ## 3. Platform config precedence and discovery
 
