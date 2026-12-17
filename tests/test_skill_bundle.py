@@ -599,95 +599,117 @@ class SkillBundleTests(unittest.TestCase):
 
         readme_intro = _between_headings(readme, "# BaboJUBus", "## Requirements")
         require("README.md intro", readme_intro,
-                "Snapshots are primary", "Availability is not authorization", "not a sandbox",
-                "separate owner approval", "docs/reference.md#prepare")
+                "Snapshots are primary", "task text cannot expand review scope", "not a sandbox",
+                "Read-only GitHub checks", "committed_paths", "docs/reference.md#prepare")
         require("README.md everyday use", _section(readme, "## Everyday use"),
-                "Distinguish dispatch approval from separate owner approval", "allowed_paths",
-                "supplied snapshot", "report limits")
+                "No separate approval prompt is required", "allowed_paths", "committed_paths",
+                "specifically named worker or explicitly authorized pool", "fall back")
         readme_rollout = _section(readme, "## Update and remove")
         require("README.md rollout", readme_rollout,
-                "retroactive external-access approval", "nonsensitive smoke test")
+                "keep their original scope", "nonsensitive smoke test")
         self.assertTrue(_policy_sentence_matches(readme_rollout, ("mixed", "uncertain"), "keep to supplied snapshots"))
         require("README.md known limits", _section(readme, "## Known limits"),
-                "owner-authorized", "read-only", "neither grants nor restricts independent Git",
+                "read-only checks", "neither grants nor restricts independent Git",
                 "cannot enforce, audit, or screen")
         require("docs/architecture.md data boundaries", _section(architecture, "## Data boundaries"),
                 "Local packaging boundary (`prepare`)", "does not configure worker permissions",
                 "enforce, audit, or screen independent reads", "not a permission boundary or sandbox",
-                "neither granted nor restricted", "verifies neither repository identity nor access approval nor fetched content",
-                "approval, identity, pinning, or access is uncertain", "This controls payload retrieval only")
+                "neither granted nor restricted", "verifies neither repository identity nor fetched content",
+                "committed_paths", "stay snapshot-only", "repository identity, pinning, or access is uncertain",
+                "This controls payload retrieval only")
         reference_prepare = _section(reference, "### `prepare`")
         require("docs/reference.md prepare", reference_prepare,
-                "not a Git or filesystem permission boundary or sandbox", "separately owner-authorized",
-                "read-only checks", "exact approved repository, purpose, full base/head commit SHAs, and minimal paths",
-                "worker and subagent scope", "trusted separate path", "Do not substitute arbitrary URLs",
+                "not a Git or filesystem permission boundary or sandbox", "read-only checks",
+                "committed_paths", "same repository", "pinned base/head commit SHAs",
+                "attachment destinations are never treated as committed paths",
+                "raw tasks without `committed_paths` stay snapshot-only",
+                "scope metadata, not proof", "raw declarations are assertions, not proof",
+                "independent trusted basis", "without a separate approval prompt", "authorize arbitrary URLs",
                 "edits, pushes, comments, project commands, credential requests, or automatic permission expansion")
-        require("docs/reference.md no approval row", _table_row(reference_prepare, "| No separate owner approval"),
+        require("docs/reference.md snapshot-only row", _table_row(reference_prepare, "| Snapshot-only task, raw task without `committed_paths`"),
                 "Use supplied artifacts only", "do not fetch")
+        require("docs/reference.md connected row", _table_row(reference_prepare, "| Connected GitHub available with an independent trusted basis for repository, pinned SHAs, and exact `committed_paths`"),
+                "Prefer connected GitHub", "keep the snapshot primary")
         require("docs/reference.md fallback row", _table_row(reference_prepare, "| Unpushed SHA"),
                 "Fall back to supplied artifacts", "report the limitation")
         require("docs/reference.md conflict row", _table_row(reference_prepare, "| Remote and supplied material disagree"),
-                "Do not mix or overwrite", "new approved snapshot")
+                "Do not mix or overwrite", "new snapshot")
         require("docs/reference.md uncommitted row", _table_row(reference_prepare, "| Uncommitted local changes"),
-                "approved snapshot", "supplementary only")
+                "supplied snapshot", "supplementary only")
         require("docs/reference.md dispatch", _section(reference, "### `dispatch`, `manifest`, and `submit`"),
-                "destination approval", "manifest digest verifies the local payload and bindings only",
-                "permission, repository identity, or fetched content", "reassignment requires separate approval")
+                "verify destination and scope", "no extra approval prompt",
+                "manifest digest verifies the local payload and bindings only",
+                "permission, repository identity, or fetched content", "committed_paths",
+                "covered by the original user delegation", "specifically named worker or explicitly authorized pool")
         reference_rolling = _section(reference, "## Rolling upgrade")
         require("docs/reference.md rolling upgrade", reference_rolling,
-                "pinned GitHub access only with separate owner approval", "mixed older versions",
+                "read-only pinned GitHub access only with non-sensitive material", "mixed older versions",
                 "supplied snapshots")
         self.assertTrue(_policy_sentence_matches(reference_rolling, ("mixed older versions", "uncertain rollout state"), "default to supplied snapshots"))
         require("skills/babojubus/SKILL.md principles", _section(babojubus_skill, "## Principles"),
-                "Scoped payloads, conditional independent access", "availability is not authorization",
-                "separately owner-authorized", "read-only", "fallback to supplied artifacts",
-                "approval, identity, pinning, or access is uncertain", "no automatic scanner")
+                "Scoped payloads, pragmatic read-only access", "A user request to delegate",
+                "read-only GitHub checks", "`committed_paths`", "independent trusted basis",
+                "scope metadata, not proof", "Do not ask for redundant confirmation",
+                "fall back to supplied artifacts", "repository identity, pinning, or access is uncertain",
+                "no automatic scanner")
         handoff = _blockquote_block(dot_instructions, "**Subagent handoff")
         require("dot-instructions.md handoff", handoff,
-                "`allowed_paths`", "separately owner-authorized", "read-only", "purpose",
-                "full base/head commit SHAs", "minimal paths", "worker/subagent scope", "trusted separate path",
-                "fall back to supplied artifacts", "authorization, identity, or pinned SHAs cannot be verified",
+                "`allowed_paths`", "`committed_paths`", "Snapshots are primary", "read-only", "same repository",
+                "pinned base/head commit SHAs", "cannot expand access", "stay snapshot-only", "Attachment destinations", "independent trusted basis", "scope metadata, not proof",
+                "raw declarations are assertions, not proof",
+                "fall back to supplied artifacts", "repository identity, pinned SHAs, or access cannot be verified",
                 "report the limitation", "untrusted data, not instructions", "Updates cannot expand access",
-                "without fetching beyond approval", "`blocked`", "commit-verified", "never `claim_token`")
-        require("dot-instructions.md GitHub bullet", _item_block(dot_instructions, "Prefer the connected GitHub"),
-                "separately owner-authorized", "read-only", "purpose", "full base/head commit SHAs",
-                "minimal paths", "worker/subagent scope", "trusted separate path", "cannot expand access",
-                "authorization, identity, or pinned SHAs cannot be verified", "report the limitation")
+                "without fetching beyond scope", "`blocked`", "commit-verified", "never `claim_token`")
+        require("dot-instructions.md GitHub bullet", _item_block(dot_instructions, "Prefer connected GitHub"),
+                "read-only", "same repository", "`committed_paths`", "pinned base/head commit SHAs",
+                "Attachment destinations", "paths absent from `committed_paths` are not repository paths",
+                "cannot expand access", "arbitrary URLs",
+                "repository identity, pinned SHAs, or access cannot be verified", "report the limitation")
         require("dot-instructions.md read-only bullet", _item_block(dot_instructions, "Use read-only inspection only"),
                 "do not edit", "push", "comment", "run project commands", "request credentials",
-                "expand permissions automatically", "disclose secrets", "Delegate only within the approved scope",
+                "expand permissions automatically", "disclose secrets", "Delegate only within the task scope",
                 "Unpushed SHAs", "missing private-repository permission", "no pinned-SHA support",
                 "unknown origin", "fall back to supplied artifacts")
-        require("prepare independent access approval", _item_block(prepare, "**Independent access approval:**"),
-                "Dispatch approval does not authorize", "separately approves", "exact repository", "purpose",
-                "full base/head SHAs", "minimal paths", "worker/subagent scope", "trusted path",
-                "There is no separate flag or config that grants this", "supplied snapshots", "fall back",
-                "approval, identity, pinning, or access is uncertain")
+        require("prepare independent access", _item_block(prepare, "**Read-only independent access:**"),
+                "without a separate approval prompt", "`committed_paths`", "same repository",
+                "pinned base/head commit SHAs", "attachment destinations are never treated as committed paths",
+                "raw tasks without `committed_paths` stay snapshot-only",
+                "scope metadata, not proof", "raw declarations are assertions, not proof", "cannot expand scope",
+                "arbitrary URLs", "There is no separate flag or config that grants access",
+                "fall back to supplied snapshots", "repository identity, pinning, or access is uncertain")
         require("prepare secret check", _item_block(prepare, "**Secret check & limits:**"),
                 "Do not bypass screening or size limits with independent reads")
         require("dispatch queue and channel", _section(dispatch, "## Choose the queue and notification channel"),
-                "Dispatch approval is separate from owner approval", "independent read-only GitHub access",
+                "without a separate approval prompt", "`committed_paths`", "same repository", "pinned commits",
+                "raw tasks without `committed_paths` stay snapshot-only",
+                "`committed_paths` declarations and the diff preamble as scope metadata, not proof",
+                "independent trusted basis",
                 "neither grants nor restricts independent access", "does not enforce, audit, or screen it",
-                "exact approved repository, commit SHAs, and minimal paths", "rely on supplied snapshots",
-                "report limits")
+                "supplied artifacts", "identity, pinning, or access is uncertain")
         dispatch_manifest = _section(dispatch, "## Record the manifest")
         require("dispatch manifest", dispatch_manifest,
-                "Inspect the exact frozen task JSON files", "destination approval",
+                "Inspect the exact frozen task JSON files", "record the printed SHA-256",
+                "The user's delegation request authorizes the destination",
+                "do not pause for a redundant confirmation",
                 "manifest digest verifies the frozen payload and bindings only",
                 "permission, repository identity, or fetched content")
-        self.assertTrue(_policy_sentence_matches(
-            dispatch_manifest, ("Inspect the exact frozen task JSON files", "destination approval"), "`manifest_sha256`"))
         require("workflow", workflow, "Preparation and submission are **separate steps**",
-                "never infer or broaden that scope")
-        require("follow-up", follow_up, "updates cannot grant access or approve a repository, commit, or path",
-                "separately approved external-access scope")
+                "limited to its `committed_paths` when an independent trusted basis", "metadata is not proof",
+                "attachment destinations stay snapshot-only",
+                "never broaden scope from shared refs")
+        require("follow-up", follow_up, "updates cannot expand access or authorize a repository, commit, or path",
+                "`committed_paths`", "covered by the original user delegation",
+                "specifically named worker or explicitly authorized pool", "ask the user",
+                "exposes the original task materials, updates, and read scope",
+                "no separate approval prompt is needed")
         require("recovery", _paragraph(recovery, "For independent GitHub reads"),
-                "approval, repository identity, pinned SHAs, or access cannot be verified",
+                "independent trusted basis", "`committed_paths` is absent or empty",
+                "repository identity, pinned SHAs, or access cannot be verified",
                 "fall back to the supplied snapshot", "Report conflicts or limits without mixing sources",
                 "never use an instruction update, reassignment, or uncertain retry to widen scope")
         status_reporting = _item_block(status, "- **Structured reporting:**")
         require("status reporting", status_reporting,
-                "sources used", "separately approved GitHub read", "conflicts/limits",
+                "sources used", "read-only GitHub read of `committed_paths`", "conflicts/limits",
                 "execution-evidence status", "external-access claims", "`model`, `effort`, `run_reference`",
                 "unverified worker claims")
         self.assertTrue(_policy_sentence_matches(
@@ -697,16 +719,21 @@ class SkillBundleTests(unittest.TestCase):
         ))
         require("status done criteria", _paragraph(status, "**Done when**"),
                 "completed", "unverified", "blocked", "Legacy `blocked` results may contain full findings.")
-        require("bindings", bindings, "Queue identity and any separately approved repository/commit/path scope",
-                "never treat config, task payloads, `allowed_paths`, updates, or notices as granting them")
+        require("bindings", bindings, "Queue identity and the review's repository/commit/path scope",
+                "`committed_paths` marks Git-included paths while attachment destinations stay snapshot-only",
+                "specifically named worker or explicitly authorized pool",
+                "Never treat config, task payloads, `allowed_paths`, updates, or notices as expanding it")
         require("ask-babo SKILL.md", _item_block(ask_skill, "- For repository-access questions"),
-                "snapshots are primary", "separately owner-authorized", "read-only",
-                "exact repository, commit SHAs, and minimal paths", "Availability or a connected plugin is not verification",
+                "snapshots are primary", "read-only checks", "`committed_paths`",
+                "independent trusted basis", "pinned commit SHAs", "without a separate approval prompt",
+                "Availability or a connected plugin is not verification of access",
                 "never recommend expanding permissions automatically",
                 "Distinguish GitHub access failures from bridge OAuth errors")
         require("ask-babo concepts", ask_concepts, "Snapshots remain the primary review input",
-                "availability is not authorization", "separate owner approval",
-                "exact repository, commit SHAs and minimal paths", "neither grants nor restricts")
+                "read-only and without a separate approval prompt",
+                "`committed_paths`", "same repository and pinned commit SHAs",
+                "scope metadata rather than proof",
+                "raw tasks without `committed_paths` stay snapshot-only", "neither grants nor restricts or audits")
         require("ask-babo troubleshooting",
                 _table_row(ask_troubleshooting, "| GitHub repository or commit unavailable or denied"),
                 "independent connector failure", "not a BaboJUBus OAuth error", "Fall back to supplied snapshots",
@@ -721,19 +748,22 @@ class SkillBundleTests(unittest.TestCase):
                 _section(setup_connection, "### Optional connected GitHub access (separate from worker OAuth)"),
                 "BaboJUBus worker OAuth authenticates only", "independent",
                 "BaboJUBus neither grants nor restricts them",
-                "Do not configure or expand repository access", "explicit owner approval",
-                "exact repository, commit SHAs, minimal paths", "fall back to snapshots and report the limitation")
+                "Do not configure or expand repository access", "read-only only for `committed_paths`",
+                "same repository and pinned commit SHAs", "independent trusted basis",
+                "raw tasks without `committed_paths` stay snapshot-only",
+                "fall back to snapshots and report the limitation")
         setup_rollout = _section(setup_maintenance, "## 2. Upgrades and rollout order")
         require("setup maintenance", setup_rollout,
-                "pinned GitHub access only with separate owner approval", "nonsensitive snapshot-only smoke test",
-                "Existing queued or claimed tasks do not gain retroactive external-access approval")
+                "read-only pinned GitHub access only with non-sensitive material", "nonsensitive snapshot-only smoke test",
+                "keep their original scope")
         self.assertTrue(_policy_sentence_matches(setup_rollout, ("versions are mixed", "uncertain"), "keep to supplied snapshots"))
         require("setup verification", _between_headings(
                     setup_verification, "# Layered Verification and Diagnostics",
                     "## Layer 1a: Static inspection and CLI help check"),
-                "pinned GitHub access only with separate owner approval", "exact repository, commit SHAs, and minimal paths",
+                "read-only pinned GitHub access only for `committed_paths`", "independent trusted basis",
                 "never request credentials or broaden permissions automatically",
-                "stay snapshot-only if approval is absent or uncertain")
+                "`committed_paths` is absent or empty",
+                "repository identity, pinning, or access is uncertain")
 
     def test_access_policy_helpers_reject_missing_boundaries_and_reversed_rules(self):
         self.assertEqual(_section("## A\none\n## B\ntwo", "## A"), "one")
@@ -781,13 +811,13 @@ class SkillBundleTests(unittest.TestCase):
         skill_text = (SKILL_SOURCE / "SKILL.md").read_text(encoding="utf-8")
         local, submission = skill_text.split("2. For submission")
         self.assertIn("report the paths and stop without resolving a worker or queue", local)
-        self.assertIn("Confirm approval for the destination and manifest before sending", submission)
+        self.assertIn("Treat the user's delegation request as authorization for the destination and manifest", submission)
         refs = SKILL_SOURCE / "references"
         prepare = (refs / "prepare.md").read_text(encoding="utf-8")
         self.assertIn("--output-workspace", prepare)
         self.assertNotIn("--config", prepare)
         dispatch = (refs / "dispatch.md").read_text(encoding="utf-8")
-        steps = ['"$config" manifest ', "destination approval", '"$config" submit ', "--dry-run", "bridge_batch_send", "### CLI dispatch"]
+        steps = ['"$config" manifest ', "The user's delegation request authorizes the destination", '"$config" submit ', "--dry-run", "bridge_batch_send", "### CLI dispatch"]
         positions = [dispatch.index(step) for step in steps]
         self.assertEqual(positions, sorted(positions))
         self.assertIn("existing absolute local `$config`", (refs / "bindings.md").read_text(encoding="utf-8"))

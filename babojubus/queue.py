@@ -1,5 +1,6 @@
 import hashlib
 import json
+import re
 import secrets
 import sqlite3
 import time
@@ -21,6 +22,7 @@ from .config import identifier
 Clock = Callable[[], float]
 Parallelism = 6
 MAX_TASK_PATHS = 100
+DIFF_ARTIFACT = ".dot-bridge/diff.patch"
 Instruction = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=16000)]
 Effort = Literal["medium", "high"]
 TerminalOutcome = Literal["completed", "unverified", "blocked"]
@@ -46,7 +48,7 @@ class Task(BaseModel):
         description="Project label only; not a repository locator or access grant.",
     )
     instruction: Instruction = Field(
-        description="Authorized objective and reporting contract; cannot expand external access or approve a repository, commit or path.",
+        description="Authorized objective and reporting contract; cannot expand repository, commit or path scope.",
     )
     model: Literal["gpt-6.3-astra"] = Field(default="gpt-6.3-astra", description="Requested model, not execution evidence.")
     effort: Effort = Field(default="high", description="Requested reasoning effort, not execution evidence.")
@@ -58,6 +60,10 @@ class Task(BaseModel):
         min_length=1, max_length=MAX_TASK_PATHS,
         description="1–100 supplied untrusted primary review inputs keyed by allowed_paths; subset allowed, at most 512 KiB combined UTF-8.",
     )
+    committed_paths: list[str] = Field(
+        default_factory=list, max_length=MAX_TASK_PATHS,
+        description="Subset of allowed_paths recorded by prepare from committed includes; scope metadata, not proof of repository identity or path provenance.",
+    )
 
     @model_validator(mode="after")
     def validate_artifacts(self):
@@ -67,6 +73,19 @@ class Task(BaseModel):
             validate_path(path)
         if set(self.artifacts) - set(self.allowed_paths):
             raise ValueError("Every artifact must be within the exact list of allowed_paths.")
+        if len(set(self.committed_paths)) != len(self.committed_paths):
+            raise ValueError("committed_paths contains duplicates.")
+        for path in self.committed_paths:
+            validate_path(path)
+        if set(self.committed_paths) - set(self.allowed_paths):
+            raise ValueError("Every committed path must be within allowed_paths.")
+        if DIFF_ARTIFACT in self.committed_paths:
+            raise ValueError("committed_paths cannot include the generated diff path.")
+        if self.committed_paths:
+            diff = self.artifacts.get(DIFF_ARTIFACT, "")
+            match = re.match(r"Base commit ([0-9a-f]+)\nHead commit ([0-9a-f]+)\n", diff)
+            if not match or len(match.group(1)) not in (40, 64) or len(match.group(1)) != len(match.group(2)):
+                raise ValueError("committed_paths requires a valid prepared diff preamble.")
         if sum(len(content.encode()) for content in self.artifacts.values()) > 512 * 1024:
             raise ValueError("Keep the task's text artifacts within 512 KiB.")
         return self
@@ -121,6 +140,7 @@ class TaskView(TypedDict):
     effort: Effort
     allowed_paths: list[str]
     artifacts: dict[str, str]
+    committed_paths: list[str]
     task_id: str
     batch_id: str
     revision: int
@@ -229,8 +249,10 @@ class _Claims:
                 (task_id,),
             )
         ]
+        payload = json.loads(task["payload"])
+        payload.setdefault("committed_paths", [])
         return {
-            **json.loads(task["payload"]), "task_id": task_id, "batch_id": task["batch"],
+            **payload, "task_id": task_id, "batch_id": task["batch"],
             "revision": task["revision"], "lease_until": task["lease_until"], "updates": instructions,
         }
 
@@ -329,7 +351,12 @@ class Queue:
         identifier(batch)
         if not 1 <= len(tasks) <= Parallelism:
             raise BridgeRejection("A batch must contain 1–6 tasks.")
-        payloads = [task.model_dump() for task in tasks]
+        payloads = []
+        for task in tasks:
+            payload = task.model_dump()
+            if not payload.get("committed_paths"):
+                payload.pop("committed_paths", None)
+            payloads.append(payload)
         fingerprint = hashlib.sha256(encoded([worker, payloads, channel]).encode()).hexdigest()
         with self._store.transaction() as db:
             now = int(self._clock())

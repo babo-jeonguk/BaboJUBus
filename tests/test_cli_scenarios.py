@@ -266,9 +266,14 @@ class CliScenarios(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(work.stat().st_mode), 0o700)
         self.assertEqual([stat.S_IMODE(file.stat().st_mode) for file in files], [0o600] * 6)
         tasks = [Task.model_validate_json(file.read_bytes()) for file in files]
-        for task, paths in zip(tasks, [[odd, "shared.py", "notes/local.txt"], ["shared.py", "other.py"], ["other.py"]] * 2):
+        for task, paths, committed in zip(
+            tasks,
+            [[odd, "shared.py", "notes/local.txt"], ["shared.py", "other.py"], ["other.py"]] * 2,
+            [[odd, "shared.py"], ["shared.py", "other.py"], ["other.py"]] * 2,
+        ):
             self.assertCountEqual(task.allowed_paths, [DIFF_ARTIFACT, *paths])
             self.assertEqual(set(task.artifacts), set(task.allowed_paths))
+            self.assertEqual(task.committed_paths, committed)
             self.assertTrue(task.artifacts[DIFF_ARTIFACT].startswith(f"Base commit {base}\nHead commit {head}\n"))
         self.assertEqual(tasks[0].artifacts["notes/local.txt"], "Local attachment")
         self.assertEqual([task.instruction for task in tasks], ["First review.", "Second review.", "Second review."] * 2)

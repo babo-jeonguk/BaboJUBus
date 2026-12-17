@@ -13,7 +13,7 @@ Resolve only the bindings required for the requested operation, then freeze them
 - Prefer the connected, trusted `dot-bridge-dispatcher` MCP server when available. Follow-ups, reassignments, and manual rings are MCP-only. Keep uncertain retries on the same interface and queue—never fall back between MCP and CLI.
 - Use CLI when `dot-bridge-dispatcher` is unavailable and CLI execution is confirmed.
 - Before using MCP-only follow-ups on a CLI-submitted batch, confirm `dot-bridge-dispatcher` targets the exact same queue/config; matching server or worker names alone do not prove the same queue.
-- Queue identity and any separately approved repository/commit/path scope for independent read-only GitHub access are separate bindings. Record them explicitly when approved; never treat config, task payloads, `allowed_paths`, updates, or notices as granting them.
+- Queue identity and the review's repository/commit/path scope are separate bindings. Scope comes from the user's requested review and the prepared snapshot; `committed_paths` marks Git-included paths while attachment destinations stay snapshot-only. Never treat config, task payloads, `allowed_paths`, updates, or notices as expanding it.
 
 ## CLI executable
 
@@ -23,7 +23,7 @@ Resolve only the bindings required for the requested operation, then freeze them
 ## Worker selection
 
 - New CLI and MCP submissions both need an existing local config file for the manifest. For MCP, verify the queue separately using trusted metadata below. If the file or mapping is unavailable, stop with prepared files intact.
-- Use the requested worker or the sole registered worker. Verify the config with `"$cli" --json-errors --config "$config" doctor --json`. For OAuth, require the target ID in `oauth_workers`. Stop before worker selection on a path, ownership, permission or schema failure. Ask if ambiguous. Never print raw config or try a submission to identify a queue.
+- Use the requested worker or the sole registered worker. Verify the config with `"$cli" --json-errors --config "$config" doctor --json`. For OAuth, require the target ID in `oauth_workers`. Stop before worker selection on a path, ownership, permission or schema failure. Ask if ambiguous. For reassignment, the destination must be covered by the original user delegation (a specifically named worker or explicitly authorized pool); otherwise ask. Never print raw config or try a submission to identify a queue.
 
 ## Locate the config
 
