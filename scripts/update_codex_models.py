@@ -12,6 +12,8 @@ if str(ROOT) not in sys.path:
 from babojubus.model_catalog import (  # noqa: E402
     normalize_codex_catalog,
     parse_model_catalog,
+    read_bounded_file,
+    read_bounded_stream,
     render_model_catalog,
     semantic_model_records,
 )
@@ -22,7 +24,7 @@ def update_catalog(raw: bytes, *, codex_version: str, output: Path, check: bool 
     catalog = normalize_codex_catalog(raw, codex_version=codex_version)
     if output.exists():
         try:
-            existing = parse_model_catalog(output.read_bytes())
+            existing = parse_model_catalog(read_bounded_file(output))
         except ValueError as error:
             raise ValueError(f"Existing model catalog is invalid: {error}") from None
         if semantic_model_records(existing) == semantic_model_records(catalog):
@@ -53,7 +55,11 @@ def main() -> int:
     )
     args = parser.parse_args()
     try:
-        raw = args.raw.read_bytes() if args.raw is not None else sys.stdin.buffer.read()
+        raw = (
+            read_bounded_file(args.raw)
+            if args.raw is not None
+            else read_bounded_stream(sys.stdin.buffer)
+        )
         if args.expected_raw_sha256 is not None:
             import hashlib
             actual = hashlib.sha256(raw).hexdigest()

@@ -14,10 +14,40 @@ from unittest.mock import Mock, patch
 from babojubus.__main__ import main
 from babojubus.config import Config
 from babojubus.manifest import MAX_TASK_BYTES
+from babojubus.model_catalog import parse_model_catalog
 from babojubus.prepare import DIFF_ARTIFACT, save_workspace
 from babojubus.queue import Task
 from babojubus.server import OAuthVerifier
 from tests.test_skill_bundle import _init_tiny_repo, _isolated_git_env
+
+
+TEST_CATALOG_PAYLOAD = {
+    "schema_version": 1,
+    "source": {
+        "kind": "codex-bundled", "version": "0.178.0", "artifact_sha256": "0" * 64,
+    },
+    "models": [
+        {
+            "id": "gpt-6.3-astra", "visibility": "list", "default_effort": "low",
+            "supported_efforts": ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+            "priority": 1,
+        },
+        {
+            "id": "gpt-6.2-astra", "visibility": "list", "default_effort": "low",
+            "supported_efforts": ["low", "medium", "high", "xhigh", "max", "ultra"],
+            "priority": 2,
+        },
+        {
+            "id": "gpt-5.5", "visibility": "list", "default_effort": "medium",
+            "supported_efforts": ["low", "medium", "high", "xhigh"], "priority": 14,
+        },
+        {
+            "id": "codex-auto-review", "visibility": "hide", "default_effort": "medium",
+            "supported_efforts": ["low", "medium", "high", "xhigh", "max"], "priority": 43,
+        },
+    ],
+}
+TEST_CATALOG = parse_model_catalog(json.dumps(TEST_CATALOG_PAYLOAD).encode("utf-8"))
 
 
 class CliScenarios(unittest.TestCase):
@@ -27,6 +57,11 @@ class CliScenarios(unittest.TestCase):
         self.root = Path(temp.name).resolve()
         self.config = self.root / "config.json"
         self.database = self.root / "state.sqlite3"
+        self.test_catalog = TEST_CATALOG
+        for target in ("babojubus.prepare.load_bundled_catalog", "babojubus.__main__.load_bundled_catalog"):
+            patcher = patch(target, return_value=self.test_catalog)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def cli(self, *args, exit_code=0, json_errors=True, global_options=()):
         argv = ["babojubus", *global_options, "--config", str(self.config), *map(str, args)]
@@ -691,13 +726,13 @@ class CliScenarios(unittest.TestCase):
             report = self.cli("models", "--json")
         self.assertEqual(report["source"]["kind"], "codex-bundled")
         self.assertEqual(report["source"]["version"], "0.178.0")
-        self.assertEqual(len(report["models"]), 12)
+        self.assertEqual(len(report["models"]), 3)
         self.assertTrue(all(model["visibility"] == "list" for model in report["models"]))
         self.assertIn("gpt-6.2-astra", [model["id"] for model in report["models"]])
         self.assertNotIn("codex-auto-review", [model["id"] for model in report["models"]])
         self.assertIn("supported_efforts", report["models"][0])
         hidden = self.cli("models", "--json", "--include-hidden")
-        self.assertEqual(len(hidden["models"]), 15)
+        self.assertEqual(len(hidden["models"]), 4)
         self.assertIn("codex-auto-review", [model["id"] for model in hidden["models"]])
         self.assertFalse(self.config.exists())
         self.assertFalse(self.database.exists())
@@ -817,7 +852,7 @@ class CliScenarios(unittest.TestCase):
             {"project": "example", "model": "gpt-5.5", "effort": "persistent",
              "instruction_file": "review.md", "include": ["app.py"]},
         ]), encoding="utf-8")
-        catalog = __import__("babojubus.model_catalog", fromlist=["load_bundled_catalog"]).load_bundled_catalog()
+        catalog = self.test_catalog
         with patch("babojubus.prepare.load_bundled_catalog", return_value=catalog), \
                 patch("babojubus.prepare._PinnedSource", side_effect=AssertionError("Read Git source")), \
                 patch.object(Path, "read_text", side_effect=AssertionError("Read instruction or attachment")), \

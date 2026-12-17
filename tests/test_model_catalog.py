@@ -12,6 +12,7 @@ from pydantic import ValidationError
 
 from babojubus import model_catalog
 from babojubus.model_catalog import (
+    MAX_CATALOG_BYTES,
     CatalogSource,
     ModelCatalog,
     ModelRecord,
@@ -19,6 +20,8 @@ from babojubus.model_catalog import (
     load_bundled_catalog,
     normalize_codex_catalog,
     parse_model_catalog,
+    read_bounded_file,
+    read_bounded_stream,
     render_model_catalog,
     semantic_model_records,
     validate_legacy_role_selection,
@@ -30,6 +33,7 @@ from babojubus.model_catalog import (
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = REPO_ROOT / "scripts" / "update_codex_models.py"
+UPSTREAM_FIXTURE = REPO_ROOT / "tests" / "fixtures" / "codex_models_upstream_fixture.json"
 
 
 def _catalog(models=None, *, version="9.9.9", raw_sha="0" * 64):
@@ -69,36 +73,60 @@ def _raw(models=None):
 
 
 class ModelCatalogTests(unittest.TestCase):
-    def test_bundled_catalog_is_valid_and_only_projects_public_fields(self):
+    def test_bundled_catalog_shape_and_selection_invariants(self):
         catalog = load_bundled_catalog()
         self.assertEqual(catalog.source.kind, "codex-bundled")
-        self.assertEqual(catalog.source.version, "0.178.0")
-        self.assertEqual(len(catalog.models), 15)
-        self.assertEqual(catalog.source.artifact_sha256, "64d913c365e4aeceadf0e7325df540e98b3bf926237c77e2304c54c03685fcac")
-        raw = model_catalog._bundled_catalog_bytes()
-        self.assertNotIn(b"model_messages", raw)
-        self.assertNotIn(b"identity", raw)
-        self.assertNotIn(b"etag", raw)
-        self.assertNotIn(b"fetched_at", raw)
-        self.assertNotIn(b"/home/", raw)
+        self.assertRegex(catalog.source.version, r"^[0-9A-Za-z][0-9A-Za-z._+-]{0,63}$")
+        self.assertRegex(catalog.source.artifact_sha256, r"^[0-9a-f]{64}$")
+        self.assertTrue(1 <= len(catalog.models) <= 512)
+        parsed = json.loads(model_catalog._bundled_catalog_bytes())
+        self.assertEqual(set(parsed), {"schema_version", "source", "models"})
+        self.assertEqual(set(parsed["source"]), {"kind", "version", "artifact_sha256"})
+        for entry in parsed["models"]:
+            self.assertTrue(set(entry) <= {
+                "id", "visibility", "default_effort", "supported_efforts", "priority",
+            })
         visible = visible_models(catalog)
-        self.assertEqual(len(visible), 12)
+        self.assertTrue(visible)
         self.assertTrue(all(model.visibility == "list" for model in visible))
-        self.assertIn("gpt-6.2-astra", [model.id for model in visible])
-        self.assertIn("gpt-5.5", [model.id for model in visible])
-        self.assertNotIn("codex-auto-review", [model.id for model in visible])
-        self.assertEqual(visible[0].id, "gpt-6.3-astra")
+        expected = sorted(
+            (model for model in catalog.models if model.visibility == "list"),
+            key=lambda model: (
+                model.priority is None,
+                model.priority if model.priority is not None else 0,
+                model.id,
+            ),
+        )
+        self.assertEqual(visible, expected)
         hidden = visible_models(catalog, include_hidden=True)
-        self.assertEqual(len(hidden), 15)
-        self.assertEqual(
-            next(model for model in catalog.models if model.id == "gpt-6.3-astra").supported_efforts,
-            ("low", "medium", "high", "xhigh", "max", "ultra", "persistent"),
-        )
-        self.assertNotIn(
-            "persistent",
-            next(model for model in catalog.models if model.id == "gpt-6.2-astra").supported_efforts,
-        )
+        self.assertEqual(len(hidden), len(catalog.models))
         self.assertEqual(parse_model_catalog(render_model_catalog(catalog).encode("utf-8")), catalog)
+
+    def test_frozen_upstream_fixture_projection_is_exact(self):
+        raw = UPSTREAM_FIXTURE.read_bytes()
+        self.assertEqual(
+            hashlib.sha256(raw).hexdigest(),
+            "a8ada971410fbdaa906ca0901b60cb00bf9251746b18de27db2989286a3635b9",
+        )
+        catalog = normalize_codex_catalog(raw, codex_version="0.178.0")
+        self.assertEqual(catalog.source.artifact_sha256, hashlib.sha256(raw).hexdigest())
+        self.assertEqual(catalog_payload(catalog), {
+            "schema_version": 1,
+            "source": {
+                "kind": "codex-bundled", "version": "0.178.0",
+                "artifact_sha256": "a8ada971410fbdaa906ca0901b60cb00bf9251746b18de27db2989286a3635b9",
+            },
+            "models": [
+                {
+                    "id": "gpt-6.2-astra", "visibility": "list", "default_effort": "low",
+                    "supported_efforts": ["low", "high"], "priority": 2,
+                },
+                {
+                    "id": "gpt-6.3-astra", "visibility": "hide", "default_effort": "medium",
+                    "supported_efforts": ["low", "medium", "persistent"], "priority": 1,
+                },
+            ],
+        })
 
     def test_parse_rejects_malformed_catalog_entries_without_leaking_values(self):
         base = _catalog()
@@ -227,20 +255,58 @@ class ModelCatalogTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Default model 'gpt-6.3-astra' is missing"):
             validate_legacy_role_selection(catalog, role="reviewer", effort="low")
 
-        real = load_bundled_catalog()
+        legacy_catalog = parse_model_catalog(json.dumps(_catalog([
+            {"id": "gpt-6.3-astra", "visibility": "list", "default_effort": "low",
+             "supported_efforts": ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]},
+            {"id": "limited", "visibility": "list", "default_effort": "medium",
+             "supported_efforts": ["low", "medium", "high", "xhigh"]},
+            {"id": "hidden", "visibility": "hide", "default_effort": "medium",
+             "supported_efforts": ["low", "medium", "high", "max"]},
+        ])).encode("utf-8"))
         self.assertEqual(
-            validate_legacy_role_selection(real, role="analyst", effort="low"),
+            validate_legacy_role_selection(legacy_catalog, role="analyst", effort="low"),
             ("analyst", "gpt-6.3-astra", "low"),
         )
         with self.assertRaisesRegex(ValueError, "valid efforts: low, medium, high, xhigh, max, ultra, persistent"):
-            validate_legacy_role_selection(real, role="reviewer", effort="bogus")
-        validate_profile_selection(real, "gpt-6.2-astra", "max")
-        validate_profile_selection(real, "gpt-5.5", "medium")
-        validate_profile_selection(real, "gpt-5.6-sol", "max")
-        with self.assertRaisesRegex(ValueError, "Unsupported effort 'persistent'"):
-            validate_profile_selection(real, "gpt-5.5", "persistent")
-        validate_profile_selection(real, "unknown-custom-model", "future_effort")
-        validate_profile_selection(real, "codex-auto-review", "max")
+            validate_legacy_role_selection(legacy_catalog, role="reviewer", effort="bogus")
+        validate_profile_selection(legacy_catalog, "limited", "xhigh")
+        validate_profile_selection(legacy_catalog, "limited", "medium")
+        with self.assertRaisesRegex(ValueError, "valid efforts: low, medium, high, xhigh"):
+            validate_profile_selection(legacy_catalog, "limited", "persistent")
+        validate_profile_selection(legacy_catalog, "unknown-custom-model", "future_effort")
+        validate_profile_selection(legacy_catalog, "hidden", "max")
+
+    def test_bounded_catalog_reads_stop_at_limit_plus_one(self):
+        class TrackingStream:
+            def __init__(self, data):
+                self.data = data
+                self.offset = 0
+                self.largest = 0
+
+            def read(self, size=-1):
+                self.largest = max(self.largest, size)
+                if self.offset >= len(self.data):
+                    return b""
+                end = min(len(self.data), self.offset + size)
+                chunk = self.data[self.offset:end]
+                self.offset = end
+                return chunk
+
+        stream = TrackingStream(b"x" * 100)
+        with self.assertRaisesRegex(ValueError, "allowed size of 10 bytes"):
+            read_bounded_stream(stream, limit=10)
+        self.assertLessEqual(stream.largest, 11)
+        self.assertLessEqual(stream.offset, 11)
+        self.assertEqual(read_bounded_stream(TrackingStream(b"short"), limit=10), b"short")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "raw.json"
+            path.write_bytes(b"x" * 100)
+            with self.assertRaisesRegex(ValueError, "allowed size of 10 bytes"):
+                read_bounded_file(path, limit=10)
+        with patch("babojubus.model_catalog.MAX_CATALOG_BYTES", 10), \
+                self.assertRaisesRegex(ValueError, "allowed size of 10 bytes"):
+            read_bounded_stream(TrackingStream(b"x" * 11))
+        self.assertGreater(MAX_CATALOG_BYTES, 10)
 
     def test_update_script_semantic_noop_check_and_failure_safety(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -23,7 +23,8 @@ class ProfileTests(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.directory = self.root / "private"
         self.directory.mkdir(mode=0o700)
-        os.chmod(self.directory, 0o700)
+        if os.name == "posix":
+            os.chmod(self.directory, 0o700)
         self.path = self.directory / "profiles.json"
         self.config = self.directory / "config.json"
         self.write_catalog({
@@ -39,7 +40,8 @@ class ProfileTests(unittest.TestCase):
             self.path.write_text(value, encoding="utf-8")
         else:
             self.path.write_text(json.dumps(value), encoding="utf-8")
-        os.chmod(self.path, mode)
+        if os.name == "posix":
+            os.chmod(self.path, mode)
 
     def resolve(self, *names):
         return resolve_profiles(names, config=str(self.config))
@@ -88,7 +90,15 @@ class ProfileTests(unittest.TestCase):
     def test_loader_accepts_private_regular_catalog_and_rejects_unsafe_paths(self):
         catalog = load_catalog(self.path)
         self.assertEqual(set(catalog), {"fast-review", "paper-compare"})
+        with self.assertRaisesRegex(ValueError, r"must not contain '\.\.'"):
+            load_catalog(self.directory / ".." / "private" / "profiles.json")
+        with self.assertRaisesRegex(ValueError, "regular file"):
+            load_catalog(self.directory)
+        with self.assertRaisesRegex(ValueError, "Profiles file not found"):
+            load_catalog(self.directory / "missing.json")
 
+    @unittest.skipUnless(os.name == "posix", "POSIX permissions")
+    def test_loader_enforces_posix_modes_and_rejects_symlinks(self):
         for mode in (0o644, 0o400):
             with self.subTest(file_mode=oct(mode)):
                 os.chmod(self.path, mode)
@@ -105,20 +115,16 @@ class ProfileTests(unittest.TestCase):
         link.symlink_to(self.path)
         with self.assertRaisesRegex(ValueError, "must not contain symlinks"):
             load_catalog(link)
-        with self.assertRaisesRegex(ValueError, r"must not contain '\.\.'"):
-            load_catalog(self.directory / ".." / "private" / "profiles.json")
-        with self.assertRaisesRegex(ValueError, "regular file"):
-            load_catalog(self.directory)
-        with self.assertRaisesRegex(ValueError, "Profiles file not found"):
-            load_catalog(self.directory / "missing.json")
 
     def test_loader_rejects_oversize_invalid_utf8_and_json(self):
         self.path.write_bytes(b"x" * (MAX_PROFILES_BYTES + 1))
-        os.chmod(self.path, 0o600)
+        if os.name == "posix":
+            os.chmod(self.path, 0o600)
         with self.assertRaisesRegex(ValueError, "allowed size"):
             load_catalog(self.path)
         self.path.write_bytes(b'{"version":1,"profiles":{"p":{"role":"reviewer","model":"\xff"}}}')
-        os.chmod(self.path, 0o600)
+        if os.name == "posix":
+            os.chmod(self.path, 0o600)
         with self.assertRaisesRegex(ValueError, "valid UTF-8"):
             load_catalog(self.path)
         self.write_catalog("{not json", as_text=True)
@@ -127,6 +133,19 @@ class ProfileTests(unittest.TestCase):
         self.write_catalog('{"version":1,"profiles":{},"profiles":{}}', as_text=True)
         with self.assertRaisesRegex(ValueError, "duplicate JSON key"):
             load_catalog(self.path)
+
+    def test_duplicate_private_profile_key_is_redacted(self):
+        self.write_catalog(
+            '{"version":1,"profiles":{'
+            '"secret-profile-id":{"role":"reviewer","model":"m"},'
+            '"secret-profile-id":{"role":"reviewer","model":"m"}}}',
+            as_text=True,
+        )
+        with self.assertRaisesRegex(
+            ValueError, r"^The profiles file contains a duplicate JSON key\.$",
+        ) as error:
+            load_catalog(self.path)
+        self.assertNotIn("secret-profile-id", str(error.exception))
 
     def test_loader_sanitizes_schema_errors_and_enforces_catalog_limits(self):
         secrets = {
@@ -186,14 +205,16 @@ class ProfileTests(unittest.TestCase):
             root = Path(tmp).resolve()
             directory = root / "private"
             directory.mkdir(mode=0o700)
-            os.chmod(directory, 0o700)
+            if os.name == "posix":
+                os.chmod(directory, 0o700)
             path = directory / "profiles.json"
             path.write_text(json.dumps({
                 "version": 1,
                 "profiles": {"secret-profile": {"role": "reviewer", "model": "secret-model"}},
             }), encoding="utf-8")
-            os.chmod(path, 0o600)
-            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            if os.name == "posix":
+                os.chmod(path, 0o600)
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
             self.assertEqual(len(load_catalog(path)), 1)
 
 

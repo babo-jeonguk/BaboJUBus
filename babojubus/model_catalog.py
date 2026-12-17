@@ -2,9 +2,11 @@
 
 import hashlib
 import json
+import os
 from importlib.resources import files
 from json import JSONDecodeError
-from typing import Annotated, Final, Literal
+from pathlib import Path
+from typing import Annotated, BinaryIO, Final, Literal
 
 from pydantic import (
     BaseModel,
@@ -114,6 +116,30 @@ def _validation_reason(error: ValidationError) -> str:
         if issue_text not in issues:
             issues.append(issue_text)
     return "Invalid model catalog fields: " + ", ".join(issues) + "."
+
+
+def read_bounded_stream(stream: BinaryIO, *, limit: int | None = None) -> bytes:
+    """Read a binary stream without accepting more than the catalog size cap."""
+    maximum = MAX_CATALOG_BYTES if limit is None else limit
+    chunks = []
+    total = 0
+    while True:
+        chunk = stream.read(min(65536, maximum + 1 - total))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+        if total > maximum:
+            raise ValueError(f"Model catalog exceeds the allowed size of {maximum} bytes.")
+    return b"".join(chunks)
+
+
+def read_bounded_file(path: str | os.PathLike[str], *, limit: int | None = None) -> bytes:
+    try:
+        with open(path, "rb") as handle:
+            return read_bounded_stream(handle, limit=limit)
+    except OSError as error:
+        raise ValueError(f"Cannot read model catalog: {error.strerror or error}.") from None
 
 
 def parse_model_catalog(data: bytes) -> ModelCatalog:

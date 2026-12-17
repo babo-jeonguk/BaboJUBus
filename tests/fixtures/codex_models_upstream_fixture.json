@@ -1,0 +1,27 @@
+{
+  "models": [
+    {
+      "slug": "gpt-6.2-astra",
+      "visibility": "list",
+      "default_reasoning_level": "low",
+      "supported_reasoning_levels": [
+        {"effort": "high", "description": "h"},
+        {"effort": "low", "description": "l"}
+      ],
+      "priority": 2,
+      "description": "private metadata",
+      "model_messages": "ignored"
+    },
+    {
+      "slug": "gpt-6.3-astra",
+      "visibility": "hide",
+      "default_reasoning_level": "medium",
+      "supported_reasoning_levels": [
+        {"effort": "persistent", "description": "p"},
+        {"effort": "medium", "description": "m"},
+        {"effort": "low", "description": "l"}
+      ],
+      "priority": 1
+    }
+  ]
+}

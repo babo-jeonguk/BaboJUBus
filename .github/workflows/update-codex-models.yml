@@ -13,6 +13,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: update-codex-models
+  cancel-in-progress: false
+
 jobs:
   generate:
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
@@ -69,6 +73,10 @@ jobs:
             echo "changed=true" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Validate regenerated catalog with tests
+        if: steps.generate.outputs.changed == 'true'
+        run: python -B -m unittest discover -s tests -q
+
       - name: Upload proposed catalog
         if: steps.generate.outputs.changed == 'true'
         uses: actions/upload-artifact@v4
@@ -91,6 +99,7 @@ jobs:
       - name: Check out trusted default branch
         uses: actions/checkout@v7
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Set up Python
@@ -110,25 +119,28 @@ jobs:
       - name: Validate and publish one reviewable pull request
         env:
           GH_TOKEN: ${{ github.token }}
+          BASE_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
+          base_sha="$(git rev-parse HEAD)"
           python - <<'PY'
           from pathlib import Path
           from babojubus.model_catalog import (
-              parse_model_catalog,
               load_bundled_catalog,
+              parse_model_catalog,
+              read_bounded_file,
               semantic_model_records,
           )
 
           proposed_matches = list(Path("proposed").rglob("codex_models.json"))
           if len(proposed_matches) != 1:
               raise SystemExit("Expected exactly one proposed codex_models.json artifact.")
-          proposed_path = proposed_matches[0]
-          proposed = parse_model_catalog(proposed_path.read_bytes())
+          data = read_bounded_file(proposed_matches[0])
+          proposed = parse_model_catalog(data)
           existing = load_bundled_catalog()
           if semantic_model_records(proposed) == semantic_model_records(existing):
               raise SystemExit("Proposed catalog has no semantic model change.")
-          Path("babojubus/codex_models.json").write_bytes(proposed_path.read_bytes())
+          Path("babojubus/codex_models.json").write_bytes(data)
           PY
           if git diff --quiet -- babojubus/codex_models.json; then
             exit 0
@@ -140,10 +152,20 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -m "chore: update bundled Codex model catalog"
           git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          git push --force origin "HEAD:${branch}"
+          remote_base_sha="$(git ls-remote origin "refs/heads/${BASE_BRANCH}" | awk '{print $1}')"
+          if [ "$remote_base_sha" != "$base_sha" ]; then
+            echo "Default branch changed during generation; refusing stale catalog update." >&2
+            exit 1
+          fi
+          remote_branch_sha="$(git ls-remote origin "refs/heads/${branch}" | awk '{print $1}')"
+          if [ -n "$remote_branch_sha" ]; then
+            git push --force-with-lease="refs/heads/${branch}:${remote_branch_sha}" origin "HEAD:${branch}"
+          else
+            git push origin "HEAD:${branch}"
+          fi
           if ! gh pr list --head "$branch" --state open --json number --jq '.[0].number' | grep -q .; then
             gh pr create \
-              --base "${{ github.event.repository.default_branch }}" \
+              --base "$BASE_BRANCH" \
               --head "$branch" \
               --title "chore: update bundled Codex model catalog" \
               --body "Regenerated the bundled Codex model/effort catalog from the public Codex CLI. Review the model, visibility, default effort, and supported effort changes before merging."

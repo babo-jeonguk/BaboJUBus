@@ -1,5 +1,6 @@
 """User-defined request profiles and the protected profiles catalog loader."""
 
+import errno
 import json
 import os
 import stat
@@ -111,13 +112,58 @@ def _validation_reason(error: ValidationError) -> str:
     return "Invalid profiles file fields: " + ", ".join(issues) + "."
 
 
-def _read_private_catalog(path: Path) -> bytes:
-    if not path.is_absolute():
-        raise ValueError("The profiles path must be an absolute path.")
-    if any(part == ".." for part in path.parts):
-        raise ValueError("The profiles path must not contain '..'.")
-    if any(ord(char) < 32 for char in str(path)):
-        raise ValueError("The profiles path must not contain control characters.")
+def _open_private_catalog_posix(path: Path) -> int:
+    directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        current = os.open("/", directory_flags)
+    except OSError as error:
+        raise ValueError(f"Cannot open profiles directory: {error.strerror or error}.") from None
+    try:
+        for part in path.parent.parts[1:]:
+            try:
+                next_descriptor = os.open(part, directory_flags, dir_fd=current)
+            except OSError as error:
+                if error.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise ValueError("The profiles path must not contain symlinks.") from None
+                if error.errno == errno.ENOENT:
+                    raise ValueError(f"Profiles directory not found: {path.parent}.") from None
+                raise ValueError(f"Cannot open profiles directory: {error.strerror or error}.") from None
+            os.close(current)
+            current = next_descriptor
+        parent = os.fstat(current)
+        if not stat.S_ISDIR(parent.st_mode):
+            raise ValueError("The profiles parent must be a directory.")
+        if parent.st_uid != os.geteuid():
+            raise ValueError("The profiles directory must be owned by the current user.")
+        if stat.S_IMODE(parent.st_mode) != 0o700:
+            raise ValueError("The profiles directory must have mode 0700.")
+        try:
+            descriptor = os.open(
+                path.name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=current,
+            )
+        except OSError as error:
+            if error.errno == errno.ELOOP:
+                raise ValueError("The profiles path must not contain symlinks.") from None
+            if error.errno == errno.ENOENT:
+                raise ValueError(f"Profiles file not found: {path}.") from None
+            if error.errno == errno.EISDIR:
+                raise ValueError("The profiles path must be a regular file.") from None
+            raise ValueError(f"Cannot open profiles file: {error.strerror or error}.") from None
+        try:
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError("The profiles path must be a regular file.")
+            if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600:
+                raise ValueError("The profiles file must be owned by the current user with mode 0600.")
+            return descriptor
+        except BaseException:
+            os.close(descriptor)
+            raise
+    finally:
+        os.close(current)
+
+
+def _open_private_catalog_other(path: Path) -> int:
     for candidate in (*reversed(path.parents), path):
         try:
             info = os.lstat(candidate)
@@ -129,26 +175,9 @@ def _read_private_catalog(path: Path) -> bytes:
             raise ValueError(f"Cannot inspect profiles path: {error.strerror or error}.") from None
         if stat.S_ISLNK(info.st_mode):
             raise ValueError("The profiles path must not contain symlinks.")
-    if os.name == "posix":
-        parent = os.lstat(path.parent)
-        if not stat.S_ISDIR(parent.st_mode):
-            raise ValueError("The profiles parent must be a directory.")
-        if parent.st_uid != os.geteuid():
-            raise ValueError("The profiles directory must be owned by the current user.")
-        if stat.S_IMODE(parent.st_mode) != 0o700:
-            raise ValueError("The profiles directory must have mode 0700.")
-        info = os.lstat(path)
-        if not stat.S_ISREG(info.st_mode):
-            raise ValueError("The profiles path must be a regular file.")
-        if info.st_uid != os.geteuid():
-            raise ValueError("The profiles file must be owned by the current user.")
-        if stat.S_IMODE(info.st_mode) != 0o600:
-            raise ValueError("The profiles file must have mode 0600.")
-    else:
-        info = os.lstat(path)
-        if not stat.S_ISREG(info.st_mode):
-            raise ValueError("The profiles path must be a regular file.")
-
+    info = os.lstat(path)
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("The profiles path must be a regular file.")
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
         descriptor = os.open(path, flags)
@@ -158,8 +187,23 @@ def _read_private_catalog(path: Path) -> bytes:
         opened = os.fstat(descriptor)
         if not stat.S_ISREG(opened.st_mode):
             raise ValueError("The profiles path must be a regular file.")
-        if os.name == "posix" and (opened.st_uid != os.geteuid() or stat.S_IMODE(opened.st_mode) != 0o600):
-            raise ValueError("The profiles file must be owned by the current user with mode 0600.")
+        return descriptor
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+def _read_private_catalog(path: Path) -> bytes:
+    if not path.is_absolute():
+        raise ValueError("The profiles path must be an absolute path.")
+    if any(part == ".." for part in path.parts):
+        raise ValueError("The profiles path must not contain '..'.")
+    if any(ord(char) < 32 for char in str(path)):
+        raise ValueError("The profiles path must not contain control characters.")
+    descriptor = (
+        _open_private_catalog_posix(path) if os.name == "posix" else _open_private_catalog_other(path)
+    )
+    try:
         chunks = []
         total = 0
         while True:
@@ -189,10 +233,10 @@ def load_catalog(path: str | os.PathLike[str]) -> dict[str, ResolvedProfile]:
         parsed = load_unique_json(text, document="Profiles file")
     except JSONDecodeError:
         raise ValueError("The profiles file is not valid JSON.") from None
-    except (ValueError, RecursionError) as error:
-        if isinstance(error, RecursionError):
-            raise ValueError("The profiles file is not valid JSON.") from None
-        raise ValueError(str(error)) from None
+    except RecursionError:
+        raise ValueError("The profiles file is not valid JSON.") from None
+    except ValueError:
+        raise ValueError("The profiles file contains a duplicate JSON key.") from None
     try:
         catalog = Catalog.model_validate(parsed)
     except ValidationError as error:
