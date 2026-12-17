@@ -167,7 +167,9 @@ def parse_model_catalog(data: bytes) -> ModelCatalog:
 
 
 def _bundled_catalog_bytes() -> bytes:
-    return files("babojubus").joinpath(CATALOG_RESOURCE).read_bytes()
+    resource = files("babojubus").joinpath(CATALOG_RESOURCE)
+    with resource.open("rb") as handle:
+        return read_bounded_stream(handle)
 
 
 def load_bundled_catalog() -> ModelCatalog:
@@ -175,6 +177,8 @@ def load_bundled_catalog() -> ModelCatalog:
         data = _bundled_catalog_bytes()
     except (OSError, ModuleNotFoundError):
         raise ValueError("The bundled Codex model catalog is missing or unreadable.") from None
+    except ValueError as error:
+        raise ValueError(f"The bundled Codex model catalog is invalid: {error}") from None
     try:
         return parse_model_catalog(data)
     except ValueError as error:

@@ -1,4 +1,5 @@
 import hashlib
+import io
 import json
 import os
 import subprocess
@@ -229,6 +230,21 @@ class ModelCatalogTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "bundled Codex model catalog is invalid"):
             with patch("babojubus.model_catalog._bundled_catalog_bytes", return_value=b"not json"):
                 load_bundled_catalog()
+        class Resource:
+            def joinpath(self, name):
+                self.name = name
+                return self
+
+            def open(self, mode):
+                self.mode = mode
+                return io.BytesIO(b"x" * 11)
+
+        resource = Resource()
+        with patch("babojubus.model_catalog.files", return_value=resource), \
+                patch("babojubus.model_catalog.MAX_CATALOG_BYTES", 10), \
+                self.assertRaisesRegex(ValueError, "allowed size of 10 bytes"):
+            load_bundled_catalog()
+        self.assertEqual(resource.mode, "rb")
 
     def test_selection_rules_for_direct_legacy_profile_hidden_and_unknown_requests(self):
         catalog = parse_model_catalog(json.dumps(_catalog()).encode("utf-8"))

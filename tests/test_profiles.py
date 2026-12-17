@@ -2,6 +2,7 @@ import json
 import os
 import stat
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -115,6 +116,13 @@ class ProfileTests(unittest.TestCase):
         link.symlink_to(self.path)
         with self.assertRaisesRegex(ValueError, "must not contain symlinks"):
             load_catalog(link)
+        if hasattr(os, "mkfifo"):
+            fifo = self.directory / "fifo"
+            os.mkfifo(fifo, 0o600)
+            started = time.monotonic()
+            with self.assertRaisesRegex(ValueError, "regular file"):
+                load_catalog(fifo)
+            self.assertLess(time.monotonic() - started, 0.5)
 
     def test_loader_rejects_oversize_invalid_utf8_and_json(self):
         self.path.write_bytes(b"x" * (MAX_PROFILES_BYTES + 1))

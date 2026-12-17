@@ -24,12 +24,32 @@ jobs:
     timeout-minutes: 15
     outputs:
       changed: ${{ steps.generate.outputs.changed }}
+      base_sha: ${{ steps.expectation.outputs.base_sha }}
+      branch_exists: ${{ steps.expectation.outputs.branch_exists }}
+      branch_sha: ${{ steps.expectation.outputs.branch_sha }}
 
     steps:
       - name: Check out trusted default branch
         uses: actions/checkout@v7
         with:
           persist-credentials: false
+
+      - name: Capture expected base and updater branch state
+        id: expectation
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: chore/update-codex-models
+        run: |
+          set -euo pipefail
+          echo "base_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          remote="$(git ls-remote "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "refs/heads/${BRANCH}")"
+          if [ -n "$remote" ]; then
+            echo "branch_exists=true" >> "$GITHUB_OUTPUT"
+            echo "branch_sha=${remote%%[[:space:]]*}" >> "$GITHUB_OUTPUT"
+          else
+            echo "branch_exists=false" >> "$GITHUB_OUTPUT"
+            echo "branch_sha=" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -120,9 +140,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           BASE_BRANCH: ${{ github.event.repository.default_branch }}
+          EXPECTED_BASE_SHA: ${{ needs.generate.outputs.base_sha }}
+          EXPECTED_BRANCH_EXISTS: ${{ needs.generate.outputs.branch_exists }}
+          EXPECTED_BRANCH_SHA: ${{ needs.generate.outputs.branch_sha }}
         run: |
           set -euo pipefail
           base_sha="$(git rev-parse HEAD)"
+          if [ "$base_sha" != "$EXPECTED_BASE_SHA" ]; then
+            echo "Default branch changed during generation; refusing stale catalog update." >&2
+            exit 1
+          fi
           python - <<'PY'
           from pathlib import Path
           from babojubus.model_catalog import (
@@ -157,11 +184,10 @@ jobs:
             echo "Default branch changed during generation; refusing stale catalog update." >&2
             exit 1
           fi
-          remote_branch_sha="$(git ls-remote origin "refs/heads/${branch}" | awk '{print $1}')"
-          if [ -n "$remote_branch_sha" ]; then
-            git push --force-with-lease="refs/heads/${branch}:${remote_branch_sha}" origin "HEAD:${branch}"
+          if [ "$EXPECTED_BRANCH_EXISTS" = "true" ]; then
+            git push --force-with-lease="refs/heads/${branch}:${EXPECTED_BRANCH_SHA}" origin "HEAD:${branch}"
           else
-            git push origin "HEAD:${branch}"
+            git push --force-with-lease="refs/heads/${branch}:" origin "HEAD:${branch}"
           fi
           if ! gh pr list --head "$branch" --state open --json number --jq '.[0].number' | grep -q .; then
             gh pr create \

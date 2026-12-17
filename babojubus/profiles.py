@@ -13,7 +13,7 @@ from typing import Annotated, Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, field_validator
 
-from ._encoding import load_unique_json
+from ._encoding import DuplicateJsonKeyError, load_unique_json
 from .config import IDENTIFIER, resolve_config_path
 from .model_catalog import DEFAULT_EFFORT, DEFAULT_MODEL, EffortId, ModelId
 
@@ -138,9 +138,20 @@ def _open_private_catalog_posix(path: Path) -> int:
         if stat.S_IMODE(parent.st_mode) != 0o700:
             raise ValueError("The profiles directory must have mode 0700.")
         try:
-            descriptor = os.open(
-                path.name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=current,
-            )
+            leaf = os.stat(path.name, dir_fd=current, follow_symlinks=False)
+        except FileNotFoundError:
+            raise ValueError(f"Profiles file not found: {path}.") from None
+        except OSError as error:
+            raise ValueError(f"Cannot inspect profiles file: {error.strerror or error}.") from None
+        if stat.S_ISLNK(leaf.st_mode):
+            raise ValueError("The profiles path must not contain symlinks.")
+        if not stat.S_ISREG(leaf.st_mode):
+            raise ValueError("The profiles path must be a regular file.")
+        if leaf.st_uid != os.geteuid() or stat.S_IMODE(leaf.st_mode) != 0o600:
+            raise ValueError("The profiles file must be owned by the current user with mode 0600.")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:
+            descriptor = os.open(path.name, flags, dir_fd=current)
         except OSError as error:
             if error.errno == errno.ELOOP:
                 raise ValueError("The profiles path must not contain symlinks.") from None
@@ -235,7 +246,7 @@ def load_catalog(path: str | os.PathLike[str]) -> dict[str, ResolvedProfile]:
         raise ValueError("The profiles file is not valid JSON.") from None
     except RecursionError:
         raise ValueError("The profiles file is not valid JSON.") from None
-    except ValueError:
+    except DuplicateJsonKeyError:
         raise ValueError("The profiles file contains a duplicate JSON key.") from None
     try:
         catalog = Catalog.model_validate(parsed)

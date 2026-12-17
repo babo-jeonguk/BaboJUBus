@@ -48,7 +48,10 @@ To refresh locally from a pinned Codex executable and verified raw catalog:
 ```bash
 codex_bin="/absolute/path/to/pinned/codex"
 version="$("$codex_bin" --version | awk '{print $2}')"
-[ "$version" = "0.178.0" ]
+if [ "$version" != "0.178.0" ]; then
+  echo "Unexpected Codex version: $version" >&2
+  exit 1
+fi
 "$codex_bin" debug models --bundled > raw-models.json
 raw_sha256="REPLACE_WITH_TRUSTED_OR_RECORDED_SHA256"
 python scripts/update_codex_models.py --codex-version "$version" \
