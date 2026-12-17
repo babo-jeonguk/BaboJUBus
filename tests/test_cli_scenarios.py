@@ -1287,6 +1287,7 @@ class CliScenarios(unittest.TestCase):
         self.assertTrue(stdout.closed)
         self.assertTrue(stderr.closed)
 
+    @unittest.skipUnless(os.name == "posix" and hasattr(os, "fork"), "POSIX fork writer test")
     def test_bounded_runner_grandchild_writer_fails_closed_within_bound(self):
         from babojubus import prepare as prepare_module
 
@@ -1296,6 +1297,7 @@ class CliScenarios(unittest.TestCase):
             "pid_file = os.environ['GRANDCHILD_PID_FILE']\n"
             "ready = os.environ['READY_FILE']\n"
             "release = os.environ['RELEASE_FILE']\n"
+            "armed = os.environ['DIRECT_ARMED_FILE']\n"
             "mode = os.environ['MODE']\n"
             "open(direct_pid, 'w').write(str(os.getpid()))\n"
             "pid = os.fork()\n"
@@ -1311,6 +1313,7 @@ class CliScenarios(unittest.TestCase):
             "    if time.monotonic() > deadline:\n"
             "        os._exit(3)\n"
             "    time.sleep(0.005)\n"
+            "open(armed, 'w').write('armed')\n"
             "if mode == 'exit':\n"
             "    open(os.environ['DIRECT_EXIT_FILE'], 'w').write('exited')\n"
             "    sys.stdout.write('partial'); sys.stdout.flush()\n"
@@ -1326,6 +1329,7 @@ class CliScenarios(unittest.TestCase):
                 ready_file = directory / "ready"
                 release_file = directory / "release"
                 direct_exit_file = directory / "direct-exit"
+                direct_armed_file = directory / "direct-armed"
                 env = {
                     **os.environ,
                     "DIRECT_PID_FILE": str(direct_pid_file),
@@ -1333,16 +1337,39 @@ class CliScenarios(unittest.TestCase):
                     "READY_FILE": str(ready_file),
                     "RELEASE_FILE": str(release_file),
                     "DIRECT_EXIT_FILE": str(direct_exit_file),
+                    "DIRECT_ARMED_FILE": str(direct_armed_file),
                     "MODE": mode,
                 }
                 done = threading.Event()
                 outcome = {}
                 spawned = []
                 real_popen = subprocess.Popen
+                startup_watchdog = 5.0
+
+                def wait_for(path, label):
+                    while not path.exists():
+                        if time.monotonic() > startup_deadline:
+                            raise RuntimeError(f"startup watchdog expired waiting for {label}")
+                        time.sleep(0.005)
 
                 def recording_popen(command, **kwargs):
+                    nonlocal startup_deadline
                     process = real_popen(command, **kwargs)
                     spawned.append(process)
+                    startup_deadline = time.monotonic() + startup_watchdog
+                    wait_for(ready_file, "grandchild writer readiness")
+                    wait_for(direct_armed_file, "direct child readiness")
+                    if mode == "exit":
+                        wait_for(direct_exit_file, "direct child exit")
+                        while process.poll() is None:
+                            if time.monotonic() > startup_deadline:
+                                raise RuntimeError("startup watchdog expired waiting for direct child exit")
+                            time.sleep(0.005)
+                    elif process.poll() is not None:
+                        raise RuntimeError("direct child exited before the running-mode gate")
+                    writer_pid = int(ready_file.read_text(encoding="utf-8"))
+                    os.kill(writer_pid, 0)
+                    outcome["gate_released_at"] = time.monotonic()
                     return process
 
                 def run_runner():
@@ -1354,27 +1381,26 @@ class CliScenarios(unittest.TestCase):
                         )
                     except BaseException as error:
                         outcome["error"] = error
-                    outcome["elapsed"] = time.monotonic() - started
+                    outcome["finished_at"] = time.monotonic()
+                    outcome["elapsed"] = outcome["finished_at"] - started
                     done.set()
 
                 worker = threading.Thread(target=run_runner, daemon=True)
                 direct_pid = grandchild_pid = None
+                startup_deadline = 0.0
                 try:
                     with patch("babojubus.prepare.subprocess.Popen", side_effect=recording_popen):
                         worker.start()
-                        # Synchronize on the grandchild writer being ready before release.
-                        watchdog_deadline = time.monotonic() + 4.0
-                        while not ready_file.exists():
-                            if time.monotonic() > watchdog_deadline:
-                                self.fail("grandchild writer did not become ready")
-                            time.sleep(0.005)
-                        self.assertTrue(done.wait(timeout=4.0), "runner did not return to watchdog")
+                        # Independent watchdog around the gated runner thread.
+                        self.assertTrue(done.wait(timeout=8.0), "runner did not return to watchdog")
                     direct_pid = int(direct_pid_file.read_text(encoding="utf-8"))
                     grandchild_pid = int(ready_file.read_text(encoding="utf-8"))
                     self.assertIsInstance(outcome.get("error"), subprocess.TimeoutExpired)
                     self.assertNotIn("value", outcome)
-                    self.assertGreaterEqual(outcome["elapsed"], timeout * 0.8)
-                    self.assertLess(outcome["elapsed"], timeout + 0.8)
+                    self.assertIn("gate_released_at", outcome)
+                    cleanup_elapsed = outcome["finished_at"] - outcome["gate_released_at"]
+                    self.assertGreaterEqual(cleanup_elapsed, timeout * 0.8)
+                    self.assertLess(cleanup_elapsed, timeout + 0.8)
                     self.assertEqual(len(spawned), 1)
                     direct = spawned[0]
                     if mode == "exit":
@@ -1388,30 +1414,44 @@ class CliScenarios(unittest.TestCase):
                     # The grandchild writer is still alive and has not been released yet.
                     os.kill(grandchild_pid, 0)
                 finally:
-                    release_file.write_text("release", encoding="utf-8")
-                    for pid in (grandchild_pid, direct_pid):
-                        if pid is None:
+                    try:
+                        release_file.write_text("release", encoding="utf-8")
+                    except OSError:
+                        pass
+                    for process in spawned:
+                        try:
+                            if process.poll() is None:
+                                process.kill()
+                            process.wait(timeout=1.0)
+                        except (subprocess.TimeoutExpired, OSError):
                             try:
-                                if ready_file.exists():
-                                    pid = int(ready_file.read_text(encoding="utf-8"))
-                                elif direct_pid_file.exists():
-                                    pid = int(direct_pid_file.read_text(encoding="utf-8"))
-                            except (OSError, ValueError):
-                                pid = None
-                        if pid is not None:
-                            deadline = time.monotonic() + 2.0
-                            while time.monotonic() < deadline:
-                                try:
-                                    os.kill(pid, 0)
-                                except ProcessLookupError:
+                                process.kill()
+                            except OSError:
+                                pass
+                    writer_pid = grandchild_pid
+                    if writer_pid is None:
+                        for candidate in (ready_file, grandchild_pid_file):
+                            try:
+                                if candidate.exists():
+                                    writer_pid = int(candidate.read_text(encoding="utf-8"))
                                     break
-                                time.sleep(0.01)
-                            else:
-                                try:
-                                    os.kill(pid, 9)
-                                except ProcessLookupError:
-                                    pass
+                            except (OSError, ValueError):
+                                continue
+                    if writer_pid is not None:
+                        deadline = time.monotonic() + 2.0
+                        while time.monotonic() < deadline:
+                            try:
+                                os.kill(writer_pid, 0)
+                            except ProcessLookupError:
+                                break
+                            time.sleep(0.01)
+                        else:
+                            try:
+                                os.kill(writer_pid, 9)
+                            except ProcessLookupError:
+                                pass
 
+    @unittest.skipUnless(os.name == "posix", "POSIX selector setup path test")
     def test_bounded_runner_selector_setup_failure_cleans_process_and_streams(self):
         from babojubus import prepare as prepare_module
 
@@ -1537,6 +1577,72 @@ class CliScenarios(unittest.TestCase):
                 [sys.executable, "-c", "import sys;sys.stdout.write('x'*64);sys.stderr.write('y'*33)"],
                 env=env, timeout=5, max_stdout=64, stdout_message="stdout limit", max_stderr=32,
             )
+
+    def test_bounded_runner_ambiguous_post_native_reader_start_does_not_close_stream(self):
+        from babojubus import prepare as prepare_module
+
+        release = threading.Event()
+
+        class BlockingStream:
+            def __init__(self):
+                self.closed = False
+
+            def read(self, size):
+                release.wait(timeout=5)
+                return b""
+
+            def close(self):
+                self.closed = True
+
+        class FakeProcess:
+            def __init__(self, stdout, stderr):
+                self.stdout = stdout
+                self.stderr = stderr
+                self.returncode = None
+                self.killed = False
+
+            def poll(self):
+                return self.returncode
+
+            def kill(self):
+                self.killed = True
+                self.returncode = -9
+
+            def wait(self, timeout=None):
+                if self.returncode is None:
+                    raise subprocess.TimeoutExpired("fake", timeout or 0)
+                return self.returncode
+
+        stdout = BlockingStream()
+        stderr = BlockingStream()
+        process = FakeProcess(stdout, stderr)
+        real_start = threading.Thread.start
+
+        def start_then_interrupt(thread):
+            real_start(thread)
+            raise KeyboardInterrupt("post-native-start interruption")
+
+        started = time.monotonic()
+        try:
+            with patch("babojubus.prepare.os.name", "nt"), \
+                    patch("babojubus.prepare.subprocess.Popen", return_value=process), \
+                    patch("babojubus.prepare.threading.Thread.start", start_then_interrupt):
+                with self.assertRaisesRegex(KeyboardInterrupt, "post-native-start interruption"):
+                    prepare_module._run_bounded(
+                        ["fake"], env={}, timeout=1, max_stdout=100, stdout_message="too big",
+                    )
+            self.assertLess(time.monotonic() - started, 1.0)
+            self.assertTrue(process.killed)
+            self.assertTrue(stderr.closed)
+            # The native reader may own stdout even though start() raised; never close it synchronously.
+            self.assertFalse(stdout.closed)
+            release.set()
+            deadline = time.monotonic() + 2.0
+            while not stdout.closed and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(stdout.closed)
+        finally:
+            release.set()
 
     def test_bounded_runner_non_posix_fallback_waits_bounded_without_supervisor_close(self):
         from babojubus.prepare import _run_bounded

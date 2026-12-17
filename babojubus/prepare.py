@@ -179,6 +179,25 @@ def _run_bounded_threads(
                 if entry["error"] is not None or entry["oversized"] or not entry["eof"]:
                     abort_event.set()
 
+    def launch_ambiguous(thread: threading.Thread, launched: threading.Event) -> bool:
+        try:
+            if launched.is_set() or thread.is_alive() or thread.ident is not None:
+                return True
+        except BaseException:
+            return True
+        # On CPython, a native thread may already exist in threading's limbo/active
+        # table even if start() raised before the managed started event was set.
+        try:
+            limbo = getattr(threading, "_limbo", None)
+            active = getattr(threading, "_active", None)
+            if limbo is not None and thread in limbo.values():
+                return True
+            if active is not None and thread in active.values():
+                return True
+        except BaseException:
+            return True
+        return False
+
     threads: list[threading.Thread] = []
     timed_out = False
     try:
@@ -186,13 +205,26 @@ def _run_bounded_threads(
             ("stdout", process.stdout, max_stdout),
             ("stderr", process.stderr, max_stderr),
         ):
-            thread = threading.Thread(target=drain, args=(stream, limit, key), daemon=True)
-            state["owners"][key] = "reader"
+            launched = threading.Event()
+
+            def launch(stream=stream, limit=limit, key=key, launched=launched) -> None:
+                launched.set()
+                drain(stream, limit, key)
+
+            thread = threading.Thread(target=launch, daemon=True)
+            state["owners"][key] = "starting"
             try:
                 thread.start()
             except BaseException:
-                state["owners"][key] = "supervisor"
+                if launch_ambiguous(thread, launched):
+                    # Native reader may already own the stream. Keep it out of the
+                    # supervisor's synchronous close path and join it only boundedly.
+                    state["owners"][key] = "uncertain"
+                    threads.append(thread)
+                else:
+                    state["owners"][key] = "supervisor"
                 raise
+            state["owners"][key] = "reader"
             threads.append(thread)
         while True:
             with lock:
