@@ -1038,6 +1038,154 @@ class CliScenarios(unittest.TestCase):
         with patch("babojubus.__main__.load_bundled_catalog", side_effect=ValueError("Invalid catalog")):
             self.assertEqual(self.cli("models", "--json", exit_code=2)["error"]["code"], "INVALID_INPUT")
 
+    def test_rejected_raw_dispatch_has_no_store_side_effects(self):
+        self.write_config(workers={"dot": {}})
+        legacy = self.root / "legacy.json"
+        legacy.write_text(json.dumps({
+            "role": "reviewer", "project": "demo", "instruction": "Review",
+            "allowed_paths": ["a"], "artifacts": {"a": "example"},
+        }), encoding="utf-8")
+        args = ("dispatch", "batch", "--worker", "dot", "--channel", "none", "--task", legacy)
+        self.assertEqual(
+            self.cli(*args, exit_code=2, json_errors=False),
+            "Legacy task format; prepare and approve a new v2 task.\n",
+        )
+        self.assertFalse(self.database.exists())
+
+        self.database.write_bytes(b"existing-store-sentinel")
+        self.assertEqual(
+            self.cli(*args, exit_code=2, json_errors=False),
+            "Legacy task format; prepare and approve a new v2 task.\n",
+        )
+        self.assertEqual(self.database.read_bytes(), b"existing-store-sentinel")
+        self.database.unlink()
+
+        valid = self.root / "valid.json"
+        valid.write_text(json.dumps({
+            "task_version": 2, "project": "demo", "instruction": "Review",
+            "model": "m", "effort": "high", "allowed_paths": ["a"], "artifacts": {"a": "example"},
+        }), encoding="utf-8")
+        self.assertEqual(
+            self.cli(
+                "dispatch", "batch", "--worker", "dot", "--channel", "none",
+                "--task", valid, "--task", legacy, exit_code=2, json_errors=False,
+            ),
+            "Legacy task format; prepare and approve a new v2 task.\n",
+        )
+        self.assertFalse(self.database.exists())
+
+    @unittest.skipUnless(os.name == "posix", "POSIX workspace preparation")
+    def test_prepare_bounds_spec_instruction_and_attachment_reads(self):
+        repo = _init_tiny_repo(self.root)
+        request = self.root / "review.md"
+        request.write_text("Review.", encoding="utf-8")
+        spec = self.root / "tasks.json"
+        spec.write_text(json.dumps([{
+            "project": "example", "model": "gpt-6.2-astra",
+            "instruction_file": "review.md", "include": ["app.py"],
+        }]), encoding="utf-8")
+        with patch("babojubus.prepare.MAX_SPEC_BYTES", 8), \
+                patch("babojubus.prepare._PinnedSource", side_effect=AssertionError("Read Git source")):
+            diagnostic = self.cli(
+                "prepare", "--repo", repo, "--base", "HEAD", "--tasks-file", spec,
+                "--output-workspace", exit_code=2, json_errors=False,
+            )
+        self.assertIn("Task spec file exceeds the allowed size.", diagnostic)
+
+        request.write_bytes(b"x" * 100)
+        with patch("babojubus.prepare.MAX_INSTRUCTION_BYTES", 16), \
+                patch("babojubus.prepare._PinnedSource", side_effect=AssertionError("Read Git source")):
+            diagnostic = self.cli(
+                "prepare", "--repo", repo, "--project", "example", "--model", "gpt-6.2-astra",
+                "--instruction-file", request, "--base", "HEAD", "--include", "app.py",
+                exit_code=2, json_errors=False,
+            )
+        self.assertIn("Instruction exceeds the allowed size.", diagnostic)
+
+        request.write_text("Review.", encoding="utf-8")
+        attachment = self.root / "big-note.txt"
+        attachment.write_bytes(b"x" * 1000)
+        real_open = Path.open
+        read_sizes = []
+
+        class Tracking:
+            def __init__(self, handle):
+                self._handle = handle
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self._handle.close()
+
+            def read(self, size=-1):
+                read_sizes.append(size)
+                return self._handle.read(size)
+
+        def tracking_open(path, mode="r", *args, **kwargs):
+            handle = real_open(path, mode, *args, **kwargs)
+            if path == attachment:
+                return Tracking(handle)
+            return handle
+
+        with patch.object(Path, "open", tracking_open), \
+                patch("babojubus.prepare.MAX_ARTIFACT_BYTES", 200):
+            diagnostic = self.cli(
+                "prepare", "--repo", repo, "--project", "example", "--model", "gpt-6.2-astra",
+                "--instruction-file", request, "--base", "HEAD", "--head", "HEAD",
+                "--include", "app.py", "--artifact", f"notes.txt={attachment}",
+                exit_code=2, json_errors=False,
+            )
+        self.assertIn("within 512 KiB", diagnostic)
+        self.assertTrue(read_sizes)
+        self.assertTrue(all(0 <= size <= 201 for size in read_sizes), read_sizes)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX Git and workspace preparation")
+    def test_prepare_bounds_git_blob_and_diff_outputs(self):
+        from babojubus import prepare as prepare_module
+
+        repo = _init_tiny_repo(self.root, filenames=("large.py",), commits=1)
+        git_env = _isolated_git_env()
+        (repo / "large.py").write_text("x" * 4096, encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "large.py"], env=git_env, check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-qm", "large"], env=git_env, check=True)
+        request = self.root / "review.md"
+        request.write_text("Review.", encoding="utf-8")
+        calls = []
+        original_run = prepare_module._run_bounded
+
+        def record_run(command, **kwargs):
+            calls.append((list(command), kwargs.get("max_stdout")))
+            return original_run(command, **kwargs)
+
+        with patch("babojubus.prepare.MAX_ARTIFACT_BYTES", 256), \
+                patch.object(prepare_module, "_run_bounded", side_effect=record_run):
+            diagnostic = self.cli(
+                "prepare", "--repo", repo, "--project", "example", "--model", "gpt-6.2-astra",
+                "--instruction-file", request, "--base", "HEAD", "--head", "HEAD",
+                "--include", "large.py", exit_code=2, json_errors=False,
+            )
+        self.assertIn("within 512 KiB", diagnostic)
+        blob_limits = [limit for command, limit in calls if "cat-file" in command]
+        self.assertTrue(blob_limits)
+        self.assertTrue(all(limit is not None and limit <= 256 for limit in blob_limits), blob_limits)
+
+        subprocess.run(["git", "-C", str(repo), "rm", "-q", "large.py"], env=git_env, check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-qm", "delete"], env=git_env, check=True)
+        calls.clear()
+        with patch("babojubus.prepare.MAX_ARTIFACT_BYTES", 256), \
+                patch.object(prepare_module, "_run_bounded", side_effect=record_run):
+            diagnostic = self.cli(
+                "prepare", "--repo", repo, "--project", "example", "--model", "gpt-6.2-astra",
+                "--instruction-file", request, "--base", "HEAD~1", "--head", "HEAD",
+                "--include", "large.py", exit_code=2, json_errors=False,
+            )
+        self.assertIn("within 512 KiB", diagnostic)
+        diff_limits = [limit for command, limit in calls if "--patch-with-raw" in command]
+        self.assertTrue(diff_limits)
+        self.assertTrue(all(limit is not None and limit < 4096 for limit in diff_limits), diff_limits)
+
+
 
 if __name__ == "__main__":
     unittest.main()

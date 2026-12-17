@@ -7,7 +7,7 @@ import threading
 import unittest
 from contextlib import closing, contextmanager
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from pydantic import ValidationError
 
@@ -120,6 +120,39 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
         changed = TASK.model_copy(update={"instruction": "Different instruction."})
         with self.assertRaisesRegex(Exception, "already used for a different submission"):
             self.queue.enqueue("v2-batch", "dot", [changed], "none")
+
+    def test_malformed_claimed_payload_blocks_progress_without_lease_change(self):
+        for name, payload in (
+            ("legacy", {
+                "role": "reviewer", "project": "Example", "instruction": "Review.",
+                "allowed_paths": ["main.py"], "artifacts": {"main.py": "pass\n"},
+            }),
+            ("invalid-v2", {
+                "task_version": 2, "role": "reviewer", "project": "Example", "instruction": "Review.",
+                "allowed_paths": ["main.py"], "artifacts": {"main.py": "pass\n"},
+            }),
+        ):
+            with self.subTest(case=name):
+                claim = self.claim_one(f"malformed-{name}")
+                task_id, token = claim["task_id"], claim["claim_token"]
+                with closing(sqlite3.connect(self.database)) as db, db:
+                    db.execute("UPDATE tasks SET payload = ? WHERE id = ?", (json.dumps(payload), task_id))
+                before = self.queue.status(f"malformed-{name}")["tasks"][0]
+                self.now = claim["lease_until"] - 30
+                with self.assertRaises(ValueError):
+                    self.queue.progress("dot", task_id, token, "Still reviewing")
+                after = self.queue.status(f"malformed-{name}")["tasks"][0]
+                self.assertEqual(after, before)
+                self.assertEqual(after["lease_until"], claim["lease_until"])
+                self.assertIsNone(after["progress"])
+
+    def test_task_artifact_budget_checks_incremental_utf8_bytes(self):
+        with patch("babojubus.queue.MAX_ARTIFACT_BYTES", 10):
+            with self.assertRaisesRegex(ValueError, "within 512 KiB"):
+                Task(task_version=2, project="Example", instruction="Review.", model="m",
+                     effort="high", allowed_paths=["a"], artifacts={"a": "é" * 6})
+            Task(task_version=2, project="Example", instruction="Review.", model="m",
+                 effort="high", allowed_paths=["a"], artifacts={"a": "é" * 5})
 
     def test_reclaim_replaces_token_and_preserves_revision(self):
         first = self.claim_one()

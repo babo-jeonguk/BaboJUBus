@@ -472,6 +472,73 @@ class EventSubscriptionsTests(unittest.IsolatedAsyncioTestCase):
             release.set()
             await asyncio.gather(pending, return_exceptions=True)
 
+    async def test_unrelated_schema_objects_are_never_initialized(self):
+        root = Path(self.store.database).parent
+        cases = {
+            "view": "CREATE VIEW unrelated AS SELECT 1",
+            "trigger-table": (
+                "CREATE TABLE unrelated (x INTEGER);"
+                "CREATE TRIGGER unrelated_trigger AFTER INSERT ON unrelated BEGIN SELECT 1; END;"
+            ),
+            "literal-prefix-table": "CREATE TABLE sqliteXevil (x INTEGER)",
+            "index-table": "CREATE TABLE unrelated (id INTEGER); CREATE INDEX unrelated_idx ON unrelated(id)",
+        }
+        for name, script in cases.items():
+            with self.subTest(case=name):
+                database = str(root / f"{name}.sqlite")
+                with closing(sqlite3.connect(database)) as db, db:
+                    db.executescript(script)
+                    objects_before = list(db.execute(
+                        "SELECT type, name FROM sqlite_schema ORDER BY type, name",
+                    ))
+                raw_before = Path(database).read_bytes()
+                with self.assertRaisesRegex(ValueError, "Legacy queue database format"):
+                    _Store(database)
+                self.assertEqual(Path(database).read_bytes(), raw_before)
+                with closing(sqlite3.connect(database)) as db:
+                    self.assertEqual(
+                        list(db.execute("SELECT type, name FROM sqlite_schema ORDER BY type, name")),
+                        objects_before,
+                    )
+
+    async def test_malformed_v2_schema_is_rejected_without_repair(self):
+        root = Path(self.store.database).parent
+        cases = {
+            "missing-column": (
+                'DROP TABLE tasks; '
+                'CREATE TABLE tasks ('
+                'id TEXT PRIMARY KEY, batch TEXT NOT NULL, worker TEXT NOT NULL, payload TEXT NOT NULL, '
+                "state TEXT NOT NULL DEFAULT 'queued', revision INTEGER NOT NULL DEFAULT 1, "
+                'claim_token TEXT, claimed_at INTEGER, lease_until INTEGER, result TEXT); '
+                'CREATE INDEX worker_queue ON tasks(worker, state, batch)'
+            ),
+            "missing-index": "DROP INDEX worker_queue",
+            "missing-unique": (
+                'DROP TABLE notifications; '
+                'CREATE TABLE notifications ('
+                'id TEXT PRIMARY KEY, event TEXT NOT NULL, batch TEXT NOT NULL, worker TEXT NOT NULL, '
+                'kind TEXT NOT NULL, channel TEXT NOT NULL, task TEXT, '
+                "state TEXT NOT NULL DEFAULT 'pending', detail TEXT, updated_at INTEGER NOT NULL)"
+            ),
+            "extra-trigger": (
+                'CREATE TRIGGER unexpected AFTER INSERT ON tasks BEGIN SELECT 1; END'
+            ),
+            "wrong-index-columns": (
+                'DROP INDEX event_verifications_age; '
+                'CREATE INDEX event_verifications_age ON event_verifications(worker)'
+            ),
+        }
+        for name, mutation in cases.items():
+            with self.subTest(case=name):
+                database = str(root / f"malformed-{name}.sqlite")
+                _Store(database)
+                with closing(sqlite3.connect(database)) as db, db:
+                    db.executescript(mutation)
+                raw_before = Path(database).read_bytes()
+                with self.assertRaisesRegex(ValueError, "Unrecognized v2 queue database schema"):
+                    _Store(database)
+                self.assertEqual(Path(database).read_bytes(), raw_before)
+
     async def test_legacy_and_unknown_databases_are_rejected_without_mutation(self):
         database = str(Path(self.store.database).with_name("pre-upgrade.sqlite"))
         with closing(sqlite3.connect(database)) as db, db:

@@ -26,6 +26,8 @@ Clock = Callable[[], float]
 Parallelism = 6
 LEGACY_TASK_ERROR: Final = "Legacy task format; prepare and approve a new v2 task."
 MAX_TASK_PATHS = 100
+MAX_ARTIFACT_BYTES: Final = 512 * 1024
+_UTF8_CHUNK_CHARS = 8192
 DIFF_ARTIFACT = ".dot-bridge/diff.patch"
 Instruction = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=16000)]
 TerminalOutcome = Literal["completed", "unverified", "blocked"]
@@ -106,8 +108,13 @@ class Task(BaseModel):
             match = re.match(r"Base commit ([0-9a-f]+)\nHead commit ([0-9a-f]+)\n", diff)
             if not match or len(match.group(1)) not in (40, 64) or len(match.group(1)) != len(match.group(2)):
                 raise ValueError("committed_paths requires a valid prepared diff preamble.")
-        if sum(len(content.encode()) for content in self.artifacts.values()) > 512 * 1024:
-            raise ValueError("Keep the task's text artifacts within 512 KiB.")
+        total_bytes = 0
+        for content in self.artifacts.values():
+            for start in range(0, len(content), _UTF8_CHUNK_CHARS):
+                chunk = content[start:start + _UTF8_CHUNK_CHARS]
+                total_bytes += len(chunk.encode("utf-8"))
+                if total_bytes > MAX_ARTIFACT_BYTES:
+                    raise ValueError("Keep the task's text artifacts within 512 KiB.")
         return self
 
     @model_serializer(mode="wrap")
@@ -436,6 +443,9 @@ class _Claims:
             self._live(task)
             or (allow_terminal and task["state"] in TERMINAL_STATES)
         ):
+            # Every claim-bound operation, including progress renewal, must prove the stored
+            # task is readable before mutating or renewing its lease.
+            _stored_task(task["payload"])
             return task
         raise BridgeRejection("Task claim is invalid, reassigned, expired, or already finished.")
 

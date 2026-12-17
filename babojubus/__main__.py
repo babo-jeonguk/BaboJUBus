@@ -22,16 +22,21 @@ from .queue import Queue, Task, parse_task_json
 from .server import dispatcher_server, worker_server
 
 
-async def dispatch(args, dispatcher: Dispatcher):
+def load_dispatch_tasks(args) -> list[Task]:
     sources = args.task or ["-"]
     if sources.count("-") > 1:
         raise ValueError("Read at most one task from stdin.")
     if "-" in sources and hasattr(sys.stdin, "reconfigure"):
         sys.stdin.reconfigure(encoding="utf-8")
-    tasks = [
+    return [
         parse_task_json(sys.stdin.read() if source == "-" else Path(source).read_bytes())
         for source in sources
     ]
+
+
+async def dispatch(args, dispatcher: Dispatcher, tasks: list[Task] | None = None):
+    if tasks is None:
+        tasks = load_dispatch_tasks(args)
     return await dispatcher.batch_send(args.batch_id, args.worker, tasks, channel=args.channel)
 
 
@@ -236,6 +241,7 @@ def main():
             config_path = Path(resolve_config_path(args.config))
         config = Config.load(config_path)
         clock = time.time
+        dispatch_tasks = load_dispatch_tasks(args) if args.command == "dispatch" else None
         store = _Store(config.database)
         queue = Queue(store, config.lease_seconds, clock=clock)
         events = EventSubscriptions(store, clock=clock)
@@ -249,7 +255,10 @@ def main():
             if args.command == "dispatcher":
                 dispatcher_server(dispatcher).run(transport="stdio")
             elif args.command == "dispatch":
-                print(json.dumps(asyncio.run(dispatch(args, dispatcher)), ensure_ascii=False, indent=2))
+                print(json.dumps(
+                    asyncio.run(dispatch(args, dispatcher, dispatch_tasks)),
+                    ensure_ascii=False, indent=2,
+                ))
             elif args.command == "submit":
                 print(json.dumps(
                     asyncio.run(dispatcher.batch_send(**send_args)),

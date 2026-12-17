@@ -176,7 +176,16 @@ class CliConfigTests(unittest.TestCase):
                         stack.enter_context(patch.object(cli, "worker_server", worker_server))
                         stack.enter_context(patch.object(cli, "dispatch", dispatch))
                         stack.enter_context(patch.object(cli.Dispatcher, "batch_status", batch_status))
-                        code, out, err = self._run_main(["babojubus", "--config", config_name, *command])
+                        stdin = b""
+                        if command[0] == "dispatch":
+                            stdin = json.dumps({
+                                "task_version": 2, "project": "Example", "instruction": "Review.",
+                                "model": "gpt-6.3-astra", "effort": "high",
+                                "allowed_paths": ["main.py"], "artifacts": {"main.py": "pass\n"},
+                            }).encode("utf-8")
+                        code, out, err = self._run_main(
+                            ["babojubus", "--config", config_name, *command], stdin=stdin,
+                        )
                 finally:
                     os.chdir(previous_cwd)
 

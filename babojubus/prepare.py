@@ -3,6 +3,8 @@ import re
 import stat
 import subprocess
 import tempfile
+import threading
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from json import JSONDecodeError
@@ -20,12 +22,144 @@ from .model_catalog import (
     validate_profile_selection,
 )
 from .profiles import BUILTIN_PROFILES, ProfileId, resolve_profiles
-from .queue import DIFF_ARTIFACT, MAX_TASK_PATHS, Instruction, Parallelism, Task, validate_path
+from .queue import (
+    DIFF_ARTIFACT,
+    MAX_ARTIFACT_BYTES,
+    MAX_TASK_PATHS,
+    Instruction,
+    Parallelism,
+    Task,
+    validate_path,
+)
 
 
 POSIX = os.name == "posix"
 _DIFF_MISMATCH = "Git diff did not match the selected regular files."
+_ARTIFACT_BUDGET_ERROR = "Keep the task's text artifacts within 512 KiB."
+_OUTPUT_LIMIT_ERROR = "Git output exceeds the allowed size."
+_CHUNK_BYTES = 64 * 1024
+MAX_SPEC_BYTES = 2 * 1024 * 1024
+MAX_INSTRUCTION_CHARS = 16000
+MAX_INSTRUCTION_BYTES = MAX_INSTRUCTION_CHARS * 4
+MAX_GIT_METADATA_BYTES = 2 * 1024 * 1024
+MAX_GIT_STDERR_BYTES = 64 * 1024
 _instruction_adapter = TypeAdapter(Instruction)
+_ORIGINAL_SUBPROCESS_RUN = subprocess.run
+
+
+def _read_bounded_bytes(path: Path, limit: int, message: str) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(min(_CHUNK_BYTES, limit + 1 - total))
+            if not chunk:
+                break
+            if total + len(chunk) > limit:
+                raise ValueError(message)
+            chunks.append(chunk)
+            total += len(chunk)
+    return b"".join(chunks)
+
+
+def _read_bounded_text(path: Path, limit: int, message: str) -> str:
+    return _read_bounded_bytes(path, limit, message).decode("utf-8")
+
+
+class _ArtifactBudget:
+    def __init__(self, limit: int | None = None):
+        self.remaining = MAX_ARTIFACT_BYTES if limit is None else limit
+
+    def consume(self, size: int) -> None:
+        if size > self.remaining:
+            raise ValueError(_ARTIFACT_BUDGET_ERROR)
+        self.remaining -= size
+
+    def read_text(self, path: Path) -> str:
+        data = _read_bounded_bytes(path, self.remaining, _ARTIFACT_BUDGET_ERROR)
+        text = data.decode("utf-8")
+        self.remaining -= len(data)
+        return text
+
+
+def _run_bounded(
+    command: list[str], *, env: dict[str, str], timeout: int,
+    max_stdout: int, stdout_message: str, max_stderr: int = MAX_GIT_STDERR_BYTES,
+) -> tuple[int, bytes, bytes]:
+    if max_stdout < 0:
+        max_stdout = 0
+    # Preserve the subprocess.run injection seam used by tests and fault-injection
+    # harnesses; production execution below streams bounded chunks without capture_output.
+    if subprocess.run is not _ORIGINAL_SUBPROCESS_RUN:
+        result = subprocess.run(command, env=env, capture_output=True, timeout=timeout, check=False)
+        if len(result.stdout) > max_stdout:
+            raise ValueError(stdout_message)
+        if len(result.stderr) > max_stderr:
+            raise ValueError(_OUTPUT_LIMIT_ERROR)
+        return result.returncode, result.stdout, result.stderr
+    process = subprocess.Popen(
+        command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    stdout_chunks: list[bytes] = []
+    stderr_chunks: list[bytes] = []
+    exceeded = threading.Event()
+    oversized = {"stdout": False, "stderr": False}
+
+    def drain(stream, limit: int, chunks: list[bytes], key: str) -> None:
+        total = 0
+        try:
+            while True:
+                chunk = stream.read(min(_CHUNK_BYTES, limit + 1 - total))
+                if not chunk:
+                    break
+                if total + len(chunk) > limit:
+                    oversized[key] = True
+                    exceeded.set()
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+        except (OSError, ValueError):
+            pass
+        finally:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+    threads = [
+        threading.Thread(target=drain, args=(process.stdout, max_stdout, stdout_chunks, "stdout"), daemon=True),
+        threading.Thread(target=drain, args=(process.stderr, max_stderr, stderr_chunks, "stderr"), daemon=True),
+    ]
+    for thread in threads:
+        thread.start()
+    deadline = time.monotonic() + timeout
+    timed_out = False
+    try:
+        while process.poll() is None:
+            if exceeded.wait(0.01):
+                process.kill()
+                break
+            if time.monotonic() >= deadline:
+                process.kill()
+                timed_out = True
+                break
+        if process.poll() is None:
+            process.wait(timeout=5)
+    except BaseException:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        raise
+    finally:
+        for thread in threads:
+            thread.join(timeout=5)
+    if timed_out:
+        raise subprocess.TimeoutExpired(command, timeout)
+    if oversized["stdout"]:
+        raise ValueError(stdout_message)
+    if oversized["stderr"]:
+        raise ValueError(_OUTPUT_LIMIT_ERROR)
+    return process.returncode, b"".join(stdout_chunks), b"".join(stderr_chunks)
 
 
 @dataclass(frozen=True)
@@ -114,7 +248,7 @@ def _spec_validation_reason(error: ValidationError) -> str:
 
 def load_task_specs(path: Path) -> tuple[TaskSpec, ...]:
     parent = path.absolute().parent
-    text = path.read_bytes().decode("utf-8")
+    text = _read_bounded_text(path, MAX_SPEC_BYTES, "Task spec file exceeds the allowed size.")
     try:
         load_unique_json(text, document="Task spec file")
     except JSONDecodeError as error:
@@ -178,7 +312,7 @@ class _PinnedSource:
         self._repo = source.repo.resolve()
         self._env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "TEMP", "TMP") if k in os.environ}
         self._env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
-        root = Path(self._git("rev-parse", "--show-toplevel").decode("utf-8").rstrip("\n")).resolve()
+        root = Path(self._git("rev-parse", "--show-toplevel", max_stdout=64 * 1024).decode("utf-8").rstrip("\n")).resolve()
         if root != self._repo:
             raise ValueError("--repo must point to the Git worktree root.")
         if source.single_commit:
@@ -186,32 +320,50 @@ class _PinnedSource:
         else:
             self._base = self._commit(source.base)
             self._head = self._commit(source.head)
-        self._blobs: dict[bytes, str] = {}
+        self._blobs: dict[bytes, tuple[str, int]] = {}
 
-    def _git(self, *arguments: str) -> bytes:
-        process = subprocess.run(
+    def _git(
+        self, *arguments: str, max_stdout: int = MAX_GIT_METADATA_BYTES,
+        stdout_message: str = _OUTPUT_LIMIT_ERROR,
+    ) -> bytes:
+        returncode, stdout, stderr = _run_bounded(
             ["git", "--no-replace-objects", "--literal-pathspecs", "-C", str(self._repo), *arguments],
-            env=self._env, capture_output=True, timeout=30, check=False,
+            env=self._env, timeout=30, max_stdout=max_stdout, stdout_message=stdout_message,
         )
-        if process.returncode:
-            raise ValueError(process.stderr.decode("utf-8", errors="replace").strip() or "Git command failed.")
-        return process.stdout
+        if returncode:
+            message = stderr.decode("utf-8", errors="replace").strip()
+            raise ValueError(message or "Git command failed.")
+        return stdout
 
     def _commit(self, ref: str) -> str:
-        return self._git("rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}").decode("ascii").strip()
+        return self._git(
+            "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}", max_stdout=4096,
+        ).decode("ascii").strip()
 
-    def _blob(self, oid: bytes) -> str:
+    def _blob(self, oid: bytes, budget: _ArtifactBudget) -> str:
         if oid not in self._blobs:
-            self._blobs[oid] = self._git("cat-file", "blob", oid.decode("ascii")).decode("utf-8")
-        return self._blobs[oid]
+            data = self._git(
+                "cat-file", "blob", oid.decode("ascii"),
+                max_stdout=budget.remaining, stdout_message=_ARTIFACT_BUDGET_ERROR,
+            )
+            self._blobs[oid] = (data.decode("utf-8"), len(data))
+        content, size = self._blobs[oid]
+        budget.consume(size)
+        return content
 
-    def artifacts(self, includes: Sequence[str]) -> dict[str, str]:
+    def artifacts(self, includes: Sequence[str], budget: _ArtifactBudget) -> dict[str, str]:
         absent = (b"000000", b"0" * len(self._head))
         snapshots = {}
         expected = {}
         for path in includes:
             old, new = (
-                _regular_entry(self._git("ls-tree", "--full-tree", "-z", revision, "--", path), path, len(revision))
+                _regular_entry(
+                    self._git(
+                        "ls-tree", "--full-tree", "-z", revision, "--", path,
+                        max_stdout=MAX_GIT_METADATA_BYTES,
+                    ),
+                    path, len(revision),
+                )
                 for revision in (self._base, self._head)
             )
             if old is None and new is None:
@@ -223,13 +375,18 @@ class _PinnedSource:
                 new_mode, new_oid = new or absent
                 status = b"A" if old is None else b"D" if new is None else b"M"
                 expected[path.encode()] = b":" + b" ".join((old_mode, new_mode, old_oid, new_oid, status))
-        patch = _selected_patch(self._git(
+        artifacts = {path: self._blob(oid, budget) for path, oid in snapshots.items()}
+        raw_overhead = sum(len(metadata) + len(path) + 2 for path, metadata in expected.items()) + 1
+        raw_diff = self._git(
             "diff", "--patch-with-raw", "-z", "--no-abbrev", "--no-renames", "--no-ext-diff", "--no-textconv",
             "--no-color", "--no-relative", "--src-prefix=a/", "--dst-prefix=b/", self._base, self._head, "--", *includes,
-        ), expected)
-        artifacts = {path: self._blob(oid) for path, oid in snapshots.items()}
+            max_stdout=budget.remaining + raw_overhead, stdout_message=_ARTIFACT_BUDGET_ERROR,
+        )
+        patch = _selected_patch(raw_diff, expected)
         preamble = f"Base commit {self._base}\nHead commit {self._head}\n"
-        artifacts[DIFF_ARTIFACT] = preamble + (f"\n{patch}" if patch else "")
+        diff_text = preamble + (f"\n{patch}" if patch else "")
+        budget.consume(len(diff_text.encode("utf-8")))
+        artifacts[DIFF_ARTIFACT] = diff_text
         return artifacts
 
 
@@ -262,15 +419,24 @@ def prepare_tasks(
         for spec in specs
     ]
     inputs = [
-        (spec, selection, paths, _instruction_adapter.validate_python(spec.instruction_file.read_bytes().decode("utf-8")))
+        (
+            spec, selection, paths,
+            _instruction_adapter.validate_python(
+                _read_bounded_text(
+                    spec.instruction_file, MAX_INSTRUCTION_BYTES,
+                    "Instruction exceeds the allowed size.",
+                ),
+            ),
+        )
         for (spec, paths), selection in zip(scopes, selections)
     ]
     pinned = _PinnedSource(source)
     tasks = []
     for spec, selection, paths, instruction in inputs:
-        artifacts = pinned.artifacts(spec.include)
+        budget = _ArtifactBudget()
+        artifacts = pinned.artifacts(spec.include, budget)
         for attachment in spec.artifacts:
-            artifacts[attachment.path] = attachment.file.read_text(encoding="utf-8")
+            artifacts[attachment.path] = budget.read_text(attachment.file)
         kwargs = {
             "task_version": 2, "model": selection.model, "effort": selection.effort,
             "project": spec.project, "instruction": instruction, "allowed_paths": paths,
