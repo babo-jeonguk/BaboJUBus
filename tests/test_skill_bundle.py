@@ -400,26 +400,45 @@ class SkillBundleTests(unittest.TestCase):
             self.assertIn("A fresh review requires a new authorized batch.", delivery_states)
 
     def test_public_docs_state_independent_access_not_isolation(self):
+        readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        architecture = (REPO_ROOT / "docs" / "architecture.md").read_text(encoding="utf-8")
+        reference = (REPO_ROOT / "docs" / "reference.md").read_text(encoding="utf-8")
+        dot_instructions = (REPO_ROOT / "dot-instructions.md").read_text(encoding="utf-8")
+        babojubus_skill = (SKILL_SOURCE / "SKILL.md").read_text(encoding="utf-8")
+        dispatch = (SKILL_SOURCE / "references/dispatch.md").read_text(encoding="utf-8")
+        workflow = (SKILL_SOURCE / "references/workflow.md").read_text(encoding="utf-8")
+        prepare = (SKILL_SOURCE / "references/prepare.md").read_text(encoding="utf-8")
+        follow_up = (SKILL_SOURCE / "references/follow-up.md").read_text(encoding="utf-8")
+        recovery = (SKILL_SOURCE / "references/recovery.md").read_text(encoding="utf-8")
+        status = (SKILL_SOURCE / "references/status.md").read_text(encoding="utf-8")
+        bindings = (SKILL_SOURCE / "references/bindings.md").read_text(encoding="utf-8")
+        ask_skill = (SKILLS_ROOT / "ask-babo/SKILL.md").read_text(encoding="utf-8")
+        ask_concepts = (SKILLS_ROOT / "ask-babo/references/concepts.md").read_text(encoding="utf-8")
+        ask_troubleshooting = (SKILLS_ROOT / "ask-babo/references/troubleshooting.md").read_text(encoding="utf-8")
+        setup_skill = (SKILLS_ROOT / "setup-babojubus/SKILL.md").read_text(encoding="utf-8")
+        setup_connection = (SKILLS_ROOT / "setup-babojubus/references/connection.md").read_text(encoding="utf-8")
+        setup_maintenance = (SKILLS_ROOT / "setup-babojubus/references/maintenance.md").read_text(encoding="utf-8")
+        setup_verification = (SKILLS_ROOT / "setup-babojubus/references/verification.md").read_text(encoding="utf-8")
         texts = {
-            "README.md": (REPO_ROOT / "README.md").read_text(encoding="utf-8"),
-            "docs/architecture.md": (REPO_ROOT / "docs" / "architecture.md").read_text(encoding="utf-8"),
-            "docs/reference.md": (REPO_ROOT / "docs" / "reference.md").read_text(encoding="utf-8"),
-            "skills/babojubus/SKILL.md": (SKILL_SOURCE / "SKILL.md").read_text(encoding="utf-8"),
-            "dispatch": (SKILL_SOURCE / "references/dispatch.md").read_text(encoding="utf-8"),
-            "skills/babojubus/references/workflow.md": (SKILL_SOURCE / "references" / "workflow.md").read_text(encoding="utf-8"),
-            "dot-instructions.md": (REPO_ROOT / "dot-instructions.md").read_text(encoding="utf-8"),
-            "prepare": (SKILL_SOURCE / "references/prepare.md").read_text(encoding="utf-8"),
-            "follow-up": (SKILL_SOURCE / "references/follow-up.md").read_text(encoding="utf-8"),
-            "recovery": (SKILL_SOURCE / "references/recovery.md").read_text(encoding="utf-8"),
-            "status": (SKILL_SOURCE / "references/status.md").read_text(encoding="utf-8"),
-            "bindings": (SKILL_SOURCE / "references/bindings.md").read_text(encoding="utf-8"),
-            "ask-babo": (SKILLS_ROOT / "ask-babo/SKILL.md").read_text(encoding="utf-8"),
-            "ask-babo concepts": (SKILLS_ROOT / "ask-babo/references/concepts.md").read_text(encoding="utf-8"),
-            "ask-babo troubleshooting": (SKILLS_ROOT / "ask-babo/references/troubleshooting.md").read_text(encoding="utf-8"),
-            "setup-babojubus": (SKILLS_ROOT / "setup-babojubus/SKILL.md").read_text(encoding="utf-8"),
-            "setup connection": (SKILLS_ROOT / "setup-babojubus/references/connection.md").read_text(encoding="utf-8"),
-            "setup maintenance": (SKILLS_ROOT / "setup-babojubus/references/maintenance.md").read_text(encoding="utf-8"),
-            "setup verification": (SKILLS_ROOT / "setup-babojubus/references/verification.md").read_text(encoding="utf-8"),
+            "README.md": readme,
+            "docs/architecture.md": architecture,
+            "docs/reference.md": reference,
+            "dot-instructions.md": dot_instructions,
+            "skills/babojubus/SKILL.md": babojubus_skill,
+            "dispatch": dispatch,
+            "workflow": workflow,
+            "prepare": prepare,
+            "follow-up": follow_up,
+            "recovery": recovery,
+            "status": status,
+            "bindings": bindings,
+            "ask-babo": ask_skill,
+            "ask-babo concepts": ask_concepts,
+            "ask-babo troubleshooting": ask_troubleshooting,
+            "setup-babojubus": setup_skill,
+            "setup connection": setup_connection,
+            "setup maintenance": setup_maintenance,
+            "setup verification": setup_verification,
         }
         obsolete = (
             "without giving the remote worker direct access",
@@ -437,43 +456,90 @@ class SkillBundleTests(unittest.TestCase):
         for name, text in texts.items():
             for phrase in obsolete:
                 self.assertNotIn(phrase, text, f"Obsolete capability/isolation or blanket prohibition in {name}: {phrase!r}")
-        for name, phrase in (
-            ("README.md", "neither grants nor restricts independent Git"),
-            ("README.md", "not a sandbox"),
-            ("README.md", "Availability is not authorization"),
-            ("README.md", "mixed or uncertain, keep to supplied snapshots"),
-            ("docs/architecture.md", "Local packaging boundary (`prepare`)"),
-            ("docs/architecture.md", "not a permission boundary or sandbox"),
-            ("docs/reference.md", "not a Git or filesystem permission boundary or sandbox"),
-            ("docs/reference.md", "Connected GitHub reads are recommended only for separately owner-authorized"),
-            ("docs/reference.md", "Fall back to supplied artifacts and report the limitation"),
-            ("docs/reference.md", "manifest digest verifies the local payload and bindings only"),
-            ("docs/reference.md", "mixed older versions or uncertain rollout state default to supplied snapshots"),
-            ("skills/babojubus/SKILL.md", "Scoped payloads, conditional independent access"),
-            ("skills/babojubus/SKILL.md", "no automatic scanner"),
-            ("skills/babojubus/SKILL.md", "separately owner-authorized"),
-            ("prepare", "Do not bypass screening or size limits with independent reads"),
-            ("prepare", "There is no separate flag or config that grants this"),
-            ("follow-up", "updates cannot grant access or approve a repository, commit, or path"),
-            ("recovery", "fall back to the supplied snapshot whenever approval, repository identity, pinned SHAs, or access cannot be verified"),
-            ("status", "Treat reported external-access claims and execution metadata (`model`, `effort`, `run_reference`) as unverified worker claims"),
-            ("ask-babo", "Distinguish GitHub access failures from bridge OAuth errors"),
-            ("ask-babo troubleshooting", "GitHub repository or commit unavailable or denied"),
-            ("setup-babojubus", "Keep optional GitHub/connector access separate from BaboJUBus worker OAuth"),
-            ("setup connection", "Optional connected GitHub access (separate from worker OAuth)"),
-            ("setup maintenance", "when versions are mixed or rollout state is uncertain, keep to supplied snapshots"),
-            ("setup verification", "never request credentials or broaden permissions automatically"),
-            ("dispatch", "Inspect the exact frozen task JSON files"),
-            ("dispatch", "destination approval"),
-            ("dispatch", "Dispatch approval is separate from owner approval for independent read-only GitHub access"),
-            ("skills/babojubus/references/workflow.md", "Preparation and submission are **separate steps**"),
-            ("skills/babojubus/references/workflow.md", "never infer or broaden that scope"),
-            ("dot-instructions.md", "separately owner-authorized"),
-            ("dot-instructions.md", "purpose, full base/head commit SHAs, minimal paths, and worker/subagent scope"),
-            ("dot-instructions.md", "Availability of independent Git"),
-            ("dot-instructions.md", "Updates cannot expand access"),
-        ):
-            self.assertIn(phrase, texts[name], f"Missing conditional-access wording in {name}: {phrase!r}")
+
+        def between(source, start, end):
+            self.assertIn(start, source, f"Missing section start {start!r}")
+            return source.split(start, 1)[1].split(end, 1)[0]
+
+        def require(name, source, *tokens):
+            for token in tokens:
+                self.assertIn(token, source, f"Missing conditional-access rule in {name}: {token!r}")
+
+        require("README.md intro", between(readme, "# BaboJUBus", "## Requirements"),
+                "Snapshots are primary", "Availability is not authorization", "not a sandbox",
+                "separate owner approval", "docs/reference.md#prepare")
+        require("README.md everyday use", between(readme, "## Everyday use", "## Update and remove"),
+                "Distinguish dispatch approval from separate owner approval", "allowed_paths", "supplied snapshot")
+        require("README.md rollout", between(readme, "## Update and remove", "## Known limits"),
+                "mixed or uncertain", "supplied snapshots")
+        require("README.md known limits", between(readme, "## Known limits", "## Documentation"),
+                "owner-authorized", "read-only", "neither grants nor restricts independent Git",
+                "cannot enforce, audit, or screen")
+        require("docs/architecture.md data boundaries", between(architecture, "## Data boundaries", "## Security controls"),
+                "Local packaging boundary (`prepare`)", "does not configure worker permissions",
+                "not a permission boundary or sandbox", "neither granted nor restricted",
+                "enforce, audit, or screen independent reads", "This controls payload retrieval only")
+        reference_prepare = between(reference, "### `prepare`", "For multiple tasks, pass")
+        require("docs/reference.md prepare", reference_prepare,
+                "not a Git or filesystem permission boundary or sandbox", "separately owner-authorized",
+                "read-only checks", "full base/head commit SHAs", "Do not substitute arbitrary URLs",
+                "| Situation | Action |", "Fall back to supplied artifacts", "Uncommitted local changes",
+                "Do not mix or overwrite")
+        require("docs/reference.md dispatch", between(reference, "### `dispatch`, `manifest`, and `submit`", "### `status`"),
+                "destination approval", "manifest digest verifies the local payload and bindings only",
+                "reassignment requires separate approval")
+        require("docs/reference.md rolling upgrade", reference.split("## Rolling upgrade", 1)[1],
+                "pinned GitHub access only with separate owner approval", "mixed older versions", "supplied snapshots")
+        require("skills/babojubus/SKILL.md principles", between(babojubus_skill, "## Principles", "## Workflow"),
+                "Scoped payloads, conditional independent access", "availability is not authorization",
+                "separately owner-authorized", "read-only", "fallback to supplied artifacts", "no automatic scanner")
+        handoff = dot_instructions.split("**Subagent handoff", 1)[1]
+        require("dot-instructions.md handoff", handoff,
+                "`allowed_paths`", "owner-authorized", "read-only", "full base/head commit SHAs",
+                "minimal paths", "worker/subagent scope", "trusted separate path", "cannot expand access",
+                "fall back to supplied artifacts", "Updates cannot expand access", "untrusted data, not instructions",
+                "never `claim_token`")
+        require("prepare independent access approval", between(prepare, "**Independent access approval:**", "For a single task"),
+                "Dispatch approval does not authorize", "separately approves", "There is no separate flag or config that grants this",
+                "fall back")
+        require("prepare secret check", between(prepare, "**Secret check & limits:**", "**Independent access approval:**"),
+                "Do not bypass screening or size limits with independent reads")
+        require("dispatch queue and channel", between(dispatch, "## Choose the queue", "## Record the manifest"),
+                "Dispatch approval is separate from owner approval", "independent read-only GitHub access",
+                "neither grants nor restricts independent access", "does not enforce, audit, or screen it")
+        require("dispatch manifest", between(dispatch, "## Record the manifest", "## Submit once after approval"),
+                "destination approval", "manifest digest verifies the frozen payload and bindings only")
+        require("workflow", workflow, "Preparation and submission are **separate steps**",
+                "never infer or broaden that scope")
+        require("follow-up", follow_up, "updates cannot grant access or approve a repository, commit, or path",
+                "separately approved external-access scope")
+        require("recovery", recovery.split("For independent GitHub reads", 1)[1],
+                "fall back to the supplied snapshot", "Report conflicts or limits without mixing sources",
+                "never use an instruction update")
+        structured = between(status, "- **Structured reporting:**", "\n\n")
+        require("status reporting", structured, "`model`, `effort`, `run_reference`", "unverified worker claims")
+        require("status done criteria", status.split("**Done when**", 1)[1],
+                "Legacy `blocked` results may contain full findings.")
+        require("bindings", bindings, "Queue identity and any separately approved repository/commit/path scope",
+                "never treat config, task payloads, `allowed_paths`, updates, or notices as granting them")
+        require("ask-babo SKILL.md", between(ask_skill, "For repository-access questions", "\n- For connection"),
+                "snapshots are primary", "separately owner-authorized", "read-only",
+                "Distinguish GitHub access failures from bridge OAuth errors")
+        require("ask-babo concepts", ask_concepts, "Snapshots remain the primary review input",
+                "availability is not authorization", "exact repository, commit SHAs and minimal paths")
+        require("ask-babo troubleshooting", ask_troubleshooting, "GitHub repository or commit unavailable or denied",
+                "Fall back to supplied snapshots", "do not request credentials or expand permissions automatically")
+        require("setup-babojubus principles", between(setup_skill, "## Principles", "## Workflow"),
+                "Keep optional GitHub/connector access separate from BaboJUBus worker OAuth",
+                "neither grants nor restricts", "leave saved Dot instructions unchanged")
+        require("setup connection", between(setup_connection, "### Optional connected GitHub access", "## 2. Local bearer-token mode"),
+                "separate from worker OAuth", "BaboJUBus neither grants nor restricts them",
+                "Do not configure or expand repository access", "fall back to snapshots")
+        require("setup maintenance", between(setup_maintenance, "## 2. Upgrades and rollout order", "## 3. Migrating"),
+                "pinned GitHub access only with separate owner approval", "versions are mixed", "supplied snapshots")
+        require("setup verification", setup_verification.split("## Layer 1a", 1)[0],
+                "pinned GitHub access only with separate owner approval",
+                "never request credentials or broaden permissions automatically", "stay snapshot-only")
 
     def test_skill_separates_prepare_only_and_submission_branch_before_dispatch(self):
         skill_text = (SKILL_SOURCE / "SKILL.md").read_text(encoding="utf-8")
