@@ -1,5 +1,6 @@
 import os
 import re
+import selectors
 import stat
 import subprocess
 import tempfile
@@ -82,16 +83,15 @@ class _ArtifactBudget:
         return text
 
 
-def _run_bounded(
-    command: list[str], *, env: dict[str, str], timeout: int,
-    max_stdout: int, stdout_message: str, max_stderr: int = MAX_GIT_STDERR_BYTES,
+def _run_bounded_threads(
+    process, *, command: list[str], timeout: int, deadline: float,
+    max_stdout: int, max_stderr: int, stdout_message: str,
 ) -> tuple[int, bytes, bytes]:
-    max_stdout = max(0, max_stdout)
-    max_stderr = max(0, max_stderr)
-    process = subprocess.Popen(
-        command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-    )
-    deadline = time.monotonic() + timeout
+    """Non-POSIX inspection fallback.
+
+    Reader threads own and close their own streams; the supervisor never closes a
+    stream that a reader may still be blocked on and never waits past a bound.
+    """
     lock = threading.Lock()
     results: dict[str, dict] = {}
     first_error: list[BaseException | None] = [None]
@@ -160,35 +160,19 @@ def _run_bounded(
                 break
             abort_event.wait(min(0.01, remaining))
     finally:
-        with lock:
-            done = readers_done
-        success_candidate = (
-            not timed_out and not abort_event.is_set()
-            and process.poll() is not None and done == 2
-        )
-        if success_candidate:
-            for thread in threads:
-                thread.join(timeout=max(0.0, min(0.1, deadline - time.monotonic())))
-            success_candidate = not any(thread.is_alive() for thread in threads)
-        if not success_candidate:
-            if process.poll() is None:
-                try:
-                    process.kill()
-                except OSError:
-                    pass
-            cleanup_deadline = time.monotonic() + _PROCESS_CLEANUP_TIMEOUT
-            if process.poll() is None:
-                try:
-                    process.wait(timeout=max(0.0, cleanup_deadline - time.monotonic()))
-                except subprocess.TimeoutExpired:
-                    pass
-            for stream in (process.stdout, process.stderr):
-                try:
-                    stream.close()
-                except BaseException as error:
-                    record_error(error)
-            for thread in threads:
-                thread.join(timeout=max(0.0, cleanup_deadline - time.monotonic()))
+        if process.poll() is None:
+            try:
+                process.kill()
+            except OSError:
+                pass
+        cleanup_deadline = time.monotonic() + _PROCESS_CLEANUP_TIMEOUT
+        if process.poll() is None:
+            try:
+                process.wait(timeout=max(0.0, cleanup_deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                pass
+        for thread in threads:
+            thread.join(timeout=max(0.0, cleanup_deadline - time.monotonic()))
     with lock:
         done = readers_done
         snapshot = {key: results.get(key, {}) for key in ("stdout", "stderr")}
@@ -214,6 +198,165 @@ def _run_bounded(
         process.returncode,
         b"".join(stdout_entry.get("chunks", ())),
         b"".join(stderr_entry.get("chunks", ())),
+    )
+
+
+def _run_bounded_posix(
+    process, *, command: list[str], timeout: int, deadline: float,
+    max_stdout: int, max_stderr: int, stdout_message: str,
+) -> tuple[int, bytes, bytes] | None:
+    if os.name != "posix":
+        return None
+    try:
+        stdout_fd = process.stdout.fileno()
+        stderr_fd = process.stderr.fileno()
+        if not isinstance(stdout_fd, int) or not isinstance(stderr_fd, int) or stdout_fd == stderr_fd:
+            return None
+        selector = selectors.DefaultSelector()
+    except (AttributeError, OSError, ValueError):
+        return None
+    state = {
+        "stdout": {"fd": stdout_fd, "chunks": [], "total": 0, "limit": max_stdout,
+                   "eof": False, "oversized": False, "error": None},
+        "stderr": {"fd": stderr_fd, "chunks": [], "total": 0, "limit": max_stderr,
+                   "eof": False, "oversized": False, "error": None},
+    }
+    try:
+        os.set_blocking(stdout_fd, False)
+        os.set_blocking(stderr_fd, False)
+        selector.register(stdout_fd, selectors.EVENT_READ, "stdout")
+        selector.register(stderr_fd, selectors.EVENT_READ, "stderr")
+    except OSError:
+        selector.close()
+        for fd in (stdout_fd, stderr_fd):
+            try:
+                os.set_blocking(fd, True)
+            except OSError:
+                pass
+        return None
+
+    timed_out = False
+    try:
+        while True:
+            if (
+                state["stdout"]["eof"] and state["stderr"]["eof"]
+                and process.poll() is not None
+            ):
+                break
+            if (
+                state["stdout"]["error"] is not None
+                or state["stderr"]["error"] is not None
+                or state["stdout"]["oversized"] or state["stderr"]["oversized"]
+            ):
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                break
+            if state["stdout"]["eof"] and state["stderr"]["eof"]:
+                try:
+                    process.wait(timeout=min(0.05, remaining))
+                except subprocess.TimeoutExpired:
+                    pass
+                continue
+            try:
+                ready = selector.select(timeout=min(0.05, remaining))
+            except OSError as error:
+                state["stdout"]["error"] = error
+                break
+            for key, _mask in ready:
+                name = key.data
+                entry = state[name]
+                if entry["eof"]:
+                    try:
+                        selector.unregister(key.fd)
+                    except (KeyError, ValueError):
+                        pass
+                    continue
+                read_size = min(_CHUNK_BYTES, entry["limit"] + 1 - entry["total"])
+                try:
+                    chunk = os.read(key.fd, max(1, read_size))
+                except BlockingIOError:
+                    continue
+                except OSError as error:
+                    entry["error"] = error
+                    break
+                if chunk == b"":
+                    entry["eof"] = True
+                    try:
+                        selector.unregister(key.fd)
+                    except (KeyError, ValueError):
+                        pass
+                    continue
+                if entry["total"] + len(chunk) > entry["limit"]:
+                    entry["oversized"] = True
+                    break
+                entry["chunks"].append(chunk)
+                entry["total"] += len(chunk)
+    finally:
+        try:
+            selector.close()
+        except OSError:
+            pass
+        if process.poll() is None:
+            try:
+                process.kill()
+            except OSError:
+                pass
+        cleanup_deadline = time.monotonic() + _PROCESS_CLEANUP_TIMEOUT
+        if process.poll() is None:
+            try:
+                process.wait(timeout=max(0.0, cleanup_deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                pass
+        # Supervisor owns both raw streams in this loop; no reader thread holds a pipe lock.
+        for stream in (process.stdout, process.stderr):
+            try:
+                stream.close()
+            except BaseException as error:
+                if state["stdout"]["error"] is None and state["stderr"]["error"] is None:
+                    state["stdout"]["error"] = error
+    stdout_entry = state["stdout"]
+    stderr_entry = state["stderr"]
+    error = stdout_entry["error"] if stdout_entry["error"] is not None else stderr_entry["error"]
+    if timed_out:
+        raise subprocess.TimeoutExpired(command, timeout)
+    if stdout_entry["oversized"]:
+        raise ValueError(stdout_message)
+    if stderr_entry["oversized"]:
+        raise ValueError(_OUTPUT_LIMIT_ERROR)
+    if error is not None:
+        raise error
+    if (
+        process.poll() is None or not stdout_entry["eof"] or not stderr_entry["eof"]
+    ):
+        raise ValueError("Git process streams did not reach EOF; failing closed.")
+    return (
+        process.returncode,
+        b"".join(stdout_entry["chunks"]),
+        b"".join(stderr_entry["chunks"]),
+    )
+
+
+def _run_bounded(
+    command: list[str], *, env: dict[str, str], timeout: int,
+    max_stdout: int, stdout_message: str, max_stderr: int = MAX_GIT_STDERR_BYTES,
+) -> tuple[int, bytes, bytes]:
+    max_stdout = max(0, max_stdout)
+    max_stderr = max(0, max_stderr)
+    process = subprocess.Popen(
+        command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    deadline = time.monotonic() + timeout
+    result = _run_bounded_posix(
+        process, command=command, timeout=timeout, deadline=deadline,
+        max_stdout=max_stdout, max_stderr=max_stderr, stdout_message=stdout_message,
+    )
+    if result is not None:
+        return result
+    return _run_bounded_threads(
+        process, command=command, timeout=timeout, deadline=deadline,
+        max_stdout=max_stdout, max_stderr=max_stderr, stdout_message=stdout_message,
     )
 
 

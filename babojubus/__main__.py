@@ -48,7 +48,9 @@ def _read_wire_source(source: str, limit: int) -> bytes:
         chunks: list[bytes] = []
         total = 0
         while True:
-            piece = sys.stdin.read(min(_WIRE_CHUNK_BYTES, limit + 1))
+            remaining = limit - total
+            char_budget = min(_WIRE_CHUNK_BYTES, max(1, remaining // 4))
+            piece = sys.stdin.read(char_budget)
             if not piece:
                 break
             data = piece.encode("utf-8")

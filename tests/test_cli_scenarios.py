@@ -1230,7 +1230,7 @@ class CliScenarios(unittest.TestCase):
         self.assertIn("Task payload exceeds the allowed size.", diagnostic)
         self.assertFalse(self.database.exists())
 
-    def test_bounded_runner_propagates_read_errors_and_requires_cleanup(self):
+    def test_bounded_runner_propagates_read_error_and_reader_owns_close(self):
         from babojubus.prepare import _run_bounded
 
         class FakeProcess:
@@ -1240,7 +1240,6 @@ class CliScenarios(unittest.TestCase):
                 self._running = running
                 self.returncode = None if running else 0
                 self.killed = False
-                self.waited = False
 
             def poll(self):
                 return self.returncode
@@ -1250,7 +1249,6 @@ class CliScenarios(unittest.TestCase):
                 self.returncode = -9
 
             def wait(self, timeout=None):
-                self.waited = True
                 if self.returncode is None:
                     raise subprocess.TimeoutExpired("fake", timeout or 0)
                 return self.returncode
@@ -1289,34 +1287,57 @@ class CliScenarios(unittest.TestCase):
         self.assertTrue(stdout.closed)
         self.assertTrue(stderr.closed)
 
-        release = threading.Event()
+    def test_bounded_runner_grandchild_writer_fails_closed_within_bound(self):
+        from babojubus.prepare import _run_bounded
 
-        class PartialStream:
-            def __init__(self):
-                self.first = True
-                self.closed = False
+        env = dict(os.environ)
+        scripts = (
+            # Direct child exits successfully after writing a partial line, but a
+            # grandchild retains stdout/stderr write ends so EOF never arrives.
+            (
+                "import subprocess, sys; "
+                "sys.stdout.write('partial'); sys.stdout.flush(); "
+                "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(0.6)'])"
+            ),
+            # Direct child is still running while a grandchild retains the writers;
+            # cleanup kills the direct child and must not block on pipe closure/EOF.
+            (
+                "import subprocess, sys, time; "
+                "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(0.6)']); "
+                "time.sleep(5)"
+            ),
+        )
+        for script in scripts:
+            with self.subTest(script=script[:40]):
+                started = time.monotonic()
+                with self.assertRaises((subprocess.TimeoutExpired, ValueError)):
+                    _run_bounded(
+                        [sys.executable, "-c", script], env=env, timeout=0.1,
+                        max_stdout=1000, stdout_message="stdout limit",
+                    )
+                self.assertLess(time.monotonic() - started, 0.8)
 
-            def read(self, size):
-                if self.first:
-                    self.first = False
-                    return b"partial"
-                release.wait(timeout=2)
-                return b""
+    def test_bounded_runner_exact_limits_and_oversize(self):
+        from babojubus.prepare import _run_bounded
 
-            def close(self):
-                self.closed = True
-                release.set()
+        env = dict(os.environ)
+        code, stdout, stderr = _run_bounded(
+            [sys.executable, "-c", "import sys;sys.stdout.write('x'*64);sys.stderr.write('y'*32)"],
+            env=env, timeout=5, max_stdout=64, stdout_message="stdout limit", max_stderr=32,
+        )
+        self.assertEqual((code, len(stdout), len(stderr)), (0, 64, 32))
+        with self.assertRaisesRegex(ValueError, "^stdout limit$"):
+            _run_bounded(
+                [sys.executable, "-c", "import sys;sys.stdout.write('x'*65);sys.stderr.write('y'*32)"],
+                env=env, timeout=5, max_stdout=64, stdout_message="stdout limit", max_stderr=32,
+            )
+        with self.assertRaisesRegex(ValueError, "Git output exceeds the allowed size"):
+            _run_bounded(
+                [sys.executable, "-c", "import sys;sys.stdout.write('x'*64);sys.stderr.write('y'*33)"],
+                env=env, timeout=5, max_stdout=64, stdout_message="stdout limit", max_stderr=32,
+            )
 
-        partial = PartialStream()
-        process = FakeProcess(partial, FiniteStream([b""]), running=False)
-        with patch("babojubus.prepare.subprocess.Popen", return_value=process):
-            with self.assertRaises((subprocess.TimeoutExpired, ValueError)):
-                _run_bounded(
-                    ["fake"], env={}, timeout=0.05, max_stdout=100, stdout_message="too big",
-                )
-        self.assertTrue(partial.closed)
-
-    def test_bounded_runner_fails_closed_on_unfinished_reader_and_exact_limits(self):
+    def test_bounded_runner_non_posix_fallback_waits_bounded_without_supervisor_close(self):
         from babojubus.prepare import _run_bounded
 
         never = threading.Event()
@@ -1347,37 +1368,23 @@ class CliScenarios(unittest.TestCase):
             def wait(self, timeout=None):
                 return self.returncode
 
-        stuck = StuckStream()
-        process = FakeProcess(stuck, StuckStream())
+        stdout = StuckStream()
+        stderr = StuckStream()
+        process = FakeProcess(stdout, stderr)
         started = time.monotonic()
         try:
-            with patch("babojubus.prepare.subprocess.Popen", return_value=process):
+            with patch("babojubus.prepare.os.name", "nt"), \
+                    patch("babojubus.prepare.subprocess.Popen", return_value=process):
                 with self.assertRaises((subprocess.TimeoutExpired, ValueError)):
                     _run_bounded(
                         ["fake"], env={}, timeout=0.05, max_stdout=100, stdout_message="too big",
                     )
             self.assertLess(time.monotonic() - started, 1.0)
-            self.assertTrue(process.stdout.closed)
-            self.assertTrue(process.stderr.closed)
+            # Reader threads own stream closure; the supervisor never closes a blocking pipe.
+            self.assertFalse(stdout.closed)
+            self.assertFalse(stderr.closed)
         finally:
             never.set()
-
-        env = dict(os.environ)
-        code, stdout, stderr = _run_bounded(
-            [sys.executable, "-c", "import sys;sys.stdout.write('x'*64);sys.stderr.write('y'*32)"],
-            env=env, timeout=5, max_stdout=64, stdout_message="stdout limit", max_stderr=32,
-        )
-        self.assertEqual((code, len(stdout), len(stderr)), (0, 64, 32))
-        with self.assertRaisesRegex(ValueError, "^stdout limit$"):
-            _run_bounded(
-                [sys.executable, "-c", "import sys;sys.stdout.write('x'*65);sys.stderr.write('y'*32)"],
-                env=env, timeout=5, max_stdout=64, stdout_message="stdout limit", max_stderr=32,
-            )
-        with self.assertRaisesRegex(ValueError, "Git output exceeds the allowed size"):
-            _run_bounded(
-                [sys.executable, "-c", "import sys;sys.stdout.write('x'*64);sys.stderr.write('y'*33)"],
-                env=env, timeout=5, max_stdout=64, stdout_message="stdout limit", max_stderr=32,
-            )
 
 
 if __name__ == "__main__":
