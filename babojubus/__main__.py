@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 from typing import get_args
 
+from ._encoding import MAX_TASK_BYTES
 from ._storage import _Store
 from ._subscriptions import EventSubscriptions
 from .config import Config, resolve_config_path
@@ -18,20 +19,61 @@ from .doorbell import Channel, Doorbell
 from .manifest import create_manifest, load_approved_manifest
 from .model_catalog import load_bundled_catalog, visible_models
 from .prepare import GitSource, load_task_specs, prepare_task, prepare_tasks, require_private_workspace, save_workspace
-from .queue import Queue, Task, parse_task_json
+from .queue import Queue, Task, parse_task_json, validate_batch_identity, validate_batch_submission
 from .server import dispatcher_server, worker_server
+
+
+_WIRE_CHUNK_BYTES = 64 * 1024
+
+
+def _read_bounded_binary(stream, limit: int) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = stream.read(min(_WIRE_CHUNK_BYTES, limit + 1 - total))
+        if not chunk:
+            break
+        if total + len(chunk) > limit:
+            raise ValueError("Task payload exceeds the allowed size.")
+        chunks.append(chunk)
+        total += len(chunk)
+    return b"".join(chunks)
+
+
+def _read_wire_source(source: str, limit: int) -> bytes:
+    if source == "-":
+        binary = getattr(sys.stdin, "buffer", None)
+        if binary is not None:
+            return _read_bounded_binary(binary, limit)
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            piece = sys.stdin.read(min(_WIRE_CHUNK_BYTES, limit + 1))
+            if not piece:
+                break
+            data = piece.encode("utf-8")
+            if total + len(data) > limit:
+                raise ValueError("Task payload exceeds the allowed size.")
+            chunks.append(data)
+            total += len(data)
+        return b"".join(chunks)
+    with Path(source).open("rb") as handle:
+        return _read_bounded_binary(handle, limit)
 
 
 def load_dispatch_tasks(args) -> list[Task]:
     sources = args.task or ["-"]
+    validate_batch_identity(args.batch_id, len(sources))
     if sources.count("-") > 1:
         raise ValueError("Read at most one task from stdin.")
     if "-" in sources and hasattr(sys.stdin, "reconfigure"):
         sys.stdin.reconfigure(encoding="utf-8")
-    return [
-        parse_task_json(sys.stdin.read() if source == "-" else Path(source).read_bytes())
+    tasks = [
+        parse_task_json(_read_wire_source(source, MAX_TASK_BYTES))
         for source in sources
     ]
+    validate_batch_submission(args.batch_id, tasks)
+    return tasks
 
 
 async def dispatch(args, dispatcher: Dispatcher, tasks: list[Task] | None = None):

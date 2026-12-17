@@ -63,6 +63,18 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
             "event_subscriptions", "event_verifications",
         })
 
+    def test_queue_boundary_retains_batch_identity_and_count_checks(self):
+        for batch, tasks, message in (
+            ("bad id", [TASK], "1–80 letters"),
+            ("batch", [], "1–6 tasks"),
+            ("batch", [TASK] * 7, "1–6 tasks"),
+        ):
+            with self.subTest(batch=batch, count=len(tasks)):
+                with self.assertRaisesRegex(ValueError, message):
+                    self.queue.enqueue(batch, "dot", tasks, "none")
+        with self.assertRaisesRegex(ValueError, "Unknown batch"):
+            self.queue.status("batch")
+
     def test_deadline_and_renewal(self):
         claim = self.claim_one()
         task, token = claim["task_id"], claim["claim_token"]

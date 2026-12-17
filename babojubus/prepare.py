@@ -43,8 +43,8 @@ MAX_INSTRUCTION_CHARS = 16000
 MAX_INSTRUCTION_BYTES = MAX_INSTRUCTION_CHARS * 4
 MAX_GIT_METADATA_BYTES = 2 * 1024 * 1024
 MAX_GIT_STDERR_BYTES = 64 * 1024
+_PROCESS_CLEANUP_TIMEOUT = 0.1
 _instruction_adapter = TypeAdapter(Instruction)
-_ORIGINAL_SUBPROCESS_RUN = subprocess.run
 
 
 def _read_bounded_bytes(path: Path, limit: int, message: str) -> bytes:
@@ -86,80 +86,135 @@ def _run_bounded(
     command: list[str], *, env: dict[str, str], timeout: int,
     max_stdout: int, stdout_message: str, max_stderr: int = MAX_GIT_STDERR_BYTES,
 ) -> tuple[int, bytes, bytes]:
-    if max_stdout < 0:
-        max_stdout = 0
-    # Preserve the subprocess.run injection seam used by tests and fault-injection
-    # harnesses; production execution below streams bounded chunks without capture_output.
-    if subprocess.run is not _ORIGINAL_SUBPROCESS_RUN:
-        result = subprocess.run(command, env=env, capture_output=True, timeout=timeout, check=False)
-        if len(result.stdout) > max_stdout:
-            raise ValueError(stdout_message)
-        if len(result.stderr) > max_stderr:
-            raise ValueError(_OUTPUT_LIMIT_ERROR)
-        return result.returncode, result.stdout, result.stderr
+    max_stdout = max(0, max_stdout)
+    max_stderr = max(0, max_stderr)
     process = subprocess.Popen(
         command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     )
-    stdout_chunks: list[bytes] = []
-    stderr_chunks: list[bytes] = []
-    exceeded = threading.Event()
-    oversized = {"stdout": False, "stderr": False}
+    deadline = time.monotonic() + timeout
+    lock = threading.Lock()
+    results: dict[str, dict] = {}
+    first_error: list[BaseException | None] = [None]
+    readers_done = 0
+    abort_event = threading.Event()
 
-    def drain(stream, limit: int, chunks: list[bytes], key: str) -> None:
+    def record_error(error: BaseException) -> None:
+        with lock:
+            if first_error[0] is None:
+                first_error[0] = error
+
+    def drain(stream, limit: int, key: str) -> None:
+        nonlocal readers_done
+        entry = {"chunks": [], "eof": False, "error": None, "oversized": False}
         total = 0
         try:
             while True:
                 chunk = stream.read(min(_CHUNK_BYTES, limit + 1 - total))
-                if not chunk:
+                if chunk == b"":
+                    entry["eof"] = True
                     break
+                if not isinstance(chunk, bytes):
+                    raise ValueError("Process stream read returned non-bytes.")
                 if total + len(chunk) > limit:
-                    oversized[key] = True
-                    exceeded.set()
+                    entry["oversized"] = True
+                    abort_event.set()
                     break
-                chunks.append(chunk)
+                entry["chunks"].append(chunk)
                 total += len(chunk)
-        except (OSError, ValueError):
-            pass
+        except BaseException as error:
+            entry["error"] = error
+            record_error(error)
+            abort_event.set()
         finally:
             try:
                 stream.close()
-            except OSError:
-                pass
+            except BaseException as error:
+                if entry["error"] is None:
+                    entry["error"] = error
+                record_error(error)
+                abort_event.set()
+            with lock:
+                results[key] = entry
+                readers_done += 1
+                if entry["error"] is not None or entry["oversized"] or not entry["eof"]:
+                    abort_event.set()
 
     threads = [
-        threading.Thread(target=drain, args=(process.stdout, max_stdout, stdout_chunks, "stdout"), daemon=True),
-        threading.Thread(target=drain, args=(process.stderr, max_stderr, stderr_chunks, "stderr"), daemon=True),
+        threading.Thread(target=drain, args=(process.stdout, max_stdout, "stdout"), daemon=True),
+        threading.Thread(target=drain, args=(process.stderr, max_stderr, "stderr"), daemon=True),
     ]
     for thread in threads:
         thread.start()
-    deadline = time.monotonic() + timeout
     timed_out = False
     try:
-        while process.poll() is None:
-            if exceeded.wait(0.01):
-                process.kill()
+        while True:
+            with lock:
+                done = readers_done
+            if done == 2 and process.poll() is not None:
                 break
-            if time.monotonic() >= deadline:
-                process.kill()
+            if abort_event.is_set():
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 timed_out = True
                 break
-        if process.poll() is None:
-            process.wait(timeout=5)
-    except BaseException:
-        if process.poll() is None:
-            process.kill()
-            process.wait()
-        raise
+            abort_event.wait(min(0.01, remaining))
     finally:
-        for thread in threads:
-            thread.join(timeout=5)
+        with lock:
+            done = readers_done
+        success_candidate = (
+            not timed_out and not abort_event.is_set()
+            and process.poll() is not None and done == 2
+        )
+        if success_candidate:
+            for thread in threads:
+                thread.join(timeout=max(0.0, min(0.1, deadline - time.monotonic())))
+            success_candidate = not any(thread.is_alive() for thread in threads)
+        if not success_candidate:
+            if process.poll() is None:
+                try:
+                    process.kill()
+                except OSError:
+                    pass
+            cleanup_deadline = time.monotonic() + _PROCESS_CLEANUP_TIMEOUT
+            if process.poll() is None:
+                try:
+                    process.wait(timeout=max(0.0, cleanup_deadline - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    pass
+            for stream in (process.stdout, process.stderr):
+                try:
+                    stream.close()
+                except BaseException as error:
+                    record_error(error)
+            for thread in threads:
+                thread.join(timeout=max(0.0, cleanup_deadline - time.monotonic()))
+    with lock:
+        done = readers_done
+        snapshot = {key: results.get(key, {}) for key in ("stdout", "stderr")}
+        error = first_error[0]
+    readers_alive = any(thread.is_alive() for thread in threads)
+    process_running = process.poll() is None
     if timed_out:
         raise subprocess.TimeoutExpired(command, timeout)
-    if oversized["stdout"]:
+    stdout_entry = snapshot["stdout"]
+    stderr_entry = snapshot["stderr"]
+    if stdout_entry.get("oversized"):
         raise ValueError(stdout_message)
-    if oversized["stderr"]:
+    if stderr_entry.get("oversized"):
         raise ValueError(_OUTPUT_LIMIT_ERROR)
-    return process.returncode, b"".join(stdout_chunks), b"".join(stderr_chunks)
+    if error is not None:
+        raise error
+    if (
+        process_running or done != 2 or readers_alive
+        or not stdout_entry.get("eof") or not stderr_entry.get("eof")
+    ):
+        raise ValueError("Git process streams did not reach EOF; failing closed.")
+    return (
+        process.returncode,
+        b"".join(stdout_entry.get("chunks", ())),
+        b"".join(stderr_entry.get("chunks", ())),
+    )
 
 
 @dataclass(frozen=True)

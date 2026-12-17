@@ -453,6 +453,28 @@ class _Claims:
         return task["state"] == "claimed" and task["lease_until"] > self._now
 
 
+def validate_batch_identity(batch_id: str, task_count: int) -> None:
+    identifier(batch_id)
+    if not 1 <= task_count <= Parallelism:
+        raise BridgeRejection("A batch must contain 1–6 tasks.")
+
+
+def validate_batch_submission(batch_id: str, tasks: list[Task]) -> list[dict[str, Any]]:
+    validate_batch_identity(batch_id, len(tasks))
+    payloads = []
+    for task in tasks:
+        if not isinstance(task, Task) or getattr(task, "task_version", None) != 2:
+            raise BridgeRejection(
+                LEGACY_TASK_ERROR if not isinstance(task, Task) else "Task wire version must be 2.",
+            )
+        payload = task_wire_payload(task)
+        validated = _stored_task(encoded(payload))
+        if validated.task_version != 2:
+            raise BridgeRejection("Task wire version must be 2.")
+        payloads.append(payload)
+    return payloads
+
+
 class Queue:
     def __init__(self, database: str | _Store, lease_seconds: int, *, clock: Clock = time.time):
         self._store = database if isinstance(database, _Store) else _Store(database)
@@ -461,18 +483,7 @@ class Queue:
         self._clock = clock
 
     def enqueue(self, batch: str, worker: str, tasks: list[Task], channel: str) -> str:
-        identifier(batch)
-        if not 1 <= len(tasks) <= Parallelism:
-            raise BridgeRejection("A batch must contain 1–6 tasks.")
-        payloads = []
-        for task in tasks:
-            if not isinstance(task, Task) or getattr(task, "task_version", None) != 2:
-                raise BridgeRejection(LEGACY_TASK_ERROR if not isinstance(task, Task) else "Task wire version must be 2.")
-            payload = task_wire_payload(task)
-            validated = _stored_task(encoded(payload))
-            if validated.task_version != 2:
-                raise BridgeRejection("Task wire version must be 2.")
-            payloads.append(payload)
+        payloads = validate_batch_submission(batch, tasks)
         fingerprint = hashlib.sha256(encoded([worker, payloads, channel]).encode()).hexdigest()
         with self._store.transaction() as db:
             now = int(self._clock())

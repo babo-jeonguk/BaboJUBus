@@ -759,13 +759,15 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         self.git("commit", "-qam", "head")
         request = self.root / "request.md"
         request.write_text("Review.")
-        run_git = subprocess.run
+        from babojubus import prepare as prepare_module
+
+        run_git = prepare_module._run_bounded
         for corruption in ("prefix", "mode", "id", "status", "duplicate", "missing", "framing"):
             with self.subTest(corruption=corruption):
                 def run(args, **kwargs):
-                    result = run_git(args, **kwargs)
+                    code, stdout, stderr = run_git(args, **kwargs)
                     if "--patch-with-raw" in args:
-                        metadata, path, boundary, patch = result.stdout.split(b"\0", 3)
+                        metadata, path, boundary, patch = stdout.split(b"\0", 3)
                         fields = metadata.split(b" ")
                         if corruption == "prefix":
                             path += b"/outside"
@@ -780,10 +782,10 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
                         record = b" ".join(fields) + b"\0" + path + b"\0"
                         if corruption == "duplicate":
                             record += record
-                        result.stdout = b"" if corruption == "missing" else record + boundary + b"\0" + patch
-                    return result
+                        stdout = b"" if corruption == "missing" else record + boundary + b"\0" + patch
+                    return code, stdout, stderr
 
-                with patch("babojubus.prepare.subprocess.run", side_effect=run):
+                with patch("babojubus.prepare._run_bounded", side_effect=run):
                     with self.assertRaisesRegex(ValueError, "^Git diff did not match the selected regular files\\.$"):
                         prepare_task(
                             self.root, "Example", request, ["selected"], model="gpt-6.3-astra",

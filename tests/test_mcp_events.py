@@ -25,7 +25,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 
 from babojubus._delivery import Notice, Outcome
 from babojubus._identity import authenticated_worker
-from babojubus._storage import _Store
+from babojubus._storage import STORAGE_APPLICATION_ID, _Store
 from babojubus.config import Config
 from babojubus.errors import BridgeRejection
 from babojubus.mcp_events import (
@@ -472,6 +472,58 @@ class EventSubscriptionsTests(unittest.IsolatedAsyncioTestCase):
             release.set()
             await asyncio.gather(pending, return_exceptions=True)
 
+    async def test_foreign_application_id_is_refused_and_fresh_store_claims_it(self):
+        root = Path(self.store.database).parent
+        foreign = str(root / "foreign-application.sqlite")
+        with closing(sqlite3.connect(foreign)) as db, db:
+            db.execute("PRAGMA application_id = 123456789")
+        raw_before = Path(foreign).read_bytes()
+        with self.assertRaisesRegex(ValueError, "Foreign queue database application ID 123456789"):
+            _Store(foreign)
+        self.assertEqual(Path(foreign).read_bytes(), raw_before)
+        with closing(sqlite3.connect(foreign)) as db:
+            self.assertEqual(db.execute("PRAGMA application_id").fetchone()[0], 123456789)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 0)
+            self.assertEqual(list(db.execute("SELECT name FROM sqlite_schema WHERE type = 'table'")), [])
+
+        fresh = str(root / "fresh-application.sqlite")
+        _Store(fresh)
+        with closing(sqlite3.connect(fresh)) as db:
+            self.assertEqual(db.execute("PRAGMA application_id").fetchone()[0], STORAGE_APPLICATION_ID)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 2)
+        _Store(fresh)
+
+        relabeled = str(root / "relabeled-v2.sqlite")
+        _Store(relabeled)
+        with closing(sqlite3.connect(relabeled)) as db, db:
+            db.execute("PRAGMA application_id = 987654321")
+        relabeled_before = Path(relabeled).read_bytes()
+        with self.assertRaisesRegex(ValueError, "Foreign queue database application ID 987654321"):
+            _Store(relabeled)
+        self.assertEqual(Path(relabeled).read_bytes(), relabeled_before)
+
+    async def test_concurrent_fresh_store_startup_succeeds_once(self):
+        database = str(Path(self.store.database).parent / "concurrent-start.sqlite")
+        barrier = threading.Barrier(4)
+        errors: list[BaseException] = []
+
+        def open_store():
+            barrier.wait(timeout=3)
+            try:
+                _Store(database)
+            except BaseException as error:
+                errors.append(error)
+
+        threads = [threading.Thread(target=open_store) for _ in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+        self.assertEqual(errors, [])
+        with closing(sqlite3.connect(database)) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertEqual(db.execute("PRAGMA application_id").fetchone()[0], STORAGE_APPLICATION_ID)
+
     async def test_unrelated_schema_objects_are_never_initialized(self):
         root = Path(self.store.database).parent
         cases = {
@@ -526,6 +578,42 @@ class EventSubscriptionsTests(unittest.IsolatedAsyncioTestCase):
             "wrong-index-columns": (
                 'DROP INDEX event_verifications_age; '
                 'CREATE INDEX event_verifications_age ON event_verifications(worker)'
+            ),
+            "fk-action-drift": (
+                'DROP TABLE changes; '
+                'CREATE TABLE changes ('
+                'request_id TEXT PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE, '
+                'operation TEXT NOT NULL, value TEXT NOT NULL, revision INTEGER NOT NULL, created_at INTEGER NOT NULL)'
+            ),
+            "index-collation-drift": (
+                'DROP INDEX worker_queue; '
+                'CREATE INDEX worker_queue ON tasks(worker COLLATE NOCASE, state, batch)'
+            ),
+            "check-constraint-drift": (
+                'DROP TABLE event_subscriptions; '
+                'CREATE TABLE event_subscriptions ('
+                'id TEXT PRIMARY KEY, worker TEXT NOT NULL, url TEXT NOT NULL, secret BLOB NOT NULL, '
+                'verified_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, '
+                'previous_secret BLOB, rotate_until INTEGER, CHECK(length(worker) > 0)); '
+                'CREATE INDEX event_subscriptions_worker ON event_subscriptions(worker, expires_at)'
+            ),
+            "generated-column-drift": (
+                'DROP TABLE tasks; '
+                'CREATE TABLE tasks ('
+                'id TEXT PRIMARY KEY, batch TEXT NOT NULL REFERENCES batches(id), worker TEXT NOT NULL, '
+                'payload TEXT NOT NULL, state TEXT NOT NULL DEFAULT \'queued\', '
+                'revision INTEGER NOT NULL DEFAULT 1, claim_token TEXT, claimed_at INTEGER, '
+                'lease_until INTEGER, progress TEXT, result TEXT, '
+                'generated TEXT GENERATED ALWAYS AS (state) VIRTUAL); '
+                'CREATE INDEX worker_queue ON tasks(worker, state, batch)'
+            ),
+            "unique-collation-drift": (
+                'DROP TABLE notifications; '
+                'CREATE TABLE notifications ('
+                'id TEXT PRIMARY KEY, event TEXT NOT NULL, batch TEXT NOT NULL REFERENCES batches(id), '
+                'worker TEXT NOT NULL, kind TEXT NOT NULL, channel TEXT NOT NULL, '
+                'task TEXT REFERENCES tasks(id), state TEXT NOT NULL DEFAULT \'pending\', detail TEXT, '
+                'updated_at INTEGER NOT NULL, UNIQUE(event COLLATE NOCASE, worker))'
             ),
         }
         for name, mutation in cases.items():
