@@ -12,10 +12,9 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 from ._encoding import MAX_TASK_BYTES, load_unique_json
-from .queue import MAX_TASK_PATHS, Effort, Instruction, Parallelism, Task, validate_path
+from .queue import DIFF_ARTIFACT, MAX_TASK_PATHS, Effort, Instruction, Parallelism, Task, validate_path
 
 
-DIFF_ARTIFACT = ".dot-bridge/diff.patch"
 POSIX = os.name == "posix"
 _DIFF_MISMATCH = "Git diff did not match the selected regular files."
 _instruction_adapter = TypeAdapter(Instruction)
@@ -185,7 +184,7 @@ def prepare_tasks(source: GitSource, specs: Sequence[TaskSpec]) -> tuple[Task, .
             artifacts[attachment.path] = attachment.file.read_text(encoding="utf-8")
         tasks.append(Task(
             role=spec.role, project=spec.project, effort=spec.effort, instruction=instruction,
-            allowed_paths=paths, artifacts=artifacts,
+            allowed_paths=paths, artifacts=artifacts, committed_paths=list(spec.include),
         ))
     return tuple(tasks)
 
