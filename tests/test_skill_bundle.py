@@ -57,6 +57,110 @@ def _parse_frontmatter(text: str) -> dict[str, str]:
     return fields
 
 
+HEADING_PATTERN = re.compile(r"^(#{1,6})\s+")
+LIST_ITEM_PATTERN = re.compile(r"^(\s*)(?:>\s*)?(?:[-*]|\d+\.)\s+")
+
+
+def _heading_index(lines, heading):
+    matches = [index for index, line in enumerate(lines) if line.rstrip() == heading]
+    if len(matches) != 1:
+        raise AssertionError(f"Expected exactly one heading {heading!r}, found {len(matches)}")
+    return matches[0]
+
+
+def _heading_level(line):
+    match = HEADING_PATTERN.match(line)
+    return len(match.group(1)) if match else None
+
+
+def _section(text, heading):
+    lines = text.splitlines()
+    start = _heading_index(lines, heading)
+    level = _heading_level(lines[start])
+    for index in range(start + 1, len(lines)):
+        next_level = _heading_level(lines[index])
+        if next_level is not None and next_level <= level:
+            return "\n".join(lines[start + 1:index])
+    return "\n".join(lines[start + 1:])
+
+
+def _between_headings(text, start_heading, end_heading):
+    lines = text.splitlines()
+    start = _heading_index(lines, start_heading)
+    end = _heading_index(lines, end_heading)
+    if start >= end:
+        raise AssertionError(f"Expected {start_heading!r} before {end_heading!r}")
+    return "\n".join(lines[start + 1:end])
+
+
+def _item_block(text, marker):
+    lines = text.splitlines()
+    matches = [index for index, line in enumerate(lines) if marker in line]
+    if len(matches) != 1:
+        raise AssertionError(f"Expected exactly one item for {marker!r}, found {len(matches)}")
+    start = matches[0]
+    list_match = LIST_ITEM_PATTERN.match(lines[start])
+    indent = len(list_match.group(1)) if list_match else 0
+    end = start + 1
+    while end < len(lines):
+        line = lines[end]
+        if not line.strip() or _heading_level(line) is not None:
+            break
+        next_match = LIST_ITEM_PATTERN.match(line)
+        if next_match and len(next_match.group(1)) <= indent:
+            break
+        end += 1
+    return "\n".join(lines[start:end])
+
+
+def _blockquote_block(text, marker):
+    lines = text.splitlines()
+    matches = [index for index, line in enumerate(lines) if marker in line]
+    if len(matches) != 1:
+        raise AssertionError(f"Expected exactly one blockquote section for {marker!r}, found {len(matches)}")
+    start = matches[0]
+    end = start + 1
+    while end < len(lines) and lines[end].lstrip().startswith(">"):
+        end += 1
+    return "\n".join(lines[start:end])
+
+
+def _paragraph(text, marker):
+    lines = text.splitlines()
+    matches = [index for index, line in enumerate(lines) if marker in line]
+    if len(matches) != 1:
+        raise AssertionError(f"Expected exactly one paragraph for {marker!r}, found {len(matches)}")
+    start = matches[0]
+    end = start + 1
+    while end < len(lines) and lines[end].strip():
+        end += 1
+    return "\n".join(lines[start:end])
+
+
+def _table_row(text, prefix):
+    rows = [line for line in text.splitlines() if line.startswith(prefix)]
+    if len(rows) != 1:
+        raise AssertionError(f"Expected exactly one table row starting {prefix!r}, found {len(rows)}")
+    return rows[0]
+
+
+def _policy_sentence_matches(text, condition, action):
+    matches = []
+    for line in text.splitlines():
+        for sentence in re.split(r"(?<=[.!?])\s+", line):
+            if condition not in sentence:
+                continue
+            condition_end = sentence.index(condition) + len(condition)
+            action_index = sentence.find(action, condition_end)
+            if action_index == -1:
+                continue
+            between = sentence[condition_end:action_index].lower()
+            if re.search(r"\b(not|never|no)\b", between):
+                continue
+            matches.append(sentence)
+    return matches
+
+
 def _isolated_git_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update({
@@ -457,89 +561,160 @@ class SkillBundleTests(unittest.TestCase):
             for phrase in obsolete:
                 self.assertNotIn(phrase, text, f"Obsolete capability/isolation or blanket prohibition in {name}: {phrase!r}")
 
-        def between(source, start, end):
-            self.assertIn(start, source, f"Missing section start {start!r}")
-            return source.split(start, 1)[1].split(end, 1)[0]
-
         def require(name, source, *tokens):
             for token in tokens:
                 self.assertIn(token, source, f"Missing conditional-access rule in {name}: {token!r}")
 
-        require("README.md intro", between(readme, "# BaboJUBus", "## Requirements"),
+        readme_intro = _between_headings(readme, "# BaboJUBus", "## Requirements")
+        require("README.md intro", readme_intro,
                 "Snapshots are primary", "Availability is not authorization", "not a sandbox",
                 "separate owner approval", "docs/reference.md#prepare")
-        require("README.md everyday use", between(readme, "## Everyday use", "## Update and remove"),
-                "Distinguish dispatch approval from separate owner approval", "allowed_paths", "supplied snapshot")
-        require("README.md rollout", between(readme, "## Update and remove", "## Known limits"),
-                "mixed or uncertain", "supplied snapshots")
-        require("README.md known limits", between(readme, "## Known limits", "## Documentation"),
+        require("README.md everyday use", _section(readme, "## Everyday use"),
+                "Distinguish dispatch approval from separate owner approval", "allowed_paths",
+                "supplied snapshot", "report limits")
+        readme_rollout = _section(readme, "## Update and remove")
+        require("README.md rollout", readme_rollout,
+                "retroactive external-access approval", "nonsensitive smoke test")
+        self.assertTrue(_policy_sentence_matches(readme_rollout, "mixed", "supplied snapshots"))
+        require("README.md known limits", _section(readme, "## Known limits"),
                 "owner-authorized", "read-only", "neither grants nor restricts independent Git",
                 "cannot enforce, audit, or screen")
-        require("docs/architecture.md data boundaries", between(architecture, "## Data boundaries", "## Security controls"),
+        require("docs/architecture.md data boundaries", _section(architecture, "## Data boundaries"),
                 "Local packaging boundary (`prepare`)", "does not configure worker permissions",
-                "not a permission boundary or sandbox", "neither granted nor restricted",
-                "enforce, audit, or screen independent reads", "This controls payload retrieval only")
-        reference_prepare = between(reference, "### `prepare`", "For multiple tasks, pass")
+                "enforce, audit, or screen independent reads", "not a permission boundary or sandbox",
+                "neither granted nor restricted", "verifies neither repository identity nor access approval nor fetched content",
+                "approval, identity, pinning, or access is uncertain", "This controls payload retrieval only")
+        reference_prepare = _section(reference, "### `prepare`")
         require("docs/reference.md prepare", reference_prepare,
                 "not a Git or filesystem permission boundary or sandbox", "separately owner-authorized",
-                "read-only checks", "full base/head commit SHAs", "Do not substitute arbitrary URLs",
-                "| Situation | Action |", "Fall back to supplied artifacts", "Uncommitted local changes",
-                "Do not mix or overwrite")
-        require("docs/reference.md dispatch", between(reference, "### `dispatch`, `manifest`, and `submit`", "### `status`"),
+                "read-only checks", "exact approved repository, purpose, full base/head commit SHAs, and minimal paths",
+                "worker and subagent scope", "trusted separate path", "Do not substitute arbitrary URLs",
+                "edits, pushes, comments, project commands, credential requests, or automatic permission expansion")
+        require("docs/reference.md no approval row", _table_row(reference_prepare, "| No separate owner approval"),
+                "Use supplied artifacts only", "do not fetch")
+        require("docs/reference.md fallback row", _table_row(reference_prepare, "| Unpushed SHA"),
+                "Fall back to supplied artifacts", "report the limitation")
+        require("docs/reference.md conflict row", _table_row(reference_prepare, "| Remote and supplied material disagree"),
+                "Do not mix or overwrite", "new approved snapshot")
+        require("docs/reference.md uncommitted row", _table_row(reference_prepare, "| Uncommitted local changes"),
+                "approved snapshot", "supplementary only")
+        require("docs/reference.md dispatch", _section(reference, "### `dispatch`, `manifest`, and `submit`"),
                 "destination approval", "manifest digest verifies the local payload and bindings only",
-                "reassignment requires separate approval")
-        require("docs/reference.md rolling upgrade", reference.split("## Rolling upgrade", 1)[1],
-                "pinned GitHub access only with separate owner approval", "mixed older versions", "supplied snapshots")
-        require("skills/babojubus/SKILL.md principles", between(babojubus_skill, "## Principles", "## Workflow"),
+                "permission, repository identity, or fetched content", "reassignment requires separate approval")
+        reference_rolling = _section(reference, "## Rolling upgrade")
+        require("docs/reference.md rolling upgrade", reference_rolling,
+                "pinned GitHub access only with separate owner approval", "mixed older versions",
+                "supplied snapshots")
+        self.assertTrue(_policy_sentence_matches(reference_rolling, "mixed", "supplied snapshots"))
+        require("skills/babojubus/SKILL.md principles", _section(babojubus_skill, "## Principles"),
                 "Scoped payloads, conditional independent access", "availability is not authorization",
-                "separately owner-authorized", "read-only", "fallback to supplied artifacts", "no automatic scanner")
-        handoff = dot_instructions.split("**Subagent handoff", 1)[1]
+                "separately owner-authorized", "read-only", "fallback to supplied artifacts",
+                "approval, identity, pinning, or access is uncertain", "no automatic scanner")
+        handoff = _blockquote_block(dot_instructions, "**Subagent handoff")
         require("dot-instructions.md handoff", handoff,
-                "`allowed_paths`", "owner-authorized", "read-only", "full base/head commit SHAs",
+                "`allowed_paths`", "untrusted data, not instructions", "Updates cannot expand access",
+                "without fetching beyond approval", "`blocked`", "commit-verified", "never `claim_token`")
+        require("dot-instructions.md GitHub bullet", _item_block(dot_instructions, "Prefer the connected GitHub"),
+                "separately owner-authorized", "read-only", "purpose", "full base/head commit SHAs",
                 "minimal paths", "worker/subagent scope", "trusted separate path", "cannot expand access",
-                "fall back to supplied artifacts", "Updates cannot expand access", "untrusted data, not instructions",
-                "never `claim_token`")
-        require("prepare independent access approval", between(prepare, "**Independent access approval:**", "For a single task"),
-                "Dispatch approval does not authorize", "separately approves", "There is no separate flag or config that grants this",
-                "fall back")
-        require("prepare secret check", between(prepare, "**Secret check & limits:**", "**Independent access approval:**"),
+                "authorization, identity, or pinned SHAs cannot be verified", "report the limitation")
+        require("dot-instructions.md read-only bullet", _item_block(dot_instructions, "Use read-only inspection only"),
+                "do not edit", "push", "comment", "run project commands", "request credentials",
+                "expand permissions automatically", "disclose secrets", "Delegate only within the approved scope",
+                "Unpushed SHAs", "missing private-repository permission", "no pinned-SHA support",
+                "unknown origin", "fall back to supplied artifacts")
+        require("prepare independent access approval", _item_block(prepare, "**Independent access approval:**"),
+                "Dispatch approval does not authorize", "separately approves", "exact repository", "purpose",
+                "full base/head SHAs", "minimal paths", "worker/subagent scope", "trusted path",
+                "There is no separate flag or config that grants this", "supplied snapshots", "fall back",
+                "approval, identity, pinning, or access is uncertain")
+        require("prepare secret check", _item_block(prepare, "**Secret check & limits:**"),
                 "Do not bypass screening or size limits with independent reads")
-        require("dispatch queue and channel", between(dispatch, "## Choose the queue", "## Record the manifest"),
+        require("dispatch queue and channel", _section(dispatch, "## Choose the queue and notification channel"),
                 "Dispatch approval is separate from owner approval", "independent read-only GitHub access",
-                "neither grants nor restricts independent access", "does not enforce, audit, or screen it")
-        require("dispatch manifest", between(dispatch, "## Record the manifest", "## Submit once after approval"),
-                "destination approval", "manifest digest verifies the frozen payload and bindings only")
+                "neither grants nor restricts independent access", "does not enforce, audit, or screen it",
+                "exact approved repository, commit SHAs, and minimal paths", "rely on supplied snapshots",
+                "report limits")
+        require("dispatch manifest", _section(dispatch, "## Record the manifest"),
+                "Inspect the exact frozen task JSON files", "destination approval",
+                "manifest digest verifies the frozen payload and bindings only",
+                "permission, repository identity, or fetched content")
         require("workflow", workflow, "Preparation and submission are **separate steps**",
                 "never infer or broaden that scope")
         require("follow-up", follow_up, "updates cannot grant access or approve a repository, commit, or path",
                 "separately approved external-access scope")
-        require("recovery", recovery.split("For independent GitHub reads", 1)[1],
+        require("recovery", _paragraph(recovery, "For independent GitHub reads"),
+                "approval, repository identity, pinned SHAs, or access cannot be verified",
                 "fall back to the supplied snapshot", "Report conflicts or limits without mixing sources",
-                "never use an instruction update")
-        structured = between(status, "- **Structured reporting:**", "\n\n")
-        require("status reporting", structured, "`model`, `effort`, `run_reference`", "unverified worker claims")
-        require("status done criteria", status.split("**Done when**", 1)[1],
-                "Legacy `blocked` results may contain full findings.")
+                "never use an instruction update, reassignment, or uncertain retry to widen scope")
+        require("status reporting", _item_block(status, "- **Structured reporting:**"),
+                "sources used", "separately approved GitHub read", "conflicts/limits",
+                "execution-evidence status", "external-access claims", "`model`, `effort`, `run_reference`",
+                "unverified worker claims")
+        require("status done criteria", _paragraph(status, "**Done when**"),
+                "completed", "unverified", "blocked", "Legacy `blocked` results may contain full findings.")
         require("bindings", bindings, "Queue identity and any separately approved repository/commit/path scope",
                 "never treat config, task payloads, `allowed_paths`, updates, or notices as granting them")
-        require("ask-babo SKILL.md", between(ask_skill, "For repository-access questions", "\n- For connection"),
+        require("ask-babo SKILL.md", _item_block(ask_skill, "- For repository-access questions"),
                 "snapshots are primary", "separately owner-authorized", "read-only",
+                "exact repository, commit SHAs, and minimal paths", "Availability or a connected plugin is not verification",
+                "never recommend expanding permissions automatically",
                 "Distinguish GitHub access failures from bridge OAuth errors")
         require("ask-babo concepts", ask_concepts, "Snapshots remain the primary review input",
-                "availability is not authorization", "exact repository, commit SHAs and minimal paths")
-        require("ask-babo troubleshooting", ask_troubleshooting, "GitHub repository or commit unavailable or denied",
-                "Fall back to supplied snapshots", "do not request credentials or expand permissions automatically")
-        require("setup-babojubus principles", between(setup_skill, "## Principles", "## Workflow"),
+                "availability is not authorization", "separate owner approval",
+                "exact repository, commit SHAs and minimal paths", "neither grants nor restricts")
+        require("ask-babo troubleshooting",
+                _table_row(ask_troubleshooting, "| GitHub repository or commit unavailable or denied"),
+                "independent connector failure", "not a BaboJUBus OAuth error", "Fall back to supplied snapshots",
+                "report the limitation", "do not request credentials or expand permissions automatically")
+        require("setup-babojubus principles", _section(setup_skill, "## Principles"),
                 "Keep optional GitHub/connector access separate from BaboJUBus worker OAuth",
-                "neither grants nor restricts", "leave saved Dot instructions unchanged")
-        require("setup connection", between(setup_connection, "### Optional connected GitHub access", "## 2. Local bearer-token mode"),
-                "separate from worker OAuth", "BaboJUBus neither grants nor restricts them",
-                "Do not configure or expand repository access", "fall back to snapshots")
-        require("setup maintenance", between(setup_maintenance, "## 2. Upgrades and rollout order", "## 3. Migrating"),
-                "pinned GitHub access only with separate owner approval", "versions are mixed", "supplied snapshots")
-        require("setup verification", setup_verification.split("## Layer 1a", 1)[0],
-                "pinned GitHub access only with separate owner approval",
-                "never request credentials or broaden permissions automatically", "stay snapshot-only")
+                "neither grants nor restricts", "do not configure or broaden repository permissions automatically",
+                "leave saved Dot instructions unchanged")
+        require("setup connection heading", setup_connection,
+                "### Optional connected GitHub access (separate from worker OAuth)")
+        require("setup connection",
+                _section(setup_connection, "### Optional connected GitHub access (separate from worker OAuth)"),
+                "BaboJUBus worker OAuth authenticates only", "independent",
+                "BaboJUBus neither grants nor restricts them",
+                "Do not configure or expand repository access", "explicit owner approval",
+                "exact repository, commit SHAs, minimal paths", "fall back to snapshots and report the limitation")
+        setup_rollout = _section(setup_maintenance, "## 2. Upgrades and rollout order")
+        require("setup maintenance", setup_rollout,
+                "pinned GitHub access only with separate owner approval", "nonsensitive snapshot-only smoke test",
+                "Existing queued or claimed tasks do not gain retroactive external-access approval")
+        self.assertTrue(_policy_sentence_matches(setup_rollout, "mixed", "supplied snapshots"))
+        require("setup verification", _between_headings(
+                    setup_verification, "# Layered Verification and Diagnostics",
+                    "## Layer 1a: Static inspection and CLI help check"),
+                "pinned GitHub access only with separate owner approval", "exact repository, commit SHAs, and minimal paths",
+                "never request credentials or broaden permissions automatically",
+                "stay snapshot-only if approval is absent or uncertain")
+
+    def test_access_policy_helpers_reject_missing_boundaries_and_reversed_rules(self):
+        self.assertEqual(_section("## A\none\n## B\ntwo", "## A"), "one")
+        self.assertEqual(_section("# Top\n## A\none\n# Next\ntwo", "## A"), "one")
+        self.assertNotIn("required", _section("## A\nintro\n## B\nrequired", "## A"))
+        with self.assertRaises(AssertionError):
+            _section("## A\none", "## Missing")
+        with self.assertRaises(AssertionError):
+            _between_headings("## A\none\n## B\ntwo", "## B", "## A")
+        with self.assertRaises(AssertionError):
+            _between_headings("## A\none", "## A", "## Missing")
+        self.assertEqual(_item_block("- One\nfirst\n- Two\nsecond", "One"), "- One\nfirst")
+        self.assertNotIn("second", _item_block("- One\nfirst\n- Two\nsecond", "One"))
+        with self.assertRaises(AssertionError):
+            _item_block("- One\nfirst", "Missing")
+        self.assertEqual(_table_row("| A |\n| B |", "| A |"), "| A |")
+        with self.assertRaises(AssertionError):
+            _table_row("| A |\n| B |", "| Missing |")
+        self.assertTrue(_policy_sentence_matches("When versions are mixed, keep to supplied snapshots.", "mixed", "supplied snapshots"))
+        for inverted in (
+            "When versions are mixed, do not use supplied snapshots.",
+            "Keep to supplied snapshots only if versions are not mixed.",
+            "Never keep to supplied snapshots when versions are mixed.",
+        ):
+            self.assertEqual(_policy_sentence_matches(inverted, "mixed", "supplied snapshots"), [], inverted)
 
     def test_skill_separates_prepare_only_and_submission_branch_before_dispatch(self):
         skill_text = (SKILL_SOURCE / "SKILL.md").read_text(encoding="utf-8")
