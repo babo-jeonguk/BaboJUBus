@@ -2,9 +2,10 @@
 import os
 import stat
 from pathlib import Path
-from typing import Literal, TypedDict
+from typing import Literal, NotRequired, TypedDict
 
 from .config import Config, oauth_workers, resolve_config_path, smtp_facts
+from .profiles import load_catalog, resolve_profiles_path
 
 
 class _Check(TypedDict):
@@ -18,18 +19,22 @@ class DoctorReport(TypedDict):
     workers: list[str]
     oauth_workers: list[str]
     checks: list[_Check]
+    profiles: NotRequired[int]
 
 
 def render_text(report: DoctorReport) -> str:
-    return "\n".join((
+    lines = [
         f"Config: {report['config']}",
         "Workers: " + (", ".join(report["workers"]) or "unknown"),
         "OAuth workers: " + (", ".join(report["oauth_workers"]) or "none confirmed"),
-        *(f"{check['status']} {check['code']}" for check in report["checks"]),
-    ))
+    ]
+    if "profiles" in report:
+        lines.append(f"Profiles: {report['profiles']} configured")
+    lines.extend(f"{check['status']} {check['code']}" for check in report["checks"])
+    return "\n".join(lines)
 
 
-def diagnose(explicit: str | None) -> DoctorReport:
+def diagnose(explicit: str | None, *, include_profiles: bool = False, profiles_file: str | None = None) -> DoctorReport:
     report: DoctorReport = {"ok": True, "config": None, "workers": [], "oauth_workers": [], "checks": []}
 
     def check(code: str, status: Literal["passed", "failed", "skipped"] = "passed"):
@@ -69,6 +74,21 @@ def diagnose(explicit: str | None) -> DoctorReport:
 
     check("CONFIG_VALID")
     report["workers"] = sorted(config.workers)
+    if include_profiles:
+        try:
+            path_to_profiles = resolve_profiles_path(profiles_file, config=report["config"])
+        except ValueError:
+            check("PROFILES_INVALID", "failed")
+        else:
+            if profiles_file is None and not os.path.lexists(path_to_profiles):
+                check("PROFILES", "skipped")
+            else:
+                try:
+                    report["profiles"] = len(load_catalog(path_to_profiles))
+                except ValueError:
+                    check("PROFILES_INVALID", "failed")
+                else:
+                    check("PROFILES_VALID")
     if config.oauth:
         report["oauth_workers"] = sorted(worker.worker_id for worker in oauth_workers(config) if worker.subject)
         if report["oauth_workers"]:

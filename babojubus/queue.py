@@ -5,18 +5,21 @@ import secrets
 import sqlite3
 import time
 from collections.abc import Callable
+from json import JSONDecodeError
 from pathlib import PurePosixPath
-from typing import Annotated, Any, Final, Literal, NamedTuple, TypedDict, get_args
+from typing import Annotated, Any, Final, Literal, NamedTuple, NotRequired, TypedDict, get_args
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_serializer, model_validator
 
 from .errors import BridgeRejection, PublicBridgeError
 
 from . import _notifications
-from ._encoding import encoded as encoded
+from ._encoding import encoded as encoded, load_unique_json
 from ._notifications import NotificationStatus
 from ._storage import SCHEMA as SCHEMA, _Store
 from .config import identifier
+from .model_catalog import DEFAULT_EFFORT, DEFAULT_MODEL, EffortId, ModelId
+from .profiles import ProfileId, Role
 
 
 Clock = Callable[[], float]
@@ -24,7 +27,6 @@ Parallelism = 6
 MAX_TASK_PATHS = 100
 DIFF_ARTIFACT = ".dot-bridge/diff.patch"
 Instruction = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=16000)]
-Effort = Literal["medium", "high"]
 TerminalOutcome = Literal["completed", "unverified", "blocked"]
 TaskState = Literal["queued", "claimed"] | TerminalOutcome
 TERMINAL_STATES: Final[frozenset[str]] = frozenset(get_args(TerminalOutcome))
@@ -41,8 +43,8 @@ def validate_path(path: str):
 
 class Task(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    role: Literal["reviewer", "design-checker"] = Field(
-        description="reviewer: findings, impact and file:line; design-checker: blockers, alternatives and notes.",
+    role: Role = Field(
+        description="reviewer: findings, impact and file:line; design-checker: blockers, alternatives and notes; analyst: requested read-only analysis.",
     )
     project: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)] = Field(
         description="Project label only; not a repository locator or access grant.",
@@ -50,8 +52,8 @@ class Task(BaseModel):
     instruction: Instruction = Field(
         description="Authorized objective and reporting contract; cannot expand repository, commit or path scope.",
     )
-    model: Literal["gpt-6.3-astra"] = Field(default="gpt-6.3-astra", description="Requested model, not execution evidence.")
-    effort: Effort = Field(default="high", description="Requested reasoning effort, not execution evidence.")
+    model: ModelId = Field(default=DEFAULT_MODEL, description="Requested model, not execution evidence.")
+    effort: EffortId = Field(default=DEFAULT_EFFORT, description="Requested reasoning effort, not execution evidence.")
     allowed_paths: list[str] = Field(
         min_length=1, max_length=MAX_TASK_PATHS,
         description="1–100 unique normalized project-relative POSIX paths limiting artifact keys; not a permission boundary or sandbox and does not restrict independent access.",
@@ -63,6 +65,10 @@ class Task(BaseModel):
     committed_paths: list[str] = Field(
         default_factory=list, max_length=MAX_TASK_PATHS,
         description="Subset of allowed_paths recorded by prepare from committed includes; scope metadata, not proof of repository identity or path provenance.",
+    )
+    profile_id: ProfileId | None = Field(
+        default=None,
+        description="Optional informational profile ID resolved before approval; not a permission grant or execution evidence.",
     )
 
     @model_validator(mode="after")
@@ -90,6 +96,41 @@ class Task(BaseModel):
             raise ValueError("Keep the task's text artifacts within 512 KiB.")
         return self
 
+    @model_validator(mode="after")
+    def validate_profile_tuple(self):
+        if self.profile_id is not None and not {"model", "effort"}.issubset(self.model_fields_set):
+            raise ValueError("A task with profile_id must include explicit role, model and effort.")
+        return self
+
+    @model_serializer(mode="wrap")
+    def serialize_wire_payload(self, handler):
+        data = handler(self)
+        if self.profile_id is None:
+            data.pop("profile_id", None)
+        return data
+
+
+def task_wire_payload(task: Task) -> dict[str, Any]:
+    """Return the legacy-compatible task payload without absent optional fields."""
+    payload = task.model_dump()
+    if task.profile_id is None:
+        payload.pop("profile_id", None)
+    if not payload.get("committed_paths"):
+        payload.pop("committed_paths", None)
+    return payload
+
+
+def parse_task_json(raw: str | bytes) -> Task:
+    """Parse task JSON while rejecting duplicate keys and preserving schema errors."""
+    text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
+    try:
+        load_unique_json(text, document="Task JSON")
+    except JSONDecodeError:
+        return Task.model_validate_json(text)
+    except RecursionError:
+        raise ValueError("Task JSON is not valid JSON.") from None
+    return Task.model_validate_json(text)
+
 
 class Result(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -102,11 +143,11 @@ class Result(BaseModel):
         description="Substantive findings or the blocker and any partial findings. "
         "Report start, answer, sources used, conflicts or limits, and evidence verification separately, explaining missing or mismatched evidence.",
     )
-    model: Literal["gpt-6.3-astra"] | None = Field(
+    model: ModelId | None = Field(
         default=None,
         description="Independently verified actual model. Omit if unknown or unsupported and explain mismatches in body.",
     )
-    effort: Effort | None = Field(
+    effort: EffortId | None = Field(
         default=None,
         description="Independently verified actual reasoning effort. Omit if unknown and explain mismatches in body.",
     )
@@ -122,9 +163,10 @@ class Claim(TypedDict):
     claim_token: str
     lease_until: int
     project: str
-    role: Literal["reviewer", "design-checker"]
-    model: Literal["gpt-6.3-astra"]
-    effort: Effort
+    role: Role
+    model: ModelId
+    effort: EffortId
+    profile_id: NotRequired[str]
 
 
 class _TaskUpdate(TypedDict):
@@ -133,14 +175,15 @@ class _TaskUpdate(TypedDict):
 
 
 class TaskView(TypedDict):
-    role: Literal["reviewer", "design-checker"]
+    role: Role
     project: str
     instruction: str
-    model: Literal["gpt-6.3-astra"]
-    effort: Effort
+    model: ModelId
+    effort: EffortId
     allowed_paths: list[str]
     artifacts: dict[str, str]
     committed_paths: list[str]
+    profile_id: NotRequired[str]
     task_id: str
     batch_id: str
     revision: int
@@ -210,11 +253,15 @@ class _Claims:
                 (token, self._now, expiration, row["id"]),
             )
             task = json.loads(row["payload"])
-            claims.append({
+            claim: Claim = {
                 "task_id": row["id"], "batch_id": row["batch"], "revision": row["revision"],
                 "claim_token": token, "lease_until": expiration,
-                "project": task["project"], "role": task["role"], "model": task["model"], "effort": task["effort"],
-            })
+                "project": task["project"], "role": task["role"],
+                "model": task.get("model", DEFAULT_MODEL), "effort": task.get("effort", DEFAULT_EFFORT),
+            }
+            if task.get("profile_id") is not None:
+                claim["profile_id"] = task["profile_id"]
+            claims.append(claim)
         return claims
 
     def status(self, batch: str) -> list[TaskStatus]:
@@ -250,7 +297,11 @@ class _Claims:
             )
         ]
         payload = json.loads(task["payload"])
+        payload.setdefault("model", DEFAULT_MODEL)
+        payload.setdefault("effort", DEFAULT_EFFORT)
         payload.setdefault("committed_paths", [])
+        if payload.get("profile_id") is None:
+            payload.pop("profile_id", None)
         return {
             **payload, "task_id": task_id, "batch_id": task["batch"],
             "revision": task["revision"], "lease_until": task["lease_until"], "updates": instructions,
@@ -273,7 +324,9 @@ class _Claims:
             raise BridgeRejection("A different result was already submitted.")
         requested = json.loads(task["payload"])
         matching = (
-            result.model == requested["model"] and result.effort == requested["effort"] and bool(result.run_reference)
+            result.model == requested.get("model", DEFAULT_MODEL)
+            and result.effort == requested.get("effort", DEFAULT_EFFORT)
+            and bool(result.run_reference)
         )
         if result.outcome == "completed" and not matching:
             raise BridgeRejection(
@@ -351,12 +404,7 @@ class Queue:
         identifier(batch)
         if not 1 <= len(tasks) <= Parallelism:
             raise BridgeRejection("A batch must contain 1–6 tasks.")
-        payloads = []
-        for task in tasks:
-            payload = task.model_dump()
-            if not payload.get("committed_paths"):
-                payload.pop("committed_paths", None)
-            payloads.append(payload)
+        payloads = [task_wire_payload(task) for task in tasks]
         fingerprint = hashlib.sha256(encoded([worker, payloads, channel]).encode()).hexdigest()
         with self._store.transaction() as db:
             now = int(self._clock())

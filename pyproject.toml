@@ -23,3 +23,6 @@ babojubus = "babojubus.__main__:main"
 
 [tool.setuptools.packages.find]
 include = ["babojubus*"]
+
+[tool.setuptools.package-data]
+babojubus = ["codex_models.json"]

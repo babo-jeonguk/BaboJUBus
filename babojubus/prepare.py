@@ -7,12 +7,22 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from json import JSONDecodeError
 from pathlib import Path
-from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, TypeAdapter
+from pydantic import BaseModel, ConfigDict, TypeAdapter, model_validator
 
 from ._encoding import MAX_TASK_BYTES, load_unique_json
-from .queue import DIFF_ARTIFACT, MAX_TASK_PATHS, Effort, Instruction, Parallelism, Task, validate_path
+from .model_catalog import (
+    DEFAULT_EFFORT,
+    EffortId,
+    ModelCatalog,
+    ModelId,
+    load_bundled_catalog,
+    validate_legacy_role_selection,
+    validate_model_selection,
+    validate_profile_selection,
+)
+from .profiles import ProfileId, Role, resolve_profiles
+from .queue import DIFF_ARTIFACT, MAX_TASK_PATHS, Instruction, Parallelism, Task, validate_path
 
 
 POSIX = os.name == "posix"
@@ -36,11 +46,61 @@ class Attachment(BaseModel):
 class TaskSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
     project: str
-    role: Literal["reviewer", "design-checker"]
-    effort: Effort = "high"
+    profile: ProfileId | None = None
+    model: ModelId | None = None
+    role: Role | None = None
+    effort: EffortId | None = None
     instruction_file: Path
     include: tuple[str, ...]
     artifacts: tuple[Attachment, ...] = ()
+
+    @model_validator(mode="after")
+    def validate_selector(self):
+        fields = self.model_fields_set
+        for name in ("profile", "model", "role", "effort"):
+            if name in fields and getattr(self, name) is None:
+                raise ValueError(f"{name} must not be null.")
+        if self.profile is not None:
+            if any(name in fields for name in ("model", "role", "effort")):
+                raise ValueError("Provide either profile or model/role/effort, not both.")
+            return self
+        if self.model is not None:
+            return self
+        if self.role is not None:
+            return self
+        if self.effort is not None:
+            raise ValueError("Provide profile, model, or role; effort alone is not a selector.")
+        raise ValueError("Provide profile, model, or role.")
+
+
+@dataclass(frozen=True)
+class _ResolvedSelection:
+    role: Role
+    model: ModelId
+    effort: EffortId
+    profile_id: str | None = None
+
+
+def _resolve_spec_selection(
+    spec: TaskSpec, catalog: ModelCatalog, resolved_profiles: dict,
+) -> _ResolvedSelection:
+    if spec.profile is not None:
+        profile = resolved_profiles[spec.profile]
+        validate_profile_selection(catalog, profile.model, profile.effort)
+        return _ResolvedSelection(
+            role=profile.role, model=profile.model, effort=profile.effort, profile_id=profile.profile_id,
+        )
+    if spec.model is not None:
+        role = spec.role if spec.role is not None else "reviewer"
+        role, model, effort = validate_model_selection(
+            catalog, spec.model, effort=spec.effort, role=role,
+        )
+        return _ResolvedSelection(role=role, model=model, effort=effort)
+    assert spec.role is not None
+    role, model, effort = validate_legacy_role_selection(
+        catalog, role=spec.role, effort=spec.effort,
+    )
+    return _ResolvedSelection(role=role, model=model, effort=effort)
 
 
 _specs = TypeAdapter(list[TaskSpec])
@@ -156,10 +216,17 @@ class _PinnedSource:
         return artifacts
 
 
-def prepare_tasks(source: GitSource, specs: Sequence[TaskSpec]) -> tuple[Task, ...]:
+def prepare_tasks(
+    source: GitSource, specs: Sequence[TaskSpec], *,
+    profiles_file: str | os.PathLike[str] | None = None,
+    config: str | os.PathLike[str] | None = None,
+    catalog: ModelCatalog | None = None,
+) -> tuple[Task, ...]:
     """Prepare ordered tasks from a common commit pair, each with its own allowlist."""
     if not 1 <= len(specs) <= Parallelism:
         raise ValueError("Prepare 1–6 tasks at a time.")
+    profile_names = [spec.profile for spec in specs if spec.profile is not None]
+    resolved_profiles = resolve_profiles(profile_names, profiles_file=profiles_file, config=config) if profile_names else {}
     scopes = []
     for spec in specs:
         if not spec.include:
@@ -172,35 +239,64 @@ def prepare_tasks(source: GitSource, specs: Sequence[TaskSpec]) -> tuple[Task, .
         for path in paths:
             validate_path(path)
         scopes.append((spec, paths))
+    selected_catalog = load_bundled_catalog() if catalog is None else catalog
+    selections = [
+        _resolve_spec_selection(spec, selected_catalog, resolved_profiles)
+        for spec in specs
+    ]
     inputs = [
-        (spec, paths, _instruction_adapter.validate_python(spec.instruction_file.read_bytes().decode("utf-8")))
-        for spec, paths in scopes
+        (spec, selection, paths, _instruction_adapter.validate_python(spec.instruction_file.read_bytes().decode("utf-8")))
+        for (spec, paths), selection in zip(scopes, selections)
     ]
     pinned = _PinnedSource(source)
     tasks = []
-    for spec, paths, instruction in inputs:
+    for spec, selection, paths, instruction in inputs:
         artifacts = pinned.artifacts(spec.include)
         for attachment in spec.artifacts:
             artifacts[attachment.path] = attachment.file.read_text(encoding="utf-8")
-        tasks.append(Task(
-            role=spec.role, project=spec.project, effort=spec.effort, instruction=instruction,
-            allowed_paths=paths, artifacts=artifacts, committed_paths=list(spec.include),
-        ))
+        kwargs = {
+            "role": selection.role, "model": selection.model, "effort": selection.effort,
+            "project": spec.project, "instruction": instruction, "allowed_paths": paths,
+            "artifacts": artifacts, "committed_paths": list(spec.include),
+        }
+        if selection.profile_id is not None:
+            kwargs["profile_id"] = selection.profile_id
+        tasks.append(Task(**kwargs))
     return tuple(tasks)
 
 
-def prepare_task(repo: Path, role: str, project: str, effort: str, instruction: Path,
-                 base: str, head: str, includes: list[str], *, attachments: list[str] | None = None) -> Task:
+def prepare_task(repo: Path, role: str | None, project: str, effort: str | None, instruction: Path,
+                 base: str, head: str, includes: list[str], *, attachments: list[str] | None = None,
+                 profile: str | None = None, model: str | None = None,
+                 profiles_file: str | os.PathLike[str] | None = None,
+                 config: str | os.PathLike[str] | None = None,
+                 catalog: ModelCatalog | None = None) -> Task:
     artifacts = []
     for attachment in attachments or ():
         destination, separator, source = attachment.partition("=")
         if not separator or not source:
             raise ValueError("Pass attachments as --artifact ARTIFACT_PATH=LOCAL_FILE.")
         artifacts.append(Attachment(path=destination, file=Path(source)))
-    spec = TaskSpec(
-        project=project, role=role, effort=effort, instruction_file=instruction, include=includes, artifacts=artifacts,
+    if profile is not None:
+        if model is not None or role is not None or effort is not None:
+            raise ValueError("Provide either profile or model/role/effort, not both.")
+        spec = TaskSpec(
+            project=project, profile=profile, instruction_file=instruction, include=includes, artifacts=artifacts,
+        )
+    else:
+        fields = {"project": project}
+        if model is not None:
+            fields["model"] = model
+        if role is not None:
+            fields["role"] = role
+        if effort is not None:
+            fields["effort"] = effort
+        if model is None and role is None:
+            raise ValueError("Provide profile, model, or role.")
+        spec = TaskSpec(**fields, instruction_file=instruction, include=includes, artifacts=artifacts)
+    task, = prepare_tasks(
+        GitSource(repo, base, head), (spec,), profiles_file=profiles_file, config=config, catalog=catalog,
     )
-    task, = prepare_tasks(GitSource(repo, base, head), (spec,))
     return task
 
 

@@ -511,6 +511,10 @@ class SkillBundleTests(unittest.TestCase):
                 "submit",
                 "approved-sha256",
                 "--dry-run",
+                "--profile",
+                "--model",
+                "profiles.json",
+                "profile_id",
             ]
             for token in required_tokens:
                 self.assertIn(token, combined, f"Expected invariant/token {token!r} missing from skill bundle.")

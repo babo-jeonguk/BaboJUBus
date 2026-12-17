@@ -279,6 +279,32 @@ class ManifestTests(unittest.TestCase):
             batch_id="batch-1", worker="personal-dot", tasks=[_task(1), _task(2)], channel="none",
         )
 
+    def test_profile_tasks_roundtrip_and_duplicate_task_keys_are_rejected(self):
+        profiled = Task(
+            role="analyst", project="Example", instruction="Analyze.", model="example-model-v2",
+            effort="medium", profile_id="paper-compare", allowed_paths=["main.py"], artifacts={"main.py": "pass\n"},
+        )
+        self.task_paths[0].write_text(profiled.model_dump_json(indent=2), encoding="utf-8")
+        created = self.create()
+        approved = self.load(created["sha256"])
+        self.assertEqual(approved.tasks[0], profiled)
+        projected = approved.send_args()["tasks"][0].model_dump()
+        self.assertEqual((projected["profile_id"], projected["model"], projected["effort"]), (
+            "paper-compare", "example-model-v2", "medium",
+        ))
+
+        (self.work / MANIFEST_NAME).unlink()
+        created = self.create()
+        raw = self.task_paths[0].read_text(encoding="utf-8")
+        duplicate = raw.replace('"project": "Example"', '"project": "Example",\n  "project": "Changed"', 1)
+        self.assertNotEqual(duplicate, raw)
+        self.task_paths[0].write_text(duplicate, encoding="utf-8")
+        digest = self.rewrite_manifest(
+            lambda data: data["tasks"][0].update(sha256=hashlib.sha256(duplicate.encode()).hexdigest()),
+        )
+        with self.assertRaisesRegex(ValueError, "duplicate JSON key: project"):
+            self.load(digest)
+
     def test_approved_tasks_own_nested_values(self):
         approved = self.load(self.create()["sha256"])
         projected = approved.send_args()

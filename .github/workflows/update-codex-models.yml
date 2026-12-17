@@ -1,0 +1,198 @@
+name: Update Codex model catalog
+
+on:
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+    inputs:
+      codex_version:
+        description: Optional @openai/codex version; defaults to the latest published stable version
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: update-codex-models
+  cancel-in-progress: false
+
+jobs:
+  generate:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      changed: ${{ steps.generate.outputs.changed }}
+      base_sha: ${{ steps.expectation.outputs.base_sha }}
+      branch_exists: ${{ steps.expectation.outputs.branch_exists }}
+      branch_sha: ${{ steps.expectation.outputs.branch_sha }}
+
+    steps:
+      - name: Check out trusted default branch
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Capture expected base and updater branch state
+        id: expectation
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: chore/update-codex-models
+        run: |
+          set -euo pipefail
+          echo "base_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          remote="$(git ls-remote "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "refs/heads/${BRANCH}")"
+          if [ -n "$remote" ]; then
+            echo "branch_exists=true" >> "$GITHUB_OUTPUT"
+            echo "branch_sha=${remote%%[[:space:]]*}" >> "$GITHUB_OUTPUT"
+          else
+            echo "branch_exists=false" >> "$GITHUB_OUTPUT"
+            echo "branch_sha=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - name: Install base package for catalog normalization
+        run: python -m pip install -e .
+
+      - name: Install public Codex CLI
+        env:
+          REQUESTED_VERSION: ${{ inputs.codex_version }}
+        run: |
+          set -euo pipefail
+          version="${REQUESTED_VERSION}"
+          if [ -z "$version" ]; then
+            version="$(npm view @openai/codex version)"
+          fi
+          npm install --global "@openai/codex@${version}"
+          codex --version
+
+      - name: Regenerate normalized catalog deterministically
+        id: generate
+        run: |
+          set -euo pipefail
+          codex debug models --bundled > raw-1.json
+          codex debug models --bundled > raw-2.json
+          cmp raw-1.json raw-2.json
+          version="$(codex --version | awk '{print $2}')"
+          python scripts/update_codex_models.py \
+            --codex-version "$version" --raw raw-1.json --output babojubus/codex_models.json
+          git diff --check
+          if git diff --quiet -- babojubus/codex_models.json; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Validate regenerated catalog with tests
+        if: steps.generate.outputs.changed == 'true'
+        run: python -B -m unittest discover -s tests -q
+
+      - name: Upload proposed catalog
+        if: steps.generate.outputs.changed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: codex-model-catalog
+          path: babojubus/codex_models.json
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: generate
+    if: needs.generate.outputs.changed == 'true'
+    permissions:
+      contents: write
+      pull-requests: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out trusted default branch
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - name: Install base package for catalog validation
+        run: python -m pip install -e .
+
+      - name: Download proposed catalog
+        uses: actions/download-artifact@v4
+        with:
+          name: codex-model-catalog
+          path: proposed
+
+      - name: Validate and publish one reviewable pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_BRANCH: ${{ github.event.repository.default_branch }}
+          EXPECTED_BASE_SHA: ${{ needs.generate.outputs.base_sha }}
+          EXPECTED_BRANCH_EXISTS: ${{ needs.generate.outputs.branch_exists }}
+          EXPECTED_BRANCH_SHA: ${{ needs.generate.outputs.branch_sha }}
+        run: |
+          set -euo pipefail
+          base_sha="$(git rev-parse HEAD)"
+          if [ "$base_sha" != "$EXPECTED_BASE_SHA" ]; then
+            echo "Default branch changed during generation; refusing stale catalog update." >&2
+            exit 1
+          fi
+          python - <<'PY'
+          from pathlib import Path
+          from babojubus.model_catalog import (
+              load_bundled_catalog,
+              parse_model_catalog,
+              read_bounded_file,
+              semantic_model_records,
+          )
+
+          proposed_matches = list(Path("proposed").rglob("codex_models.json"))
+          if len(proposed_matches) != 1:
+              raise SystemExit("Expected exactly one proposed codex_models.json artifact.")
+          data = read_bounded_file(proposed_matches[0])
+          proposed = parse_model_catalog(data)
+          existing = load_bundled_catalog()
+          if semantic_model_records(proposed) == semantic_model_records(existing):
+              raise SystemExit("Proposed catalog has no semantic model change.")
+          Path("babojubus/codex_models.json").write_bytes(data)
+          PY
+          if git diff --quiet -- babojubus/codex_models.json; then
+            exit 0
+          fi
+          branch="chore/update-codex-models"
+          git switch -C "$branch"
+          git add babojubus/codex_models.json
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "chore: update bundled Codex model catalog"
+          git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          remote_base_sha="$(git ls-remote origin "refs/heads/${BASE_BRANCH}" | awk '{print $1}')"
+          if [ "$remote_base_sha" != "$base_sha" ]; then
+            echo "Default branch changed during generation; refusing stale catalog update." >&2
+            exit 1
+          fi
+          if [ "$EXPECTED_BRANCH_EXISTS" = "true" ]; then
+            git push --force-with-lease="refs/heads/${branch}:${EXPECTED_BRANCH_SHA}" origin "HEAD:${branch}"
+          else
+            git push --force-with-lease="refs/heads/${branch}:" origin "HEAD:${branch}"
+          fi
+          if ! gh pr list --head "$branch" --state open --json number --jq '.[0].number' | grep -q .; then
+            gh pr create \
+              --base "$BASE_BRANCH" \
+              --head "$branch" \
+              --title "chore: update bundled Codex model catalog" \
+              --body "Regenerated the bundled Codex model/effort catalog from the public Codex CLI. Review the model, visibility, default effort, and supported effort changes before merging."
+          fi

@@ -39,6 +39,27 @@ git config core.hooksPath .githooks
 
 The test suite uses `httpx2` for SDK client transports (it must match the SDK's HTTP client type) and `httpx` for raw ASGI event adapter requests.
 
+## Updating the bundled Codex model catalog
+
+`babojubus/codex_models.json` is generated from the bundled catalog of a pinned official Codex CLI release. The scheduled/manual `.github/workflows/update-codex-models.yml` workflow installs the public `@openai/codex` package on the trusted default branch, renders the bundled catalog twice, normalizes it with `scripts/update_codex_models.py`, and opens or updates one reviewable pull request only when semantic model records change. It does not auto-merge and does not use logged-in Codex caches or owner credentials. Dependabot remains configured for declared pip/github-actions dependencies; it cannot discover arbitrary local model-list changes.
+
+To refresh locally from a pinned Codex executable and verified raw catalog:
+
+```bash
+codex_bin="/absolute/path/to/pinned/codex"
+version="$("$codex_bin" --version | awk '{print $2}')"
+if [ "$version" != "0.178.0" ]; then
+  echo "Unexpected Codex version: $version" >&2
+  exit 1
+fi
+"$codex_bin" debug models --bundled > raw-models.json
+raw_sha256="REPLACE_WITH_TRUSTED_OR_RECORDED_SHA256"
+python scripts/update_codex_models.py --codex-version "$version" \
+  --raw raw-models.json --expected-raw-sha256 "$raw_sha256"
+```
+
+Pin the executable/package and check its version before producing JSON; `--codex-version` is caller-supplied provenance, while `source.artifact_sha256` is the digest of the raw bytes actually normalized. For independent authenticity verification, compare that digest against checksum metadata obtained separately from trusted distribution records before invoking the updater; hashing locally rendered output only measures that payload. Semantic comparison ignores model reordering and version/digest-only changes; real model, visibility, default-effort, or supported-effort changes update the source provenance and model records together. Invalid input, a checksum mismatch, or a corrupt existing catalog exits non-zero without writing. Normal tests are offline and use a frozen upstream fixture plus packaged-resource shape/selection invariants; `python -B -m unittest tests.test_model_catalog -v` covers normalization, no-op behavior, failure safety, and selection rules. The update workflow runs the test suite with the regenerated catalog before publication.
+
 ## Commit convention
 
 Commit messages use `<type>: <subject>` (optional scope, for example `fix(queue): ...`) with a subject of 50 characters or fewer. Allowed types are `feat`, `fix`, `refactor`, `docs`, `test`, `chore`, `style`, `ci`, `perf`, and `revert`.
