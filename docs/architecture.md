@@ -61,7 +61,7 @@ The CLI composes one `_Store` and clock per invocation and passes both to `Queue
 - **Storage boundary:** `_Store` creates the database parent directory with mode `0700` and the SQLite file with mode `0600`. It stores batches, task payloads/artifacts, claims, revisions, delivery attempts, and MCP Events webhook subscriptions (including signing secrets).
 - **Bridge notification and retrieval boundary:**
   - Outbound notices sent by the bridge (MCP Events webhooks and SMTP messages) contain only metadata (`batch_id`, `kind`, and optional `task_id`), never code, diffs, or task instructions; keep IDs non-sensitive. These delivery controls apply to the bridge only, not to SQLite, local copies of task JSON, or independent integrations.
-  - The bridge returns task payloads and artifacts only over the authenticated `/mcp` endpoint to the worker holding a live `claim_token`. `allowed_paths` is a payload allowlist for artifact keys, not a Git or filesystem permission boundary. Neither the retrieval boundary nor the payload enforces or audits independent Git, connector, or filesystem reads; those are outside the bridge.
+  - The bridge returns task payloads and artifacts only over the authenticated `/mcp` endpoint to the worker holding a live `claim_token`. This controls payload retrieval only; `allowed_paths` is a payload allowlist for artifact keys, not a permission boundary, and independent reads are outside the bridge.
 
 ## Security controls
 
