@@ -4,7 +4,7 @@ This document covers configuration options, local bearer-token mode, CLI command
 
 ## Configuration (`config.json`)
 
-Except for `submit`, which requires an explicit literal absolute `--config` matching the approved manifest, config path resolution follows one deterministic order across `dispatcher`, `worker`, `dispatch`, and `status` (`prepare`, `manifest`, and `--help` do not load a config):
+Except for `submit`, which requires an explicit literal absolute `--config` matching the approved manifest, config path resolution follows one deterministic order across `doctor`, `dispatcher`, `worker`, `dispatch`, and `status` (`prepare`, `manifest`, and `--help` do not load a config):
 
 1. Explicit global `--config PATH` (before the subcommand). Relative paths are anchored once to the caller's working directory without dereferencing symlinks.
 2. `BABOJUBUS_CONFIG` environment variable (must be an absolute path after optional current-user `~` expansion; no `~user` expansion, blank values, or shell interpolation).
@@ -149,7 +149,17 @@ systemctl --user disable --now babojubus-worker.service
 
 Global option (must appear before the subcommand): `--config PATH` (overrides `BABOJUBUS_CONFIG` and the platform per-user default).
 
+Use the global `--json-errors` flag before the subcommand for machine-readable argument and command errors on stderr (exit 2). The envelope is `{"error":{"code":"UNKNOWN_BATCH","retryable":false}}`. Codes include `INVALID_ARGUMENTS`, `CONFIG_INVALID`, `INVALID_INPUT`, `INVALID_SUBMISSION`, `UNKNOWN_WORKER`, `UNKNOWN_BATCH`, `BATCH_CONFLICT`, `DATABASE_ERROR`, `IO_ERROR` and `GIT_TIMEOUT`. Stop on these errors. A lost response needs separate recovery. Delivery outcomes remain part of successful submission responses.
+
+### `doctor`
+
+Run `babojubus doctor` for text or `babojubus --config "$config" doctor --json` for a report with `ok`, `config`, `workers`, `oauth_workers` and `checks`. Exit 1 indicates failed checks and still writes the report to stdout. Exit 0 means all performed checks passed. The command checks the config path, POSIX ownership and permissions, schema, OAuth subject availability and configured SMTP sender credentials in the current environment. Unsafe POSIX permissions or ownership stop inspection before loading the config. `oauth_workers` lists IDs with both global OAuth configuration and a subject. Mixed authentication passes with `OAUTH_PARTIAL`. Check the target ID even on exit 0. Use a canonical path without symlinks or parent traversal.
+
+The check opens no database and makes no network requests. Service health, HTTPS and delivery remain unverified. Windows ACLs require separate inspection. A missing SMTP password in the current shell does not establish what a running dispatcher inherited.
+
 ### `prepare`
+
+By default stdout contains task JSON. Add `--output-workspace` on POSIX to create a private directory (0700) containing `task-1.json` (0600). Stdout then contains the absolute paths `work` and `task`. Retain both for inspection and manifest creation. Preparation does not load config, create a queue or send a notification. Git subprocesses inherit only PATH, SYSTEMROOT, TEMP and TMP. They ignore global and system Git config and retain repository config.
 
 Build a snapshot task from selected committed Git files, a scoped diff and optional local UTF-8 attachments. This does not configure worker permissions.
 
@@ -180,8 +190,9 @@ config="/absolute/private/path/to/config.json"
   echo "Prepared task directory: $work" >&2
 
   repo="/path/to/repo"
-  base="$(git --no-replace-objects -C "$repo" rev-parse --verify --end-of-options 'HEAD~1^{commit}')"
-  head="$(git --no-replace-objects -C "$repo" rev-parse --verify --end-of-options 'HEAD^{commit}')"
+  git_cmd=(env -i PATH="$PATH" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 git --no-replace-objects)
+  base="$("${git_cmd[@]}" -C "$repo" rev-parse --verify --end-of-options 'HEAD~1^{commit}')"
+  head="$("${git_cmd[@]}" -C "$repo" rev-parse --verify --end-of-options 'HEAD^{commit}')"
 
   printf '%s\n' 'Review the authorized application changes.' > "$work/app.md"
   printf '%s\n' 'Review the authorized test changes.' > "$work/tests.md"

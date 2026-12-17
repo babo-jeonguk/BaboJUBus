@@ -9,6 +9,8 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
+from .errors import BridgeError
+
 
 IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}")
 CONFIG_OVERRIDE_HINT = "Pass --config PATH or set BABOJUBUS_CONFIG."
@@ -220,7 +222,7 @@ class Config(BaseModel):
             else:
                 return config
 
-        raise ValueError(f"Could not load config at {path}: {reason} {CONFIG_OVERRIDE_HINT}")
+        raise BridgeError("CONFIG_INVALID", f"Could not load config at {path}: {reason} {CONFIG_OVERRIDE_HINT}")
 
     @classmethod
     def _validation_location(cls, location: tuple[str | int, ...]) -> str:
@@ -238,7 +240,7 @@ class Config(BaseModel):
 
     def worker(self, worker_id: str) -> Worker:
         if worker_id not in self.workers:
-            raise ValueError("Unknown worker.")
+            raise BridgeError("UNKNOWN_WORKER", "Unknown worker.")
         return self.workers[worker_id]
 
 

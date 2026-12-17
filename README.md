@@ -166,7 +166,15 @@ For guided installation, OAuth/HTTPS wiring, notification setup, layered connect
 npx skills add babo-jeonguk/BaboJUBus --skill setup-babojubus
 ```
 
-Or copy `skills/babojubus/` (and optionally `skills/setup-babojubus/`) into your coding agent's skills directory. Installing a skill provides workflow guidance only—it does not install the `babojubus` CLI, register the MCP server, or grant permissions.
+For read-only help, troubleshooting, and workflow selection, install [Ask Babo](skills/ask-babo/SKILL.md).
+
+```sh
+npx skills add babo-jeonguk/BaboJUBus --skill ask-babo
+```
+
+In Claude Code and Codex, invoke `ask-babo` and `setup-babojubus` explicitly. The operational `babojubus` skill supports explicit and automatic selection. Use `babojubus doctor --json` for local diagnostics without opening the queue. For one prepared task, add `--output-workspace` to `prepare` on POSIX to save a private file and print its paths.
+
+Alternatively, copy each desired directory under `skills/` into your coding agent's skills directory. Installing a skill provides workflow guidance only—it does not install the `babojubus` CLI, register the MCP server, or grant permissions.
 
 ## Quick test
 
@@ -184,8 +192,9 @@ In Bash, set the worktree, request file, and refs to the inputs authorized for t
 
   repo="/path/to/your-repo"
   request="/path/to/review-request.md"
-  base="$(git --no-replace-objects -C "$repo" rev-parse --verify --end-of-options 'HEAD~1^{commit}')"
-  head="$(git --no-replace-objects -C "$repo" rev-parse --verify --end-of-options 'HEAD^{commit}')"
+  git_cmd=(env -i PATH="$PATH" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 git --no-replace-objects)
+  base="$("${git_cmd[@]}" -C "$repo" rev-parse --verify --end-of-options 'HEAD~1^{commit}')"
+  head="$("${git_cmd[@]}" -C "$repo" rev-parse --verify --end-of-options 'HEAD^{commit}')"
 
   "$cli" prepare --repo "$repo" --project your-project \
     --role reviewer --effort high --instruction-file "$request" \

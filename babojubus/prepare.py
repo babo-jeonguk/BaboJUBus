@@ -1,5 +1,8 @@
+import os
 import re
+import stat
 import subprocess
+import tempfile
 from pathlib import Path
 
 from pydantic import TypeAdapter
@@ -53,10 +56,14 @@ def prepare_task(repo: Path, role: str, project: str, effort: str, instruction: 
                  base: str, head: str, includes: list[str], *, attachments: list[str] | None = None) -> Task:
     """Build a snapshot task from selected committed Git files, a scoped diff, and explicit local text files."""
 
+    # Match the shared-workspace ref lookups. Keep Git config local to the repository.
+    env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "TEMP", "TMP") if k in os.environ}
+    env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
+
     def git(*arguments: str) -> bytes:
         process = subprocess.run(
             ["git", "--no-replace-objects", "--literal-pathspecs", "-C", str(repo), *arguments],
-            capture_output=True, timeout=30, check=False,
+            env=env, capture_output=True, timeout=30, check=False,
         )
         if process.returncode:
             raise ValueError(process.stderr.decode("utf-8", errors="replace").strip() or "Git command failed.")
@@ -113,3 +120,23 @@ def prepare_task(repo: Path, role: str, project: str, effort: str, instruction: 
         role=role, project=project, effort=effort, instruction=text,
         allowed_paths=allowed_paths, artifacts=artifacts,
     )
+
+
+def save_workspace(task: Task) -> dict[str, str]:
+    """Keep the private workspace available for inspection and subsequent submission."""
+    if os.name != "posix":
+        raise ValueError("Private workspaces require POSIX permissions. Use WSL or prepare to stdout.")
+    work = Path(tempfile.mkdtemp(prefix="babojubus-")).resolve()
+    path = work / "task-1.json"
+    try:
+        work.chmod(0o700)
+        with open(path, "x", encoding="utf-8", opener=lambda p, flags: os.open(p, flags, 0o600)) as file:
+            os.fchmod(file.fileno(), 0o600)
+            if stat.S_IMODE(os.fstat(file.fileno()).st_mode) != 0o600:
+                raise OSError("Could not secure the prepared task file.")
+            file.write(task.model_dump_json(indent=2) + "\n")
+    except OSError:
+        path.unlink(missing_ok=True)
+        work.rmdir()
+        raise
+    return {"work": str(work), "task": str(path)}

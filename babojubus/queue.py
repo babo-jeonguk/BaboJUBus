@@ -9,6 +9,8 @@ from typing import Annotated, Any, Final, Literal, NamedTuple, TypedDict, get_ar
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
+from .errors import BridgeError
+
 from . import _notifications
 from ._encoding import encoded as encoded
 from ._notifications import NotificationStatus
@@ -315,7 +317,7 @@ class Queue:
             now = int(self._clock())
             previous = db.execute("SELECT submission_hash FROM batches WHERE id = ?", (batch,)).fetchone()
             if previous and previous["submission_hash"] != fingerprint:
-                raise ValueError("This batch ID was already used for a different submission.")
+                raise BridgeError("BATCH_CONFLICT", "This batch ID was already used for a different submission.")
             if not previous:
                 db.execute("INSERT INTO batches VALUES (?, ?, ?)", (batch, fingerprint, now))
                 db.executemany(
@@ -390,7 +392,7 @@ class Queue:
     def status(self, batch: str) -> BatchStatus:
         with self._store.transaction() as db:
             if not db.execute("SELECT 1 FROM batches WHERE id = ?", (batch,)).fetchone():
-                raise ValueError("Unknown batch.")
+                raise BridgeError("UNKNOWN_BATCH", "Unknown batch.")
             now = int(self._clock())
             _Claims(db, now, self.lease_seconds).expire()
             tasks = [
