@@ -1298,6 +1298,7 @@ class CliScenarios(unittest.TestCase):
             "ready = os.environ['READY_FILE']\n"
             "release = os.environ['RELEASE_FILE']\n"
             "armed = os.environ['DIRECT_ARMED_FILE']\n"
+            "writer_exit = os.environ['WRITER_EXIT_FILE']\n"
             "mode = os.environ['MODE']\n"
             "open(direct_pid, 'w').write(str(os.getpid()))\n"
             "pid = os.fork()\n"
@@ -1307,6 +1308,7 @@ class CliScenarios(unittest.TestCase):
             "    os.replace(tmp, ready)\n"
             "    while not os.path.exists(release):\n"
             "        time.sleep(0.005)\n"
+            "    open(writer_exit, 'w').write('exited')\n"
             "    os._exit(0)\n"
             "deadline = time.monotonic() + 5\n"
             "while not os.path.exists(ready):\n"
@@ -1330,6 +1332,7 @@ class CliScenarios(unittest.TestCase):
                 release_file = directory / "release"
                 direct_exit_file = directory / "direct-exit"
                 direct_armed_file = directory / "direct-armed"
+                writer_exit_file = directory / "writer-exit"
                 env = {
                     **os.environ,
                     "DIRECT_PID_FILE": str(direct_pid_file),
@@ -1338,6 +1341,7 @@ class CliScenarios(unittest.TestCase):
                     "RELEASE_FILE": str(release_file),
                     "DIRECT_EXIT_FILE": str(direct_exit_file),
                     "DIRECT_ARMED_FILE": str(direct_armed_file),
+                    "WRITER_EXIT_FILE": str(writer_exit_file),
                     "MODE": mode,
                 }
                 done = threading.Event()
@@ -1414,42 +1418,32 @@ class CliScenarios(unittest.TestCase):
                     # The grandchild writer is still alive and has not been released yet.
                     os.kill(grandchild_pid, 0)
                 finally:
+                    teardown_errors = []
                     try:
                         release_file.write_text("release", encoding="utf-8")
-                    except OSError:
-                        pass
+                    except OSError as error:
+                        teardown_errors.append(f"cannot release writer: {error}")
                     for process in spawned:
                         try:
                             if process.poll() is None:
                                 process.kill()
                             process.wait(timeout=1.0)
-                        except (subprocess.TimeoutExpired, OSError):
+                        except (subprocess.TimeoutExpired, OSError) as error:
+                            teardown_errors.append(f"direct child cleanup failed: {error}")
                             try:
                                 process.kill()
                             except OSError:
                                 pass
-                    writer_pid = grandchild_pid
-                    if writer_pid is None:
-                        for candidate in (ready_file, grandchild_pid_file):
-                            try:
-                                if candidate.exists():
-                                    writer_pid = int(candidate.read_text(encoding="utf-8"))
-                                    break
-                            except (OSError, ValueError):
-                                continue
-                    if writer_pid is not None:
+                    if ready_file.exists():
                         deadline = time.monotonic() + 2.0
-                        while time.monotonic() < deadline:
-                            try:
-                                os.kill(writer_pid, 0)
-                            except ProcessLookupError:
-                                break
+                        while not writer_exit_file.exists() and time.monotonic() < deadline:
                             time.sleep(0.01)
-                        else:
-                            try:
-                                os.kill(writer_pid, 9)
-                            except ProcessLookupError:
-                                pass
+                        if not writer_exit_file.exists():
+                            teardown_errors.append(
+                                "writer did not exit cooperatively after release within 2s"
+                            )
+                    if teardown_errors:
+                        self.fail("; ".join(teardown_errors))
 
     @unittest.skipUnless(os.name == "posix", "POSIX selector setup path test")
     def test_bounded_runner_selector_setup_failure_cleans_process_and_streams(self):
@@ -1494,11 +1488,14 @@ class CliScenarios(unittest.TestCase):
 
         release = threading.Event()
 
+        read_started = threading.Event()
+
         class BlockingStream:
             def __init__(self):
                 self.closed = False
 
             def read(self, size):
+                read_started.set()
                 release.wait(timeout=5)
                 return b""
 
@@ -1535,7 +1532,9 @@ class CliScenarios(unittest.TestCase):
             starts += 1
             if starts == 2:
                 raise RuntimeError("later reader failed")
-            return real_start(thread)
+            result = real_start(thread)
+            self.assertTrue(read_started.wait(timeout=2), "first reader did not claim and read")
+            return result
 
         started = time.monotonic()
         try:
@@ -1578,16 +1577,18 @@ class CliScenarios(unittest.TestCase):
                 env=env, timeout=5, max_stdout=64, stdout_message="stdout limit", max_stderr=32,
             )
 
-    def test_bounded_runner_ambiguous_post_native_reader_start_does_not_close_stream(self):
+    def test_bounded_runner_claimed_post_native_reader_start_residual_ownership(self):
         from babojubus import prepare as prepare_module
 
         release = threading.Event()
+        read_started = threading.Event()
 
         class BlockingStream:
             def __init__(self):
                 self.closed = False
 
             def read(self, size):
+                read_started.set()
                 release.wait(timeout=5)
                 return b""
 
@@ -1619,7 +1620,8 @@ class CliScenarios(unittest.TestCase):
         real_start = threading.Thread.start
 
         def start_then_interrupt(thread):
-            real_start(thread)
+            result = real_start(thread)
+            self.assertTrue(read_started.wait(timeout=2), "reader did not claim and start reading")
             raise KeyboardInterrupt("post-native-start interruption")
 
         started = time.monotonic()
@@ -1634,7 +1636,7 @@ class CliScenarios(unittest.TestCase):
             self.assertLess(time.monotonic() - started, 1.0)
             self.assertTrue(process.killed)
             self.assertTrue(stderr.closed)
-            # The native reader may own stdout even though start() raised; never close it synchronously.
+            # Claimed reader owns stdout despite start() raising; supervisor never closes it.
             self.assertFalse(stdout.closed)
             release.set()
             deadline = time.monotonic() + 2.0
@@ -1643,6 +1645,91 @@ class CliScenarios(unittest.TestCase):
             self.assertTrue(stdout.closed)
         finally:
             release.set()
+
+    def test_bounded_runner_unclaimed_limbo_handoff_cancelled_before_late_reader(self):
+        from babojubus import prepare as prepare_module
+
+        gate = threading.Event()
+
+        class ObservableStream:
+            def __init__(self):
+                self.read_calls = 0
+                self.close_calls = 0
+                self.closed = False
+
+            def read(self, size):
+                self.read_calls += 1
+                return b""
+
+            def close(self):
+                self.close_calls += 1
+                self.closed = True
+
+        class FakeProcess:
+            def __init__(self, stdout, stderr):
+                self.stdout = stdout
+                self.stderr = stderr
+                self.returncode = None
+                self.killed = False
+
+            def poll(self):
+                return self.returncode
+
+            def kill(self):
+                self.killed = True
+                self.returncode = -9
+
+            def wait(self, timeout=None):
+                if self.returncode is None:
+                    raise subprocess.TimeoutExpired("fake", timeout or 0)
+                return self.returncode
+
+        stdout = ObservableStream()
+        stderr = ObservableStream()
+        process = FakeProcess(stdout, stderr)
+        real_start = threading.Thread.start
+        late_thread = []
+
+        def limbo_start(thread):
+            if not late_thread:
+                late_thread.append(thread)
+                original_target = thread._target
+                original_args = thread._args
+                original_kwargs = getattr(thread, "_kwargs", {})
+
+                def delayed_target():
+                    gate.wait(timeout=5)
+                    return original_target(*original_args, **original_kwargs)
+
+                thread._target = delayed_target
+                thread._args = ()
+                thread._kwargs = {}
+                real_start(thread)
+                raise KeyboardInterrupt("limbo launch interrupted before target claim")
+            return real_start(thread)
+
+        started = time.monotonic()
+        try:
+            with patch("babojubus.prepare.os.name", "nt"), \
+                    patch("babojubus.prepare.subprocess.Popen", return_value=process), \
+                    patch("babojubus.prepare.threading.Thread.start", limbo_start):
+                with self.assertRaisesRegex(KeyboardInterrupt, "limbo launch interrupted"):
+                    prepare_module._run_bounded(
+                        ["fake"], env={}, timeout=1, max_stdout=100, stdout_message="too big",
+                    )
+            self.assertLess(time.monotonic() - started, 1.0)
+            self.assertTrue(process.killed)
+            self.assertEqual((stdout.read_calls, stdout.close_calls), (0, 1))
+            self.assertEqual((stderr.read_calls, stderr.close_calls), (0, 1))
+            # The native thread was paused before target claim. Cleanup cancels the
+            # pending handoffs; when the late reader resumes it must not touch streams.
+            gate.set()
+            late_thread[0].join(timeout=2)
+            self.assertFalse(late_thread[0].is_alive())
+            self.assertEqual((stdout.read_calls, stdout.close_calls), (0, 1))
+            self.assertEqual((stderr.read_calls, stderr.close_calls), (0, 1))
+        finally:
+            gate.set()
 
     def test_bounded_runner_non_posix_fallback_waits_bounded_without_supervisor_close(self):
         from babojubus.prepare import _run_bounded

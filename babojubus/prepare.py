@@ -129,10 +129,17 @@ def _run_bounded_threads(
 ) -> tuple[int, bytes, bytes]:
     """Non-POSIX inspection fallback.
 
-    Reader threads own and close their own streams; the supervisor never closes a
-    stream that a reader may still be blocked on and never waits past a bound.
+    Each stream has a lock-protected handoff. A reader must claim an unclaimed
+    stream before touching it; cleanup atomically cancels unclaimed handoffs and
+    closes those streams itself. A cancelled late reader never reads or closes
+    the stream. Claimed streams remain owned by their readers.
     """
     lock = threading.Lock()
+    handoff_lock = threading.Lock()
+    handoffs = {
+        "stdout": {"state": "pending", "stream": process.stdout},
+        "stderr": {"state": "pending", "stream": process.stderr},
+    }
     results: dict[str, dict] = {}
     first_error: list[BaseException | None] = [None]
     readers_done = 0
@@ -142,6 +149,29 @@ def _run_bounded_threads(
         with lock:
             if first_error[0] is None:
                 first_error[0] = error
+
+    def claim(key: str):
+        with handoff_lock:
+            handoff = handoffs[key]
+            if handoff["state"] != "pending":
+                return None
+            handoff["state"] = "claimed"
+            state["owners"][key] = "reader"
+            return handoff["stream"]
+
+    def cancel(key: str) -> bool:
+        with handoff_lock:
+            handoff = handoffs[key]
+            if handoff["state"] != "pending":
+                return False
+            handoff["state"] = "cancelled"
+            state["owners"][key] = "supervisor"
+            return True
+
+    def mark_closed(key: str) -> None:
+        with handoff_lock:
+            if handoffs[key]["state"] == "claimed":
+                handoffs[key]["state"] = "closed"
 
     def drain(stream, limit: int, key: str) -> None:
         nonlocal readers_done
@@ -173,59 +203,26 @@ def _run_bounded_threads(
                     entry["error"] = error
                 record_error(error)
                 abort_event.set()
+            mark_closed(key)
             with lock:
                 results[key] = entry
                 readers_done += 1
                 if entry["error"] is not None or entry["oversized"] or not entry["eof"]:
                     abort_event.set()
 
-    def launch_ambiguous(thread: threading.Thread, launched: threading.Event) -> bool:
-        try:
-            if launched.is_set() or thread.is_alive() or thread.ident is not None:
-                return True
-        except BaseException:
-            return True
-        # On CPython, a native thread may already exist in threading's limbo/active
-        # table even if start() raised before the managed started event was set.
-        try:
-            limbo = getattr(threading, "_limbo", None)
-            active = getattr(threading, "_active", None)
-            if limbo is not None and thread in limbo.values():
-                return True
-            if active is not None and thread in active.values():
-                return True
-        except BaseException:
-            return True
-        return False
+    def launch(key: str, limit: int) -> None:
+        stream = claim(key)
+        if stream is None:
+            return
+        drain(stream, limit, key)
 
     threads: list[threading.Thread] = []
     timed_out = False
     try:
-        for key, stream, limit in (
-            ("stdout", process.stdout, max_stdout),
-            ("stderr", process.stderr, max_stderr),
-        ):
-            launched = threading.Event()
-
-            def launch(stream=stream, limit=limit, key=key, launched=launched) -> None:
-                launched.set()
-                drain(stream, limit, key)
-
-            thread = threading.Thread(target=launch, daemon=True)
-            state["owners"][key] = "starting"
-            try:
-                thread.start()
-            except BaseException:
-                if launch_ambiguous(thread, launched):
-                    # Native reader may already own the stream. Keep it out of the
-                    # supervisor's synchronous close path and join it only boundedly.
-                    state["owners"][key] = "uncertain"
-                    threads.append(thread)
-                else:
-                    state["owners"][key] = "supervisor"
-                raise
-            state["owners"][key] = "reader"
+        for key, limit in (("stdout", max_stdout), ("stderr", max_stderr)):
+            thread = threading.Thread(target=launch, args=(key, limit), daemon=True)
             threads.append(thread)
+            thread.start()
         while True:
             with lock:
                 done = readers_done
@@ -248,14 +245,15 @@ def _run_bounded_threads(
                 except BaseException:
                     pass
             for key in ("stdout", "stderr"):
-                if state["owners"].get(key) == "supervisor":
+                if cancel(key):
                     stream = getattr(process, key, None)
                     if stream is not None:
                         try:
                             stream.close()
                         except BaseException:
                             pass
-                    state["owners"][key] = "closed"
+                    with handoff_lock:
+                        handoffs[key]["state"] = "closed"
         finally:
             state["cleanup_done"] = True
     with lock:
