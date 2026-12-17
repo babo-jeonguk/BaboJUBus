@@ -6,6 +6,7 @@ import threading
 import unittest
 from contextlib import closing, contextmanager
 from pathlib import Path
+from unittest.mock import Mock
 
 from pydantic import ValidationError
 
@@ -250,7 +251,10 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
     def test_reassign_uses_one_timestamp(self):
         claim = self.claim_one()
         self.now = claim["lease_until"] - 1
-        ids = self.queue.change(claim["task_id"], "move", "reassign", "other")
+        clock = Mock(return_value=self.now)
+        queue = Queue(self.database, 60, clock=clock)
+        ids = queue.change(claim["task_id"], "move", "reassign", "other")
+        clock.assert_called_once_with()
         rows = self.queue.status("batch")["notifications"][1:]
         self.assertEqual([(row["kind"], row["id"], row["updated_at"]) for row in rows], [
             ("new_assignment", ids[0], self.now), ("revoked", ids[1], self.now),
@@ -313,8 +317,23 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
             "task_id": task_id, "worker": "other", "state": "queued", "revision": 2,
             "claimed_at": None, "lease_until": None, "progress": None, "result": None,
         }])
-        with self.assertRaisesRegex(ValueError, INVALID_CLAIM):
-            self.queue.get_task("dot", task_id, token)
+        self.assertEqual(self.queue.change(task_id, "move", "reassign", "other"), ids)
+        self.assertEqual(self.queue.status("batch"), after)
+        replacement, = self.queue.claim("other", 1)
+        self.assertEqual((replacement["task_id"], replacement["revision"]), (task_id, 2))
+        for worker in ("dot", "other"):
+            with self.assertRaisesRegex(ValueError, INVALID_CLAIM):
+                self.queue.get_task(worker, task_id, token)
+
+    def test_change_rejects_unknown_operation_without_mutating_task_or_request(self):
+        claim = self.claim_one()
+        task_id = claim["task_id"]
+        before = self.queue.status("batch")
+        with self.assertRaisesRegex(ValueError, "Unknown task change operation"):
+            self.queue.change(task_id, "change", "unsupported", "Review again.")
+        self.assertEqual(self.queue.status("batch"), before)
+        update, = self.queue.change(task_id, "change", "instruction", "Review again.")
+        self.assertEqual(self.queue.status("batch")["notifications"][-1]["id"], update)
 
     @contextmanager
     def _reject_revoked_insert(self):

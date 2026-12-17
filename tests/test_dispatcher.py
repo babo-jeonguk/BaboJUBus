@@ -7,7 +7,6 @@ import sys
 import tempfile
 import threading
 import unittest
-from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -387,6 +386,11 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(started.wait(), 2)
             snapshot = other.batch_status("race")
             self.assertEqual(snapshot["tasks"][0]["state"], "queued")
+            self.assertEqual(snapshot["notifications"][0]["attempts"], [{
+                "transport": "mcp-events", "state": "sending", "detail": None, "updated_at": self.now,
+            }])
+            unrelated = await asyncio.wait_for(other.batch_send("unrelated", "dot", [TASK], channel="none"), 2)
+            self.assertEqual(unrelated["notification"]["state"], "disabled")
             repeat = await other.batch_send("race", "dot", [TASK], channel="events")
             self.assertEqual(repeat["notification"], {
                 "id": snapshot["notifications"][0]["id"], "state": "sending", "detail": None,
@@ -473,27 +477,22 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.dispatcher.batch_status("batch", wait=10), status)
             self.assertEqual(sleeps, [2, 2, 1, 2])
 
-    async def test_status_wait_mixed_terminal_and_legacy_writer(self):
+    async def test_status_wait_for_last_task_in_mixed_terminal_batch(self):
         await self.submit(tasks=[TASK] * 3)
         claims = self.queue.claim("dot", 3, "batch")
         for claim, result in zip(claims[:2], (COMPLETED, UNVERIFIED)):
             self.queue.submit("dot", claim["task_id"], claim["claim_token"], claim["revision"], result)
 
-        historical = '{"body":"Full legacy findings.","effort":null,"model":null,"outcome":"blocked","run_reference":null}'
+        def finish(seconds):
+            claim = claims[2]
+            self.queue.submit("dot", claim["task_id"], claim["claim_token"], claim["revision"], BLOCKED)
 
-        def finish_with_legacy_writer(seconds):
-            with closing(sqlite3.connect(self.config.database)) as db, db:
-                db.execute(
-                    "UPDATE tasks SET state = 'blocked', result = ?, lease_until = NULL WHERE id = ?",
-                    (historical, claims[2]["task_id"]),
-                )
-
-        fake_time = SimpleNamespace(monotonic=Mock(side_effect=[0, 0, 2]), sleep=Mock(side_effect=finish_with_legacy_writer))
+        fake_time = SimpleNamespace(monotonic=Mock(side_effect=[0, 0, 2]), sleep=Mock(side_effect=finish))
         with patch("babojubus.dispatcher.time", fake_time):
             status = self.dispatcher.batch_status("batch", wait=10)
             fake_time.sleep.assert_called_once_with(2)
             self.assertEqual([task["state"] for task in status["tasks"]], ["completed", "unverified", "blocked"])
-            self.assertEqual(status["tasks"][2]["result"], json.loads(historical))
+            self.assertEqual(status["tasks"][2]["result"], BLOCKED.model_dump())
             fake_time.sleep.reset_mock()
             self.assertEqual(self.dispatcher.batch_status("batch", wait=10), status)
             fake_time.sleep.assert_not_called()

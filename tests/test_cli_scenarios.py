@@ -7,12 +7,17 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import nullcontext, redirect_stderr, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from babojubus.__main__ import main
-from tests.test_skill_bundle import _init_tiny_repo
+from babojubus.config import Config
+from babojubus.manifest import MAX_TASK_BYTES
+from babojubus.prepare import DIFF_ARTIFACT, save_workspace
+from babojubus.queue import Task
+from babojubus.server import OAuthVerifier
+from tests.test_skill_bundle import _init_tiny_repo, _isolated_git_env
 
 
 class CliScenarios(unittest.TestCase):
@@ -23,8 +28,10 @@ class CliScenarios(unittest.TestCase):
         self.config = self.root / "config.json"
         self.database = self.root / "state.sqlite3"
 
-    def cli(self, *args, exit_code=0):
-        argv = ["babojubus", "--json-errors", "--config", str(self.config), *map(str, args)]
+    def cli(self, *args, exit_code=0, json_errors=True):
+        argv = ["babojubus", "--config", str(self.config), *map(str, args)]
+        if json_errors:
+            argv.insert(1, "--json-errors")
         out, err = io.StringIO(), io.StringIO()
         with patch.object(sys, "argv", argv), redirect_stdout(out), redirect_stderr(err):
             code = 0
@@ -34,6 +41,8 @@ class CliScenarios(unittest.TestCase):
                 code = exc.code
         self.assertEqual(code, exit_code, err.getvalue() + out.getvalue())
         self.assertFalse(out.getvalue() if code == 2 else err.getvalue())
+        if code == 2 and not json_errors:
+            return err.getvalue()
         return json.loads(err.getvalue() if code == 2 else out.getvalue())
 
     def write_config(self, **fields):
@@ -93,17 +102,49 @@ class CliScenarios(unittest.TestCase):
             ({"dot": {"oauth_subject": "hidden"}, "local": {"token_env": "KEY"}}, ["dot"], "OAUTH_PARTIAL"),
         ]:
             fixture = json.dumps({"workers": workers, "oauth": endpoints})
-            with patch.object(Path, "read_text", return_value=fixture):
+            with patch.object(Path, "read_text", return_value=fixture), \
+                    patch("socket.socket.connect", side_effect=AssertionError("Unexpected network operation")), \
+                    patch("babojubus.__main__._Store", side_effect=AssertionError("Doctor opened the queue")):
                 report = self.cli("doctor", "--json", exit_code=0 if ids else 1)
                 text = io.StringIO()
                 with patch.object(sys, "argv", ["babojubus", "--config", str(self.config), "doctor"]), \
                         redirect_stdout(text), self.assertRaises(SystemExit) if not ids else nullcontext():
                     main()
                 self.assertIn("OAuth workers: " + (", ".join(ids) or "none confirmed"), text.getvalue())
+                self.assertIn("Workers: " + ", ".join(report["workers"]), text.getvalue())
+                self.assertEqual(text.getvalue().splitlines()[3:],
+                                 [f"{check['status']} {check['code']}" for check in report["checks"]])
                 self.assertNotIn("hidden", text.getvalue())
+                config = Config.model_validate_json(fixture)
+                if ids:
+                    self.assertEqual(list(OAuthVerifier(config).workers.values()), ids)
+                else:
+                    with self.assertRaisesRegex(ValueError, "Register at least one worker"):
+                        OAuthVerifier(config)
             self.assertEqual(report["oauth_workers"], ids)
             self.assertIn({"code": code, "status": "passed" if ids else "failed"}, report["checks"])
             self.assertNotIn("hidden", str(report))
+
+    def test_smtp_sender_and_local_credential_cases(self):
+        self.config.touch(mode=0o600)
+        self.config.chmod(0o600)
+        worker = {"dot_email": "a@dotmail.com", "owner_email": "Sender@Example.com"}
+        smtp = {"host": "example.com", "password_env_by_sender": {"sender@example.com": "TEST_PASSWORD"}}
+        for workers, senders, env, code, exit_code in (
+            ({"dot": {}}, smtp["password_env_by_sender"], {}, "SMTP", 0),
+            ({"dot": worker}, {}, {}, "SMTP_SENDER_MISSING", 1),
+            ({"dot": worker}, smtp["password_env_by_sender"], {}, "SMTP_PASSWORD_MISSING", 1),
+            ({"dot": worker}, smtp["password_env_by_sender"], {"TEST_PASSWORD": ""}, "SMTP_PASSWORD_MISSING", 1),
+            ({"dot": worker}, smtp["password_env_by_sender"], {"TEST_PASSWORD": "secret-sentinel"}, "SMTP_PASSWORD_PRESENT", 0),
+        ):
+            with self.subTest(code=code, supplied=tuple(env)):
+                fixture = json.dumps({"workers": workers, "smtp": {**smtp, "password_env_by_sender": senders}})
+                with patch.object(Path, "read_text", return_value=fixture), patch.dict(os.environ, env, clear=True):
+                    report = self.cli("doctor", "--json", exit_code=exit_code)
+                self.assertIn(code, [check["code"] for check in report["checks"]])
+                for secret in ("secret-sentinel", "Sender@Example.com", "example.com", "TEST_PASSWORD"):
+                    self.assertNotIn(secret, str(report))
+        self.assertFalse(self.database.exists())
 
     def test_dispatch_errors_and_legacy_text(self):
         self.write_config(workers={"dot": {}})
@@ -180,3 +221,243 @@ class CliScenarios(unittest.TestCase):
         self.assertFalse(self.database.exists())
         self.assertTrue(task.exists())
         self.assertTrue(Path(receipt["manifest"]).exists())
+
+    @unittest.skipUnless(os.name == "posix", "POSIX permissions and literal Git filenames")
+    def test_prepare_batch_pins_refs_and_keeps_exact_per_task_inputs(self):
+        odd = "-literal[?]*.py"
+        repo = _init_tiny_repo(self.root, filenames=(odd, "shared.py", "other.py"), commits=2)
+        base, head = subprocess.check_output(
+            ["git", "-C", str(repo), "rev-parse", "HEAD~1", "HEAD"], env=_isolated_git_env(), text=True,
+        ).splitlines()
+        inputs = self.root / "inputs"
+        inputs.mkdir()
+        spec_path = inputs / "tasks.json"
+        (inputs / "first.md").write_text(" First review.\n", encoding="utf-8")
+        (inputs / "second.md").write_text("Second review.\n", encoding="utf-8")
+        (inputs / "note.txt").write_text("Local attachment", encoding="utf-8")
+        first = {
+            "project": "shared", "role": "reviewer", "instruction_file": "first.md",
+            "include": [odd, "shared.py"], "artifacts": [{"path": "notes/local.txt", "file": "note.txt"}],
+        }
+        second = {
+            "project": "other", "role": "design-checker", "effort": "medium", "instruction_file": "second.md",
+            "include": ["shared.py", "other.py"],
+        }
+        spec_path.write_text(json.dumps([first, second, {**second, "include": ["other.py"]}] * 2), encoding="utf-8")
+        run = subprocess.run
+        ref_lookups = []
+
+        def move_ref_after_pin(command, **kwargs):
+            result = run(command, **kwargs)
+            if "--verify" in command:
+                ref_lookups.append(command[-1])
+                if command[-1] == "HEAD^{commit}":
+                    run(["git", "-C", str(repo), "update-ref", "HEAD", base], env=_isolated_git_env(), check=True)
+            return result
+
+        args = ("prepare", "--repo", repo, "--base", "HEAD~1", "--tasks-file", spec_path, "--output-workspace")
+        with patch("babojubus.prepare.subprocess.run", side_effect=move_ref_after_pin), \
+                patch.object(tempfile, "tempdir", str(self.root)):
+            result = self.cli(*args)
+        self.assertEqual(ref_lookups, ["HEAD~1^{commit}", "HEAD^{commit}"])
+        work = Path(result["work"])
+        files = [Path(path) for path in result["tasks"]]
+        self.assertEqual(files, [work / f"task-{index}.json" for index in range(1, 7)])
+        self.assertEqual(stat.S_IMODE(work.stat().st_mode), 0o700)
+        self.assertEqual([stat.S_IMODE(file.stat().st_mode) for file in files], [0o600] * 6)
+        tasks = [Task.model_validate_json(file.read_bytes()) for file in files]
+        for task, paths in zip(tasks, [[odd, "shared.py", "notes/local.txt"], ["shared.py", "other.py"], ["other.py"]] * 2):
+            self.assertCountEqual(task.allowed_paths, [DIFF_ARTIFACT, *paths])
+            self.assertEqual(set(task.artifacts), set(task.allowed_paths))
+            self.assertTrue(task.artifacts[DIFF_ARTIFACT].startswith(f"Base commit {base}\nHead commit {head}\n"))
+        self.assertEqual(tasks[0].artifacts["notes/local.txt"], "Local attachment")
+        self.assertEqual([task.instruction for task in tasks], ["First review.", "Second review.", "Second review."] * 2)
+        self.assertFalse(self.database.exists())
+        self.assertFalse(self.config.exists())
+
+    @unittest.skipUnless(os.name == "posix", "POSIX workspace writing")
+    def test_prepare_batch_rejects_invalid_inputs_before_publication(self):
+        repo = _init_tiny_repo(self.root)
+        spec_path = self.root / "tasks.json"
+        (self.root / "review.md").write_text("Review.", encoding="utf-8")
+        spec = {"project": "example", "role": "reviewer", "instruction_file": "review.md", "include": ["app.py"]}
+        args = ("prepare", "--repo", repo, "--base", "HEAD", "--tasks-file", spec_path)
+        with patch.object(tempfile, "tempdir", str(self.root)):
+            self.assertEqual(self.cli(*args, exit_code=2)["error"]["code"], "INVALID_ARGUMENTS")
+            for extra in (("--effort", "high"), ("--include", "app.py"), ("--artifact", "note=review.md")):
+                self.assertEqual(self.cli(*args, "--output-workspace", *extra, exit_code=2)["error"]["code"],
+                                 "INVALID_ARGUMENTS")
+            for specs in ([], [spec] * 7, [spec, {**spec, "head": "HEAD"}], [spec, {**spec, "include": ["absent"]}]):
+                spec_path.write_text(json.dumps(specs), encoding="utf-8")
+                self.assertEqual(self.cli(*args, "--output-workspace", exit_code=2)["error"]["code"], "INVALID_INPUT")
+                self.assertEqual(list(self.root.glob("babojubus-*")), [])
+            spec_path.write_text(json.dumps([spec]), encoding="utf-8")
+            result = self.cli(*args, "--output-workspace")
+        self.assertEqual(result["tasks"], [str(Path(result["work"]) / "task-1.json")])
+        self.assertFalse(self.database.exists())
+
+    @unittest.skipUnless(os.name == "posix", "POSIX workspace preparation")
+    def test_prepare_batch_rejects_ambiguous_or_invalid_spec_json_before_reading_sources(self):
+        spec_path = self.root / "tasks.json"
+        prefix = '[{"project":"example","role":"reviewer","instruction_file":"review.md","include":["app.py"],'
+        cases = (
+            ('"incl\\u0075de":["different.py"]}]', "Task spec file contains duplicate JSON key: include"),
+            ('"artifacts":[{"path":"notes.md","file":"original.md","file":"replacement.md"}]}]',
+             "Task spec file contains duplicate JSON key: file"),
+            ('"artifacts":[{"path":"notes.md","file":"\\ud800"}]}]', "Invalid JSON"),
+            ('"artifacts":[}', "Invalid JSON"),
+        )
+        read_bytes = Path.read_bytes
+
+        def read_spec_only(path):
+            self.assertEqual(path, spec_path)
+            return read_bytes(path)
+
+        args = ("prepare", "--repo", self.root, "--base", "HEAD", "--tasks-file", spec_path, "--output-workspace")
+        for suffix, message in cases:
+            with self.subTest(message=message):
+                spec_path.write_text(prefix + suffix, encoding="utf-8")
+                with patch.object(Path, "read_bytes", read_spec_only), \
+                        patch.object(Path, "read_text", side_effect=AssertionError("Read a source file")), \
+                        patch("babojubus.prepare.subprocess.run", side_effect=AssertionError("Ran Git")), \
+                        patch("babojubus.prepare.tempfile.mkdtemp", side_effect=AssertionError("Created workspace")):
+                    self.assertEqual(self.cli(*args, exit_code=2)["error"]["code"], "INVALID_INPUT")
+                    self.assertIn(message, self.cli(*args, exit_code=2, json_errors=False))
+
+    @unittest.skipUnless(os.name == "posix", "POSIX workspace preparation")
+    def test_prepare_duplicate_key_reports_one_line_and_preserves_structured_error(self):
+        spec_path = self.root / "tasks.json"
+        args = ("prepare", "--repo", self.root, "--base", "HEAD", "--tasks-file", spec_path, "--output-workspace")
+        for key, displayed in (
+            ("include", "include"),
+            ("résumé", "résumé"),
+            ("bad\n\r\t\x1b\x00\x7f\x85\u2028\u2029key", r"'bad\n\r\t\x1b\x00\x7f\x85\u2028\u2029key'"),
+        ):
+            with self.subTest(key=key):
+                encoded = json.dumps(key)
+                spec_path.write_text(f"[{{{encoded}: 1, {encoded}: 2}}]", encoding="utf-8")
+                diagnostic = self.cli(*args, exit_code=2, json_errors=False)
+                self.assertEqual(diagnostic, f"Task spec file contains duplicate JSON key: {displayed}\n")
+                self.assertEqual(self.cli(*args, exit_code=2), {
+                    "error": {"code": "INVALID_INPUT", "retryable": False},
+                })
+
+    def test_prepare_workspace_rejects_unsupported_platform_after_argument_checks(self):
+        batch = ("--tasks-file", self.root / "tasks.json")
+        single = ("--project", "example", "--role", "reviewer", "--instruction-file", self.root / "review.md",
+                  "--include", "app.py")
+        prepare = ("prepare", "--repo", self.root, "--base", "HEAD")
+        with patch("babojubus.prepare.POSIX", False), \
+                patch.object(Path, "read_bytes", side_effect=AssertionError("Read a spec or instruction")), \
+                patch.object(Path, "read_text", side_effect=AssertionError("Read an attachment")), \
+                patch("babojubus.prepare.subprocess.run", side_effect=AssertionError("Ran Git")), \
+                patch("babojubus.prepare.tempfile.mkdtemp", side_effect=AssertionError("Created workspace")):
+            self.assertEqual(self.cli(*prepare, *batch, exit_code=2)["error"]["code"], "INVALID_ARGUMENTS")
+            self.assertEqual(self.cli(*prepare, *batch, "--include", "app.py", "--output-workspace",
+                                      exit_code=2)["error"]["code"], "INVALID_ARGUMENTS")
+            for options in (batch, single):
+                with self.subTest(options=options):
+                    args = (*prepare, *options, "--output-workspace")
+                    self.assertEqual(self.cli(*args, exit_code=2)["error"]["code"], "INVALID_INPUT")
+                    self.assertEqual(self.cli(*args, exit_code=2, json_errors=False),
+                                     "Private workspaces require POSIX permissions. Use WSL or prepare to stdout.\n")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX workspace preparation")
+    def test_prepare_checks_whole_batch_path_counts_before_reading_sources(self):
+        repo = _init_tiny_repo(self.root)
+        spec_path = self.root / "tasks.json"
+        (self.root / "review.md").write_text("Review.", encoding="utf-8")
+        (self.root / "note.txt").write_text("Note.", encoding="utf-8")
+        spec = {"project": "example", "role": "reviewer", "instruction_file": "review.md", "include": ["app.py"]}
+        attachments = [{"path": f"notes/{index}.txt", "file": "note.txt"} for index in range(99)]
+        args = ("prepare", "--repo", repo, "--base", "HEAD", "--tasks-file", spec_path, "--output-workspace")
+        spec_path.write_text(json.dumps([spec, {**spec, "artifacts": attachments}]), encoding="utf-8")
+        read_bytes = Path.read_bytes
+
+        def read_spec_only(path):
+            self.assertEqual(path, spec_path)
+            return read_bytes(path)
+
+        with patch.object(Path, "read_bytes", read_spec_only), \
+                patch.object(Path, "read_text", side_effect=AssertionError("Read an attachment")), \
+                patch("babojubus.prepare.subprocess.run", side_effect=AssertionError("Ran Git")), \
+                patch("babojubus.prepare.tempfile.mkdtemp", side_effect=AssertionError("Created workspace")):
+            self.assertEqual(self.cli(*args, exit_code=2)["error"]["code"], "INVALID_INPUT")
+            self.assertIn("at most 100 allowed paths", self.cli(*args, exit_code=2, json_errors=False))
+
+        spec_path.write_text(json.dumps([spec, {**spec, "artifacts": attachments[:-1]}]), encoding="utf-8")
+        with patch.object(tempfile, "tempdir", str(self.root)):
+            _, second = self.cli(*args)["tasks"]
+        self.assertEqual(len(Task.model_validate_json(Path(second).read_bytes()).allowed_paths), 100)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX workspace preparation and manifest verification")
+    def test_prepare_batch_checks_exact_serialized_size_before_publication(self):
+        repo = _init_tiny_repo(self.root)
+        spec_path = self.root / "tasks.json"
+        note = self.root / "note.txt"
+        (self.root / "review.md").write_text("Review.", encoding="utf-8")
+        note.write_bytes(b"")
+        spec = {"project": "example", "role": "reviewer", "instruction_file": "review.md", "include": ["app.py"]}
+        second = {**spec, "artifacts": [{"path": "note.txt", "file": note.name}]}
+        spec_path.write_text(json.dumps([spec, second]), encoding="utf-8")
+        prepare = ("prepare", "--repo", repo, "--base", "HEAD")
+        batch = (*prepare, "--tasks-file", spec_path, "--output-workspace")
+        with patch.object(tempfile, "tempdir", str(self.root)):
+            _, initial = self.cli(*batch)["tasks"]
+            escaped_bytes, padding = divmod(MAX_TASK_BYTES - Path(initial).stat().st_size, len(b"\\u0000"))
+            note.write_bytes(b"\0" * escaped_bytes + b"a" * padding)
+            workspace = self.cli(*batch)
+        first_file, second_file = map(Path, workspace["tasks"])
+        self.assertEqual(second_file.stat().st_size, MAX_TASK_BYTES)
+        self.write_config(workers={"dot": {}})
+        self.cli("manifest", "--work", workspace["work"], "--cli", sys.executable, "--batch-id", "batch",
+                 "--worker", "dot", "--task", first_file, "--task", second_file)
+
+        with note.open("ab") as file:
+            file.write(b"a")
+        with patch("babojubus.prepare.tempfile.mkdtemp", side_effect=AssertionError("Created workspace")):
+            self.assertEqual(self.cli(*batch, exit_code=2)["error"]["code"], "INVALID_INPUT")
+            self.assertIn("Task 2 exceeds the 2 MiB limit", self.cli(*batch, exit_code=2, json_errors=False))
+        single = self.cli(*prepare, "--role", "reviewer", "--project", "example", "--include", "app.py",
+                          "--instruction-file", self.root / "review.md", "--artifact", f"note.txt={note}")
+        self.assertEqual(single["artifacts"]["note.txt"].encode("utf-8"), note.read_bytes())
+        self.assertFalse(self.database.exists())
+
+    @unittest.skipUnless(os.name == "posix", "POSIX workspace writing")
+    def test_partial_workspace_write_cleans_created_files(self):
+        task = Task(role="reviewer", project="example", instruction="Review.", allowed_paths=["a"], artifacts={"a": "text"})
+
+        @contextmanager
+        def open_with_failed_write(path, *args, **kwargs):
+            with open(path, *args, **kwargs) as file:
+                if path.name == "task-1.json":
+                    yield file
+                    return
+
+                def write(_):
+                    file.write(b"partial")
+                    raise OSError("write unavailable")
+
+                yield Mock(wraps=file, write=write)
+
+        with patch("babojubus.prepare.open", create=True, new=open_with_failed_write):
+            with self.assertRaisesRegex(OSError, "write unavailable"):
+                save_workspace([task, task], parent=self.root)
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    @unittest.skipUnless(os.name == "posix", "POSIX workspace writing")
+    def test_workspace_collision_preserves_unowned_file_and_reports_cleanup(self):
+        task = Task(role="reviewer", project="example", instruction="Review.", allowed_paths=["a"], artifacts={"a": "text"})
+
+        def open_with_collision(path, *args, **kwargs):
+            if path.name == "task-2.json":
+                path.write_text("Unrelated content", encoding="utf-8")
+            return open(path, *args, **kwargs)
+
+        with patch("babojubus.prepare.open", create=True, new=open_with_collision):
+            with self.assertRaisesRegex(OSError, "Could not clean up the incomplete prepared workspace") as error:
+                save_workspace([task, task], parent=self.root)
+        work, = self.root.iterdir()
+        self.assertEqual(list(work.iterdir()), [work / "task-2.json"])
+        self.assertEqual((work / "task-2.json").read_text(encoding="utf-8"), "Unrelated content")
+        self.assertNotIn("Unrelated content", str(error.exception))

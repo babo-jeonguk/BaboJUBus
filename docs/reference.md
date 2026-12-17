@@ -159,7 +159,7 @@ The check opens no database and makes no network requests. Service health, HTTPS
 
 ### `prepare`
 
-By default stdout contains task JSON. Add `--output-workspace` on POSIX to create a private directory (0700) containing `task-1.json` (0600). Stdout then contains the absolute paths `work` and `task`. Retain both for inspection and manifest creation. Preparation does not load config, create a queue or send a notification. Git subprocesses inherit only PATH, SYSTEMROOT, TEMP and TMP. They ignore global and system Git config and retain repository config.
+By default stdout contains task JSON. Add `--output-workspace` on POSIX to create a private directory (0700) containing `task-1.json` (0600). Stdout then contains the absolute paths `work` and `task`. Retain both for inspection and manifest creation. Platforms without POSIX permissions reject workspace output before reading task inputs or running Git. Preparation does not load config, create a queue or send a notification. Git subprocesses inherit only PATH, SYSTEMROOT, TEMP and TMP. They ignore global and system Git config and retain repository config.
 
 Build a snapshot task from selected committed Git files, a scoped diff and optional local UTF-8 attachments. This does not configure worker permissions.
 
@@ -169,40 +169,47 @@ Build a snapshot task from selected committed Git files, a scoped diff and optio
 - Repeat `--include` for one or more distinct, normalized paths relative to the worktree root. Each path must name a regular Git file in at least one commit. Both entries are checked, so symlinks, directories, and gitlinks are rejected even if the other revision contains a regular file. Deleted files stay on the allowlist and appear in the patch without a head snapshot; unchanged selected files are supplied from the head commit.
 - `--instruction-file` supplies the UTF-8 task instruction, which must contain 1–16,000 characters after trimming. `.dot-bridge/diff.patch` starts with the base and head SHAs and has zero hunks for unchanged paths. Git's raw diff records must match the selected files exactly.
 - Repeat `--artifact "ARTIFACT_PATH=LOCAL_FILE"` to attach uncommitted UTF-8 files. Destination paths must be distinct from the includes and the reserved diff path.
-- Each task allows up to 100 paths (including the generated diff path and attachment destinations) and 512 KiB of combined UTF-8 artifact content, including snapshots, the diff and its preamble, and explicit attachments. The limit applies to artifact content, not the JSON wire size.
+- Preparation checks each task's 100-path limit before reading instructions, attachments, or Git content. The generated diff path and attachment destinations count toward the limit. Each task also allows 512 KiB of combined UTF-8 artifact content, including snapshots, the diff and its preamble, and attachments.
+- Each workspace task file must fit the manifest's 2 MiB limit after JSON escaping and formatting, including its final newline. All workspace files are checked before any are created.
 - `allowed_paths` is a payload allowlist for artifact keys, not a Git or filesystem permission boundary. Dot and its subagents may have independent Git, connector, or filesystem access in their own environment; BaboJUBus neither grants nor restricts it. Review policy permits using only the supplied task materials and is not a sandbox.
+
+For multiple tasks, pass a UTF-8 JSON array via `--tasks-file` with `--output-workspace`. One shared `--repo`, `--base`, and `--head` applies to 1–6 ordered task specs. Use unique keys in every JSON object, including nested attachment objects. Keep per-task options in the spec file. Each task uses its own `include` and optional `artifacts` list. `instruction_file` and attachment `file` are local paths, resolved relative to the spec directory when relative. `include` and attachment `path` are literal repository-relative paths. Here is an example `tasks.json`:
+
+```json
+[
+  {
+    "project": "my-project",
+    "role": "reviewer",
+    "instruction_file": "app-review.md",
+    "include": ["src/app.py"]
+  },
+  {
+    "project": "my-project",
+    "role": "reviewer",
+    "effort": "medium",
+    "instruction_file": "test-review.md",
+    "include": ["tests/test_app.py"],
+    "artifacts": [{"path": "test-notes.md", "file": "draft-test-notes.md"}]
+  }
+]
+```
+
+The CLI validates the complete batch before writing. It prints `work` and the ordered `tasks` array of absolute numbered file paths after all files are saved. The example below uses the first two paths for manifest creation.
 
 ### `dispatch`, `manifest`, and `submit`
 
 Register 1–6 ordered task payloads and request a notification. Before dispatching, verify destination approval, confirm any independent permissions in the worker's environment, and screen the exact frozen package—selected sources, deleted/context diff lines, instructions, identifiers, updates, and attachments—for secrets; `prepare`, `manifest`, and `submit` do not scan payloads. Preparation and submission are separate steps: inspect the frozen payload and manifest before dispatching, and do not submit on cancellation. `manifest` and `submit` are POSIX-only consistency checks that verify the complete approved manifest digest, bindings, private directory permissions, ordered task paths, and payload hashes before using the existing queue dispatch; they are local guardrails, not a sandbox, and they never delete files. On an unresolved failure, retain the directory so you can replay the exact original files without regenerating payloads for the same `batch_id`. A reassignment requires separate approval for the destination worker because revocation cannot recall prior disclosures.
 
-Prepare locally first (no dispatch):
+Prepare the ordered task files locally with `--tasks-file` and `--output-workspace`:
 
 ```bash
 cli="/absolute/path/to/babojubus"
 config="/absolute/private/path/to/config.json"
+repo="/path/to/repo"
+spec="/path/to/private/requests/tasks.json"
 
-(
-  set -euo pipefail
-  umask 077
-  work="$(mktemp -d "${TMPDIR:-/tmp}/babojubus.XXXXXXXX")"
-  chmod 700 "$work"
-  echo "Prepared task directory: $work" >&2
-
-  repo="/path/to/repo"
-  git_cmd=(env -i PATH="$PATH" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 git --no-replace-objects)
-  base="$("${git_cmd[@]}" -C "$repo" rev-parse --verify --end-of-options 'HEAD~1^{commit}')"
-  head="$("${git_cmd[@]}" -C "$repo" rev-parse --verify --end-of-options 'HEAD^{commit}')"
-
-  printf '%s\n' 'Review the authorized application changes.' > "$work/app.md"
-  printf '%s\n' 'Review the authorized test changes.' > "$work/tests.md"
-  "$cli" prepare --repo "$repo" --project my-project \
-    --role reviewer --instruction-file "$work/app.md" \
-    --base "$base" --head "$head" --include="src/app.py" > "$work/app.json"
-  "$cli" prepare --repo "$repo" --project my-project \
-    --role reviewer --instruction-file "$work/tests.md" \
-    --base "$base" --head "$head" --include="tests/test_app.py" > "$work/tests.json"
-)
+"$cli" prepare --repo "$repo" --base 'HEAD~1' --head HEAD \
+  --tasks-file "$spec" --output-workspace
 ```
 
 Set `work` to the printed directory and record the intended bindings and ordered task hashes with `manifest`; it writes `manifest.json` (`0600`) and prints its path and SHA-256 without dispatching or deleting files:
@@ -210,7 +217,7 @@ Set `work` to the printed directory and record the intended bindings and ordered
 ```bash
 "$cli" --config "$config" manifest --work "$work" --cli "$cli" \
   --batch-id "review-round-1" --worker "personal-dot" --channel "auto" \
-  --task "$work/app.json" --task "$work/tests.json"
+  --task "$work/task-1.json" --task "$work/task-2.json"
 ```
 
 Inspect the exact frozen task JSON files and `manifest.json` for secrets and confirm destination approval; record the printed digest as `manifest_sha256`. After approval, submit the exact approved manifest:
@@ -222,7 +229,7 @@ Inspect the exact frozen task JSON files and `manifest.json` for secrets and con
 ```
 
 - `manifest` requires literal absolute `--config`, `--cli`, and `--work` paths, a user-owned POSIX work directory without group/other permissions (not a symlink), and 1–6 unique regular task JSON files directly inside it. It refuses to overwrite an existing `manifest.json`. On platforms without POSIX permission verification it fails closed; use directly inspected `dispatch` or a POSIX/WSL workflow there.
-- `submit` compares the manifest SHA-256 digest in constant time, parses the complete UTF-8/JSON manifest with byte-level checks and duplicate-key rejection, compares all bindings against the supplied approved values, verifies task containment and hashes, then dispatches the parsed task objects through the same queue path as `dispatch`. `--dry-run` performs the same validation without loading config or touching the queue and prints the exact validated ordered task objects for direct use with `bridge_batch_send`; confirm the trusted MCP server/queue identity separately, since the manifest digest does not attest MCP server identity. Any validation failure exits with status 2 before queue mutation or file deletion.
+- `submit` compares the manifest SHA-256 digest in constant time, parses the complete UTF-8/JSON manifest with byte-level checks and duplicate-key rejection, compares all bindings against the supplied approved values, verifies task containment and hashes, then dispatches the parsed task objects through the same queue path as `dispatch`. `--dry-run` performs the same validation without loading config or touching the queue and prints `send_args` with the approved `batch_id`, `worker`, ordered `tasks`, and `channel`. Forward that object unchanged as the arguments to `bridge_batch_send`. The legacy `verified` and `tasks` fields are also emitted from the same projection. Confirm the trusted MCP server and actual queue identity separately. Manifest approval checks a local config path, and the MCP tool accepts ordinary task arguments without enforcing the local approval. Any validation failure exits with status 2 before queue mutation or file deletion.
 - Files are never deleted automatically. Remove the work directory manually only after confirmed success or explicit abandonment; never regenerate payloads under the same `batch_id` if originals are lost.
 - Direct `dispatch` remains available when you do not need a manifest: omit `--task` or pass `--task -` to read one task JSON from stdin (piping does not retain the payload for retry), or repeat `--task FILE` up to six times in submission order.
 - `--channel` defaults to `auto`, as does MCP `bridge_batch_send`.

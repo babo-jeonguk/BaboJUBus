@@ -3,16 +3,64 @@ import re
 import stat
 import subprocess
 import tempfile
+from collections.abc import Sequence
+from dataclasses import dataclass
+from json import JSONDecodeError
 from pathlib import Path
+from typing import Literal
 
-from pydantic import TypeAdapter
+from pydantic import BaseModel, ConfigDict, TypeAdapter
 
-from .queue import Instruction, Task, validate_path
+from ._encoding import MAX_TASK_BYTES, load_unique_json
+from .queue import MAX_TASK_PATHS, Effort, Instruction, Parallelism, Task, validate_path
 
 
 DIFF_ARTIFACT = ".dot-bridge/diff.patch"
+POSIX = os.name == "posix"
 _DIFF_MISMATCH = "Git diff did not match the selected regular files."
 _instruction_adapter = TypeAdapter(Instruction)
+
+
+@dataclass(frozen=True)
+class GitSource:
+    repo: Path
+    base: str
+    head: str = "HEAD"
+
+
+class Attachment(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    path: str
+    file: Path
+
+
+class TaskSpec(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    project: str
+    role: Literal["reviewer", "design-checker"]
+    effort: Effort = "high"
+    instruction_file: Path
+    include: tuple[str, ...]
+    artifacts: tuple[Attachment, ...] = ()
+
+
+_specs = TypeAdapter(list[TaskSpec])
+
+
+def load_task_specs(path: Path) -> tuple[TaskSpec, ...]:
+    parent = path.absolute().parent
+    text = path.read_bytes().decode("utf-8")
+    try:
+        load_unique_json(text, document="Task spec file")
+    except (JSONDecodeError, RecursionError) as error:
+        _specs.validate_json(text)  # Preserve the schema reader's diagnostic for malformed JSON.
+        raise ValueError("Task spec file is not valid JSON.") from error
+    # Keep the task schema's JSON validation, including rejection of lone surrogates.
+    specs = _specs.validate_json(text)
+    return tuple(spec.model_copy(update={
+        "instruction_file": parent / spec.instruction_file,
+        "artifacts": tuple(artifact.model_copy(update={"file": parent / artifact.file}) for artifact in spec.artifacts),
+    }) for spec in specs)
 
 
 def _regular_entry(output: bytes, path: str, oid_length: int) -> tuple[bytes, bytes] | None:
@@ -52,91 +100,158 @@ def _selected_patch(output: bytes, expected: dict[bytes, bytes]) -> str:
     return output[offset + 1:].decode("utf-8")
 
 
-def prepare_task(repo: Path, role: str, project: str, effort: str, instruction: Path,
-                 base: str, head: str, includes: list[str], *, attachments: list[str] | None = None) -> Task:
-    """Build a snapshot task from selected committed Git files, a scoped diff, and explicit local text files."""
+class _PinnedSource:
+    def __init__(self, source: GitSource):
+        self._repo = source.repo.resolve()
+        self._env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "TEMP", "TMP") if k in os.environ}
+        self._env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
+        root = Path(self._git("rev-parse", "--show-toplevel").decode("utf-8").rstrip("\n")).resolve()
+        if root != self._repo:
+            raise ValueError("--repo must point to the Git worktree root.")
+        self._base = self._commit(source.base)
+        self._head = self._commit(source.head)
+        self._blobs: dict[bytes, str] = {}
 
-    # Match the shared-workspace ref lookups. Keep Git config local to the repository.
-    env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "TEMP", "TMP") if k in os.environ}
-    env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
-
-    def git(*arguments: str) -> bytes:
+    def _git(self, *arguments: str) -> bytes:
         process = subprocess.run(
-            ["git", "--no-replace-objects", "--literal-pathspecs", "-C", str(repo), *arguments],
-            env=env, capture_output=True, timeout=30, check=False,
+            ["git", "--no-replace-objects", "--literal-pathspecs", "-C", str(self._repo), *arguments],
+            env=self._env, capture_output=True, timeout=30, check=False,
         )
         if process.returncode:
             raise ValueError(process.stderr.decode("utf-8", errors="replace").strip() or "Git command failed.")
         return process.stdout
 
-    if not includes:
-        raise ValueError("Include at least one Git file.")
-    attachment_paths = []
+    def _commit(self, ref: str) -> str:
+        return self._git("rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}").decode("ascii").strip()
+
+    def _blob(self, oid: bytes) -> str:
+        if oid not in self._blobs:
+            self._blobs[oid] = self._git("cat-file", "blob", oid.decode("ascii")).decode("utf-8")
+        return self._blobs[oid]
+
+    def artifacts(self, includes: Sequence[str]) -> dict[str, str]:
+        absent = (b"000000", b"0" * len(self._head))
+        snapshots = {}
+        expected = {}
+        for path in includes:
+            old, new = (
+                _regular_entry(self._git("ls-tree", "--full-tree", "-z", revision, "--", path), path, len(revision))
+                for revision in (self._base, self._head)
+            )
+            if old is None and new is None:
+                raise ValueError(f"Expected a Git file at {path} in the base or head commit.")
+            if new is not None:
+                snapshots[path] = new[1]
+            if old != new:
+                old_mode, old_oid = old or absent
+                new_mode, new_oid = new or absent
+                status = b"A" if old is None else b"D" if new is None else b"M"
+                expected[path.encode()] = b":" + b" ".join((old_mode, new_mode, old_oid, new_oid, status))
+        patch = _selected_patch(self._git(
+            "diff", "--patch-with-raw", "-z", "--no-abbrev", "--no-renames", "--no-ext-diff", "--no-textconv",
+            "--no-color", "--no-relative", "--src-prefix=a/", "--dst-prefix=b/", self._base, self._head, "--", *includes,
+        ), expected)
+        artifacts = {path: self._blob(oid) for path, oid in snapshots.items()}
+        preamble = f"Base commit {self._base}\nHead commit {self._head}\n"
+        artifacts[DIFF_ARTIFACT] = preamble + (f"\n{patch}" if patch else "")
+        return artifacts
+
+
+def prepare_tasks(source: GitSource, specs: Sequence[TaskSpec]) -> tuple[Task, ...]:
+    """Prepare ordered tasks from a common commit pair, each with its own allowlist."""
+    if not 1 <= len(specs) <= Parallelism:
+        raise ValueError("Prepare 1–6 tasks at a time.")
+    scopes = []
+    for spec in specs:
+        if not spec.include:
+            raise ValueError("Include at least one Git file.")
+        paths = [*spec.include, DIFF_ARTIFACT, *(artifact.path for artifact in spec.artifacts)]
+        if len(paths) != len(set(paths)):
+            raise ValueError("Provide distinct file paths and leave the bridge's generated diff path free.")
+        if len(paths) > MAX_TASK_PATHS:
+            raise ValueError(f"Use at most {MAX_TASK_PATHS} allowed paths per task, including the diff and attachments.")
+        for path in paths:
+            validate_path(path)
+        scopes.append((spec, paths))
+    inputs = [
+        (spec, paths, _instruction_adapter.validate_python(spec.instruction_file.read_bytes().decode("utf-8")))
+        for spec, paths in scopes
+    ]
+    pinned = _PinnedSource(source)
+    tasks = []
+    for spec, paths, instruction in inputs:
+        artifacts = pinned.artifacts(spec.include)
+        for attachment in spec.artifacts:
+            artifacts[attachment.path] = attachment.file.read_text(encoding="utf-8")
+        tasks.append(Task(
+            role=spec.role, project=spec.project, effort=spec.effort, instruction=instruction,
+            allowed_paths=paths, artifacts=artifacts,
+        ))
+    return tuple(tasks)
+
+
+def prepare_task(repo: Path, role: str, project: str, effort: str, instruction: Path,
+                 base: str, head: str, includes: list[str], *, attachments: list[str] | None = None) -> Task:
+    artifacts = []
     for attachment in attachments or ():
         destination, separator, source = attachment.partition("=")
         if not separator or not source:
             raise ValueError("Pass attachments as --artifact ARTIFACT_PATH=LOCAL_FILE.")
-        attachment_paths.append((destination, Path(source)))
-
-    allowed_paths = [*includes, DIFF_ARTIFACT, *(path for path, _ in attachment_paths)]
-    if len(allowed_paths) != len(set(allowed_paths)):
-        raise ValueError("Provide distinct file paths and leave the bridge's generated diff path free.")
-    for path in allowed_paths:
-        validate_path(path)
-    text = _instruction_adapter.validate_python(instruction.read_bytes().decode("utf-8"))
-    root = Path(git("rev-parse", "--show-toplevel").decode("utf-8").rstrip("\n")).resolve()
-    if root != repo.resolve():
-        raise ValueError("--repo must point to the Git worktree root.")
-    base_sha = git("rev-parse", "--verify", "--end-of-options", f"{base}^{{commit}}").decode("ascii").strip()
-    head_sha = git("rev-parse", "--verify", "--end-of-options", f"{head}^{{commit}}").decode("ascii").strip()
-
-    absent = (b"000000", b"0" * len(head_sha))
-    snapshots = {}
-    expected = {}
-    for path in includes:
-        old, new = (
-            _regular_entry(git("ls-tree", "--full-tree", "-z", revision, "--", path), path, len(revision))
-            for revision in (base_sha, head_sha)
-        )
-        if old is None and new is None:
-            raise ValueError(f"Expected a Git file at {path} in the base or head commit.")
-        if new is not None:
-            snapshots[path] = new[1]
-        if old != new:
-            old_mode, old_oid = old or absent
-            new_mode, new_oid = new or absent
-            status = b"A" if old is None else b"D" if new is None else b"M"
-            expected[path.encode()] = b":" + b" ".join((old_mode, new_mode, old_oid, new_oid, status))
-
-    patch = _selected_patch(git(
-        "diff", "--patch-with-raw", "-z", "--no-abbrev", "--no-renames", "--no-ext-diff", "--no-textconv",
-        "--no-color", "--no-relative", "--src-prefix=a/", "--dst-prefix=b/", base_sha, head_sha, "--", *includes,
-    ), expected)
-    artifacts = {path: git("cat-file", "blob", oid.decode("ascii")).decode("utf-8") for path, oid in snapshots.items()}
-    artifacts[DIFF_ARTIFACT] = f"Base commit {base_sha}\nHead commit {head_sha}\n" + (f"\n{patch}" if patch else "")
-    for path, source in attachment_paths:
-        artifacts[path] = source.read_text(encoding="utf-8")
-    return Task(
-        role=role, project=project, effort=effort, instruction=text,
-        allowed_paths=allowed_paths, artifacts=artifacts,
+        artifacts.append(Attachment(path=destination, file=Path(source)))
+    spec = TaskSpec(
+        project=project, role=role, effort=effort, instruction_file=instruction, include=includes, artifacts=artifacts,
     )
+    task, = prepare_tasks(GitSource(repo, base, head), (spec,))
+    return task
 
 
-def save_workspace(task: Task) -> dict[str, str]:
-    """Keep the private workspace available for inspection and subsequent submission."""
-    if os.name != "posix":
+def require_private_workspace() -> None:
+    if not POSIX:
         raise ValueError("Private workspaces require POSIX permissions. Use WSL or prepare to stdout.")
-    work = Path(tempfile.mkdtemp(prefix="babojubus-")).resolve()
-    path = work / "task-1.json"
+
+
+def save_workspace(tasks: Sequence[Task], *, parent: Path | None = None) -> tuple[Path, ...]:
+    """Keep the private workspace available for inspection and subsequent submission."""
+    require_private_workspace()
+    if not 1 <= len(tasks) <= Parallelism:
+        raise ValueError("Prepare 1–6 tasks at a time.")
+    payloads = []
+    for index, task in enumerate(tasks, start=1):
+        payload = (task.model_dump_json(indent=2) + "\n").encode("utf-8")
+        if len(payload) > MAX_TASK_BYTES:
+            limit = MAX_TASK_BYTES // (1024 * 1024)
+            raise ValueError(f"Task {index} exceeds the {limit} MiB limit for a workspace task file.")
+        payloads.append(payload)
+    parent = Path(tempfile.gettempdir() if parent is None else parent).resolve()
+    work = Path(tempfile.mkdtemp(prefix="babojubus-", dir=parent))
+    created = []
+
+    def create(path: str, flags: int) -> int:
+        descriptor = os.open(path, flags, 0o600)
+        created.append(Path(path))
+        return descriptor
+
     try:
         work.chmod(0o700)
-        with open(path, "x", encoding="utf-8", opener=lambda p, flags: os.open(p, flags, 0o600)) as file:
-            os.fchmod(file.fileno(), 0o600)
-            if stat.S_IMODE(os.fstat(file.fileno()).st_mode) != 0o600:
-                raise OSError("Could not secure the prepared task file.")
-            file.write(task.model_dump_json(indent=2) + "\n")
-    except OSError:
-        path.unlink(missing_ok=True)
-        work.rmdir()
+        for index, payload in enumerate(payloads, start=1):
+            path = work / f"task-{index}.json"
+            with open(path, "xb", opener=create) as file:
+                os.fchmod(file.fileno(), 0o600)
+                if stat.S_IMODE(os.fstat(file.fileno()).st_mode) != 0o600:
+                    raise OSError("Could not secure the prepared task file.")
+                file.write(payload)
+    except BaseException:
+        cleanup_failed = False
+        for path in created:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                cleanup_failed = True
+        try:
+            work.rmdir()
+        except OSError:
+            cleanup_failed = True
+        if cleanup_failed:
+            raise OSError(f"Could not clean up the incomplete prepared workspace at {work}.") from None
         raise
-    return {"work": str(work), "task": str(path)}
+    return tuple(created)

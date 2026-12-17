@@ -264,14 +264,15 @@ class EventSubscriptions:
             "eventId": event_id, "name": EVENT, "timestamp": event_time(notice.reserved_at),
             "data": data, "cursor": None,
         }
-        attempts = []
+        best = None
         for index in range(3):
             prepared = await asyncio.to_thread(self._prepare, notice.worker, subscription_id, event_id, payload)
             if prepared is None:
                 break
             outcome = await send(prepared)
-            attempts.append(Outcome(outcome.state, outcome.detail))
+            # The latest attempt wins ties within a subscription.
+            best = _best_outcome((outcome, best))
             if not outcome.retryable or index == 2:
                 break
             await self._sleeper(2 ** index)
-        return _best_outcome(reversed(attempts))
+        return Outcome(best.state, best.detail) if best is not None else None

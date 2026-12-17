@@ -106,6 +106,16 @@ def _init_tiny_repo(root: Path, filenames: tuple[str, ...] = ("app.py",), *, com
     return repo
 
 
+def _write_task_specs(root: Path, specs: list[dict]) -> Path:
+    for spec in specs:
+        (root / spec["instruction_file"]).write_text("Review the selected file.\n", encoding="utf-8")
+        for artifact in spec.get("artifacts", []):
+            (root / artifact["file"]).write_text("Authorized review notes.\n", encoding="utf-8")
+    spec_path = root / "tasks.json"
+    spec_path.write_text(json.dumps(specs), encoding="utf-8")
+    return spec_path
+
+
 def _write_fake_cli(root: Path) -> Path:
     impl = root / "fake-babojubus.py"
     impl.write_text(
@@ -130,14 +140,8 @@ def _write_fake_cli(root: Path) -> Path:
 
             if args and args[0] == "prepare":
                 record({"cmd": "prepare", "args": args})
-                if os.environ.get("FAKE_MODE") == "prepare-fail":
-                    sys.stderr.write("Expected an exact regular Git file.\\n")
-                    sys.exit(2)
-                instruction_text = ""
-                if "--instruction-file" in args:
-                    inst_path = Path(args[args.index("--instruction-file") + 1])
-                    instruction_text = inst_path.read_text(encoding="utf-8")
-                print(json.dumps({"role": "reviewer", "instruction": instruction_text, "args": args}, ensure_ascii=False, sort_keys=True))
+                from babojubus.__main__ import main
+                main()
                 sys.exit(0)
 
             assert len(args) >= 3 and args[0] == "--config", f"Unexpected args: {args}"
@@ -337,7 +341,8 @@ class SkillBundleTests(unittest.TestCase):
                 "--include=",
                 "--artifact",
                 "--channel",
-                "--end-of-options",
+                "--tasks-file",
+                "--output-workspace",
                 "BABOJUBUS_CONFIG",
                 "dot-bridge-dispatcher",
                 "bridge_batch_send",
@@ -353,8 +358,8 @@ class SkillBundleTests(unittest.TestCase):
                 "Unknown batch.",
                 "Unknown worker.",
                 "This batch ID was already used for a different submission.",
-                "umask 077",
-                "chmod 700",
+                "0700",
+                "0600",
                 "pending",
                 "sending",
                 "uncertain",
@@ -365,7 +370,7 @@ class SkillBundleTests(unittest.TestCase):
                 "never fall back between MCP and CLI",
                 "deleted diff lines",
                 "6 active leases",
-                "channel=channel",
+                "send_args",
                 "manifest",
                 "submit",
                 "approved-sha256",
@@ -470,28 +475,29 @@ class SkillBundleTests(unittest.TestCase):
             work_root.mkdir()
             cfg = tmp_path / "config.json"
             cfg.write_text("{}\n", encoding="utf-8")
+            spec = _write_task_specs(tmp_path, [{
+                "project": "BaboJUBus", "role": "reviewer", "instruction_file": "review.md", "include": [first_file],
+            }])
             env = _isolated_git_env({
                 "TMPDIR": str(work_root),
                 "FAKE_STATE_DIR": str(state_dir),
                 "FAKE_MODE": "ok",
                 "cli": str(fake_cli),
-                "target_dir": str(repo),
+                "repo_root": str(repo),
                 "base_ref": "HEAD",
                 "head_ref": "HEAD",
-                "project": "BaboJUBus",
-                "first_instruction": "Review first change.",
-                "first_file": first_file,
+                "spec": str(spec),
             })
 
             prepared = subprocess.run(
                 ["bash", "-c", "sleep() { :; }\n" + prepare_recipe], env=env, capture_output=True, text=True,
             )
             self.assertEqual(prepared.returncode, 0, prepared.stderr)
-            self.assertIn("Prepared task directory:", prepared.stderr)
-            remaining = list(work_root.glob("babojubus.*"))
-            self.assertEqual(len(remaining), 1)
-            work = remaining[0].resolve()
+            paths = json.loads(prepared.stdout)
+            work = Path(paths["work"])
+            self.assertEqual(paths["tasks"], [str(work / "task-1.json")])
             payloads = [(work / "task-1.json").read_text(encoding="utf-8")]
+            self.assertIn(first_file, json.loads(payloads[0])["artifacts"])
             self.assertFalse((work / "manifest.json").exists())
             calls = [
                 json.loads(line)
@@ -585,7 +591,7 @@ class SkillBundleTests(unittest.TestCase):
             ),
             (
                 "docs/reference.md", ref_prepare[0], ref_manifest[0], ref_submit[0],
-                ("app.json", "tests.json"), "review-round-1", "auto", ref_status[0],
+                ("task-1.json", "task-2.json"), "review-round-1", "auto", ref_status[0],
             ),
         ):
             with self.subTest(doc=doc_name), tempfile.TemporaryDirectory() as tmp:
@@ -597,6 +603,8 @@ class SkillBundleTests(unittest.TestCase):
                 )
                 request_file = tmp_path / "review-request.md"
                 request_file.write_text("Review the changes.\n", encoding="utf-8")
+                specs = json.loads(re.search(r"```json\n(\[\n.*?\n\])\n```", ref_text, re.DOTALL).group(1))
+                spec = _write_task_specs(tmp_path, specs)
                 fake_cli = _write_fake_cli(tmp_path)
                 state_dir = tmp_path / "state"
                 state_dir.mkdir()
@@ -617,6 +625,7 @@ class SkillBundleTests(unittest.TestCase):
                         .replace("/path/to/your-repo", str(repo))
                         .replace("/path/to/repo", str(repo))
                         .replace("/path/to/review-request.md", str(request_file))
+                        .replace("/path/to/private/requests/tasks.json", str(spec))
                     )
 
                 def read_calls():
@@ -638,20 +647,19 @@ class SkillBundleTests(unittest.TestCase):
                 env.pop("config", None)
                 prepared = subprocess.run(["bash", "-c", render(prepare_block)], env=env, capture_output=True, text=True)
                 self.assertEqual(prepared.returncode, 0, prepared.stderr)
-                self.assertIn("Prepared task directory:", prepared.stderr)
-                remaining = list(work_root.glob("babojubus.*"))
-                self.assertEqual(len(remaining), 1)
-                preserved = remaining[0].resolve()
+                paths = json.loads(prepared.stdout)
+                preserved = Path(paths["work"])
                 self.assertEqual(stat.S_IMODE(preserved.stat().st_mode), 0o700)
+                expected_paths = [str(preserved / task) for task in tasks]
+                self.assertEqual(paths["tasks"] if "tasks" in paths else [paths["task"]], expected_paths)
                 approved_payloads = [(preserved / task).read_text(encoding="utf-8") for task in tasks]
                 calls_after_prepare = read_calls()
-                self.assertEqual([c["cmd"] for c in calls_after_prepare], ["prepare"] * len(tasks))
-                for flag, ref in (("--base", "HEAD~1"), ("--head", "HEAD")):
+                self.assertEqual([c["cmd"] for c in calls_after_prepare], ["prepare"])
+                for label, ref in (("Base", "HEAD~1"), ("Head", "HEAD")):
                     sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", ref],
                                                   env=_isolated_git_env(), text=True).strip()
-                    for call in calls_after_prepare:
-                        args = call["args"]
-                        self.assertEqual(args[args.index(flag) + 1], sha)
+                    for payload in approved_payloads:
+                        self.assertIn(f"{label} commit {sha}\n", json.loads(payload)["artifacts"][".dot-bridge/diff.patch"])
                 self.assertFalse((preserved / "manifest.json").exists())
 
                 manifest_env = {
@@ -668,7 +676,7 @@ class SkillBundleTests(unittest.TestCase):
                 calls_after_manifest = read_calls()
                 self.assertEqual(
                     [c["cmd"] for c in calls_after_manifest],
-                    ["prepare"] * len(tasks) + ["manifest"],
+                    ["prepare", "manifest"],
                 )
                 # Cancel before approval leaves the prepared files intact.
                 self.assertTrue((preserved / "manifest.json").exists())
@@ -741,6 +749,9 @@ class SkillBundleTests(unittest.TestCase):
                 state_dir.mkdir()
                 work_root = fixture_root / "tmp"
                 work_root.mkdir()
+                spec = _write_task_specs(fixture_root, [{
+                    "project": "BaboJUBus", "role": "reviewer", "instruction_file": "review.md", "include": ["app.py"],
+                }])
                 # Feed poisoned GIT_* variables directly into the real recipe environment.
                 env = _isolated_git_env({
                     **poisoned_env,
@@ -750,15 +761,10 @@ class SkillBundleTests(unittest.TestCase):
                     "FAKE_MODE": "ok",
                     "cli": str(fake_cli),
                     "config": str(fixture_root / "config.json"),
-                    "target_dir": str(repo),
+                    "repo_root": str(repo),
                     "base_ref": "HEAD",
                     "head_ref": "HEAD",
-                    "project": "BaboJUBus",
-                    "batch_id": "batch-isolated",
-                    "worker": "personal-dot",
-                    "channel": "auto",
-                    "first_instruction": "Review.",
-                    "first_file": "app.py",
+                    "spec": str(spec),
                 })
                 result = subprocess.run(["bash", "-c", recipe], env=env, capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -768,8 +774,9 @@ class SkillBundleTests(unittest.TestCase):
                 ]
                 prepare_args = next(c for c in calls if c["cmd"] == "prepare")["args"]
                 self.assertEqual(prepare_args[prepare_args.index("--repo") + 1], str(repo.resolve()))
-                self.assertEqual(prepare_args[prepare_args.index("--base") + 1], target_head_sha)
-                self.assertEqual(prepare_args[prepare_args.index("--head") + 1], target_head_sha)
+                prepared = Path(json.loads(result.stdout)["tasks"][0])
+                diff = json.loads(prepared.read_text(encoding="utf-8"))["artifacts"][".dot-bridge/diff.patch"]
+                self.assertEqual(diff, f"Base commit {target_head_sha}\nHead commit {target_head_sha}\n")
 
             ext_head_after = subprocess.run(
                 ["git", "-C", str(external_repo), "rev-parse", "HEAD"],

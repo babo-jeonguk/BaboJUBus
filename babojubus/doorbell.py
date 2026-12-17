@@ -4,9 +4,8 @@ import smtplib
 import sqlite3
 import ssl
 import sys
-from collections.abc import Callable
 from email.message import EmailMessage
-from typing import Literal, Protocol, TypeVar
+from typing import Literal, Protocol
 
 from . import _notifications
 from ._delivery import EventOutcome, Notice, Outcome
@@ -14,11 +13,10 @@ from ._notifications import DeliveryReceipt as DeliveryReceipt
 from ._storage import _Store
 from ._subscriptions import EventSubscriptions
 from ._webhook import Clock, PreparedEvent
-from .config import Config, Worker
+from .config import Config, SmtpFacts, Worker, smtp_facts
 
 
 Channel = Literal["auto", "events", "smtp", "none"]
-_OutcomeT = TypeVar("_OutcomeT", bound=Outcome)
 
 
 class SMTPFactory(Protocol):
@@ -63,127 +61,57 @@ class Doorbell:
         self, store: _Store, config: Config, *, clock: Clock, events: EventSubscriptions,
         smtp_factory: SMTPFactory = _open_smtp,
     ):
-        self._store = store
-        self._clock = clock
+        self._delivery = _notifications.Delivery(store, clock=clock)
         self._config = config
         self._events = events
         self._smtp_factory = smtp_factory
 
     async def deliver(self, notification_id: str) -> DeliveryReceipt:
-        claimed = await asyncio.to_thread(self._claim, notification_id)
-        if not isinstance(claimed, tuple):
-            return claimed
-        notice, channel, worker = claimed
-        smtp_ready = bool(self._config.smtp and worker.dot_email and worker.owner_email)
+        return await self._delivery.deliver_once(
+            notification_id, worker_for=self._config.worker, send_channels=self._send_channels,
+        )
+
+    async def _send_channels(
+        self, notice: Notice, channel: str, worker: Worker, attempt: _notifications.Attempt,
+    ) -> tuple[str, str]:
+        mail = smtp_facts(self._config, worker)
 
         outcome = None
-        if channel in ("auto", "smtp") and smtp_ready:
-            outcome = await self._attempt(notification_id, "smtp", lambda: self._smtp_outcome(worker, notice))
+        if channel in ("auto", "smtp") and mail.config and mail.sender and mail.recipient:
+            outcome = await attempt("smtp", lambda: self._smtp_outcome(mail, notice))
         elif channel in ("auto", "events"):
-            async def _send_event(prepared: PreparedEvent) -> EventOutcome:
-                return await self._attempt(notice.id, "mcp-events", prepared.post)
+            async def post_one(prepared: PreparedEvent) -> EventOutcome:
+                return await attempt("mcp-events", prepared.post)
 
-            outcome = await self._events.deliver(notice, send=_send_event)
+            outcome = await self._events.deliver(notice, send=post_one)
 
         if outcome is not None:
-            state, detail = outcome.state, outcome.detail
-        else:
-            state = "disabled"
-            detail = {
-                "auto": "SMTP is not configured for this worker and no MCP Events subscription is active.",
-                "smtp": "SMTP notification is disabled.",
-                "events": "No active MCP Events subscription.",
-                "none": "Notification suppressed by channel=none.",
-            }[channel]
-        return await asyncio.to_thread(self._finalize, notification_id, state, detail)
+            return outcome.state, outcome.detail
+        return "disabled", {
+            "auto": "SMTP is not configured for this worker and no MCP Events subscription is active.",
+            "smtp": "SMTP notification is disabled.",
+            "events": "No active MCP Events subscription.",
+            "none": "Notification suppressed by channel=none.",
+        }[channel]
 
-    async def _attempt(
-        self, notification_id: str, transport: Literal["mcp-events", "smtp"], perform: Callable[[], _OutcomeT],
-    ) -> _OutcomeT:
-        sequence = await asyncio.to_thread(self._begin_attempt, notification_id, transport)
-        outcome = await asyncio.to_thread(perform)
-        await asyncio.to_thread(self._finish_attempt, notification_id, sequence, outcome)
-        return outcome
-
-    def _claim(self, notification_id: str) -> tuple[Notice, str, Worker] | DeliveryReceipt:
-        with self._store.transaction() as db:
-            row = db.execute("SELECT * FROM notifications WHERE id = ?", (notification_id,)).fetchone()
-            if row is None:
-                raise ValueError("Unknown notification.")
-            if row["state"] != "pending":
-                return _notifications._receipt(row)
-            worker = self._config.worker(row["worker"])
-            notice = Notice(
-                id=row["id"], worker=row["worker"], batch=row["batch"], kind=row["kind"],
-                task=row["task"], reserved_at=row["updated_at"],
-            )
-            update = db.execute(
-                "UPDATE notifications SET state = 'sending', updated_at = ? WHERE id = ? AND state = 'pending'",
-                (int(self._clock()), notification_id),
-            )
-            if update.rowcount != 1:
-                raise RuntimeError("Expected a pending notification.")
-            return notice, row["channel"], worker
-
-    def _begin_attempt(self, notification_id: str, transport: str) -> int:
-        with self._store.transaction() as db:
-            now = int(self._clock())
-            if not db.execute(
-                "SELECT 1 FROM notifications WHERE id = ? AND state = 'sending'", (notification_id,),
-            ).fetchone():
-                raise RuntimeError("Expected a sending notification.")
-            sequence = db.execute(
-                "SELECT COALESCE(MAX(sequence), 0) + 1 FROM deliveries WHERE notification = ?", (notification_id,),
-            ).fetchone()[0]
-            db.execute(
-                """INSERT INTO deliveries(notification, sequence, transport, state, detail, updated_at)
-                   VALUES (?, ?, ?, 'sending', NULL, ?)""",
-                (notification_id, sequence, transport, now),
-            )
-            return sequence
-
-    def _finish_attempt(self, notification_id: str, sequence: int, outcome: Outcome) -> None:
-        with self._store.transaction() as db:
-            now = int(self._clock())
-            update = db.execute(
-                """UPDATE deliveries SET state = ?, detail = ?, updated_at = ?
-                   WHERE notification = ? AND sequence = ? AND state = 'sending'""",
-                (outcome.state, outcome.detail, now, notification_id, sequence),
-            )
-            if update.rowcount != 1:
-                raise RuntimeError("Expected a sending delivery attempt.")
-
-    def _finalize(self, notification_id: str, state: str, detail: str) -> DeliveryReceipt:
-        with self._store.transaction() as db:
-            now = int(self._clock())
-            update = db.execute(
-                "UPDATE notifications SET state = ?, detail = ?, updated_at = ? WHERE id = ? AND state = 'sending'",
-                (state, detail, now, notification_id),
-            )
-            if update.rowcount != 1:
-                raise RuntimeError("Expected a sending notification.")
-            row = db.execute("SELECT id, state, detail FROM notifications WHERE id = ?", (notification_id,)).fetchone()
-            return _notifications._receipt(row)
-
-    def _smtp_outcome(self, worker: Worker, notice: Notice) -> Outcome:
+    def _smtp_outcome(self, mail: SmtpFacts, notice: Notice) -> Outcome:
         try:
-            return self._send_smtp(worker, notice)
+            return self._send_smtp(mail, notice)
         except sqlite3.Error:
             raise
         except Exception as error:
             return Outcome("uncertain", type(error).__name__)
 
-    def _send_smtp(self, worker: Worker, notice: Notice) -> Outcome:
-        config = self._config.smtp
-        sender = worker.owner_email
-        password_env = config.password_env_by_sender.get(sender.lower())
-        password = os.environ.get(password_env) if password_env else None
+    def _send_smtp(self, mail: SmtpFacts, notice: Notice) -> Outcome:
+        config = mail.config
+        sender = mail.sender
+        password = mail.credential(os.environ)
         if not password:
             return Outcome("failed", "No SMTP credential is configured for this Dot's ChatGPT owner address.")
         title, body = _message(notice)
         email = EmailMessage()
         email["From"] = sender
-        email["To"] = worker.dot_email
+        email["To"] = mail.recipient
         email["Subject"] = title
         email["Message-ID"] = f"<{notice.id}@{sender.rsplit('@', 1)[1]}>"
         email.set_content(body)
@@ -197,7 +125,7 @@ class Doorbell:
                 client.ehlo()
             client.login(sender, password)
             submitted = True
-            client.send_message(email, from_addr=sender, to_addrs=[worker.dot_email])
+            client.send_message(email, from_addr=sender, to_addrs=[mail.recipient])
         except (smtplib.SMTPDataError, smtplib.SMTPRecipientsRefused, smtplib.SMTPSenderRefused) as error:
             return Outcome("failed", f"SMTP rejected the message ({type(error).__name__}).")
         except (OSError, smtplib.SMTPException) as error:

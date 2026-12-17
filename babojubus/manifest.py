@@ -8,11 +8,13 @@ import json
 import os
 import re
 import stat
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 
 from pydantic import ValidationError
 
+from ._encoding import MAX_TASK_BYTES as MAX_TASK_BYTES, load_unique_json
 from .config import identifier
 from .queue import Task
 
@@ -25,8 +27,40 @@ TASK_KEYS = frozenset(("path", "sha256"))
 SHA256_PATTERN = re.compile(r"[0-9a-f]{64}")
 CHANNELS = ("auto", "smtp", "events", "none")
 MAX_MANIFEST_BYTES = 256 * 1024
-MAX_TASK_BYTES = 2 * 1024 * 1024
 POSIX = os.name == "posix"
+
+
+@dataclass(frozen=True)
+class VerifiedBindings:
+    cli: str
+    config: str
+    batch_id: str
+    worker: str
+    channel: str
+    work: Path
+
+
+class _SendArgs(TypedDict):
+    batch_id: str
+    worker: str
+    tasks: list[Task]
+    channel: str
+
+
+@dataclass(frozen=True)
+class ApprovedSubmission:
+    bindings: VerifiedBindings
+    _tasks: tuple[Task, ...] = field(repr=False)
+
+    @property
+    def tasks(self) -> tuple[Task, ...]:
+        return tuple(task.model_copy(deep=True) for task in self._tasks)
+
+    def send_args(self) -> _SendArgs:
+        return {
+            "batch_id": self.bindings.batch_id, "worker": self.bindings.worker,
+            "tasks": list(self.tasks), "channel": self.bindings.channel,
+        }
 
 
 def _has_control(value: str) -> bool:
@@ -206,15 +240,6 @@ def create_manifest(
     return {"manifest": str(path), "sha256": _sha256(content)}
 
 
-def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError(f"Manifest contains duplicate JSON key: {key}")
-        result[key] = value
-    return result
-
-
 def _parse_manifest(raw: bytes) -> dict[str, Any]:
     if not raw:
         raise ValueError("Manifest is empty.")
@@ -229,7 +254,7 @@ def _parse_manifest(raw: bytes) -> dict[str, Any]:
     except UnicodeDecodeError:
         raise ValueError("Manifest must be valid UTF-8.") from None
     try:
-        parsed = json.loads(text, object_pairs_hook=_no_duplicate_keys)
+        parsed = load_unique_json(text, document="Manifest")
     except json.JSONDecodeError as error:
         raise ValueError(f"Manifest is not valid JSON: {error.msg}.") from None
     if not isinstance(parsed, dict):
@@ -243,7 +268,7 @@ def _parse_manifest(raw: bytes) -> dict[str, Any]:
 
 def load_approved_manifest(
     work: Path, approved_sha256: str, *, cli: str, config: str, batch_id: str, worker: str, channel: str,
-) -> list[Task]:
+) -> ApprovedSubmission:
     """Validate the manifest digest, approved bindings, POSIX directory, and task payloads."""
     _require_posix()
     cli_value, config_value, batch_value, worker_value, channel_value = _validate_bindings(
@@ -257,16 +282,10 @@ def load_approved_manifest(
     if not hmac.compare_digest(_sha256(raw), approved_sha256):
         raise ValueError("Approved manifest SHA-256 does not match the manifest file.")
     manifest = _parse_manifest(raw)
-    if manifest["cli"] != cli_value:
-        raise ValueError("Approved cli does not match the manifest.")
-    if manifest["config"] != config_value:
-        raise ValueError("Approved config does not match the manifest.")
-    if manifest["batch_id"] != batch_value:
-        raise ValueError("Approved batch_id does not match the manifest.")
-    if manifest["worker"] != worker_value:
-        raise ValueError("Approved worker does not match the manifest.")
-    if manifest["channel"] != channel_value:
-        raise ValueError("Approved channel does not match the manifest.")
+    bindings = VerifiedBindings(cli_value, config_value, batch_value, worker_value, channel_value, work_real)
+    for key in BINDING_KEYS[:-1]:
+        if manifest[key] != getattr(bindings, key):
+            raise ValueError(f"Approved {key} does not match the manifest.")
     if _validate_absolute(manifest["work"], "work") != str(work_real):
         raise ValueError("Approved work directory does not match the manifest.")
     entries = manifest["tasks"]
@@ -295,4 +314,4 @@ def load_approved_manifest(
         except (ValidationError, UnicodeDecodeError) as error:
             raise ValueError(f"Task {index} is not a valid UTF-8 task JSON: {error}.") from None
         tasks.append(task)
-    return tasks
+    return ApprovedSubmission(bindings, tuple(tasks))

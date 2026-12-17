@@ -180,29 +180,18 @@ Alternatively, copy each desired directory under `skills/` into your coding agen
 
 ### 1. Check the MCP connection without notifications
 
-In Bash, set the worktree, request file, and refs to the inputs authorized for this review. Before preparing, confirm whether Dot or its subagents can independently access the repository or other connectors, and screen the request, selected files, deleted/context diff lines, and attachments for secrets. `prepare` reads exact committed regular files and includes the pinned commit SHAs in `.dot-bridge/diff.patch`; `prepare`, `manifest`, and `submit` do not scan payloads or restrict independent worker permissions. Write prepared task JSON into a user-private directory (`umask 077`, `chmod 700`); local preparation needs only `cli`:
+In Bash, set the worktree, request file, and refs to the inputs authorized for this review. Before preparing, confirm whether Dot or its subagents can independently access the repository or other connectors, and screen the request, selected files, deleted/context diff lines, and attachments for secrets. `prepare` reads exact committed regular files and includes the pinned commit SHAs in `.dot-bridge/diff.patch`; `prepare`, `manifest`, and `submit` do not scan payloads or restrict independent worker permissions. Use `--output-workspace` to save the task in a private directory. Local preparation needs only the CLI executable:
 
 ```bash
-(
-  set -euo pipefail
-  umask 077
-  work="$(mktemp -d "${TMPDIR:-/tmp}/babojubus.XXXXXXXX")"
-  chmod 700 "$work"
-  echo "Prepared task directory: $work" >&2
+repo="/path/to/your-repo"
+request="/path/to/review-request.md"
 
-  repo="/path/to/your-repo"
-  request="/path/to/review-request.md"
-  git_cmd=(env -i PATH="$PATH" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 git --no-replace-objects)
-  base="$("${git_cmd[@]}" -C "$repo" rev-parse --verify --end-of-options 'HEAD~1^{commit}')"
-  head="$("${git_cmd[@]}" -C "$repo" rev-parse --verify --end-of-options 'HEAD^{commit}')"
-
-  "$cli" prepare --repo "$repo" --project your-project \
-    --role reviewer --effort high --instruction-file "$request" \
-    --base "$base" --head "$head" --include="path/to/changed-file.py" > "$work/task-1.json"
-)
+"$cli" prepare --repo "$repo" --project your-project \
+  --role reviewer --effort high --instruction-file "$request" \
+  --base 'HEAD~1' --head HEAD --include="path/to/changed-file.py" --output-workspace
 ```
 
-Set `work` to the printed directory and record the intended bindings in a manifest. The Python CLI writes `manifest.json` inside `work` and prints its SHA-256 without dispatching or deleting files:
+Set `work` to the returned directory and record the intended bindings in a manifest. For multiple tasks, use the [ordered spec example](docs/reference.md#prepare). The Python CLI writes `manifest.json` inside `work` and prints its SHA-256 without dispatching or deleting files:
 
 ```bash
 "$cli" --config "$config" manifest --work "$work" --cli "$cli" \

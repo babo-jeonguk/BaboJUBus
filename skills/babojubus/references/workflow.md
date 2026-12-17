@@ -1,37 +1,33 @@
-# Multiple tasks in a shared POSIX directory
+# Prepare multiple tasks together
 
-The additional Git lookups below pin the same revisions across separate prepare calls. Use a trusted Git binary. Preparation and submission are **separate steps**. For prepare-only requests report paths and stop.
+Preparation and submission are **separate steps**. For prepare-only requests, report the returned paths and stop.
+
+On POSIX or WSL, create a private UTF-8 JSON file, such as `tasks.json`, with 1–6 task specs in submission order. Use unique keys in every object, including nested attachments.
+
+```json
+[
+  {
+    "project": "example",
+    "role": "reviewer",
+    "instruction_file": "app-review.md",
+    "include": ["src/app.py"]
+  },
+  {
+    "project": "example",
+    "role": "design-checker",
+    "effort": "medium",
+    "instruction_file": "test-review.md",
+    "include": ["tests/test_app.py"],
+    "artifacts": [{"path": "notes.md", "file": "draft-test-notes.md"}]
+  }
+]
+```
+
+Resolve relative instruction and attachment files from the directory containing `tasks.json`. Each `include` and attachment `path` is a literal repository-relative path for that task. Use one authorized worktree root and commit pair for the batch. Pass the same existing commit for both refs when no changes are committed.
 
 ```bash
-(
-  set -euo pipefail
-  umask 077
-  git_cmd=(env -i PATH="$PATH" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 git --no-replace-objects)
-
-  work="$(mktemp -d "${TMPDIR:-/tmp}/babojubus.XXXXXXXX")"
-  chmod 700 "$work"
-  echo "Prepared task directory: $work" >&2
-
-  repo_root="$("${git_cmd[@]}" -C "$target_dir" rev-parse --show-toplevel)"
-  base="$("${git_cmd[@]}" -C "$repo_root" rev-parse --verify --end-of-options "${base_ref}^{commit}")"
-  head="$("${git_cmd[@]}" -C "$repo_root" rev-parse --verify --end-of-options "${head_ref}^{commit}")"
-
-  # Prepare 1–6 UTF-8 tasks in order (single-task runs write task-1.json; append more for multi-task batches).
-  printf '%s\n' "$first_instruction" > "$work/task-1.md"
-  "$cli" --json-errors prepare --repo "$repo_root" \
-    --project "$project" --role reviewer --effort high --instruction-file "$work/task-1.md" \
-    --base "$base" --head "$head" --include="$first_file" > "$work/task-1.json"
-
-  task_files=("$work/task-1.json")
-  if [ -n "${second_file:-}" ]; then
-    printf '%s\n' "$second_instruction" > "$work/task-2.md"
-    "$cli" --json-errors prepare --repo "$repo_root" \
-      --project "$project" --role reviewer --effort high --instruction-file "$work/task-2.md" \
-      --base "$base" --head "$head" --include="$second_file" > "$work/task-2.json"
-    task_files+=("$work/task-2.json")
-  fi
-  for f in "${task_files[@]}"; do
-    echo "Prepared task file: $f" >&2
-  done
-)
+"$cli" --json-errors prepare --repo "$repo_root" --base "$base_ref" --head "$head_ref" \
+  --tasks-file "$spec" --output-workspace
 ```
+
+The CLI validates every task and checks each serialized file against the 2 MiB manifest limit before creating a private `work` directory (`0700`). It writes numbered task files (`0600`) and returns an ordered `tasks` array of absolute paths (`task-1.json`, `task-2.json`, and so on). Report those paths for a prepare-only request. For an approved submission, pass them to [manifest creation](dispatch.md#record-the-manifest) in the returned order.
