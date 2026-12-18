@@ -1,9 +1,27 @@
+import hmac
 import os
+import secrets
 import sqlite3
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from enum import Enum
 from pathlib import Path
+from typing import Any
+
+from ._hub_storage import (
+    DEFAULT_COMPLETED_RETENTION,
+    FORMAT_VERSION,
+    HubStorageError,
+    RecordAccessor,
+    authenticate_records,
+    derive_keys,
+    forget_settled_notice as _forget_settled_notice,
+    format_mac,
+    load_hub_key,
+    prune_completed_in as _prune_completed_in,
+    validate_retention,
+)
 
 
 class StoreMode(str, Enum):
@@ -17,8 +35,8 @@ STORAGE_VERSION = 2
 # any other foreign application_id is refused before writes.
 STORAGE_APPLICATION_ID = 0x424A4232
 # "BJBH" application sentinel for the explicit Hub format. Hub keeps the v2
-# relational shape plus the dispatcher_batches ownership table, and is never
-# opened implicitly by standalone code or vice versa.
+# relational shape plus dedicated protection, retention and ownership tables, and is
+# never opened implicitly by standalone code or vice versa.
 HUB_STORAGE_VERSION = 2
 HUB_STORAGE_APPLICATION_ID = 0x424A4248
 
@@ -61,13 +79,62 @@ SCHEMA_STATEMENTS = (
     "CREATE INDEX IF NOT EXISTS event_verifications_age ON event_verifications(created_at)",
 )
 SCHEMA = ";\n".join(SCHEMA_STATEMENTS) + ";\n"
-HUB_DISPATCHER_BATCHES_STATEMENT = """CREATE TABLE IF NOT EXISTS dispatcher_batches (
+
+HUB_SCHEMA_STATEMENTS = (
+    """CREATE TABLE IF NOT EXISTS batches (
+    id TEXT PRIMARY KEY, submission_hash TEXT NOT NULL, created_at INTEGER NOT NULL
+)""",
+    """CREATE TABLE IF NOT EXISTS tasks (
+    id TEXT PRIMARY KEY, batch TEXT NOT NULL REFERENCES batches(id), worker TEXT NOT NULL,
+    payload TEXT, state TEXT NOT NULL DEFAULT 'queued', revision INTEGER NOT NULL DEFAULT 1,
+    claim_token TEXT, claimed_at INTEGER, lease_until INTEGER, progress TEXT, result TEXT,
+    terminal_at INTEGER, expired_at INTEGER
+)""",
+    "CREATE INDEX IF NOT EXISTS worker_queue ON tasks(worker, state, batch)",
+    "CREATE INDEX IF NOT EXISTS tasks_terminal ON tasks(state, terminal_at)",
+    """CREATE TABLE IF NOT EXISTS changes (
+    request_id TEXT PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks(id), operation TEXT NOT NULL,
+    value TEXT NOT NULL, revision INTEGER NOT NULL, created_at INTEGER NOT NULL
+)""",
+    """CREATE TABLE IF NOT EXISTS notifications (
+    id TEXT PRIMARY KEY, event TEXT NOT NULL, batch TEXT NOT NULL REFERENCES batches(id),
+    worker TEXT NOT NULL, kind TEXT NOT NULL, channel TEXT NOT NULL, task TEXT REFERENCES tasks(id),
+    state TEXT NOT NULL DEFAULT 'pending', detail TEXT, updated_at INTEGER NOT NULL,
+    UNIQUE(event, worker)
+)""",
+    """CREATE TABLE IF NOT EXISTS deliveries (
+    notification TEXT NOT NULL REFERENCES notifications(id), sequence INTEGER NOT NULL,
+    transport TEXT NOT NULL, state TEXT NOT NULL, detail TEXT, updated_at INTEGER NOT NULL,
+    PRIMARY KEY(notification, sequence)
+)""",
+    """CREATE TABLE IF NOT EXISTS event_subscriptions (
+    id TEXT PRIMARY KEY, worker TEXT NOT NULL, url TEXT NOT NULL, secret TEXT NOT NULL,
+    verified_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+    previous_secret TEXT, rotate_until INTEGER
+)""",
+    "CREATE INDEX IF NOT EXISTS event_subscriptions_worker ON event_subscriptions(worker, expires_at)",
+    """CREATE TABLE IF NOT EXISTS event_verifications (
+    ticket TEXT PRIMARY KEY, worker TEXT NOT NULL,
+    subscription_id TEXT NOT NULL, created_at INTEGER NOT NULL
+)""",
+    "CREATE INDEX IF NOT EXISTS event_verifications_owner ON event_verifications(worker, subscription_id)",
+    "CREATE INDEX IF NOT EXISTS event_verifications_age ON event_verifications(created_at)",
+    """CREATE TABLE IF NOT EXISTS dispatcher_batches (
     owner TEXT NOT NULL, local_id TEXT NOT NULL,
     ref TEXT NOT NULL UNIQUE REFERENCES batches(id),
     PRIMARY KEY(owner, local_id)
-)"""
-HUB_SCHEMA_STATEMENTS = (*SCHEMA_STATEMENTS, HUB_DISPATCHER_BATCHES_STATEMENT)
+)""",
+    """CREATE TABLE IF NOT EXISTS hub_format (
+    singleton TEXT PRIMARY KEY CHECK (singleton = '1'),
+    format_version INTEGER NOT NULL, store_id TEXT NOT NULL, mac TEXT NOT NULL
+)""",
+    """CREATE TABLE IF NOT EXISTS hub_tombstones (
+    kind TEXT NOT NULL, lookup TEXT NOT NULL, expired_at INTEGER NOT NULL,
+    PRIMARY KEY(kind, lookup)
+)""",
+)
 HUB_SCHEMA = ";\n".join(HUB_SCHEMA_STATEMENTS) + ";\n"
+HUB_DISPATCHER_BATCHES_STATEMENT = HUB_SCHEMA_STATEMENTS[-3]
 EXPECTED_TABLES = frozenset((
     "batches", "tasks", "changes", "notifications", "deliveries",
     "event_subscriptions", "event_verifications",
@@ -138,6 +205,53 @@ EXPECTED_COLUMNS = {
         ("result", "TEXT", 0, None, 0),
     ),
 }
+HUB_EXPECTED_COLUMNS = {
+    **EXPECTED_COLUMNS,
+    "tasks": (
+        ("id", "TEXT", 0, None, 1),
+        ("batch", "TEXT", 1, None, 0),
+        ("worker", "TEXT", 1, None, 0),
+        ("payload", "TEXT", 0, None, 0),
+        ("state", "TEXT", 1, "queued", 0),
+        ("revision", "INTEGER", 1, "1", 0),
+        ("claim_token", "TEXT", 0, None, 0),
+        ("claimed_at", "INTEGER", 0, None, 0),
+        ("lease_until", "INTEGER", 0, None, 0),
+        ("progress", "TEXT", 0, None, 0),
+        ("result", "TEXT", 0, None, 0),
+        ("terminal_at", "INTEGER", 0, None, 0),
+        ("expired_at", "INTEGER", 0, None, 0),
+    ),
+    "event_subscriptions": (
+        ("id", "TEXT", 0, None, 1),
+        ("worker", "TEXT", 1, None, 0),
+        ("url", "TEXT", 1, None, 0),
+        ("secret", "TEXT", 1, None, 0),
+        ("verified_at", "INTEGER", 1, None, 0),
+        ("expires_at", "INTEGER", 1, None, 0),
+        ("previous_secret", "TEXT", 0, None, 0),
+        ("rotate_until", "INTEGER", 0, None, 0),
+    ),
+    "dispatcher_batches": (
+        ("owner", "TEXT", 1, None, 1),
+        ("local_id", "TEXT", 1, None, 2),
+        ("ref", "TEXT", 1, None, 0),
+    ),
+    "hub_format": (
+        ("singleton", "TEXT", 0, None, 1),
+        ("format_version", "INTEGER", 1, None, 0),
+        ("store_id", "TEXT", 1, None, 0),
+        ("mac", "TEXT", 1, None, 0),
+    ),
+    "hub_tombstones": (
+        ("kind", "TEXT", 1, None, 1),
+        ("lookup", "TEXT", 1, None, 2),
+        ("expired_at", "INTEGER", 1, None, 0),
+    ),
+}
+HUB_EXPECTED_TABLES = EXPECTED_TABLES | {
+    "dispatcher_batches", "hub_format", "hub_tombstones",
+}
 
 # Non-primary unique constraint/index signatures.
 EXPECTED_UNIQUE = {
@@ -145,6 +259,10 @@ EXPECTED_UNIQUE = {
 }
 for _table in EXPECTED_TABLES:
     EXPECTED_UNIQUE.setdefault(_table, frozenset())
+HUB_EXPECTED_UNIQUE = {
+    **{table: EXPECTED_UNIQUE.get(table, frozenset()) for table in HUB_EXPECTED_TABLES},
+    "dispatcher_batches": frozenset({("ref",)}),
+}
 
 # Explicit named indexes: name -> (table, ordered columns).
 EXPECTED_INDEXES = {
@@ -152,6 +270,10 @@ EXPECTED_INDEXES = {
     "event_subscriptions_worker": ("event_subscriptions", ("worker", "expires_at")),
     "event_verifications_owner": ("event_verifications", ("worker", "subscription_id")),
     "event_verifications_age": ("event_verifications", ("created_at",)),
+}
+HUB_EXPECTED_INDEXES = {
+    **EXPECTED_INDEXES,
+    "tasks_terminal": ("tasks", ("state", "terminal_at")),
 }
 
 # Foreign keys: table -> frozenset((from, table, to, on_update, on_delete, match)).
@@ -167,25 +289,12 @@ EXPECTED_FOREIGN_KEYS = {
     }),
     "tasks": frozenset({("batch", "batches", "id", "NO ACTION", "NO ACTION", "NONE")}),
 }
-
-HUB_EXPECTED_TABLES = EXPECTED_TABLES | {"dispatcher_batches"}
-HUB_EXPECTED_COLUMNS = {
-    **EXPECTED_COLUMNS,
-    "dispatcher_batches": (
-        ("owner", "TEXT", 1, None, 1),
-        ("local_id", "TEXT", 1, None, 2),
-        ("ref", "TEXT", 1, None, 0),
-    ),
-}
-HUB_EXPECTED_UNIQUE = {
-    **EXPECTED_UNIQUE,
-    "dispatcher_batches": frozenset({("ref",)}),
-}
 HUB_EXPECTED_FOREIGN_KEYS = {
     **EXPECTED_FOREIGN_KEYS,
     "dispatcher_batches": frozenset({("ref", "batches", "id", "NO ACTION", "NO ACTION", "NONE")}),
+    "hub_format": frozenset(),
+    "hub_tombstones": frozenset(),
 }
-HUB_EXPECTED_INDEXES = dict(EXPECTED_INDEXES)
 
 
 def _normalize_sql(sql: str) -> str:
@@ -220,8 +329,15 @@ def _is_internal_schema_name(name: str) -> bool:
     return name.startswith("sqlite_")
 
 
+
+
 class _Store:
-    def __init__(self, database: str, *, mode: StoreMode | str = StoreMode.STANDALONE):
+    def __init__(
+        self, database: str, *, mode: StoreMode | str = StoreMode.STANDALONE,
+        key_source: Any = None,
+        completed_retention: Any = DEFAULT_COMPLETED_RETENTION,
+        clock: Any = time.time,
+    ):
         if not isinstance(mode, StoreMode):
             try:
                 mode = StoreMode(mode)
@@ -229,6 +345,16 @@ class _Store:
                 raise ValueError("Unknown queue database mode; expected standalone or hub.") from None
         self._mode = mode
         self._database = database
+        self._clock = time.time if clock is None else clock
+        self._hub_keys = None
+        self._store_id: str | None = None
+        self._completed_retention: int | None = None
+        if self.is_hub:
+            retention = validate_retention(completed_retention)
+            self._completed_retention = retention
+            if key_source is None:
+                raise HubStorageError("Hub encryption key is missing.")
+            self._hub_keys = derive_keys(load_hub_key(key_source))
         Path(database).parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         if not os.path.exists(database):
             try:
@@ -244,6 +370,8 @@ class _Store:
             db.close()
             raise
         db.close()
+        if self.is_hub and self._completed_retention is not None:
+            self.prune_completed(self._clock(), limit=100)
 
     @property
     def database(self) -> str:
@@ -257,11 +385,58 @@ class _Store:
     def is_hub(self) -> bool:
         return self._mode is StoreMode.HUB
 
+    @property
+    def completed_retention(self) -> int | None:
+        return self._completed_retention
+
+    @property
+    def store_id(self) -> str | None:
+        return self._store_id
+
+    def accessor(self, db: sqlite3.Connection) -> RecordAccessor:
+        return RecordAccessor(self, db)
+
+    def protected_tag(self, *parts: Any) -> str:
+        if not self.is_hub or self._hub_keys is None or self._store_id is None:
+            raise HubStorageError("Hub lookup tags require an opened Hub store.")
+        from ._hub_storage import keyed_tag
+        return keyed_tag(self._hub_keys, self._store_id, *parts)
+
+    def subscription_id(self, worker: str, event: str, url: str) -> str:
+        return RecordAccessor(self, None).subscription_id(worker, event, url)
+
+    def event_tag(self, owner: str, namespace: str, key: str) -> str:
+        return self.protected_tag("event", owner, namespace, key)
+
+    def change_tag(self, owner: str, request_id: str) -> str:
+        return self.protected_tag("change-request", owner, request_id)
+
+    def prune_completed_in(self, db: sqlite3.Connection, now: int, limit: int = 100, *, priority: str | None = None) -> int:
+        return _prune_completed_in(self, db, now, limit, priority)
+
+    def forget_settled_notice(self, db: sqlite3.Connection, notification_id: str) -> None:
+        _forget_settled_notice(self, db, notification_id)
+
+    def prune_completed(self, now: int | float | None = None, limit: int = 100) -> int:
+        if not self.is_hub or self._completed_retention is None:
+            return 0
+        if now is None:
+            now = self._clock()
+        if isinstance(now, bool) or not isinstance(now, (int, float)):
+            raise ValueError("Prune time must be numeric.")
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+            raise ValueError("Prune limit must be a positive integer.")
+        with self.transaction() as db:
+            return self.prune_completed_in(db, int(now), limit)
+
+
     def _connect(self) -> sqlite3.Connection:
         db = sqlite3.connect(self._database, timeout=5)
         db.row_factory = sqlite3.Row
         try:
             db.execute("PRAGMA foreign_keys = ON")
+            if self.is_hub:
+                db.execute("PRAGMA temp_store = MEMORY")
         except BaseException:
             db.close()
             raise
@@ -324,7 +499,6 @@ class _Store:
                     f"Unrecognized {label} database schema for table {table}; refusing to use the existing database. "
                     f"Start {label} on a fresh database path.",
                 )
-            # Order primary-key columns by their declared pk sequence, matching index_info order.
             ordered_pk = tuple(
                 sorted(
                     ((row["pk"], row["name"]) for row in table_rows if row["pk"]),
@@ -433,45 +607,81 @@ class _Store:
             expected_schema_sql=HUB_EXPECTED_SCHEMA_SQL,
         )
 
+    def _initialize_hub(self, db: sqlite3.Connection) -> None:
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        application_id = db.execute("PRAGMA application_id").fetchone()[0]
+        objects = self._schema_objects(db)
+        if version == 0 and application_id == 0 and not objects:
+            for statement in HUB_SCHEMA_STATEMENTS:
+                db.execute(statement)
+            store_id = secrets.token_hex(16)
+            mac = format_mac(self._hub_keys, store_id, FORMAT_VERSION)
+            db.execute(
+                "INSERT INTO hub_format(singleton, format_version, store_id, mac) VALUES ('1', ?, ?, ?)",
+                (FORMAT_VERSION, store_id, mac),
+            )
+            db.execute(f"PRAGMA user_version = {HUB_STORAGE_VERSION}")
+            db.execute(f"PRAGMA application_id = {HUB_STORAGE_APPLICATION_ID}")
+            self._store_id = store_id
+            db.commit()
+            return
+        if application_id == STORAGE_APPLICATION_ID:
+            raise ValueError(
+                f"Foreign queue database application ID {application_id}; "
+                "a standalone queue database cannot be opened as Hub. "
+                "Start Hub on a fresh database path.",
+            )
+        if application_id not in (0, HUB_STORAGE_APPLICATION_ID):
+            raise ValueError(
+                f"Foreign queue database application ID {application_id}; refusing to use the existing database. "
+                "Start Hub on a fresh BaboJUBus database path.",
+            )
+        table_names = {table for kind, _name, table in objects if kind == "table"}
+        if (
+            table_names >= (EXPECTED_TABLES | {"dispatcher_batches"})
+            and "hub_format" not in table_names
+            and not any(table == "hub_tombstones" for table in table_names)
+        ):
+            raise ValueError(
+                "Pre-encryption plaintext Hub database is not supported; refusing to use the existing database unchanged. "
+                "Start Hub on a fresh database path with a separate encryption key.",
+            )
+        if version in (0, 1):
+            raise ValueError(
+                "Legacy queue database format is not supported by v2. Archive the old store and start v2 "
+                "on a fresh database path with fresh batch IDs.",
+            )
+        if version != HUB_STORAGE_VERSION:
+            raise ValueError(
+                f"Unsupported queue database version {version}; v2 requires a fresh database path.",
+            )
+        self._validate_hub_schema(db, objects)
+        rows = list(db.execute(
+            "SELECT singleton, format_version, store_id, mac FROM hub_format",
+        ))
+        if len(rows) != 1 or rows[0]["singleton"] != "1":
+            raise HubStorageError("Hub storage format record is missing or corrupt.")
+        row = rows[0]
+        store_id = row["store_id"]
+        expected_mac = format_mac(self._hub_keys, store_id, row["format_version"])
+        if row["format_version"] != FORMAT_VERSION or not isinstance(row["mac"], str) or not hmac.compare_digest(
+            row["mac"].encode("utf-8"), expected_mac.encode("utf-8"),
+        ):
+            raise HubStorageError("Hub storage authentication failed; the key is missing or incorrect.")
+        self._store_id = store_id
+        authenticate_records(self, db)
+        db.rollback()
+
     def _initialize(self, db: sqlite3.Connection) -> None:
         # Acquire the write lock before classifying the database so two writers cannot race
         # between emptiness check and initialization.
         db.execute("BEGIN IMMEDIATE")
         try:
+            if self.is_hub:
+                self._initialize_hub(db)
+                return
             version = db.execute("PRAGMA user_version").fetchone()[0]
             application_id = db.execute("PRAGMA application_id").fetchone()[0]
-            if self.is_hub:
-                if application_id == STORAGE_APPLICATION_ID:
-                    raise ValueError(
-                        f"Foreign queue database application ID {application_id}; "
-                        "a standalone queue database cannot be opened as Hub. "
-                        "Start Hub on a fresh database path.",
-                    )
-                if application_id not in (0, HUB_STORAGE_APPLICATION_ID):
-                    raise ValueError(
-                        f"Foreign queue database application ID {application_id}; refusing to use the existing database. "
-                        "Start Hub on a fresh BaboJUBus database path.",
-                    )
-                objects = self._schema_objects(db)
-                if version == 0 and not objects:
-                    for statement in HUB_SCHEMA_STATEMENTS:
-                        db.execute(statement)
-                    db.execute(f"PRAGMA user_version = {HUB_STORAGE_VERSION}")
-                    db.execute(f"PRAGMA application_id = {HUB_STORAGE_APPLICATION_ID}")
-                    db.commit()
-                    return
-                if version == HUB_STORAGE_VERSION:
-                    self._validate_hub_schema(db, objects)
-                    db.rollback()
-                    return
-                if version == 0 or version == 1:
-                    raise ValueError(
-                        "Legacy queue database format is not supported by v2. Archive the old store and start v2 "
-                        "on a fresh database path with fresh batch IDs.",
-                    )
-                raise ValueError(
-                    f"Unsupported queue database version {version}; v2 requires a fresh database path.",
-                )
             if application_id == HUB_STORAGE_APPLICATION_ID:
                 raise ValueError(
                     f"Foreign queue database application ID {application_id}; "
@@ -524,3 +734,15 @@ class _Store:
                 yield db
         finally:
             db.close()
+
+
+def open_hub(
+    database: str, *, key_source: Any = None,
+    completed_retention: Any = DEFAULT_COMPLETED_RETENTION,
+    clock: Any = None,
+) -> _Store:
+    """Open or initialize an authenticated Hub store with a separately held key."""
+    return _Store(
+        database, mode=StoreMode.HUB, key_source=key_source,
+        completed_retention=completed_retention, clock=clock,
+    )

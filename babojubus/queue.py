@@ -1,4 +1,5 @@
 import hashlib
+import hmac
 import json
 import re
 import secrets
@@ -17,6 +18,7 @@ from .errors import BridgeRejection, PublicBridgeError
 from . import _notifications
 from ._encoding import encoded as encoded, load_unique_json
 from ._notifications import NotificationStatus
+from ._hub_storage import DEFAULT_COMPLETED_RETENTION
 from ._storage import SCHEMA as SCHEMA, _Store
 from .config import identifier
 from .model_catalog import EffortId, ModelId
@@ -32,8 +34,8 @@ _UTF8_CHUNK_CHARS = 8192
 DIFF_ARTIFACT = ".dot-bridge/diff.patch"
 Instruction = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=16000)]
 TerminalOutcome = Literal["completed", "unverified", "blocked"]
-TaskState = Literal["queued", "claimed"] | TerminalOutcome
-TERMINAL_STATES: Final[frozenset[str]] = frozenset(get_args(TerminalOutcome))
+TaskState = Literal["queued", "claimed", "expired"] | TerminalOutcome
+TERMINAL_STATES: Final[frozenset[str]] = frozenset(get_args(TerminalOutcome)) | {"expired"}
 
 
 def validate_path(path: str):
@@ -334,10 +336,14 @@ class _Changed(NamedTuple):
 
 
 class _Claims:
-    def __init__(self, db: sqlite3.Connection, now: int, lease_seconds: int):
+    def __init__(
+        self, db: sqlite3.Connection, now: int, lease_seconds: int,
+        records=None,
+    ):
         self._db = db
         self._now = now
         self._lease_seconds = lease_seconds
+        self._records = records
 
     def acquire(self, worker: str, limit: int, batch: str | None) -> list[Claim]:
         self._expire(worker)
@@ -355,12 +361,14 @@ class _Claims:
         claims: list[Claim] = []
         expiration = self._now + self._lease_seconds
         for row in rows:
-            task = _stored_task(row["payload"])
+            payload = self._records.open_task_payload(row["id"], row["payload"])
+            task = _stored_task(payload)
             token = secrets.token_urlsafe(24)
+            stored_token = self._records.protect_claim(row["id"], worker, token)
             self._db.execute(
                 """UPDATE tasks SET state = 'claimed', claim_token = ?, claimed_at = ?, lease_until = ?
                    WHERE id = ?""",
-                (token, self._now, expiration, row["id"]),
+                (stored_token, self._now, expiration, row["id"]),
             )
             claim: Claim = {
                 "task_version": task.task_version,
@@ -378,18 +386,24 @@ class _Claims:
             self._expire()
         else:
             self._expire(batch=batch)
-        return [
-            TaskStatus(
+        tasks = []
+        for row in self._db.execute(
+            """SELECT id AS task_id, worker, state, revision, claimed_at, lease_until, progress, result
+               FROM tasks WHERE batch = ? ORDER BY rowid""",
+            (batch,),
+        ):
+            progress = None
+            if row["progress"] is not None:
+                progress = self._records.open_task_progress(row["task_id"], row["progress"])
+            result = None
+            if row["result"] is not None:
+                result = json.loads(self._records.open_task_result(row["task_id"], row["result"]))
+            tasks.append(TaskStatus(
                 task_id=row["task_id"], worker=row["worker"], state=row["state"], revision=row["revision"],
-                claimed_at=row["claimed_at"], lease_until=row["lease_until"], progress=row["progress"],
-                result=json.loads(row["result"]) if row["result"] else None,
-            )
-            for row in self._db.execute(
-                """SELECT id AS task_id, worker, state, revision, claimed_at, lease_until, progress, result
-                   FROM tasks WHERE batch = ? ORDER BY rowid""",
-                (batch,),
-            )
-        ]
+                claimed_at=row["claimed_at"], lease_until=row["lease_until"], progress=progress,
+                result=result,
+            ))
+        return tasks
 
     def _expire(self, worker: str | None = None, batch: str | None = None) -> None:
         self._db.execute(
@@ -402,14 +416,17 @@ class _Claims:
     def read(self, worker: str, task_id: str, token: str) -> TaskView:
         task = self._owned(worker, task_id, token)
         instructions = [
-            _TaskUpdate(revision=row["revision"], instruction=row["instruction"])
+            _TaskUpdate(
+                revision=row["revision"],
+                instruction=self._records.open_change_value(row["request_id"], row["value"]),
+            )
             for row in self._db.execute(
-                """SELECT revision, value AS instruction FROM changes
+                """SELECT request_id, revision, value FROM changes
                    WHERE task = ? AND operation = 'instruction' ORDER BY revision""",
                 (task_id,),
             )
         ]
-        payload = _stored_task(task["payload"])
+        payload = _stored_task(self._records.open_task_payload(task_id, task["payload"]))
         view: TaskView = {
             "task_version": payload.task_version,
             "project": payload.project,
@@ -429,7 +446,11 @@ class _Claims:
     def renew(self, worker: str, task_id: str, token: str, progress: str) -> ProgressReceipt:
         task = self._owned(worker, task_id, token)
         expiration = self._now + self._lease_seconds
-        self._db.execute("UPDATE tasks SET progress = ?, lease_until = ? WHERE id = ?", (progress, expiration, task_id))
+        stored_progress = self._records.seal_task_progress(task_id, progress)
+        self._db.execute(
+            "UPDATE tasks SET progress = ?, lease_until = ? WHERE id = ?",
+            (stored_progress, expiration, task_id),
+        )
         return {"revision": task["revision"], "lease_until": expiration}
 
     def finish(self, worker: str, task_id: str, token: str, revision: int, result: Result) -> SubmitReceipt:
@@ -438,10 +459,11 @@ class _Claims:
             raise BridgeRejection("Task revision changed. Read the task again and incorporate the latest instructions.")
         body = encoded(result.model_dump())
         if task["result"] is not None:
-            if body == task["result"]:
+            existing = self._records.open_task_result(task_id, task["result"])
+            if body == existing:
                 return {"task_id": task_id, "state": task["state"]}
             raise BridgeRejection("A different result was already submitted.")
-        requested = _stored_task(task["payload"])
+        requested = _stored_task(self._records.open_task_payload(task_id, task["payload"]))
         matching = (
             result.model == requested.model
             and result.effort == requested.effort
@@ -457,10 +479,18 @@ class _Claims:
                 "Unverified reviews cannot include complete matching execution evidence. "
                 "Report completed if verified, or omit unverifiable fields."
             )
-        self._db.execute(
-            "UPDATE tasks SET state = ?, result = ?, lease_until = NULL WHERE id = ?",
-            (result.outcome, body, task_id),
-        )
+        stored_result = self._records.seal_task_result(task_id, body)
+        if self._records.is_hub:
+            self._db.execute(
+                """UPDATE tasks SET state = ?, result = ?, lease_until = NULL,
+                          terminal_at = COALESCE(terminal_at, ?) WHERE id = ?""",
+                (result.outcome, stored_result, self._now, task_id),
+            )
+        else:
+            self._db.execute(
+                "UPDATE tasks SET state = ?, result = ?, lease_until = NULL WHERE id = ?",
+                (result.outcome, stored_result, task_id),
+            )
         return {"task_id": task_id, "state": result.outcome}
 
     def change(
@@ -483,19 +513,23 @@ class _Claims:
                 raise BridgeRejection("Expected an active task.")
         previous = self._db.execute("SELECT * FROM changes WHERE request_id = ?", (request_id,)).fetchone()
         if previous:
-            if (previous["task"], previous["operation"], previous["value"]) != (task_id, operation, value):
+            previous_value = self._records.open_change_value(previous["request_id"], previous["value"])
+            if (previous["task"], previous["operation"], previous_value) != (task_id, operation, value):
                 raise BridgeRejection("This change request ID was already used.")
             return None
         if owner is None:
             task = self._db.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if task and task["state"] == "expired":
+            raise BridgeRejection("This task has expired.")
         if not task or task["state"] not in ("queued", "claimed"):
             raise BridgeRejection("Expected an active task.")
         revision = task["revision"] + 1
         if operation == "reassign" and task["worker"] == value:
             raise BridgeRejection("The task is already assigned to that worker.")
+        stored_value = self._records.seal_change_value(request_id, value)
         self._db.execute(
             "INSERT INTO changes VALUES (?, ?, ?, ?, ?, ?)",
-            (request_id, task_id, operation, value, revision, self._now),
+            (request_id, task_id, operation, stored_value, revision, self._now),
         )
         if operation == "reassign":
             self._db.execute(
@@ -512,16 +546,22 @@ class _Claims:
         self, worker: str, task_id: str, token: str, *, allow_terminal: bool = False,
     ) -> sqlite3.Row:
         task = self._db.execute(
-            "SELECT * FROM tasks WHERE id = ? AND worker = ? AND claim_token = ?",
-            (task_id, worker, token),
+            "SELECT * FROM tasks WHERE id = ? AND worker = ?",
+            (task_id, worker),
         ).fetchone()
-        if task and (
+        if task is not None and task["state"] == "expired":
+            if allow_terminal:
+                raise BridgeRejection("Task result has expired.")
+            raise BridgeRejection("Task claim is invalid, reassigned, expired, or already finished.")
+        if task is not None and self._records.verify_claim(
+            task_id, worker, token, task["claim_token"],
+        ) and (
             self._live(task)
             or (allow_terminal and task["state"] in TERMINAL_STATES)
         ):
             # Every claim-bound operation, including progress renewal, must prove the stored
             # task is readable before mutating or renewing its lease.
-            _stored_task(task["payload"])
+            _stored_task(self._records.open_task_payload(task_id, task["payload"]))
             return task
         raise BridgeRejection("Task claim is invalid, reassigned, expired, or already finished.")
 
@@ -560,6 +600,11 @@ class _DispatcherCore:
         if self._store.is_hub and self._owner is None:
             raise BridgeRejection("A Hub dispatcher queue requires a bound node identity.")
 
+    def _prune_in(self, db: sqlite3.Connection, now: int, local_id: str) -> None:
+        if self._store.is_hub:
+            ref = self._batch_ref(db, local_id)
+            self._store.prune_completed_in(db, now, limit=20, priority=ref)
+
     def _batch_ref(self, db: sqlite3.Connection, local_id: str) -> str | None:
         if self._store.is_hub:
             row = db.execute(
@@ -582,12 +627,14 @@ class _DispatcherCore:
 
     def _event(self, namespace: str, key: str) -> str:
         if self._store.is_hub:
-            return encoded([self._owner, namespace, key])
+            return self._store.event_tag(self._owner, namespace, key)
         return f"{namespace}:{key}"
 
     def _change_keys(self, request_id: str) -> tuple[str, str]:
         event = self._event("change", request_id)
-        return (event if self._store.is_hub else request_id, event)
+        if self._store.is_hub:
+            return self._store.change_tag(self._owner, request_id), event
+        return request_id, event
 
     def _ring_target(self, db: sqlite3.Connection, local_id: str, request_id: str) -> tuple[str, str]:
         if self._store.is_hub:
@@ -605,6 +652,7 @@ class _DispatcherCore:
         self._require_dispatcher()
         with self._store.transaction() as db:
             now = int(self._clock())
+            self._prune_in(db, now, batch.batch_id)
             return self._enqueue_admitted_in(db, batch, worker, channel, now)
 
     def _enqueue_admitted_in(
@@ -612,14 +660,20 @@ class _DispatcherCore:
     ) -> str:
         local_id = batch.batch_id
         payloads = batch.payloads
-        # Inline the validated JSON objects into the existing fingerprint array.
-        payload_array = ",".join(payloads)
-        submission_json = f"[{encoded(worker)},[{payload_array}],{encoded(channel)}]"
-        fingerprint = hashlib.sha256(submission_json.encode()).hexdigest()
+        records = self._store.accessor(db)
+        if self._store.is_hub:
+            expired_lookup = records.tombstone_lookup("batch", self._owner, local_id)
+            if records.is_tombstoned("batch", expired_lookup):
+                raise PublicBridgeError("BATCH_EXPIRED", "This batch has expired.")
+        fingerprint = records.admission_fingerprint(
+            self._owner, local_id, worker, payloads, channel,
+        )
         ref = self._batch_ref(db, local_id)
         if ref is not None:
             previous = db.execute("SELECT submission_hash FROM batches WHERE id = ?", (ref,)).fetchone()
-            if previous is None or previous["submission_hash"] != fingerprint:
+            if previous is None or not hmac.compare_digest(
+                str(previous["submission_hash"]), str(fingerprint),
+            ):
                 raise PublicBridgeError("BATCH_CONFLICT", "This batch ID was already used for a different submission.")
         else:
             ref = self._allocate_batch_ref(db, local_id)
@@ -627,7 +681,7 @@ class _DispatcherCore:
             self._bind_batch(db, local_id, ref)
             db.executemany(
                 "INSERT INTO tasks(id, batch, worker, payload) VALUES (?, ?, ?, ?)",
-                [(f"{ref}:{index}", ref, worker, payload)
+                [(f"{ref}:{index}", ref, worker, records.seal_task_payload(f"{ref}:{index}", payload))
                  for index, payload in enumerate(payloads, 1)],
             )
         return _notifications.reserve(
@@ -639,12 +693,21 @@ class _DispatcherCore:
         self._require_dispatcher()
         with self._store.transaction() as db:
             now = int(self._clock())
+            self._prune_in(db, now, batch)
             return self._ring_in(db, batch, worker, request_id, channel, now)
 
     def _ring_in(
         self, db: sqlite3.Connection, batch: str, worker: str, request_id: str, channel: str, now: int,
     ) -> str:
         ref, event = self._ring_target(db, batch, request_id)
+        records = self._store.accessor(db)
+        if self._store.is_hub:
+            batch_lookup = records.tombstone_lookup("batch", self._owner, batch)
+            if records.is_tombstoned("batch", batch_lookup):
+                raise PublicBridgeError("BATCH_EXPIRED", "This batch has expired.")
+            ring_lookup = records.tombstone_lookup("ring", self._owner, event)
+            if records.is_tombstoned("ring", ring_lookup):
+                raise BridgeRejection("This ring request has expired.")
         previous = _notifications.replay_ring(db, event=event, batch=ref, worker=worker, channel=channel)
         if previous is not None:
             return previous
@@ -664,6 +727,7 @@ class _DispatcherCore:
         self._require_dispatcher()
         with self._store.transaction() as db:
             now = int(self._clock())
+            self._store.prune_completed_in(db, now, limit=20, priority=task_id.partition(":")[0])
             return self._change_in(db, task_id, request_id, operation, value, now)
 
     def _change_in(
@@ -671,7 +735,12 @@ class _DispatcherCore:
         operation: Literal["instruction", "reassign"], value: str, now: int,
     ) -> list[str]:
         change_key, event = self._change_keys(request_id)
-        changed = _Claims(db, now, self.lease_seconds).change(
+        records = self._store.accessor(db)
+        if self._store.is_hub:
+            lookup = records.tombstone_lookup("change", self._owner, change_key)
+            if records.is_tombstoned("change", lookup):
+                raise BridgeRejection("This change request has expired.")
+        changed = _Claims(db, now, self.lease_seconds, records).change(
             task_id, change_key, operation, value,
             owner=self._owner if self._store.is_hub else None,
         )
@@ -692,13 +761,17 @@ class _DispatcherCore:
         self._require_dispatcher()
         with self._store.transaction() as db:
             now = int(self._clock())
+            self._prune_in(db, now, batch)
             return self._status_in(db, batch, now)
 
     def _status_in(self, db: sqlite3.Connection, batch: str, now: int) -> BatchStatus:
         ref = self._batch_ref(db, batch)
         if ref is None:
             raise PublicBridgeError("UNKNOWN_BATCH", "Unknown batch.")
-        tasks = _Claims(db, now, self.lease_seconds).status(ref, expire_all=not self._store.is_hub)
+        records = self._store.accessor(db)
+        tasks = _Claims(db, now, self.lease_seconds, records).status(
+            ref, expire_all=not self._store.is_hub,
+        )
         return {"batch_id": batch, "tasks": tasks, "notifications": _notifications.project(db, ref)}
 
 
@@ -714,22 +787,31 @@ class Queue(_DispatcherCore):
             raise BridgeRejection("Claim 1–6 tasks at a time.")
         with self._store.transaction() as db:
             now = int(self._clock())
-            return _Claims(db, now, self.lease_seconds).acquire(worker, limit, batch)
+            self._store.prune_completed_in(db, now, limit=20)
+            records = self._store.accessor(db)
+            return _Claims(db, now, self.lease_seconds, records).acquire(worker, limit, batch)
 
     def get_task(self, worker: str, task_id: str, claim_token: str) -> TaskView:
         with self._store.transaction(read_only=True) as db:
             now = int(self._clock())
-            return _Claims(db, now, self.lease_seconds).read(worker, task_id, claim_token)
+            records = self._store.accessor(db)
+            return _Claims(db, now, self.lease_seconds, records).read(worker, task_id, claim_token)
 
     def progress(self, worker: str, task_id: str, claim_token: str, progress: str) -> ProgressReceipt:
         with self._store.transaction() as db:
             now = int(self._clock())
-            return _Claims(db, now, self.lease_seconds).renew(worker, task_id, claim_token, progress)
+            self._store.prune_completed_in(db, now, limit=20)
+            records = self._store.accessor(db)
+            return _Claims(db, now, self.lease_seconds, records).renew(worker, task_id, claim_token, progress)
 
     def submit(self, worker: str, task_id: str, claim_token: str, revision: int, result: Result) -> SubmitReceipt:
         with self._store.transaction() as db:
             now = int(self._clock())
-            return _Claims(db, now, self.lease_seconds).finish(worker, task_id, claim_token, revision, result)
+            self._store.prune_completed_in(db, now, limit=20, priority=task_id.partition(":")[0])
+            records = self._store.accessor(db)
+            return _Claims(db, now, self.lease_seconds, records).finish(
+                worker, task_id, claim_token, revision, result,
+            )
 
 
 class HubQueue(_DispatcherCore):
@@ -737,6 +819,7 @@ class HubQueue(_DispatcherCore):
 
     def __init__(
         self, database: str | _Store, lease_seconds: int, owner: str, *, clock: Clock = time.time,
+        key_source: Any = None, completed_retention: Any = DEFAULT_COMPLETED_RETENTION,
     ):
         if not isinstance(owner, str) or not owner:
             raise ValueError("A Hub dispatcher queue requires a non-empty owner identity.")
@@ -745,5 +828,8 @@ class HubQueue(_DispatcherCore):
             if not store.is_hub:
                 raise ValueError("A Hub dispatcher queue requires a Hub database store.")
         else:
-            store = _Store(database, mode="hub")
+            store = _Store(
+                database, mode="hub", key_source=key_source,
+                completed_retention=completed_retention, clock=clock,
+            )
         super().__init__(store, lease_seconds, clock=clock, owner=owner)

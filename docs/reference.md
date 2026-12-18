@@ -256,6 +256,15 @@ Inspect task states, progress, results, and notification delivery attempts. Like
 - Terminate HTTPS at the proxy, restrict the plain HTTP port and forward both `/mcp` and `/.well-known/oauth-protected-resource/mcp`. For a remote proxy select a reachable bind and forward the configured resource authority as `Host`.
 - Maximum request body 1 MiB. OAuth tokens up to 16 KiB must meet the [authentication checks](#troubleshooting).
 
+
+## Protected Hub storage and retention
+
+Open the Hub store with `babojubus._storage.open_hub(database, key_source=key_path, completed_retention=604800)`. Provide the path to a separately stored 32-byte random key. Back it up independently. A missing key, wrong key or plaintext Hub database prevents startup. Standalone queues need no key.
+
+The default retention period is seven days. Supply a positive number of whole seconds or `None` to disable expiry. Time starts at the first terminal submission. Requests prioritize their own batch when removing expired content. The store also sweeps on open and during writes. For an idle Hub, schedule `store.prune_completed(limit=100)` periodically. Each call returns the number of tasks cleared.
+
+Expired tasks show `expired` without a result. Unfinished tasks remain available. Reusing an expired batch ID cannot enqueue another review. Use a fresh ID for new work. Historical backups have their own lifetime. See [Hub storage](architecture.md) for exposed metadata, encryption, recovery and retry details.
+
 ## MCP tools
 
 ### Dispatcher (`babojubus dispatcher`, stdio)

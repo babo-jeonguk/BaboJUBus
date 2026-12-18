@@ -27,9 +27,36 @@ The local CLI and MCP dispatcher submit work to the same private queue the worke
 
 Protect the config, database, backups and workspaces. The database contains task contents and webhook signing secrets. Keep SMTP credentials on the submitting side and worker credentials on the worker side.
 
+
+## Protected Hub storage and retention
+
+Hub stores protect review content and credentials before they reach SQLite. Standalone v2 stores remain keyless and compatible. A pre-encryption plaintext Hub database (including zero-sentinel variants) is refused unchanged; there is no destructive reset, automatic migration, key regeneration or plaintext fallback.
+
+### Encryption and keys
+
+Hub records use AES-256-GCM from the maintained `cryptography` package. A separately supplied master key is derived with HKDF-SHA256 into independent record-encryption and keyed-fingerprint keys. Every envelope has a fresh random 192-bit nonce, a versioned prefix, and authenticated, canonical length-delimited AAD binding the format version, random per-store ID, table, immutable record identity and field purpose. Mutable lease and revision values are not part of AAD. A keyed MAC authenticates the Hub format record; each protected row is authenticated again before use and on open.
+
+A webhook key rotation stores the previous secret and its overlap deadline together. The Hub refuses to reopen a database if only one of those fields is present.
+
+The master key is stored separately from the database and its backups. Prefer an owner-only (`0600`) key file outside backup/database directories, or supply 32 raw bytes, hex, base64 or the output of a callable key source. Keys must not be copied into SQLite, logs, config exports or database backups. Missing or incorrect keys and altered ciphertext fail closed with fixed errors and no writes. Losing the key loses the encrypted content; there is no recovery path without a separately retained key copy. Losing the database cannot be repaired from the key alone.
+
+### Plaintext inventory
+
+The Hub database exposes only operational metadata and keyed lookups: owner/local batch IDs and opaque batch refs, task IDs and worker IDs, state/revision/order, timestamps/deadlines, channel/kind/attempt sequence, safe fixed notification messages, task/relationship keys, keyed URL/subscription/ticket/request lookups, authenticated format metadata and keyed tombstones. Operator-supplied IDs must remain non-sensitive. Task payloads (instructions, projects, paths, snapshots and attachments), changes, progress, results, claim-token verifiers, webhook URLs/secrets (including previous rotation keys) and verification tickets are sealed or keyed; raw bearer tokens, URLs and secrets never appear in SQL predicates or parameters. Lengths, counts and access patterns remain observable.
+
+### Retention and backups
+
+Completed, unverified and blocked tasks receive an immutable `terminal_at` on first completion; identical retries do not reset it. Hub retention defaults to seven days (`DEFAULT_COMPLETED_RETENTION = 604800` seconds). `None` (`DISABLED_COMPLETED_RETENTION`) disables cleanup; booleans, non-integers and non-positive values are rejected. Cleanup runs bounded (`prune_completed(now, limit)`): on open, opportunistically with Hub write operations, and through an explicit idle sweep (`store.prune_completed`) using the injected clock. Eligibility is rechecked inside the write transaction with `terminal_at <= now - completed_retention`, so expiry occurs at the exact boundary.
+
+Expiry removes only eligible terminal task bodies, changes, claim verifiers and task-specific notices. Queued/claimed work, including expired leases that may return to the queue, is never deleted. In mixed batches survivors keep their owner mapping and batch-wide metadata; shared subscriptions are untouched. Before starting delivery, the Hub checks the target batch for expired work even when older work is waiting for cleanup. It suppresses pending notices for expired tasks and keeps batch-wide notices while any task remains unexpired. Expiry preserves receipts and attempts while a delivery is in progress. When delivery finishes, the Hub returns the receipt and removes those records in the same transaction if the associated task has expired. For a batch-wide notice, all tasks must have expired. If delivery never finishes, routing metadata can remain indefinitely to prevent a duplicate send. Review content still expires on schedule. Hub connections keep SQLite temporary tables in memory. Keyed tombstones (`batch`, `change`, `ring`, owner-scoped) make delayed retries return stable expired errors without re-enqueueing or re-notifying while foreign owners remain indistinguishable from unknown targets. Tombstones are not bounded; the database therefore retains compact expiry history. Deleting completed content from the live store does not alter historical database backups, which remain encrypted and may still contain that content; restoring one and opening it under its original retention clock can prune those records. Backups still require the separately held key. Stop all writers when copying SQLite files or use SQLite's consistent backup API, because an active journal/WAL may be required.
+
+### Trust boundary
+
+A running Hub process and anyone who obtains both the database and the master key are trusted with all stored content. Live protection does not cover process memory, authorized plaintext responses/exports, pre-existing plaintext backups, whole-store rollback/replay, metadata traffic analysis or forensic erasure of old storage media. Node authentication, HTTPS termination, remote transport, backup commands, migration and operator key provisioning are separate concerns.
+
 ## Multiple Dispatcher nodes
 
-A Hub Dispatcher is bound once to one trusted node identity, separate from the assigned Worker. Callers submit and poll using node-local batch IDs; the queue maps each owner and local ID to a stable Hub-wide batch reference used for task IDs, notices and targeted Worker claims. Status, reminders, instructions and reassignment are authorized against that owner before any replay or change, so another node's work is indistinguishable from an unknown identifier. Retries and notification deduplication are owner-scoped across restarts. Reassignment changes the Worker but preserves node ownership. Node authentication, transport, encryption and standalone-to-Hub migration are separate concerns.
+A Hub Dispatcher is bound once to one trusted node identity, separate from the assigned Worker. Callers submit and poll using node-local batch IDs; the queue maps each owner and local ID to a stable Hub-wide batch reference used for task IDs, notices and targeted Worker claims. Status, reminders, instructions and reassignment are authorized against that owner before any replay or change, so another node's work is indistinguishable from an unknown identifier. Retries and notification deduplication are owner-scoped across restarts. Reassignment changes the Worker but preserves node ownership. Node authentication, transport and standalone-to-Hub migration are separate concerns.
 
 ## Review authority
 
