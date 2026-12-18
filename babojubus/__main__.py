@@ -12,10 +12,10 @@ from ._encoding import MAX_TASK_BYTES
 from ._storage import _Store
 from ._subscriptions import EventSubscriptions
 from .config import Config, resolve_config_path
-from .dispatcher import Dispatcher
+from .dispatcher import DispatcherBackend, open_dispatcher
 from .doctor import diagnose, render_text
 from .errors import BridgeError
-from .doorbell import Channel, Doorbell
+from .doorbell import Channel
 from .manifest import create_manifest, load_approved_manifest
 from .model_catalog import load_bundled_catalog, visible_models
 from .prepare import prepare_tasks, require_private_workspace, save_workspace
@@ -87,7 +87,7 @@ def load_dispatch_tasks(args) -> list[Task]:
     return tasks
 
 
-async def dispatch(args, dispatcher: Dispatcher, tasks: list[Task] | None = None):
+async def dispatch(args, dispatcher: DispatcherBackend, tasks: list[Task] | None = None):
     if tasks is None:
         batch = _load_dispatch_batch(args)
         return await dispatcher.send_admitted(batch, args.worker, channel=args.channel)
@@ -287,16 +287,16 @@ def main():
         config = Config.load(config_path)
         clock = time.time
         dispatch_batch = _load_dispatch_batch(args) if args.command == "dispatch" else None
-        store = _Store(config.database)
-        queue = Queue(store, config.lease_seconds, clock=clock)
-        events = EventSubscriptions(store, clock=clock)
         if args.command == "worker":
             if not 1 <= args.port <= 65535:
                 raise ValueError("Port must be between 1 and 65535.")
+            store = _Store(config.database)
+            queue = Queue(store, config.lease_seconds, clock=clock)
+            events = EventSubscriptions(store, clock=clock)
             worker_server(queue, config, args.port, events=events, oauth=args.oauth, host=args.host).run(transport="streamable-http")
         else:
-            bell = Doorbell(store, config, clock=clock, events=events)
-            dispatcher = Dispatcher(queue, config, doorbell=bell)
+            # Queue, SQLite and notification setup live in the selected backend's construction path.
+            dispatcher = open_dispatcher(config, clock=clock)
             if args.command == "dispatcher":
                 dispatcher_server(dispatcher).run(transport="stdio")
             elif dispatch_batch is not None:

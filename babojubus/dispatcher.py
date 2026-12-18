@@ -1,9 +1,12 @@
 import asyncio
 import time
-from typing import TypedDict, get_args
+from collections.abc import Callable
+from typing import Protocol, TypedDict, get_args, runtime_checkable
 
 from pydantic import TypeAdapter
 
+from ._storage import _Store
+from ._subscriptions import EventSubscriptions
 from .config import Config
 from .doorbell import Channel, DeliveryReceipt, Doorbell
 from .errors import BridgeRejection
@@ -14,6 +17,40 @@ BatchSubmission = TypedDict("BatchSubmission", {"batch_id": str, "notification":
 ChangeDelivery = TypedDict("ChangeDelivery", {"notifications": list[DeliveryReceipt]})
 
 _instruction_adapter = TypeAdapter(Instruction)
+
+
+@runtime_checkable
+class DispatcherBackend(Protocol):
+    """Dispatcher operations shared by the CLI and the stdio MCP Dispatcher.
+
+    The standalone implementation is `Dispatcher` (local SQLite queue and notification
+    delivery). Callers depend only on this surface, so another backend can be substituted.
+    """
+
+    async def batch_send(self, batch_id: str, worker: str, tasks: list[Task], *, channel: Channel) -> BatchSubmission: ...
+
+    async def send_admitted(self, batch: AdmittedBatch, worker: str, *, channel: Channel) -> BatchSubmission: ...
+
+    async def ring_doorbell(self, batch_id: str, worker: str, request_id: str, *, channel: Channel) -> DeliveryReceipt: ...
+
+    async def add_instruction(self, task_id: str, request_id: str, instruction: Instruction) -> ChangeDelivery: ...
+
+    async def reassign_task(self, task_id: str, request_id: str, worker: str) -> ChangeDelivery: ...
+
+    def batch_status(self, batch_id: str, *, wait: int = 0) -> BatchStatus: ...
+
+
+def open_standalone(config: Config, *, clock: Callable[[], float] = time.time) -> DispatcherBackend:
+    """Build the standalone backend: local queue, MCP Events subscriptions and doorbell."""
+    store = _Store(config.database)
+    queue = Queue(store, config.lease_seconds, clock=clock)
+    events = EventSubscriptions(store, clock=clock)
+    return Dispatcher(queue, config, doorbell=Doorbell(store, config, clock=clock, events=events))
+
+
+def open_dispatcher(config: Config, *, clock: Callable[[], float] = time.time) -> DispatcherBackend:
+    """Select the Dispatcher backend for a configuration. Every configuration is standalone today."""
+    return open_standalone(config, clock=clock)
 
 
 class Dispatcher:
