@@ -1,6 +1,6 @@
 # Connection, Notifications, and Optional Integrations
 
-OAuth 2.1 vs local bearer setup, HTTPS forwarding, Dot Mail SMTP vs MCP Events, and optional local-agent integrations bundled with [SKILL.md](../SKILL.md).
+Use the [private path and permission rules](installation.md). For an existing deployment merge only requested changes. For a v1 queue follow [migration](maintenance.md) first.
 
 ## 1. OAuth 2.1 configuration (ChatGPT Dot)
 
@@ -10,15 +10,7 @@ ChatGPT custom MCP servers use OAuth 2.1 (authorization code + PKCE, `RS256` acc
 - `oauth.scope` defaults to `"bridge:worker"`.
 - Each `workers.<worker_id>.oauth_subject` must be unique and match that ChatGPT account's stable `sub` claim. Never reuse an existing `worker_id` for a different principal.
 
-### Private config creation invariants
-
-Before writing a new `config.json`:
-- Require a canonical absolute path (no `.`, `..`, empty segments, or symlinked ancestors).
-- Refuse any existing destination (regular file, symlink, FIFO, or directory)—edit existing configs explicitly instead of overwriting them.
-- On POSIX, create only a new dedicated parent directory under `umask 077` without running `chmod` on existing directories. Verify the parent directory is a non-symlink, user-owned `0700` directory, write `config.json` exclusively (`set -C` / `O_EXCL`) under `umask 077`, and immediately verify the created file is a regular, non-symlink, user-owned `0600` file (stop if default ACLs granted broader permissions).
-- On Windows, restrict directory and file ACLs to the current user and avoid shared directories or symlinked destinations.
-
-Use a fresh private `database` path for the v2 release; v2 rejects legacy or unknown database sentinels before schema writes. Never copy old tasks, lease tokens, attempts, hashes, or subscriptions. OAuth 2.1 `config.json` template (replace placeholders with verified values):
+For a new installation choose a fresh database path. Replace example values with verified settings.
 
 ```json
 {
@@ -54,7 +46,7 @@ Obtain explicit user approval before exposing endpoints publicly:
 
 ### Optional connected GitHub access (separate from worker OAuth)
 
-BaboJUBus worker OAuth authenticates only the bridge's `/mcp` endpoint. A connected GitHub plugin or repository permissions in Dot's environment are independent: BaboJUBus neither grants nor restricts them and cannot audit them. Do not configure or expand repository access as part of bridge setup. Reviews may use connected GitHub read-only only for `committed_paths` at the same repository and pinned commit SHAs when needed and an independent trusted basis covers repository, pins, and exact paths; metadata is not proof, attachment destinations and raw tasks without `committed_paths` stay snapshot-only, and if repository identity, pinning, or access is uncertain, fall back to snapshots and report the limitation.
+Worker OAuth authenticates the bridge. GitHub permissions are independent. Leave them unchanged. Supplement snapshots only with necessary read-only checks of `committed_paths` when an independent trusted basis confirms the same repository, pinned commit SHAs and exact paths. Attachments and tasks without committed paths stay snapshot-only. If uncertain, use the snapshot and report the limitation.
 
 ## 2. Local bearer-token mode (offline / local testing only)
 
@@ -111,9 +103,9 @@ Add `smtp`, `dot_email`, and `owner_email` to the existing `config.json` while k
 ```
 
 - For STARTTLS, set `"implicit_tls": false` and the matching port (such as `587`).
-- Provide `BABOJUBUS_SMTP_PASSWORD` **only** to the process running `dispatch` or `dispatcher` (shell env for CLI or MCP server `env` block)—never place SMTP credentials on the `worker` service.
+- Provide `BABOJUBUS_SMTP_PASSWORD` **only** to the dispatcher or submitting CLI process. Never place SMTP credentials on the `worker` service.
 
-### MCP Events (`bridge.work_available`, fallback)
+### MCP Events (`bridge.work_available`)
 
 When Dot Mail is not configured for a worker:
 1. Refresh the `dot-bridge` custom MCP plugin in ChatGPT so event capabilities are loaded.

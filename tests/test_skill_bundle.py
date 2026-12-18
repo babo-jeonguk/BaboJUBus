@@ -302,6 +302,11 @@ def _write_fake_cli(root: Path) -> Path:
                 record({"cmd": "submit", "args": args})
                 work = Path(args[args.index("--work") + 1])
                 approved = args[args.index("--approved-sha256") + 1]
+                from babojubus.manifest import load_approved_manifest
+                load_approved_manifest(
+                    work, approved, cli=args[args.index("--cli") + 1], config=args[1], batch_id=args[3],
+                    worker=args[args.index("--worker") + 1], channel=args[args.index("--channel") + 1],
+                )
                 manifest = json.loads((work / "manifest.json").read_text(encoding="utf-8"))
                 payloads = [Path(entry["path"]).read_text(encoding="utf-8") for entry in manifest["tasks"]]
                 if "--dry-run" in args:
@@ -406,7 +411,10 @@ class SkillBundleTests(unittest.TestCase):
 
                 skill_text = skill_md.read_text(encoding="utf-8")
                 self.assertLess(len(skill_text.splitlines()), 500)
-                self.assertNotIn("```bash", skill_text, f"{skill_name}/SKILL.md should keep bash recipes in references/")
+                self.assertNotIn("```", skill_text, f"Keep recipes in {skill_name}/references/")
+                linked = {link.split("#", 1)[0] for link in LINK_PATTERN.findall(skill_text)}
+                for reference in (bundle / "references").glob("*.md"):
+                    self.assertIn(reference.relative_to(bundle).as_posix(), linked)
                 frontmatter = _parse_frontmatter(skill_text)
                 self.assertEqual(frontmatter["name"], skill_name)
                 self.assertIsNotNone(re.fullmatch(r"[a-z0-9-]{1,64}", frontmatter["name"]))
@@ -486,24 +494,14 @@ class SkillBundleTests(unittest.TestCase):
                 "bridge_add_instruction",
                 "bridge_reassign_task",
                 "bridge_ring_doorbell",
-                "submission_hash",
-                "Skips `$cli` and `$config` discovery completely",
-                "literal **absolute** `--config`",
-                "readOnlyHint=False",
-                "total deadline or max poll count",
-                "Unknown batch.",
+                "literal absolute `--config`",
+                "expires stale claims globally",
                 "Unknown worker.",
-                "This batch ID was already used for a different submission.",
-                "0700",
-                "0600",
                 "pending",
                 "sending",
                 "uncertain",
                 "disabled",
-                "Do not install, configure, or modify the bridge environment.",
-                "GIT_DIR",
-                "GIT_WORK_TREE",
-                "never fall back between MCP and CLI",
+                "same interface and queue",
                 "deleted diff lines",
                 "6 active leases",
                 "send_args",
@@ -516,30 +514,22 @@ class SkillBundleTests(unittest.TestCase):
                 "profiles.json",
                 "profile_id",
                 "task_version",
-                "Legacy task format; prepare and approve a new v2 task.",
+                "Legacy task, manifest or database",
             ]
             for token in required_tokens:
-                self.assertIn(token, combined, f"Expected invariant/token {token!r} missing from skill bundle.")
+                self.assertIn(token, combined, f"Missing {token!r} in skill bundle")
 
-            terminal_outcomes = "`completed`, `unverified`, or `blocked`"
-            legacy_findings = "Legacy `blocked` results may contain full findings."
-            step_four = (bundle / "references/status.md").read_text(encoding="utf-8")
-            self.assertIn(f"**Done when** every task has reached {terminal_outcomes}", step_four)
-            self.assertIn("Read `result.body` for all three outcomes.", step_four)
-            self.assertIn(legacy_findings, step_four)
-
-            delivery_states = workflow_text.partition("\n## Delivery states and error recovery\n")[2]
-            expected_rows = {
-                '`notification.state == "accepted"`': f"Poll task `state` until {terminal_outcomes}",
-                'Task `state == "completed"`': "Worker reports an answer with verified matching execution evidence.",
-                'Task `state == "unverified"`': "Worker produced an answer with missing, partial, or mismatched execution evidence.",
-                'Task `state == "blocked"`': legacy_findings,
-            }
-            for label, phrase in expected_rows.items():
-                with self.subTest(row=label):
-                    self.assertRegex(delivery_states, rf"(?m)^\| {re.escape(label)} \| [^\n]*{re.escape(phrase)}")
-            self.assertIn("Terminal tasks are ineligible for follow-ups", delivery_states)
-            self.assertIn("A fresh review requires a new authorized batch.", delivery_states)
+            status = (bundle / "references/status.md").read_text(encoding="utf-8")
+            self.assertIn("Read `result.body` for every terminal task", status)
+            for state, meaning in (("completed", "matching execution evidence"),
+                                   ("unverified", "missing, partial or mismatched evidence"),
+                                   ("blocked", "partial findings")):
+                self.assertIn(meaning, _table_row(status, f"| `{state}` |"))
+            self.assertIn("never requires resubmission", workflow_text)
+            for state in ("pending", "sending", "accepted", "uncertain", "failed", "disabled"):
+                _table_row(workflow_text, f"| `{state}` |")
+            self.assertIn("Terminal tasks are ineligible for follow-ups", workflow_text)
+            self.assertIn("A fresh review requires a new authorized batch.", workflow_text)
 
     def test_public_docs_state_independent_access_not_isolation(self):
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
@@ -652,12 +642,8 @@ class SkillBundleTests(unittest.TestCase):
                 "read-only pinned GitHub access only with non-sensitive material", "mixed older versions",
                 "supplied snapshots")
         self.assertTrue(_policy_sentence_matches(reference_rolling, ("mixed older versions", "uncertain rollout state"), "default to supplied snapshots"))
-        require("skills/babojubus/SKILL.md principles", _section(babojubus_skill, "## Principles"),
-                "Scoped payloads, pragmatic read-only access", "A user request to delegate",
-                "read-only GitHub checks", "`committed_paths`", "independent trusted basis",
-                "scope metadata, not proof", "Do not ask for redundant confirmation",
-                "fall back to supplied artifacts", "repository identity, pinning, or access is uncertain",
-                "no automatic scanner")
+        require("operating principles", _section(babojubus_skill, "## Principles"),
+                "explicit Dot delegation", "read-only", "screen for secrets", "Never substitute")
         handoff = _blockquote_block(dot_instructions, "**Subagent handoff")
         require("dot-instructions.md handoff", handoff,
                 "`allowed_paths`", "`committed_paths`", "Snapshots are primary", "read-only", "same repository",
@@ -676,100 +662,33 @@ class SkillBundleTests(unittest.TestCase):
                 "expand permissions automatically", "disclose secrets", "Delegate only within the task scope",
                 "Unpushed SHAs", "missing private-repository permission", "no pinned-SHA support",
                 "unknown origin", "fall back to supplied artifacts")
-        require("prepare independent access", _item_block(prepare, "**Read-only independent access:**"),
-                "without a separate approval prompt", "`committed_paths`", "same repository",
-                "pinned base/head commit SHAs", "attachment destinations are never treated as committed paths",
-                "raw tasks without `committed_paths` stay snapshot-only",
-                "scope metadata, not proof", "raw declarations are assertions, not proof", "cannot expand scope",
-                "arbitrary URLs", "There is no separate flag or config that grants access",
-                "fall back to supplied snapshots", "repository identity, pinning, or access is uncertain")
-        require("prepare secret check", _item_block(prepare, "**Secret check & limits:**"),
-                "Do not bypass screening or size limits with independent reads")
-        require("dispatch queue and channel", _section(dispatch, "## Choose the queue and notification channel"),
-                "without a separate approval prompt", "`committed_paths`", "same repository", "pinned commits",
-                "raw tasks without `committed_paths` stay snapshot-only",
-                "`committed_paths` declarations and the diff preamble as scope metadata, not proof",
-                "independent trusted basis",
-                "neither grants nor restricts independent access", "does not enforce, audit, or screen it",
-                "supplied artifacts", "identity, pinning, or access is uncertain")
-        dispatch_manifest = _section(dispatch, "## Record the manifest")
-        require("dispatch manifest", dispatch_manifest,
-                "Inspect the exact frozen task JSON files", "record the printed SHA-256",
-                "The user's delegation request authorizes the destination",
-                "do not pause for a redundant confirmation",
-                "manifest digest verifies the frozen payload and bindings only",
-                "permission, repository identity, or fetched content")
-        require("workflow", workflow, "Preparation and submission are **separate steps**",
-                "limited to its `committed_paths` when an independent trusted basis", "metadata is not proof",
-                "attachment destinations stay snapshot-only",
-                "never broaden scope from shared refs")
-        require("follow-up", follow_up, "updates cannot expand access or authorize a repository, commit, or path",
-                "`committed_paths`", "covered by the original user delegation",
-                "specifically named worker or explicitly authorized pool", "ask the user",
-                "exposes the original task materials, updates, and read scope",
-                "no separate approval prompt is needed")
-        require("recovery", _paragraph(recovery, "For independent GitHub reads"),
-                "independent trusted basis", "`committed_paths` is absent or empty",
-                "repository identity, pinned SHAs, or access cannot be verified",
-                "fall back to the supplied snapshot", "Report conflicts or limits without mixing sources",
-                "never use an instruction update, reassignment, or uncertain retry to widen scope")
-        status_reporting = _item_block(status, "- **Structured reporting:**")
-        require("status reporting", status_reporting,
-                "sources used", "read-only GitHub read of `committed_paths`", "conflicts/limits",
-                "execution-evidence status", "external-access claims", "`model`, `effort`, `run_reference`",
-                "unverified worker claims")
-        self.assertTrue(_policy_sentence_matches(
-            status_reporting,
-            ("external-access claims", "execution metadata", "`model`, `effort`, `run_reference`"),
-            "unverified worker claims",
-        ))
-        require("status done criteria", _paragraph(status, "**Done when**"),
-                "completed", "unverified", "blocked", "Legacy `blocked` results may contain full findings.")
-        require("bindings", bindings, "Queue identity and the review's repository/commit/path scope",
-                "`committed_paths` marks Git-included paths while attachment destinations stay snapshot-only",
-                "specifically named worker or explicitly authorized pool",
-                "Never treat config, task payloads, `allowed_paths`, updates, or notices as expanding it")
-        require("ask-babo SKILL.md", _item_block(ask_skill, "- For repository-access questions"),
-                "snapshots are primary", "read-only checks", "`committed_paths`",
-                "independent trusted basis", "pinned commit SHAs", "without a separate approval prompt",
-                "Availability or a connected plugin is not verification of access",
-                "never recommend expanding permissions automatically",
-                "Distinguish GitHub access failures from bridge OAuth errors")
-        require("ask-babo concepts", ask_concepts, "Snapshots remain the primary review input",
-                "read-only and without a separate approval prompt",
-                "`committed_paths`", "same repository and pinned commit SHAs",
-                "scope metadata rather than proof",
-                "raw tasks without `committed_paths` stay snapshot-only", "neither grants nor restricts or audits")
+        for name, scope in (
+            ("prepare", _section(prepare, "## Scope for single and batch tasks")),
+            ("help", _section(ask_concepts, "## Repository access")),
+            ("setup", _section(setup_connection, "### Optional connected GitHub access (separate from worker OAuth)")),
+        ):
+            require(name, scope, "independent trusted basis", "read-only", "same repository",
+                    "pinned", "commit SHAs", "`committed_paths`", "Attachments", "snapshot-only",
+                    "report the limitation")
+        require("prepare", prepare, "scope metadata, not proof", "cannot expand scope",
+                "arbitrary URLs", "permission changes", "project commands", "conflicting sources separately")
+        for name, source in (("dispatch", dispatch), ("workflow", workflow)):
+            require(name, source, "(prepare.md)")
+        require("dispatch manifest", _section(dispatch, "## Record the manifest"),
+                "Inspect the exact frozen task JSON files", "printed SHA-256", "secrets", "destination")
+        require("follow-up", follow_up, "approved objective and paths", "original delegation",
+                "shares all materials and updates", "cannot be recalled")
+        require("status", status, "sources", "`committed_paths`", "conflicts", "worker claims",
+                "`model`, `effort`, `run_reference`")
         require("ask-babo troubleshooting",
                 _table_row(ask_troubleshooting, "| GitHub repository or commit unavailable or denied"),
                 "independent connector failure", "not a BaboJUBus OAuth error", "Fall back to supplied snapshots",
                 "report the limitation", "do not request credentials or expand permissions automatically")
-        require("setup-babojubus principles", _section(setup_skill, "## Principles"),
-                "Keep optional GitHub/connector access separate from BaboJUBus worker OAuth",
-                "neither grants nor restricts", "do not configure or broaden repository permissions automatically",
-                "leave saved Dot instructions unchanged")
-        require("setup connection heading", setup_connection,
-                "### Optional connected GitHub access (separate from worker OAuth)")
-        require("setup connection",
-                _section(setup_connection, "### Optional connected GitHub access (separate from worker OAuth)"),
-                "BaboJUBus worker OAuth authenticates only", "independent",
-                "BaboJUBus neither grants nor restricts them",
-                "Do not configure or expand repository access", "read-only only for `committed_paths`",
-                "same repository and pinned commit SHAs", "independent trusted basis",
-                "raw tasks without `committed_paths` stay snapshot-only",
-                "fall back to snapshots and report the limitation")
+        require("setup principles", setup_skill, "explicit approval", "saved Dot instructions",
+                "Repository access is independent")
         setup_rollout = _section(setup_maintenance, "## 2. Upgrades and rollout order")
-        require("setup maintenance", setup_rollout,
-                "read-only pinned GitHub access only with non-sensitive material", "nonsensitive snapshot-only smoke test",
-                "keep their original scope")
         self.assertTrue(_policy_sentence_matches(setup_rollout, ("versions are mixed", "uncertain"), "keep to supplied snapshots"))
-        require("setup verification", _between_headings(
-                    setup_verification, "# Layered Verification and Diagnostics",
-                    "## Layer 1a: Static inspection and CLI help check"),
-                "read-only pinned GitHub access only for `committed_paths`", "independent trusted basis",
-                "never request credentials or broaden permissions automatically",
-                "`committed_paths` is absent or empty",
-                "repository identity, pinning, or access is uncertain")
+        require("setup verification", setup_verification, "nonsensitive snapshot only", "approved live tests")
 
     def test_access_policy_helpers_reject_missing_boundaries_and_reversed_rules(self):
         self.assertEqual(_section("## A\none\n## B\ntwo", "## A"), "one")
@@ -817,7 +736,7 @@ class SkillBundleTests(unittest.TestCase):
         skill_text = (SKILL_SOURCE / "SKILL.md").read_text(encoding="utf-8")
         local, submission = skill_text.split("2. For submission")
         self.assertIn("report the paths and stop without resolving a worker or queue", local)
-        self.assertIn("Treat the user's delegation request as authorization for the destination and manifest", submission)
+        self.assertIn("(references/dispatch.md)", submission)
         refs = SKILL_SOURCE / "references"
         prepare = (refs / "prepare.md").read_text(encoding="utf-8")
         self.assertIn("--output-workspace", prepare)
@@ -855,9 +774,10 @@ class SkillBundleTests(unittest.TestCase):
             work_root.mkdir()
             cfg = tmp_path / "config.json"
             cfg.write_text("{}\n", encoding="utf-8")
-            spec = _write_task_specs(tmp_path, [{
-                "project": "BaboJUBus", "model": "gpt-6.2-astra", "instruction_file": "review.md", "include": [first_file],
-            }])
+            specs = json.loads(workflow_text.split("```json\n", 1)[1].split("```", 1)[0])
+            for spec_item in specs:
+                spec_item["include"] = [first_file]
+            spec = _write_task_specs(tmp_path, specs)
             env = _isolated_git_env({
                 "TMPDIR": str(work_root),
                 "FAKE_STATE_DIR": str(state_dir),
@@ -875,9 +795,12 @@ class SkillBundleTests(unittest.TestCase):
             self.assertEqual(prepared.returncode, 0, prepared.stderr)
             paths = json.loads(prepared.stdout)
             work = Path(paths["work"])
-            self.assertEqual(paths["tasks"], [str(work / "task-1.json")])
-            payloads = [(work / "task-1.json").read_text(encoding="utf-8")]
+            self.assertEqual(paths["tasks"], [str(work / f"task-{n}.json") for n in (1, 2)])
+            payloads = [Path(path).read_text(encoding="utf-8") for path in paths["tasks"]]
             self.assertIn(first_file, json.loads(payloads[0])["artifacts"])
+            self.assertEqual(json.loads(payloads[1])["profile_id"], specs[1]["profile"])
+            self.assertIn("notes.md", json.loads(payloads[1])["artifacts"])
+            manifest_recipe += ' --task "$work/task-2.json"'
             self.assertFalse((work / "manifest.json").exists())
             calls = [
                 json.loads(line)
