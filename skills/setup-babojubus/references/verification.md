@@ -11,7 +11,7 @@ Run `PYTHONDONTWRITEBYTECODE=1 "$cli" --json-errors --config "$config" doctor --
 
 ## Layer 1b: Local worker startup check (stateful)
 
-Starting `babojubus worker` opens the configured SQLite database and atomically initializes the fresh v2 database/sentinel if absent. Legacy or unknown databases are refused without mutation, so use a fresh `database` path for v2. Run this check only when no worker service is already running and DB initialization is intended: confirm `"$cli" --json-errors --config "$config" worker --oauth` (or bearer mode for local tests) starts cleanly on `127.0.0.1:<port>` without config or auth-verifier errors.
+Starting `babojubus worker` opens the configured SQLite database and atomically initializes the fresh v2 database/sentinel if absent. Legacy or unknown databases are refused without mutation, so use a fresh `database` path for v2. Run this check only when no worker service is already running and DB initialization is intended: confirm `"$cli" --json-errors --config "$config" worker --oauth` (or bearer mode for local tests) starts cleanly on the intended bind, which defaults to `127.0.0.1:<port>` and is selectable with `--host`, without config or auth-verifier errors. Bearer-mode tests are limited to `127.0.0.1`, `::1` (including equivalent IPv6 spellings), or case-insensitive `localhost`; other valid binds require `--oauth`, and `127/8` or DNS names that resolve to loopback are not treated as loopback.
 
 ## Layer 2 & Layer 3: Authorized live connection tests
 
@@ -58,7 +58,7 @@ When background services are installed, obtain approval before restarting becaus
 | Symptom | Root cause & action |
 | --- | --- |
 | HTTP `401 Unauthorized` on `/mcp` | OAuth token verification failed. Verify `RS256` signature, `iss == oauth.issuer`, `aud == oauth.resource_url`, `scope` includes `oauth.scope`, unexpired `exp`, token size `<= 16 KiB`, and `sub == workers.<id>.oauth_subject`. |
-| HTTP `421` / invalid `Host` header | Worker DNS rebinding protection only allows `127.0.0.1:<port>`, `localhost:<port>`, and the `oauth.resource_url` host. Configure the HTTPS reverse proxy or tunnel to forward one of those `Host` headers. |
+| HTTP `421` / invalid `Host` header | Worker DNS rebinding protection rejects a `Host` header (including port) that is not one of the allowed authorities. Compare the forwarded `Host` and port with the allowed authorities in [the Connection guide](connection.md). A wildcard listener (`0.0.0.0` or `::`) does not authorize a wildcard `Host` authority. Configure the HTTPS reverse proxy or tunnel to forward an allowed authority. |
 | `notification.state == "disabled"` | Zero transport attempts: either `channel="none"` was requested, or neither SMTP (`smtp` + `dot_email` + `owner_email`) nor an active MCP Events subscription exists for the worker. Fix configuration or confirm Dot subscribed to `bridge.work_available`. |
 | `notification.state == "sending"` | Delivery was claimed and may still be in flight or was interrupted (duplicate-delivery risk). Inspect status and webhook/mail server logs before ringing with a new `request_id`. |
 | `No SMTP credential is configured` | The env var named in `smtp.password_env_by_sender` is unset or empty in the process running `dispatch` or `dispatcher` (or missing from the MCP client's `env` block). |

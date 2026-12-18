@@ -16,9 +16,11 @@ import jwt
 from cryptography.hazmat.primitives.asymmetric import rsa
 from mcp import Client, StdioServerParameters
 from mcp.client.streamable_http import streamable_http_client
+from mcp.server.auth.provider import AccessToken
 from mcp.types import ToolAnnotations
 from mcp.types.version import LATEST_MODERN_VERSION
 
+from babojubus import server as server_module
 from babojubus._storage import _Store
 from babojubus.config import Config
 from babojubus.dispatcher import Dispatcher
@@ -26,7 +28,7 @@ from babojubus.doorbell import Doorbell
 from babojubus.mcp_events import EVENT, EventSubscriptions
 from babojubus.prepare import DIFF_ARTIFACT, prepare_task
 from babojubus.queue import Queue, Result, Task
-from babojubus.server import OAuthVerifier, worker_server
+from babojubus.server import OAuthVerifier, _classify_bind_host, worker_server
 from test_mcp_events import KEY, ScriptedCallback, during_reserved_write, params
 
 TOKEN = "a" * 40
@@ -546,6 +548,155 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
                         await self.assert_worker_guidance(dot, scope=self.config.oauth.scope)
                         claim = await dot.call_tool("bridge_claim_tasks", {})
                         self.assertEqual(claim.structured_content, {"tasks": []})
+
+    def test_worker_host_classification(self):
+        for value, host, requires_oauth, authority in (
+            ("127.0.0.1", "127.0.0.1", False, "127.0.0.1:8731"),
+            ("localhost", "localhost", False, "localhost:8731"),
+            ("LOCALHOST", "localhost", False, "localhost:8731"),
+            ("::1", "::1", False, "[::1]:8731"),
+            ("0:0:0:0:0:0:0:1", "::1", False, "[::1]:8731"),
+            ("0.0.0.0", "0.0.0.0", True, None),
+            ("::", "::", True, None),
+            ("0:0:0:0:0:0:0:0", "::", True, None),
+            ("192.0.2.10", "192.0.2.10", True, "192.0.2.10:8731"),
+            ("127.0.0.2", "127.0.0.2", True, "127.0.0.2:8731"),
+            ("2001:0db8::1", "2001:db8::1", True, "[2001:db8::1]:8731"),
+            ("Worker.Example.COM", "worker.example.com", True, "worker.example.com:8731"),
+        ):
+            with self.subTest(host=value):
+                bind = _classify_bind_host(value, 8731)
+                self.assertEqual((bind.host, bind.requires_oauth, bind.authority), (host, requires_oauth, authority))
+        for value in (
+            "", " ", " a", "a b", "local\thost",
+            "-bad.example", "bad-.example", "bad..example", "bad.example.", "bad_label.example", "ex\u00e4mple.com",
+            "a" * 64 + ".example",
+            "http://example.com", "https://localhost", "localhost:8731", "[::1]", "[::1]:8731",
+            "fe80::1%eth0", "::ffff:127.0.0.1", "::ffff:7f00:1",
+            "127.1", "127.0.0.01", "0177.0.0.1", "0x7f000001", "2130706433", "1.2.3.4.5",
+        ):
+            with self.subTest(invalid=value):
+                with self.assertRaisesRegex(ValueError, "bare IP address or ASCII hostname"):
+                    _classify_bind_host(value, 8731)
+
+    async def test_worker_host_binding(self):
+        real_events_server = server_module.EventsMCPServer
+        captured = []
+
+        def capture_server(*args, **kwargs):
+            captured.append(kwargs)
+            return real_events_server(*args, **kwargs)
+
+        with patch.dict(os.environ, {"DOT_TEST_TOKEN": TOKEN, "OTHER_TEST_TOKEN": OTHER}):
+            with patch.object(server_module, "EventsMCPServer", side_effect=capture_server):
+                worker_server(self.queue, self.config, 8731, events=self.events)
+                self.assertEqual(captured[-1]["host"], "127.0.0.1")
+                security = captured[-1]["transport_security"]
+                self.assertEqual(security.allowed_hosts, ["127.0.0.1:8731", "localhost:8731"])
+                self.assertTrue(security.enable_dns_rebinding_protection)
+                self.assertEqual(security.allowed_origins, [])
+                for host in ("0.0.0.0", "::", "192.0.2.10", "127.0.0.2", "worker.example.com"):
+                    with self.subTest(bearer_rejected=host):
+                        with self.assertRaisesRegex(ValueError, "only in OAuth mode"):
+                            worker_server(self.queue, self.config, 8731, events=self.events, host=host)
+                for value, expected_host, expected_hosts in (
+                    ("127.0.0.1", "127.0.0.1", ["127.0.0.1:8731", "localhost:8731"]),
+                    ("localhost", "localhost", ["127.0.0.1:8731", "localhost:8731"]),
+                    ("LOCALHOST", "localhost", ["127.0.0.1:8731", "localhost:8731"]),
+                    ("::1", "::1", ["127.0.0.1:8731", "localhost:8731", "[::1]:8731"]),
+                    ("0:0:0:0:0:0:0:1", "::1", ["127.0.0.1:8731", "localhost:8731", "[::1]:8731"]),
+                ):
+                    with self.subTest(bearer_host=value):
+                        worker_server(self.queue, self.config, 8731, events=self.events, host=value)
+                        self.assertEqual(captured[-1]["host"], expected_host)
+                        self.assertEqual(captured[-1]["transport_security"].allowed_hosts, expected_hosts)
+                for value in ("", " ", "a b", "[::1]", "localhost:8731"):
+                    with self.subTest(invalid=value):
+                        with self.assertRaisesRegex(ValueError, "bare IP address or ASCII hostname"):
+                            worker_server(self.queue, self.config, 8731, events=self.events, host=value)
+                with self.assertRaisesRegex(ValueError, "Configure the OAuth issuer"):
+                    worker_server(self.queue, self.config, 8731, events=self.events, oauth=True, host="0.0.0.0")
+        self.config.oauth = Config.model_validate({
+            "workers": {"dot": {"oauth_subject": "test-dot"}},
+            "oauth": {"issuer": "https://login.example.com", "jwks_url": "https://login.example.com/jwks",
+                      "resource_url": "https://review.example.com:9443/mcp"},
+        }).oauth
+        expected_wildcard = ["127.0.0.1:8731", "localhost:8731", "review.example.com:9443"]
+        with patch.object(server_module, "EventsMCPServer", side_effect=capture_server):
+            for value, expected_host, expected_hosts in (
+                ("0.0.0.0", "0.0.0.0", expected_wildcard),
+                ("::", "::", expected_wildcard),
+                ("0:0:0:0:0:0:0:0", "::", expected_wildcard),
+                ("127.0.0.1", "127.0.0.1", expected_wildcard),
+                ("localhost", "localhost", expected_wildcard),
+                ("::1", "::1", ["127.0.0.1:8731", "localhost:8731", "[::1]:8731", "review.example.com:9443"]),
+                ("192.0.2.10", "192.0.2.10",
+                 ["127.0.0.1:8731", "localhost:8731", "192.0.2.10:8731", "review.example.com:9443"]),
+                ("2001:0db8::1", "2001:db8::1",
+                 ["127.0.0.1:8731", "localhost:8731", "[2001:db8::1]:8731", "review.example.com:9443"]),
+                ("Worker.Example.COM", "worker.example.com",
+                 ["127.0.0.1:8731", "localhost:8731", "worker.example.com:8731", "review.example.com:9443"]),
+            ):
+                with self.subTest(oauth_host=value):
+                    worker_server(self.queue, self.config, 8731, events=self.events, oauth=True, host=value)
+                    self.assertEqual(captured[-1]["host"], expected_host)
+                    self.assertEqual(captured[-1]["transport_security"].allowed_hosts, expected_hosts)
+        self.config.oauth = Config.model_validate({
+            "workers": {"dot": {"oauth_subject": "test-dot"}},
+            "oauth": {"issuer": "https://login.example.com", "jwks_url": "https://login.example.com/jwks",
+                      "resource_url": "https://localhost:8731/mcp"},
+        }).oauth
+        with patch.object(server_module, "EventsMCPServer", side_effect=capture_server):
+            worker_server(self.queue, self.config, 8731, events=self.events, oauth=True)
+            self.assertEqual(captured[-1]["transport_security"].allowed_hosts, ["127.0.0.1:8731", "localhost:8731"])
+
+    async def test_worker_host_asgi_authorities(self):
+        headers = {"Authorization": f"Bearer {TOKEN}"}
+        with patch.dict(os.environ, {"DOT_TEST_TOKEN": TOKEN, "OTHER_TEST_TOKEN": OTHER}):
+            app = worker_server(self.queue, self.config, 8731, events=self.events, host="::1").streamable_http_app()
+            async with app.router.lifespan_context(app):
+                for authority in ("127.0.0.1:8731", "localhost:8731", "[::1]:8731"):
+                    with self.subTest(bearer_authority=authority):
+                        async with sdk_http_client(
+                            app, f"http://{authority}/mcp", base_url=f"http://{authority}", headers=headers,
+                        ) as worker:
+                            claim = await worker.call_tool("bridge_claim_tasks", {})
+                            self.assertEqual(claim.structured_content, {"tasks": []})
+                for base in (
+                    "http://0.0.0.0:8731", "http://[::]:8731",
+                    "http://192.0.2.10:8731", "http://[2001:db8::1]:8731",
+                    "http://attacker.example",
+                ):
+                    with self.subTest(rejected_bearer=base):
+                        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url=base) as http:
+                            response = await http.post("/mcp", json={}, headers=headers)
+                            self.assertEqual(response.status_code, 421)
+        self.config.oauth = Config.model_validate({
+            "workers": {"dot": {"oauth_subject": "test-dot"}},
+            "oauth": {"issuer": "https://login.example.com", "jwks_url": "https://login.example.com/jwks",
+                      "resource_url": "https://review.example.com:9443/mcp"},
+        }).oauth
+        granted = AccessToken(token="t", client_id="dot", subject="dot", scopes=["bridge:worker"],
+                              expires_at=4102444800, resource="https://review.example.com:9443/mcp")
+        oauth_headers = {"Authorization": "Bearer t"}
+        with patch.object(OAuthVerifier, "verify_token", return_value=granted):
+            app = worker_server(self.queue, self.config, 8731, events=self.events, oauth=True, host="0.0.0.0").streamable_http_app()
+            async with app.router.lifespan_context(app):
+                async with sdk_http_client(
+                    app, "https://review.example.com:9443/mcp",
+                    base_url="https://review.example.com:9443", headers=oauth_headers,
+                ) as worker:
+                    claim = await worker.call_tool("bridge_claim_tasks", {})
+                    self.assertEqual(claim.structured_content, {"tasks": []})
+                for base in (
+                    "http://0.0.0.0:8731", "http://[::]:8731",
+                    "http://192.0.2.10:8731", "http://[2001:db8::1]:8731",
+                    "http://[::1]:8731", "http://attacker.example",
+                ):
+                    with self.subTest(rejected_oauth=base):
+                        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url=base) as http:
+                            response = await http.post("/mcp", json={}, headers=oauth_headers)
+                            self.assertEqual(response.status_code, 421)
 
     def git(self, *args):
         return subprocess.check_output(["git", "-C", str(self.root), *args], text=True).strip()

@@ -114,8 +114,12 @@ def main():
     models.add_argument("--json", action="store_true", help="Print machine-readable catalog")
     models.add_argument("--include-hidden", action="store_true", help="Include hidden Codex models")
     commands.add_parser("dispatcher", help="Serve the local dispatcher tools on MCP stdio")
-    worker = commands.add_parser("worker", help="Serve the worker tools over Streamable HTTP on loopback")
+    worker = commands.add_parser("worker", help="Serve the worker tools over Streamable HTTP (loopback by default)")
     worker.add_argument("--port", type=int, default=8731)
+    worker.add_argument(
+        "--host", default="127.0.0.1",
+        help="Bind address (default 127.0.0.1); bare IP or ASCII hostname. Non-loopback addresses require --oauth; put a TLS proxy in front.",
+    )
     worker.add_argument("--oauth", action="store_true", help="Use the configured OAuth issuer instead of static tokens")
     submit = commands.add_parser("dispatch", help="Register task JSON and request a worker notification.")
     submit.add_argument("batch_id", help="Unique batch ID; reuse it if retrying the same submission")
@@ -292,7 +296,7 @@ def main():
         if args.command == "worker":
             if not 1 <= args.port <= 65535:
                 raise ValueError("Port must be between 1 and 65535.")
-            worker_server(queue, config, args.port, events=events, oauth=args.oauth).run(transport="streamable-http")
+            worker_server(queue, config, args.port, events=events, oauth=args.oauth, host=args.host).run(transport="streamable-http")
         else:
             bell = Doorbell(store, config, clock=clock, events=events)
             dispatcher = Dispatcher(queue, config, doorbell=bell)

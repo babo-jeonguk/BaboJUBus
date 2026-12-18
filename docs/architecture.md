@@ -10,7 +10,7 @@ BaboJUBus runs two separate processes backed by one shared local SQLite database
 Local coding agent / shell
    │ (MCP stdio or CLI)
    ▼
-Dispatcher ──► SQLite queue ◄───────────── Worker (Streamable HTTP on 127.0.0.1)
+Dispatcher ──► SQLite queue ◄───────────── Worker (Streamable HTTP, loopback by default)
    │                                       ▲
    │ (Dot Mail SMTP / MCP Events webhook)  │ (HTTPS reverse proxy or tunnel + OAuth 2.1)
    ▼                                       │
@@ -70,8 +70,8 @@ The CLI composes one `_Store` and clock per invocation and passes both to `Queue
 ## Security controls
 
 - **Worker transport hardening:**
-  - Binds exclusively to `127.0.0.1` (`stateless_http=True`, `json_response=True`).
-  - Enables MCP SDK DNS rebinding protection (`allowed_hosts` restricted to loopback and, in OAuth mode, the `resource_url` host; `allowed_origins=[]`).
+  - Binds to `127.0.0.1` by default (`stateless_http=True`, `json_response=True`). `--host` selects another bare IP address or ASCII DNS hostname (canonicalized; IPv6 authorities bracketed). Bearer mode permits only `127.0.0.1`, `::1` (including equivalent IPv6 spellings), and case-insensitive `localhost`. Every other valid bind host, including `0.0.0.0` and `::`, requires `--oauth`. Whitespace, URLs, `host:port`, bracketed literals, scoped or IPv4-mapped IPv6, malformed DNS labels, and ambiguous legacy numeric forms are rejected; `127/8` and DNS names that resolve to loopback are not treated as loopback.
+  - Enables MCP SDK DNS rebinding protection. `allowed_hosts` deduplicates in order: `127.0.0.1:<port>`, `localhost:<port>`, the concrete selected bind authority if present (even for loopback, for example `[::1]:<port>` for bare `--host ::1`), and in OAuth mode the configured `resource_url` authority including any explicit port; `allowed_origins=[]`. Unspecified binds (`0.0.0.0`, `::`, or expanded equivalents) add no wildcard Host authority.
   - Enforces a 1 MiB HTTP request body limit (`max_request_body_size`).
 - **Authentication:**
   - Bearer mode compares tokens with `hmac.compare_digest` against unique environment-supplied tokens (`>= 32` characters).
