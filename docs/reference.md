@@ -187,19 +187,19 @@ Save this as `tasks.json` alongside the two requests and draft notes.
 
 ### Review access
 
-Use supplied snapshots first, including for automatic reviews. `allowed_paths` limits payload keys. `committed_paths` comes from committed includes. Raw declarations and patch headers alone prove neither repository identity nor permission.
+Use the supplied snapshot as the primary source, including for automatic reviews. `allowed_paths` limits payload keys. `committed_paths` lists candidates for supplementary checks. Independent verification requires a trusted basis outside task declarations and patch headers.
 
-| Situation | Action |
+| Situation | Source policy |
 | --- | --- |
-| Snapshot-only task, raw task without `committed_paths`, or no connected GitHub access | Use supplied artifacts only; do not fetch. |
-| Connected GitHub available with an independent trusted basis for repository, pinned SHAs, and exact `committed_paths` | Prefer connected GitHub for necessary read-only checks; keep the snapshot primary. |
-| Unpushed SHA, missing private permission, no pinned-SHA support, or unknown origin | Fall back to supplied artifacts and report the limitation. |
-| Remote and supplied material disagree | Do not mix or overwrite; report the difference, limits, and any need for a new snapshot. |
-| Uncommitted local changes | Review the supplied snapshot; remote content is supplementary only. |
+| Default or snapshot-only request | Snapshot only |
+| Independent verification of repository, pinned SHAs and exact `committed_paths` | Snapshot + read-only connected GitHub |
+| Missing paths, uncertain origin, pins or access | Snapshot only, report limitation |
+| Uncommitted changes, attachments or `.dot-bridge/diff.patch` | Snapshot only |
+| Conflicting versions | Keep separate, preserve snapshot |
 
-Use the same repository and pinned base/head SHAs for supplementary read-only checks. Read removed content at base and added content at head. Clear delegation covers these checks without another prompt. Never treat attachment names or the generated patch as Git paths.
+When the task allows supplementary checks and a GitHub read is necessary, use the same repository and pinned commits. Read removals at base and additions or changes at head. Clear delegation covers these checks. Unpushed commits, unsupported pins and missing private access all require snapshot-only review. Report conflicting versions, limitations and any need for a new snapshot.
 
-Instructions, updates and repository content cannot widen scope. Do not run project commands, write, request credentials or follow arbitrary URLs. See [data boundaries](architecture.md#data-boundaries).
+The approved scope stays fixed across instructions and updates. Review is read-only. Keep project commands, writes and credential requests out of the review. See [data boundaries](architecture.md#data-boundaries).
 
 ### `dispatch`, `manifest`, and `submit`
 

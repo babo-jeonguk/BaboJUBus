@@ -104,7 +104,7 @@ In a second terminal, set `cli` and `config` to the two absolute paths printed a
 
 ## Quick test
 
-### 1. Check the MCP connection without notifications
+### 1. Prepare and submit a test batch
 
 Back in the first terminal, choose a Git worktree with a committed, nonsensitive `README.md`. Create a UTF-8 request file outside the repository, for example with the text “Summarize this README in one sentence.” Replace both paths below. Use a fresh batch ID for each new test.
 
@@ -137,7 +137,9 @@ read -r -p "Approved manifest SHA-256: " manifest_sha256 &&
   --approved-sha256 "$manifest_sha256"
 ```
 
-Expect the batch ID and a `disabled` notification. Ask Dot directly, “Claim batch test-none-1 over MCP, process it and submit your result.” Use your actual ID. Then check the result.
+### 2. Check the MCP connection manually
+
+With `channel="none"`, expect the batch ID and a `disabled` notification. Ask Dot directly, “Claim batch test-none-1 over MCP, process it and submit your result.” Use your actual ID. Then check the result.
 
 ```bash
 "$cli" --config "$config" status "$batch_id" --wait 120
@@ -147,14 +149,16 @@ Read `tasks` and each `result.body`. A summary confirms the round trip. `complet
 
 If still `queued` or `claimed`, check [troubleshooting](docs/reference.md#troubleshooting) and run status again. If submission was interrupted, keep the workspace and follow [retry instructions](docs/reference.md#retries).
 
-### 2. Test automatic notification delivery
+### 3. Test automatic notification delivery
 
 Choose one way to alert Dot.
 
 - **MCP Events** — Refresh the connection in ChatGPT and ask Dot to subscribe to `bridge.work_available`.
 - **Dot Mail** — If [Dot Mail](https://help.openai.com/en/articles/20001732-set-up-and-use-your-dots-email) is available, add the [SMTP settings](docs/reference.md#dot-mail-smtp-recommended) and supply credentials to the submitting process only.
 
-Repeat step 1 with `batch_id="test-auto-1"` and `channel="auto"` in the first block. Let Dot pick up the task automatically. Check the notification attempts for `smtp` or `mcp-events`. `accepted` confirms transport delivery. Check `result.body` separately.
+Repeat [step 1](#1-prepare-and-submit-a-test-batch) with `batch_id="test-auto-1"` and `channel="auto"`. After `submit`, let the notification trigger Dot without a manual request. Run the `status` command from step 2 with the new batch ID.
+
+Check the `smtp` or `mcp-events` attempt for `accepted` (transport delivery), then read `result.body` to confirm Dot processed the batch.
 
 ## Everyday use
 

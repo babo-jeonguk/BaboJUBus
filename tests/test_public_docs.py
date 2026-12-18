@@ -14,6 +14,7 @@ README = ROOT / "README.md"
 REFERENCE = ROOT / "docs/reference.md"
 ARCHITECTURE = ROOT / "docs/architecture.md"
 DEVELOPMENT = ROOT / "docs/development.md"
+DOT = ROOT / "dot-instructions.md"
 
 
 def prose(path):
@@ -24,6 +25,20 @@ def anchors(path):
     # Simple ATX headings used by these guides.
     for heading in re.findall(r"^#+ (.+)$", prose(path), re.M):
         yield re.sub(r"[^\w -]", "", heading.lower()).replace(" ", "-")
+
+
+def decision_rows(text, header):
+    """Read one simple Markdown table, including tables in the quoted Dot prompt."""
+    lines = [line.removeprefix("> ").strip() for line in text.splitlines()]
+    start = lines.index(header) + 1
+    if lines[start].strip("| -") or lines[start].count("|") != header.count("|"):
+        raise AssertionError(f"Invalid table separator for {header}")
+    rows = []
+    for line in lines[start + 1:]:
+        if not line.startswith("|"):
+            break
+        rows.append(tuple(cell.strip() for cell in line[1:-1].split("|")))
+    return rows
 
 
 class PublicDocsTests(unittest.TestCase):
@@ -57,8 +72,25 @@ class PublicDocsTests(unittest.TestCase):
         self.assertIn("docs/reference.md#review-access", prose(README))
         self.assertIn("reference.md#review-access", prose(ARCHITECTURE))
         access = prose(REFERENCE).split("### Review access\n", 1)[1].split("\n### ", 1)[0]
-        for term in ("allowed_paths", "committed_paths", "GitHub", "SHAs", "read-only"):
-            self.assertIn(term, access)
+        self.assertIn("`allowed_paths`", access)
+        for path, text in ((REFERENCE, access), (DOT, prose(DOT))):
+            with self.subTest(path=path.name):
+                self.assertCountEqual(decision_rows(text, "| Situation | Source policy |"), [
+                    ("Default or snapshot-only request", "Snapshot only"),
+                    ("Independent verification of repository, pinned SHAs and exact `committed_paths`",
+                     "Snapshot + read-only connected GitHub"),
+                    ("Missing paths, uncertain origin, pins or access", "Snapshot only, report limitation"),
+                    ("Uncommitted changes, attachments or `.dot-bridge/diff.patch`", "Snapshot only"),
+                    ("Conflicting versions", "Keep separate, preserve snapshot"),
+                ])
+
+    def test_dot_result_decisions(self):
+        rows = decision_rows(prose(DOT), "| Substantive answer | Execution evidence | Outcome |")
+        self.assertCountEqual(rows, [
+            ("Yes", "Verified match", "`completed`"),
+            ("Yes", "Missing, partial or mismatched", "`unverified`"),
+            ("No", "Any", "`blocked`"),
+        ])
 
     def test_configuration_examples(self):
         readme = README.read_text(encoding="utf-8")

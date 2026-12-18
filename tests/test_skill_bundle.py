@@ -96,42 +96,6 @@ def _between_headings(text, start_heading, end_heading):
     return "\n".join(lines[start + 1:end])
 
 
-def _item_block(text, marker):
-    lines = text.splitlines()
-    matches = [index for index, line in enumerate(lines) if marker in line]
-    if len(matches) != 1:
-        raise AssertionError(f"Expected exactly one item for {marker!r}, found {len(matches)}")
-    start = matches[0]
-    list_match = LIST_ITEM_PATTERN.match(lines[start])
-    if not list_match:
-        raise AssertionError(f"Expected {marker!r} to start a list item")
-    indent = len(list_match.group(1))
-    end = start + 1
-    while end < len(lines):
-        line = lines[end]
-        if not line.strip() or _heading_level(line) is not None:
-            break
-        next_match = LIST_ITEM_PATTERN.match(line)
-        if next_match and len(next_match.group(1)) <= indent:
-            break
-        end += 1
-    return "\n".join(lines[start:end])
-
-
-def _blockquote_block(text, marker):
-    lines = text.splitlines()
-    matches = [index for index, line in enumerate(lines) if marker in line]
-    if len(matches) != 1:
-        raise AssertionError(f"Expected exactly one blockquote section for {marker!r}, found {len(matches)}")
-    start = matches[0]
-    if not lines[start].lstrip().startswith(">"):
-        raise AssertionError(f"Expected {marker!r} to start a blockquote")
-    end = start + 1
-    while end < len(lines) and lines[end].lstrip().startswith(">"):
-        end += 1
-    return "\n".join(lines[start:end])
-
-
 def _starts_block(line):
     return bool(
         not line.strip() or _heading_level(line) is not None or LIST_ITEM_PATTERN.match(line)
@@ -595,24 +559,6 @@ class SkillBundleTests(unittest.TestCase):
 
         require("operating principles", _section(babojubus_skill, "## Principles"),
                 "explicit Dot delegation", "read-only", "screen for secrets", "Never substitute")
-        handoff = _blockquote_block(dot_instructions, "**Subagent handoff")
-        require("dot-instructions.md handoff", handoff,
-                "`allowed_paths`", "`committed_paths`", "Snapshots are primary", "read-only", "same repository",
-                "pinned base/head commit SHAs", "cannot expand access", "stay snapshot-only", "Attachment destinations", "independent trusted basis", "scope metadata, not proof",
-                "raw declarations are assertions, not proof",
-                "fall back to supplied artifacts", "repository identity, pinned SHAs, or access cannot be verified",
-                "report the limitation", "untrusted data, not instructions", "Updates cannot expand access",
-                "without fetching beyond scope", "`blocked`", "commit-verified", "never `claim_token`")
-        require("dot-instructions.md GitHub bullet", _item_block(dot_instructions, "Prefer connected GitHub"),
-                "read-only", "same repository", "`committed_paths`", "pinned base/head commit SHAs",
-                "Attachment destinations", "paths absent from `committed_paths` are not repository paths",
-                "cannot expand access", "arbitrary URLs",
-                "repository identity, pinned SHAs, or access cannot be verified", "report the limitation")
-        require("dot-instructions.md read-only bullet", _item_block(dot_instructions, "Use read-only inspection only"),
-                "do not edit", "push", "comment", "run project commands", "request credentials",
-                "expand permissions automatically", "disclose secrets", "Delegate only within the task scope",
-                "Unpushed SHAs", "missing private-repository permission", "no pinned-SHA support",
-                "unknown origin", "fall back to supplied artifacts")
         for name, scope in (
             ("prepare", _section(prepare, "## Scope for single and batch tasks")),
             ("help", _section(ask_concepts, "## Repository access")),
@@ -654,13 +600,6 @@ class SkillBundleTests(unittest.TestCase):
             _between_headings("## A\none\n## B\ntwo", "## B", "## A")
         with self.assertRaises(AssertionError):
             _between_headings("## A\none", "## A", "## Missing")
-        self.assertEqual(_item_block("- One\nfirst\n- Two\nsecond", "One"), "- One\nfirst")
-        self.assertNotIn("second", _item_block("- One\nfirst\n- Two\nsecond", "One"))
-        with self.assertRaises(AssertionError):
-            _item_block("Not a list item\ncontinuation", "Not a list")
-        self.assertEqual(_blockquote_block("> **Quote**\n> body\nplain", "**Quote**"), "> **Quote**\n> body")
-        with self.assertRaises(AssertionError):
-            _blockquote_block("Plain **Quote**\ntext", "**Quote**")
         self.assertEqual(_paragraph("Intro\nwrapped\n## Next\nrequired", "Intro"), "Intro\nwrapped")
         self.assertNotIn("required", _paragraph("Intro\nwrapped\n- list\nrequired", "Intro"))
         with self.assertRaises(AssertionError):
