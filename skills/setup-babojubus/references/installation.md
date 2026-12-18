@@ -1,7 +1,5 @@
 # Installation, Paths, and Config Precedence
 
-Installation lanes, Windows/WSL boundaries, config precedence, and private permission rules bundled with [SKILL.md](../SKILL.md).
-
 ## 1. Prerequisites
 
 - **Local host:** Python 3.11+ and Git.
@@ -55,17 +53,13 @@ python3 -m venv .venv
 
 ## 4. Config precedence and private permissions
 
-Runtime config resolution order across `worker`, `dispatcher`, `dispatch`, and `status` (`prepare` and `--help` read no config):
+Pin absolute launcher and config paths in services and MCP registrations. Resolution uses `--config` before the subcommand, then absolute `BABOJUBUS_CONFIG`, then the platform default. Check the selected path with `"$cli" doctor --json`. An invalid selection stops resolution. `./.babojubus/config.json` is never probed implicitly.
 
-| Priority | Source | Rules |
-| --- | --- | --- |
-| 1 | Global `--config PATH` (before subcommand) | Relative paths anchor once lexically to caller CWD without dereferencing symlinks. |
-| 2 | `BABOJUBUS_CONFIG` env var | Must be an absolute path after optional current-user `~` expansion (no `~user`, blank values, or shell interpolation). |
-| 3 (Linux / WSL) | `$XDG_CONFIG_HOME/babojubus/config.json` or `~/.config/babojubus/config.json` | Empty or relative `XDG_CONFIG_HOME` falls back to `~/.config`. |
-| 3 (macOS) | `~/Library/Application Support/babojubus/config.json` | User Application Support directory. |
-| 3 (Windows) | `%APPDATA%\babojubus\config.json` | Falls back to `<home>\AppData\Roaming\babojubus\config.json` if `APPDATA` is unset/empty; malformed `APPDATA` errors. |
+For a new config use the platform default or a dedicated private directory.
 
-- `./.babojubus/config.json` is never probed implicitly, and missing or invalid configs never fall back.
+- Linux/WSL — `${XDG_CONFIG_HOME:-$HOME/.config}/babojubus/config.json` (use the home default for relative XDG paths)
+- macOS — `~/Library/Application Support/babojubus/config.json`
+- Windows — `%APPDATA%\babojubus\config.json`
+
 - Relative `database` paths resolve against `config.json`'s lexical parent directory; absolute `database` paths are used as-is.
-- Pin literal absolute paths for both `$cli` and `$config` in services and MCP registrations.
-- **Permissions:** On POSIX, require a canonical absolute path with no `..`/`.` segments or symlinked ancestors, create new dedicated directories under `umask 077` (verifying ownership and `0700` mode without calling `chmod`), create `config.json` exclusively, and immediately verify the created file is a regular user-owned `0600` file (stop if default ACLs granted broader permissions). On Windows, restrict directory and file ACLs to the current user (`icacls` removing inherited broad access). Avoid shared directories or symlinked destinations, and never overwrite an existing `config.json` silently.
+- Create a new private directory under `umask 077` and create the file exclusively. Use a canonical path without symlinked ancestors. Verify ownership and modes after default ACLs apply (directory `0700`, regular file `0600`), or Windows user-only ACLs. Preserve existing configs and merge requested changes.

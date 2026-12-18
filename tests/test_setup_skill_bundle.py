@@ -136,8 +136,8 @@ class SetupSkillBundleTests(unittest.TestCase):
             combined = "\n".join(p.read_text(encoding="utf-8") for p in sorted(bundle.rglob("*.md")))
 
             required_tokens = [
-                "Do not use for ordinary review submissions or batch management.",
-                "never auto-invoke another skill",
+                "Leave ordinary reviews to a separate request.",
+                "only on owner request",
                 "Python 3.11+",
                 "uv tool",
                 "pipx",
@@ -157,18 +157,18 @@ class SetupSkillBundleTests(unittest.TestCase):
                 "/.well-known/oauth-protected-resource/mcp",
                 "oauth_subject",
                 "token_env",
-                "never place SMTP credentials on the `worker` service",
+                "Never place SMTP credentials on the `worker` service",
                 "bridge.work_available",
                 "no failover",
                 "Layer 1a",
                 "Layer 1b",
                 "PYTHONDONTWRITEBYTECODE=1",
-                "never start a duplicate worker instance",
+                "Reuse a running worker",
                 'channel="none"',
-                "not a dry-run",
-                "readOnlyHint=False",
-                "Pre-dispatch inspection",
-                "same pinned `$cli`, `$config`, and `$batch_id`",
+                "queues a real task",
+                "expires stale claims globally",
+                "Inspect the task and manifest",
+                "same launcher, config, worker and batch ID",
                 "unverified",
                 "401",
                 "421",
@@ -193,10 +193,10 @@ class SetupSkillBundleTests(unittest.TestCase):
         verification_text = (SETUP_SKILL_SOURCE / "references" / "verification.md").read_text(encoding="utf-8")
         commands = [textwrap.dedent(block) for block in SH_BLOCK_PATTERN.findall(verification_text)]
         self.assertEqual(
-            len(commands), 4,
-            "Expected 4 minimal sh commands in verification.md (prepare, dispatch, Layer 2 status, Layer 3 status).",
+            len(commands), 5,
+            "Expected 5 minimal sh commands in verification.md (prepare, manifest, submit, Layer 2 status, Layer 3 status).",
         )
-        prepare_cmd, dispatch_cmd, status_none_cmd, status_auto_cmd = commands
+        prepare_cmd, manifest_cmd, submit_cmd, status_none_cmd, status_auto_cmd = commands
 
         for channel, status_cmd in (("none", status_none_cmd), ("auto", status_auto_cmd)):
             with self.subTest(channel=channel), tempfile.TemporaryDirectory() as tmp:
@@ -215,7 +215,8 @@ class SetupSkillBundleTests(unittest.TestCase):
                 (work_dir / "task-1.md").write_text(instruction_text, encoding="utf-8")
 
                 cfg_path = str(tmp_path / "config.json")
-                task_path = str(work_dir / "task-1.json")
+                Path(cfg_path).write_text("{}\n", encoding="utf-8")
+                task_path = work_dir / "task-1.json"
                 batch_id = f"verify-{channel}-1"
                 env = _isolated_git_env({
                     "FAKE_STATE_DIR": str(state_dir),
@@ -242,11 +243,20 @@ class SetupSkillBundleTests(unittest.TestCase):
                 self.assertEqual([c["cmd"] for c in calls], ["prepare"])
 
                 args = calls[0]["args"]
-                for flag in ("--base", "--head"):
-                    self.assertEqual(args[args.index(flag) + 1], head_sha)
+                self.assertEqual(args[args.index("--at") + 1], "HEAD")
+                patch = json.loads(prepared_payload)["artifacts"][".dot-bridge/diff.patch"]
+                self.assertEqual(patch.strip(), f"Base commit {head_sha}\nHead commit {head_sha}")
 
-                # 2. Dispatch sends the exact prepared file with the pinned config, worker, channel, and batch_id.
-                disp_res = subprocess.run(["sh", "-eu", "-c", dispatch_cmd], env=env, capture_output=True, text=True)
+                manifest_res = subprocess.run(["sh", "-eu", "-c", manifest_cmd], env=env, capture_output=True, text=True)
+                self.assertEqual(manifest_res.returncode, 0, manifest_res.stderr)
+                env["manifest_sha256"] = json.loads(manifest_res.stdout)["sha256"]
+
+                # A harmless whitespace change must invalidate the approved bytes.
+                task_path.write_text(prepared_payload + " ", encoding="utf-8")
+                changed = subprocess.run(["sh", "-eu", "-c", submit_cmd], env=env, capture_output=True, text=True)
+                self.assertNotEqual(changed.returncode, 0)
+                task_path.write_text(prepared_payload, encoding="utf-8")
+                disp_res = subprocess.run(["sh", "-eu", "-c", submit_cmd], env=env, capture_output=True, text=True)
                 self.assertEqual(disp_res.returncode, 0, disp_res.stderr)
                 disp_payload = json.loads(disp_res.stdout)
                 self.assertEqual(disp_payload["batch_id"], batch_id)
@@ -261,16 +271,14 @@ class SetupSkillBundleTests(unittest.TestCase):
                 self.assertEqual(json.loads(stat_res.stdout)["batch_id"], batch_id)
 
                 all_calls = [json.loads(line) for line in (state_dir / "calls.jsonl").read_text(encoding="utf-8").splitlines()]
-                self.assertEqual([c["cmd"] for c in all_calls], ["prepare", "dispatch", "status"])
-                self.assertEqual(
-                    all_calls[1]["args"],
-                    ["--config", cfg_path, "dispatch", batch_id, "--worker", "personal-dot", "--channel", channel, "--task", task_path],
-                )
-                self.assertEqual(all_calls[1]["payloads"], [prepared_payload])
+                self.assertEqual([c["cmd"] for c in all_calls],
+                                 ["prepare", "manifest", "submit", "submit", "submitted_payloads", "status"])
+                self.assertEqual(all_calls[4]["payloads"], [prepared_payload])
+                self.assertEqual(all_calls[4]["approved"], env["manifest_sha256"])
                 expected_status_args = ["--config", cfg_path, "status", batch_id]
                 if channel == "auto":
                     expected_status_args += ["--wait", "120"]
-                self.assertEqual(all_calls[2]["args"], expected_status_args)
+                self.assertEqual(all_calls[-1]["args"], expected_status_args)
 
 
 if __name__ == "__main__":

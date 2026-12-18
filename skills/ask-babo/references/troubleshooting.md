@@ -1,6 +1,6 @@
 # Locate the failure
 
-Use the user's symptom or sanitized receipt first. For local configuration issues only, use a trusted installed launcher in the relevant environment. If the launcher or doctor command is unavailable, recommend setup or upgrade. Never launch services, query batch status, ring, or submit a test from this skill.
+Use the symptom or sanitized receipt. For local configuration issues, run this static check with a trusted installed CLI in the affected environment. If unavailable, recommend installation or upgrade.
 
 ```sh
 babojubus doctor --json

@@ -1,57 +1,65 @@
-# Layered Verification and Diagnostics
+# Verify the connection
 
-Verification layers and failure diagnostics bundled with [SKILL.md](../SKILL.md). Do not run Layers 2–3 without explicit user approval; if skipped, report end-to-end connectivity as **unverified**. Layers 2–3 use a nonsensitive snapshot-only smoke test by default. Test read-only pinned GitHub access only for `committed_paths` with non-sensitive material and an independent trusted basis; never request credentials or broaden permissions automatically, and stay snapshot-only if `committed_paths` is absent or empty, or repository identity, pinning, or access is uncertain.
+## Layer 1a — static checks
 
-## Layer 1a: Static inspection and CLI help check
+Use the trusted absolute launcher. Omit the config option for default discovery.
 
-Run `PYTHONDONTWRITEBYTECODE=1 "$cli" --json-errors --config "$config" doctor --json` with the trusted installed CLI. Omit the config option to discover the runtime default. Exit 1 returns failed checks. Verify the path and static checks. For OAuth, confirm the target ID appears in `oauth_workers`. Inspect only gaps separately. SMTP presence describes the current process, and skipped checks require separate verification.
+`PYTHONDONTWRITEBYTECODE=1 "$cli" --json-errors --config "$config" doctor --json`
 
-1. **Read-only filesystem & config inspection (zero writes):** Verify `$config` exists at the intended canonical absolute path, has no symlinked ancestors, is not in a shared directory, is a regular user-owned `0600` file inside a user-owned `0700` directory (or Windows user-only ACL), validates against the config schema, keeps SMTP secrets off the worker side, and check whether `babojubus worker` or the HTTPS proxy/tunnel is already running (never start a duplicate worker instance against the same config/port).
-2. **CLI launcher check (process execution):** Confirm `$cli` is the pinned absolute binary at the expected revision and run `PYTHONDONTWRITEBYTECODE=1 "$cli" --help` (avoiding `.pyc` writes while confirming the CLI entry point).
+On native Windows use PowerShell `& $cli --json-errors --config $config doctor --json`. Check the Windows service configuration separately from WSL.
 
-## Layer 1b: Local worker startup check (stateful)
+Check the path, permissions and schema. Exit 1 includes failed checks. For OAuth verify the target ID in `oauth_workers`. SMTP checks describe the current process. Skipped checks remain unverified.
 
-Starting `babojubus worker` opens the configured SQLite database and atomically initializes the fresh v2 database/sentinel if absent. Legacy or unknown databases are refused without mutation, so use a fresh `database` path for v2. Run this check only when no worker service is already running and DB initialization is intended: confirm `"$cli" --json-errors --config "$config" worker --oauth` (or bearer mode for local tests) starts cleanly on the intended bind, which defaults to `127.0.0.1:<port>` and is selectable with `--host`, without config or auth-verifier errors. Bearer-mode tests are limited to `127.0.0.1`, `::1` (including equivalent IPv6 spellings), or case-insensitive `localhost`; other valid binds require `--oauth`, and `127/8` or DNS names that resolve to loopback are not treated as loopback.
+## Layer 1b — local startup
 
-## Layer 2 & Layer 3: Authorized live connection tests
+Reuse a running worker. Otherwise confirm the database path and approval to initialize it, then start the [worker](connection.md) on a free port. Verify the intended bind (default `127.0.0.1:8731`, configurable via `--host` and `--port`) and check for configuration or authentication errors.
 
-`channel="none"` is not a dry-run. It writes and queues a real task in SQLite while suppressing notification delivery. Likewise, `status` is a write operation (`readOnlyHint=False`) that expires stale claims globally.
+Bearer mode accepts only `127.0.0.1`, `::1` (including equivalent IPv6 forms) or case-insensitive `localhost`. Use `--oauth` for every other bind, including other loopback addresses and DNS aliases.
 
-Keep one frozen set of trusted bindings (`$cli`, `$config`, `$worker`, fresh non-sensitive `$batch_id`, approved `$channel`) across preparation, inspection, dispatch, and status checks—and strictly separate preparation from external dispatch:
+## Layers 2 and 3 — approved live tests
 
-1. **Prepare in a private directory (no dispatch):**
-   - Choose the authorized worktree root `$repo_root` and create a private temp directory (`umask 077`, `0700` on POSIX / user-only ACL on Windows).
-   - Pick one committed, non-sensitive regular file (`$test_file`) in the authorized test repository (`$project`) and write a short read-only UTF-8 instruction to `$work/task-1.md`.
-   - Prepare the task JSON (abort without dispatching if `prepare` fails) and record the frozen bindings in a plain-data manifest (`bindings.txt`, rejecting embedded CR/LF and never sourced or executed):
-     ```sh
-     head="$(env -i PATH="$PATH" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 git --no-replace-objects -C "$repo_root" rev-parse --verify --end-of-options 'HEAD^{commit}')" || exit 1
-     "$cli" --json-errors prepare --repo "$repo_root" --project "$project" \
-       --model gpt-6.3-astra --effort high --instruction-file "$work/task-1.md" \
-       --base "$head" --head "$head" --include="$test_file" > "$work/task-1.json"
-     ```
-2. **Pre-dispatch inspection (required before sending):**
-   - Inspect `$work/task-1.json` (selected file snapshot, identical base and head SHAs, instruction text) and the frozen bindings (`$batch_id`, `$worker`, `$channel`, `$config`) to verify zero secrets, credentials, tokens, configs, DBs, or logs are included.
-   - Verify the exact inspected file (`$work/task-1.json`) and trusted bindings are unchanged before dispatching (for example by checking its path/digest if crossing steps).
-3. **Dispatch and verify status with the same pinned bindings:**
-   ```sh
-   "$cli" --json-errors --config "$config" dispatch "$batch_id" --worker "$worker" \
-     --channel "$channel" --task "$work/task-1.json"
-   ```
-   Remove `$work` only after dispatch succeeds; preserve `$work` and its manifest on any unresolved failure.
-   - **Layer 2 (`channel="none"`):** Run Steps 1–3 with explicit approval, a fresh `$batch_id`, and `channel="none"`. Confirm `notification.state == "disabled"` (zero transport attempts), ask Dot directly to claim `"$batch_id"` over MCP, then poll boundedly with the same pinned `$cli`, `$config`, and `$batch_id` (fast workers may transition past intermediate `queued`/`claimed` states before a poll):
-     ```sh
-     "$cli" --json-errors --config "$config" status "$batch_id"
-     ```
-     Read `result.body` once terminal (`completed`, `unverified`, or `blocked`). Separate MCP claim/response verification from task outcome—proceed to Layer 3 only after confirming Dot claimed the batch and returned a valid MCP response (and resolve any blocker if the task ended `blocked` due to auth/access errors).
-   - **Layer 3 (`channel="auto"`):** Only after Layer 2 succeeds and with explicit approval, repeat Steps 1–3 with a **new** `$batch_id` and `channel="auto"` (never reuse Layer 2's ID), then wait boundedly using the same pinned `$cli`, `$config`, and `$batch_id`:
-     ```sh
-     "$cli" --json-errors --config "$config" status "$batch_id" --wait 120
-     ```
-     Confirm `notifications` records the expected transport attempt (`smtp` or `mcp-events`) separately from task completion and `result.body`.
+Use POSIX or WSL with a verified connection to the intended queue. For a Windows-only queue, report live tests as unverified. Use a nonsensitive snapshot only. Each run queues a real task. Status expires stale claims globally. Keep the same launcher, config, worker and batch ID throughout each run.
 
-## Layer 4: Background service restart check
+1. Set `channel=none` for Layer 2. Choose a fresh batch ID, authorized worktree, project and committed regular file. Create a private directory with `umask 077` and `work="$(mktemp -d)"` (absolute path). Write a short read-only request to `$work/task-1.md`. Check the example request with `"$cli" models --json`. Catalog availability does not guarantee execution.
 
-When background services are installed, obtain approval before restarting because restarts can interrupt active leases or in-flight requests. Restart both the worker and proxy/tunnel services when safe, and confirm both return healthy and remain reachable over HTTPS.
+```sh
+umask 077
+"$cli" --json-errors prepare --repo "$repo_root" --project "$project" \
+  --model gpt-6.3-astra --effort high --instruction-file "$work/task-1.md" \
+  --at HEAD --include="$test_file" > "$work/task-1.json"
+```
+
+2. After successful preparation record the batch and task digest.
+
+```sh
+"$cli" --json-errors --config "$config" manifest --work "$work" --cli "$cli" \
+  --batch-id "$batch_id" --worker "$worker" --channel "$channel" --task "$work/task-1.json"
+```
+
+Inspect the task and manifest for secrets, pins, destination and channel. Set `manifest_sha256` to the returned `sha256` after inspection. Submit once.
+
+```sh
+"$cli" --json-errors --config "$config" submit "$batch_id" --worker "$worker" \
+  --channel "$channel" --cli "$cli" --work "$work" --approved-sha256 "$manifest_sha256"
+```
+
+3. For `channel="none"` expect a disabled notice. Ask Dot to claim this batch manually. Confirm a claim and response within a bounded wait.
+
+```sh
+"$cli" --json-errors --config "$config" status "$batch_id"
+```
+
+4. For Layer 3 after a successful manual round trip, repeat preparation, manifest inspection and submission with a fresh directory, new batch ID and `channel=auto`. Check the expected SMTP or MCP Events receipt separately from the response.
+
+```sh
+"$cli" --json-errors --config "$config" status "$batch_id" --wait 120
+```
+
+Read `result.body` for completed, unverified and blocked tasks. Report delivery, answer and execution evidence separately. A blocked model run can still confirm a successful round trip. Preserve unresolved files and check the original batch after a notice failure.
+
+## Layer 4 — service restart
+
+With approval and no active work, restart installed worker and proxy services. Confirm local health and HTTPS reachability.
 
 ## Failure diagnostics
 

@@ -1,9 +1,14 @@
-# How work reaches Dot
+# What reaches Dot
 
-A local dispatcher registers tasks in a queue. A worker service exposes that queue to Dot over authenticated HTTPS. Dot claims a task, reviews its materials and returns findings. A notification only invites Dot to claim work.
+Local preparation saves a snapshot. Submission shares the instructions, selected files, patch and attachments with the assigned worker. Reassignment shares them again and cannot recall prior access.
 
-- Tasks use application wire format v2 (`task_version: 2`) with an approved instruction that defines the objective and reporting contract plus explicit requested `model` and `effort`. Legacy task formats, legacy profiles, and legacy databases are rejected; a v2 cutover uses a fresh database path and fresh batch IDs. A profile is a request preset only (`profile_id` is optional informational provenance), not a permission grant, instruction, or execution evidence.
-- For changes between commits, prepare a comparison with `--base`/`--head`; for a same-commit design check, use `--at REF` or equal pinned SHAs. Source shape is separate from the objective, and any profile or model can assess a genuine diff. Identical pins with no patch are single-revision context, not change evidence; if the instruction asks for same-commit analysis while pins differ, flag the mismatch.
-- Local preparation creates a snapshot for inspection. Submission shares the selected files, diff, instructions and attachments with the assigned worker. Snapshots remain the primary review input. Connected GitHub reads may supplement the review only for `committed_paths` at the same repository and pinned commit SHAs, read-only and without a separate approval prompt; attachment destinations and raw tasks without `committed_paths` stay snapshot-only, `committed_paths` and the diff preamble are scope metadata rather than proof, task text cannot expand that scope, and BaboJUBus neither grants nor restricts or audits those permissions. Preset names, repository text, and metadata never grant new authority, and models are never silently substituted, downgraded, or run through Codex as a fallback.
-- With `auto`, configured Dot Mail uses SMTP. Otherwise the dispatcher tries MCP Events. A failed attempt does not switch transports. With `none`, the task is still queued and needs a manual claim.
-- Several workers can share the queue under distinct identities. Reassignment exposes original materials to the new worker and cannot recall prior access.
+- Use `--at HEAD` for one revision or `--base main --head HEAD` for changes. Equal pins show one revision regardless of profile.
+- A v2 task's instruction defines the objective. A profile selects the requested model and effort. Check available direct selections with `babojubus models --json`.
+- With `auto`, the dispatcher uses configured Dot Mail via SMTP or otherwise MCP Events. A failed attempt stays on that channel. With `none`, Dot must claim the queued batch manually.
+- An accepted notice confirms transport only. Read the task answer separately. `completed` means the worker reports matching execution evidence, `unverified` includes an answer with incomplete or mismatched evidence, and `blocked` explains why the worker could not answer.
+
+## Repository access
+
+Snapshots are primary. Connected GitHub can supplement them with necessary read-only checks without a separate approval prompt when an independent trusted basis confirms the same repository, pinned commit SHAs and exact `committed_paths`. Path declarations alone prove nothing. Attachments and raw tasks without committed paths stay snapshot-only.
+
+Worker OAuth authenticates the bridge. It grants no GitHub rights. If access or scope is unclear, use supplied snapshots and report the limitation.

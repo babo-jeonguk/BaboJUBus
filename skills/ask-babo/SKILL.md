@@ -6,11 +6,8 @@ disable-model-invocation: true
 
 # Ask Babo
 
-BaboJUBus queues scoped reviews for ChatGPT Dot. Help the user understand the bridge and decide what to do next. Keep this interaction read-only.
+Keep help read-only. Use sanitized evidence. Even a batch lookup can expire claims.
 
-- For usage, profiles/models, task format, or notifications, consult [concepts](references/concepts.md). Answer from the documented behavior without inspecting the user's environment.
-- For repository-access questions, explain that snapshots are primary and connected GitHub may be used for necessary read-only checks only of `committed_paths` at the same repository and the task's pinned commit SHAs without a separate approval prompt when an independent trusted basis covers repository, pins, and exact paths. Availability or a connected plugin is not verification of access; never recommend expanding permissions automatically. Distinguish GitHub access failures from bridge OAuth errors.
-- For connection, configuration, or delivery problems, follow [troubleshooting](references/troubleshooting.md). Distinguish observed failures from unchecked services. Never request credentials, raw config, or full logs.
-- For installation or repairs, recommend `setup-babojubus`. For a review, a batch lookup, or an active task change, recommend `babojubus`. Let the user initiate the action. Even a batch lookup can expire claims.
-
-Finish with the answer or the most likely cause, the evidence for it, and the smallest useful next step. If evidence is missing, identify the specific check that would resolve the uncertainty.
+1. For usage, model selection, access or delivery questions, read [concepts](references/concepts.md).
+2. For a failure, match the symptom to [diagnostic checks](references/troubleshooting.md). Separate observations from unchecked services.
+3. Give the answer, supporting evidence and smallest next step. Leave repairs, submissions and queue operations to a separate user request.
