@@ -1,4 +1,5 @@
 import asyncio
+import re
 import sqlite3
 import uuid
 from collections.abc import Awaitable, Callable
@@ -12,6 +13,56 @@ from .errors import BridgeRejection
 
 Transport = Literal["mcp-events", "smtp"]
 _OutcomeT = TypeVar("_OutcomeT", bound=Outcome)
+_SAFE_DETAILS = frozenset({
+    "Notification suppressed by channel=none.",
+    "SMTP notification is disabled.",
+    "No active MCP Events subscription.",
+    "SMTP is not configured for this worker and no MCP Events subscription is active.",
+    "No SMTP credential is configured for this Dot's ChatGPT owner address.",
+    "SMTP accepted the message. Check task claim status separately.",
+    "MCP event delivery was not acknowledged.",
+    "MCP event destination failed validation.",
+    "Notification delivery failed.",
+})
+_SAFE_EXCEPTION_NAMES = frozenset({
+    "OSError", "SSLError", "SMTPServerDisconnected", "SMTPDataError",
+    "SMTPRecipientsRefused", "SMTPSenderRefused", "TimeoutError",
+    "ConnectionError", "ConnectionResetError", "BrokenPipeError",
+    "RuntimeError", "TypeError", "ValueError",
+})
+_SAFE_DETAIL_PATTERNS = (
+    re.compile(r"^MCP event acknowledged \(HTTP (?:200|201|202|203|204|205|206)\)\.$"),
+    re.compile(r"^MCP event rejected \(HTTP [1-5][0-9]{2}\)\.$"),
+    re.compile(
+        r"^SMTP (?:rejected the message|did not confirm delivery) \((?:"
+        r"OSError|SSLError|SMTPServerDisconnected|SMTPDataError|SMTPRecipientsRefused|"
+        r"SMTPSenderRefused|TimeoutError|ConnectionError|ConnectionResetError|"
+        r"BrokenPipeError|RuntimeError|TypeError|ValueError)\)\.$"
+    ),
+)
+_NOTIFICATION_STATES = frozenset({"pending", "sending", "accepted", "failed", "uncertain", "disabled"})
+_DELIVERY_STATES = frozenset({"sending", "accepted", "failed", "uncertain", "disabled"})
+_TRANSPORTS = frozenset({"mcp-events", "smtp"})
+
+
+def _safe_transport(transport: object) -> str:
+    return transport if isinstance(transport, str) and transport in _TRANSPORTS else "unknown"
+
+
+def _safe_state(state: object, *, delivery: bool) -> str:
+    allowed = _DELIVERY_STATES if delivery else _NOTIFICATION_STATES
+    return state if isinstance(state, str) and state in allowed else "failed"
+
+
+def _safe_detail(state: str, detail: object) -> str | None:
+    if detail is None:
+        return None
+    if isinstance(detail, str) and (
+        detail in _SAFE_DETAILS or detail in _SAFE_EXCEPTION_NAMES
+        or any(pattern.fullmatch(detail) for pattern in _SAFE_DETAIL_PATTERNS)
+    ):
+        return detail
+    return "Notification delivery failed."
 
 
 class Attempt(Protocol):
@@ -40,7 +91,8 @@ class NotificationStatus(DeliveryReceipt):
 
 
 def _receipt(row: sqlite3.Row) -> DeliveryReceipt:
-    return {"id": row["id"], "state": row["state"], "detail": row["detail"]}
+    state = _safe_state(row["state"], delivery=False)
+    return {"id": row["id"], "state": state, "detail": _safe_detail(state, row["detail"])}
 
 
 def reserve(
@@ -80,17 +132,18 @@ def project(db: sqlite3.Connection, batch: str) -> list[NotificationStatus]:
         (batch,),
     ):
         receipt = _receipt(row)
-        attempts = [
-            AttemptStatus(
-                transport=attempt["transport"], state=attempt["state"],
-                detail=attempt["detail"], updated_at=attempt["updated_at"],
-            )
-            for attempt in db.execute(
-                """SELECT transport, state, detail, updated_at FROM deliveries
-                   WHERE notification = ? ORDER BY sequence""",
-                (row["id"],),
-            )
-        ]
+        attempts = []
+        for attempt in db.execute(
+            """SELECT transport, state, detail, updated_at FROM deliveries
+               WHERE notification = ? ORDER BY sequence""",
+            (row["id"],),
+        ):
+            attempt_state = _safe_state(attempt["state"], delivery=True)
+            attempts.append(AttemptStatus(
+                transport=_safe_transport(attempt["transport"]), state=attempt_state,
+                detail=_safe_detail(attempt_state, attempt["detail"]),
+                updated_at=attempt["updated_at"],
+            ))
         notifications.append(NotificationStatus(
             id=receipt["id"], worker=row["worker"], kind=row["kind"], task=row["task"],
             state=receipt["state"], detail=receipt["detail"], updated_at=row["updated_at"], attempts=attempts,
@@ -126,9 +179,18 @@ class Delivery:
         self, notification_id: str, worker_for: Callable[[str], Worker],
     ) -> tuple[Notice, str, Worker] | DeliveryReceipt:
         with self._store.transaction() as db:
+            now = int(self._clock())
             row = db.execute("SELECT * FROM notifications WHERE id = ?", (notification_id,)).fetchone()
             if row is None:
                 raise ValueError("Unknown notification.")
+            if self._store.is_hub:
+                self._store.prune_completed_in(db, now, limit=20, priority=row["batch"])
+                row = db.execute("SELECT * FROM notifications WHERE id = ?", (notification_id,)).fetchone()
+                if row is None:
+                    return {
+                        "id": notification_id, "state": "disabled",
+                        "detail": "Notification suppressed because the work expired.",
+                    }
             if row["state"] != "pending":
                 return _receipt(row)
             worker = worker_for(row["worker"])
@@ -138,7 +200,7 @@ class Delivery:
             )
             update = db.execute(
                 "UPDATE notifications SET state = 'sending', updated_at = ? WHERE id = ? AND state = 'pending'",
-                (int(self._clock()), notification_id),
+                (now, notification_id),
             )
             if update.rowcount != 1:
                 raise RuntimeError("Expected a pending notification.")
@@ -147,6 +209,7 @@ class Delivery:
     def _begin_attempt(self, notification_id: str, transport: Transport) -> int:
         with self._store.transaction() as db:
             now = int(self._clock())
+            self._store.prune_completed_in(db, now, limit=20)
             if not db.execute(
                 "SELECT 1 FROM notifications WHERE id = ? AND state = 'sending'", (notification_id,),
             ).fetchone():
@@ -157,17 +220,20 @@ class Delivery:
             db.execute(
                 """INSERT INTO deliveries(notification, sequence, transport, state, detail, updated_at)
                    VALUES (?, ?, ?, 'sending', NULL, ?)""",
-                (notification_id, sequence, transport, now),
+                (notification_id, sequence, _safe_transport(transport), now),
             )
             return sequence
 
     def _finish_attempt(self, notification_id: str, sequence: int, outcome: Outcome) -> None:
         with self._store.transaction() as db:
             now = int(self._clock())
+            self._store.prune_completed_in(db, now, limit=20)
+            state = _safe_state(outcome.state, delivery=True)
+            detail = _safe_detail(state, outcome.detail)
             update = db.execute(
                 """UPDATE deliveries SET state = ?, detail = ?, updated_at = ?
                    WHERE notification = ? AND sequence = ? AND state = 'sending'""",
-                (outcome.state, outcome.detail, now, notification_id, sequence),
+                (state, detail, now, notification_id, sequence),
             )
             if update.rowcount != 1:
                 raise RuntimeError("Expected a sending delivery attempt.")
@@ -175,11 +241,18 @@ class Delivery:
     def _finalize(self, notification_id: str, state: str, detail: str) -> DeliveryReceipt:
         with self._store.transaction() as db:
             now = int(self._clock())
+            self._store.prune_completed_in(db, now, limit=20)
+            safe_state = _safe_state(state, delivery=False)
+            safe_detail = _safe_detail(safe_state, detail)
             update = db.execute(
                 "UPDATE notifications SET state = ?, detail = ?, updated_at = ? WHERE id = ? AND state = 'sending'",
-                (state, detail, now, notification_id),
+                (safe_state, safe_detail, now, notification_id),
             )
             if update.rowcount != 1:
                 raise RuntimeError("Expected a sending notification.")
             row = db.execute("SELECT id, state, detail FROM notifications WHERE id = ?", (notification_id,)).fetchone()
-            return _receipt(row)
+            receipt = _receipt(row)
+            # Now that the receipt is finalized, remove this settled notice if
+            # its task or whole batch has already expired, within the same transaction.
+            self._store.forget_settled_notice(db, notification_id)
+            return receipt

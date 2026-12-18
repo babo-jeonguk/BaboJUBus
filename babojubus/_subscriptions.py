@@ -49,10 +49,6 @@ class Subscription:
     expires_at: int
 
 
-def _subscription_id(worker: str, url: str) -> str:
-    return "sub_" + hashlib.sha256(encoded([worker, EVENT, url]).encode()).hexdigest()
-
-
 def _signing_key(value: object) -> bytes:
     if not isinstance(value, str) or not value.startswith("whsec_") or len(value) > 100:
         raise BridgeRejection("Expected a Standard Webhooks signing secret.")
@@ -96,7 +92,7 @@ class EventSubscriptions:
     ) -> Subscription:
         _callback_url(url)
         url = cast(str, url)
-        subscription_id = _subscription_id(worker, url)
+        subscription_id = self._store.subscription_id(worker, EVENT, url)
         key = _signing_key(secret)
         if ttl_ms is not None and (not isinstance(ttl_ms, int) or isinstance(ttl_ms, bool) or ttl_ms <= 0):
             raise BridgeRejection("ttlMs must be a positive integer or null.")
@@ -106,8 +102,9 @@ class EventSubscriptions:
 
     def unsubscribe(self, worker: str, *, url: object) -> None:
         _callback_url(url)
-        subscription_id = _subscription_id(worker, cast(str, url))
+        subscription_id = self._store.subscription_id(worker, EVENT, cast(str, url))
         with self._store.transaction() as db:
+            self._store.prune_completed_in(db, int(self._clock()), limit=20)
             db.execute(
                 "DELETE FROM event_verifications WHERE worker = ? AND subscription_id = ?",
                 (worker, subscription_id),
@@ -145,7 +142,9 @@ class EventSubscriptions:
             # A cancelled await can leave the begin transaction running in its thread.
             with suppress(Exception, asyncio.CancelledError):
                 if await asyncio.shield(begin) is None:
-                    await asyncio.to_thread(self._discard_verification, ticket)
+                    await asyncio.to_thread(
+                        self._discard_verification, worker, subscription_id, ticket,
+                    )
             raise
 
         expires_at = await asyncio.to_thread(
@@ -159,51 +158,102 @@ class EventSubscriptions:
     ) -> int | None:
         with self._store.transaction() as db:
             now = int(self._clock())
-            cached = db.execute(
-                """UPDATE event_subscriptions SET expires_at = ?
-                   WHERE id = ? AND worker = ? AND secret = ? AND expires_at > ? AND verified_at >= ?""",
-                (now + ttl, subscription_id, worker, secret, now, now - VERIFY_CACHE_SECONDS),
-            ).rowcount
-            if cached:
-                db.execute("DELETE FROM event_subscriptions WHERE expires_at <= ?", (now,))
-                return now + ttl
+            self._store.prune_completed_in(db, now, limit=20)
+            records = self._store.accessor(db)
+            row = db.execute(
+                """SELECT secret, verified_at FROM event_subscriptions
+                   WHERE id = ? AND worker = ? AND expires_at > ?""",
+                (subscription_id, worker, now),
+            ).fetchone()
+            if row is not None and row["verified_at"] >= now - VERIFY_CACHE_SECONDS:
+                stored_secret = records.open_subscription_secret(
+                    subscription_id, "secret", row["secret"],
+                )
+                if hmac.compare_digest(stored_secret, secret):
+                    db.execute(
+                        "UPDATE event_subscriptions SET expires_at = ? WHERE id = ? AND worker = ?",
+                        (now + ttl, subscription_id, worker),
+                    )
+                    db.execute("DELETE FROM event_subscriptions WHERE expires_at <= ?", (now,))
+                    return now + ttl
             db.execute("DELETE FROM event_verifications WHERE created_at <= ?", (now - VERIFY_CACHE_SECONDS,))
             if not _has_capacity(db, worker, subscription_id, now):
                 raise BridgeRejection(_QUOTA_ERROR)
+            ticket_key = records.protect_verification_ticket(worker, subscription_id, ticket)
             db.execute(
                 "INSERT INTO event_verifications(ticket, worker, subscription_id, created_at) VALUES (?, ?, ?, ?)",
-                (ticket, worker, subscription_id, now),
+                (ticket_key, worker, subscription_id, now),
             )
         return None
 
-    def _discard_verification(self, ticket: str) -> None:
+    def _discard_verification(self, worker: str, subscription_id: str, ticket: str) -> None:
         with self._store.transaction() as db:
-            db.execute("DELETE FROM event_verifications WHERE ticket = ?", (ticket,))
+            records = self._store.accessor(db)
+            ticket_key = records.protect_verification_ticket(worker, subscription_id, ticket)
+            db.execute(
+                "DELETE FROM event_verifications WHERE ticket = ? AND worker = ? AND subscription_id = ?",
+                (ticket_key, worker, subscription_id),
+            )
 
     def _finish_verification(
         self, worker: str, subscription_id: str, url: str, secret: bytes, ttl: int, ticket: str,
     ) -> int:
         with self._store.transaction() as db:
+            now = int(self._clock())
+            self._store.prune_completed_in(db, now, limit=20)
+            records = self._store.accessor(db)
+            ticket_key = records.protect_verification_ticket(worker, subscription_id, ticket)
             consumed = db.execute(
                 "DELETE FROM event_verifications WHERE ticket = ? AND worker = ? AND subscription_id = ?",
-                (ticket, worker, subscription_id),
+                (ticket_key, worker, subscription_id),
             ).rowcount
             if consumed != 1:
                 raise BridgeRejection("Subscription verification was superseded. Subscribe again.")
-            now = int(self._clock())
             expires_at = now + ttl
             db.execute("DELETE FROM event_subscriptions WHERE expires_at <= ?", (now,))
             admitted = _has_capacity(db, worker, subscription_id, now)
             if admitted:
-                db.execute(
-                    """INSERT INTO event_subscriptions(id, worker, url, secret, verified_at, expires_at)
-                       VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET
-                         verified_at = excluded.verified_at, expires_at = excluded.expires_at,
-                         previous_secret = CASE WHEN secret != excluded.secret THEN secret ELSE previous_secret END,
-                         rotate_until = CASE WHEN secret != excluded.secret THEN ? ELSE rotate_until END,
-                         secret = excluded.secret""",
-                    (subscription_id, worker, url, secret, now, expires_at, now + ROTATION_SECONDS),
-                )
+                existing = db.execute(
+                    "SELECT secret FROM event_subscriptions WHERE id = ? AND worker = ?",
+                    (subscription_id, worker),
+                ).fetchone()
+                if existing is None:
+                    db.execute(
+                        """INSERT INTO event_subscriptions(id, worker, url, secret, verified_at, expires_at)
+                           VALUES (?, ?, ?, ?, ?, ?)""",
+                        (
+                            subscription_id, worker,
+                            records.seal_subscription_url(subscription_id, url),
+                            records.seal_subscription_secret(subscription_id, "secret", secret),
+                            now, expires_at,
+                        ),
+                    )
+                else:
+                    existing_secret = records.open_subscription_secret(
+                        subscription_id, "secret", existing["secret"],
+                    )
+                    if hmac.compare_digest(existing_secret, secret):
+                        db.execute(
+                            """UPDATE event_subscriptions
+                               SET verified_at = ?, expires_at = ? WHERE id = ? AND worker = ?""",
+                            (now, expires_at, subscription_id, worker),
+                        )
+                    else:
+                        previous = records.seal_subscription_secret(
+                            subscription_id, "previous_secret", existing_secret,
+                        )
+                        current = records.seal_subscription_secret(
+                            subscription_id, "secret", secret,
+                        )
+                        db.execute(
+                            """UPDATE event_subscriptions
+                               SET verified_at = ?, expires_at = ?, previous_secret = ?,
+                                   rotate_until = ?, secret = ? WHERE id = ? AND worker = ?""",
+                            (
+                                now, expires_at, previous, now + ROTATION_SECONDS,
+                                current, subscription_id, worker,
+                            ),
+                        )
         if not admitted:
             raise BridgeRejection(_QUOTA_ERROR)
         return expires_at
@@ -229,10 +279,15 @@ class EventSubscriptions:
             ).fetchone()
             if row is None:
                 return None
-            url = row["url"]
-            keys = (row["secret"],)
+            records = self._store.accessor(db)
+            url = records.open_subscription_url(subscription_id, row["url"])
+            keys = (records.open_subscription_secret(
+                subscription_id, "secret", row["secret"],
+            ),)
             if row["previous_secret"] and row["rotate_until"] > now:
-                keys += (row["previous_secret"],)
+                keys += (records.open_subscription_secret(
+                    subscription_id, "previous_secret", row["previous_secret"],
+                ),)
 
         return PreparedEvent(self._callback, url, subscription_id, event_id, payload, keys)
 

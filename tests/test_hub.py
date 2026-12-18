@@ -37,9 +37,10 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.database = str(self.root / "hub.sqlite")
+        self.key = bytes(range(32))
         self.now = 10_000
         self.clock = lambda: self.now
-        self.store = _Store(self.database, mode="hub")
+        self.store = _Store(self.database, mode="hub", key_source=self.key, clock=self.clock)
         self.config = Config(
             database=self.database,
             workers={
@@ -182,7 +183,7 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "already used"):
             await self.b.reassign_task(task_b, "update", "dot")
 
-        reopened_store = _Store(self.database, mode="hub")
+        reopened_store = _Store(self.database, mode="hub", key_source=self.key, clock=self.clock)
         reopened_a = HubQueue(reopened_store, 1800, "node-a", clock=self.clock)
         reopened_b = HubQueue(reopened_store, 1800, "node-b", clock=self.clock)
         dispatcher_a = self.open_dispatcher(reopened_a, events=EventSubscriptions(
@@ -339,8 +340,8 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
             start.wait(timeout=2)
             return queue.enqueue_admitted(admitted, "dot", "none")
 
-        first = HubQueue(self.database, 1800, "node-a", clock=self.clock)
-        second = HubQueue(self.database, 1800, "node-a", clock=self.clock)
+        first = HubQueue(self.database, 1800, "node-a", clock=self.clock, key_source=self.key)
+        second = HubQueue(self.database, 1800, "node-a", clock=self.clock, key_source=self.key)
         ids = await asyncio.gather(
             asyncio.to_thread(send, first),
             asyncio.to_thread(send, second),
@@ -366,7 +367,7 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
                 db.execute("PRAGMA application_id").fetchone()[0], HUB_STORAGE_APPLICATION_ID,
             )
             self.assertNotEqual(HUB_STORAGE_APPLICATION_ID, STORAGE_APPLICATION_ID)
-        _Store(self.database, mode="hub")
+        _Store(self.database, mode="hub", key_source=self.key, clock=self.clock)
 
         # Populated standalone v2 remains readable with its original shape and identifiers.
         standalone_path = str(self.root / "standalone.sqlite")
@@ -382,7 +383,7 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
 
         standalone_bytes = Path(standalone_path).read_bytes()
         with self.assertRaises(ValueError):
-            _Store(standalone_path, mode="hub")
+            _Store(standalone_path, mode="hub", key_source=self.key, clock=self.clock)
         self.assertEqual(Path(standalone_path).read_bytes(), standalone_bytes)
         hub_bytes = Path(self.database).read_bytes()
         with self.assertRaises(ValueError):
@@ -391,12 +392,12 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
 
         # Hub schema validation is exact and rejects missing ownership table without repair.
         broken_path = str(self.root / "broken-hub.sqlite")
-        _Store(broken_path, mode="hub")
+        _Store(broken_path, mode="hub", key_source=self.key, clock=self.clock)
         with closing(sqlite3.connect(broken_path)) as db, db:
             db.execute("DROP TABLE dispatcher_batches")
         broken_before = Path(broken_path).read_bytes()
         with self.assertRaisesRegex(ValueError, "Unrecognized Hub queue database schema"):
-            _Store(broken_path, mode="hub")
+            _Store(broken_path, mode="hub", key_source=self.key, clock=self.clock)
         self.assertEqual(Path(broken_path).read_bytes(), broken_before)
 
     async def test_generated_ref_collision_allocates_fresh_ref_and_notice_formatting(self):
