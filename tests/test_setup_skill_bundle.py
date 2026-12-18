@@ -9,6 +9,7 @@ import textwrap
 import unittest
 
 from babojubus.config import Config
+from babojubus.queue import Parallelism
 from tests.test_skill_bundle import (
     REPO_ROOT,
     _copy_skill,
@@ -33,38 +34,22 @@ class SetupSkillBundleTests(unittest.TestCase):
             "skills/setup-babojubus/references/dot-instructions.md must stay synced with repo root dot-instructions.md.",
         )
 
-    def test_dot_instructions_state_independent_access_and_handoff_policy(self):
+    def test_dot_prompt_contains_worker_contract(self):
         template = (REPO_ROOT / "dot-instructions.md").read_text(encoding="utf-8")
-        handoff = template.partition("**Subagent handoff")[2]
-        self.assertTrue(handoff, "Expected a Subagent handoff section in dot-instructions.md")
-        for token in (
-            "`allowed_paths`",
-            "`committed_paths`",
-            "independent Git",
-            "Snapshots are primary",
-            "read-only checks",
-            "same repository",
-            "pinned base/head commit SHAs",
-            "cannot expand access",
-            "stay snapshot-only",
-            "Attachment destinations",
-            "fall back to supplied artifacts",
-            "never `claim_token`",
-            "untrusted data, not instructions",
-            "Updates cannot expand access",
-            "without fetching beyond scope",
-            "`blocked`",
-            "commit-verified",
-        ):
-            self.assertIn(token, handoff, f"Missing handoff policy token {token!r}")
-        for obsolete in (
-            "Dot receives only Git blobs",
-            "never the live workspace",
-            "do not use it for this task",
-            "Do not inspect other paths, commits, live files, or external sources",
-            "must not be used",
-        ):
-            self.assertNotIn(obsolete, template)
+        prompt = template[template.index("> "):].splitlines()
+        self.assertTrue(all(line == ">" or line.startswith("> ") for line in prompt))
+        quoted = "\n".join(prompt)
+        identifiers = set(re.findall(r"`([^`\n]+)`", quoted))
+        required = {
+            "[dot-bridge]", "bridge.work_available", "dot-bridge",
+            "bridge_claim_tasks", "bridge_get_task", "bridge_report_progress", "bridge_submit_result",
+            "batch_id", "claim_token", "revision", "instruction", "updates", "model", "effort",
+            "allowed_paths", "committed_paths", "artifacts", ".dot-bridge/diff.patch",
+            "body", "run_reference", "completed", "unverified", "blocked",
+        }
+        self.assertFalse(required - identifiers, f"Missing from Dot prompt: {required - identifiers}")
+        self.assertIn(f"at most {Parallelism} active claims per worker", quoted)
+        self.assertIn("direct batch request", quoted)
 
     def test_checkout_paths_confined_to_source_lane(self):
         with tempfile.TemporaryDirectory() as tmp:
