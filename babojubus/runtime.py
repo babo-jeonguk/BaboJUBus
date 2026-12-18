@@ -91,12 +91,12 @@ def require_hub_operator(config: Config) -> None:
     """Require local access to an owner-only Hub encryption key (POSIX verified)."""
     if config.mode != "hub" or config.hub is None:
         raise BridgeError("HUB_MODE_REQUIRED", "Hub mode configuration is required for this command.")
-    key_path = Path(config.hub.key_file)
     if os.name != "posix":
         raise BridgeError(
             "HUB_KEY_PROTECTION_UNSUPPORTED",
             "Hub key ownership and access protection cannot be verified on this platform; use POSIX owner-only key storage.",
         )
+    key_path = Path(config.hub.key_file)
     try:
         info = key_path.lstat()
     except FileNotFoundError:

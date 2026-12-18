@@ -445,6 +445,7 @@ class RemoteSafetyTests(unittest.TestCase):
         server.enter_event = threading.Event()
         server.release_event = threading.Event()
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.load_cert_chain(str(self.root / "tls.crt"), str(self.root / "tls.key"))
         server.socket = context.wrap_socket(server.socket, server_side=True)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -1240,6 +1241,7 @@ class HubCliIntegrationTests(unittest.IsolatedAsyncioTestCase):
             server.mode = mode
             server.origin = f"https://127.0.0.1:{server.server_address[1]}"
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
             context.load_cert_chain(str(self.root / "tls.crt"), str(self.root / "tls.key"))
             server.socket = context.wrap_socket(server.socket, server_side=True)
             thread = threading.Thread(target=server.serve_forever, daemon=True)
