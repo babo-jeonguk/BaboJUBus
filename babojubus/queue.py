@@ -4,7 +4,8 @@ import re
 import secrets
 import sqlite3
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from dataclasses import InitVar, dataclass, field
 from json import JSONDecodeError
 from pathlib import PurePosixPath
 from typing import Annotated, Any, Final, Literal, NamedTuple, NotRequired, TypedDict, get_args
@@ -181,6 +182,49 @@ def _task_validation_reason(error: ValidationError) -> str:
 def _stored_task(raw: str | bytes) -> Task:
     """Strictly validate a stored v2 payload without legacy defaults or tolerant parsing."""
     return parse_task_json(raw)
+
+
+def validate_batch_identity(batch_id: str, task_count: int) -> None:
+    identifier(batch_id)
+    if not 1 <= task_count <= Parallelism:
+        raise BridgeRejection("A batch must contain 1–6 tasks.")
+
+
+@dataclass(frozen=True, slots=True)
+class AdmittedBatch:
+    """Package-internal batch of validated task JSON in submission order."""
+
+    batch_id: str
+    tasks: InitVar[list[Task]]
+    payloads: tuple[str, ...] = field(init=False)
+
+    def __post_init__(self, tasks: list[Task]) -> None:
+        payloads = tuple(text for _, text in _validated_v2_payloads(self.batch_id, tasks))
+        object.__setattr__(self, "payloads", payloads)
+
+
+def _validated_v2_payloads(batch_id: str, tasks: list[Task]) -> Iterator[tuple[dict[str, Any], str]]:
+    validate_batch_identity(batch_id, len(tasks))
+    for task in tasks:
+        if not isinstance(task, Task) or getattr(task, "task_version", None) != 2:
+            raise BridgeRejection(
+                LEGACY_TASK_ERROR if not isinstance(task, Task) else "Task wire version must be 2.",
+            )
+        payload = task_wire_payload(task)
+        canonical_json = encoded(payload)
+        validated = _stored_task(canonical_json)
+        if validated.task_version != 2:
+            raise BridgeRejection("Task wire version must be 2.")
+        yield payload, canonical_json
+
+
+def admit_batch(batch_id: str, tasks: list[Task]) -> AdmittedBatch:
+    """Validate each v2 task and freeze its exact storage JSON in submission order."""
+    return AdmittedBatch(batch_id, tasks)
+
+
+def validate_batch_submission(batch_id: str, tasks: list[Task]) -> list[dict[str, Any]]:
+    return [payload for payload, _ in _validated_v2_payloads(batch_id, tasks)]
 
 
 class Result(BaseModel):
@@ -453,28 +497,6 @@ class _Claims:
         return task["state"] == "claimed" and task["lease_until"] > self._now
 
 
-def validate_batch_identity(batch_id: str, task_count: int) -> None:
-    identifier(batch_id)
-    if not 1 <= task_count <= Parallelism:
-        raise BridgeRejection("A batch must contain 1–6 tasks.")
-
-
-def validate_batch_submission(batch_id: str, tasks: list[Task]) -> list[dict[str, Any]]:
-    validate_batch_identity(batch_id, len(tasks))
-    payloads = []
-    for task in tasks:
-        if not isinstance(task, Task) or getattr(task, "task_version", None) != 2:
-            raise BridgeRejection(
-                LEGACY_TASK_ERROR if not isinstance(task, Task) else "Task wire version must be 2.",
-            )
-        payload = task_wire_payload(task)
-        validated = _stored_task(encoded(payload))
-        if validated.task_version != 2:
-            raise BridgeRejection("Task wire version must be 2.")
-        payloads.append(payload)
-    return payloads
-
-
 class Queue:
     def __init__(self, database: str | _Store, lease_seconds: int, *, clock: Clock = time.time):
         self._store = database if isinstance(database, _Store) else _Store(database)
@@ -483,22 +505,30 @@ class Queue:
         self._clock = clock
 
     def enqueue(self, batch: str, worker: str, tasks: list[Task], channel: str) -> str:
-        payloads = validate_batch_submission(batch, tasks)
-        fingerprint = hashlib.sha256(encoded([worker, payloads, channel]).encode()).hexdigest()
+        return self.enqueue_admitted(admit_batch(batch, tasks), worker, channel)
+
+    def enqueue_admitted(self, batch: AdmittedBatch, worker: str, channel: str) -> str:
+        """Store a batch from admit_batch and reserve its notification atomically."""
+        batch_id = batch.batch_id
+        payloads = batch.payloads
         with self._store.transaction() as db:
+            # Inline the validated JSON objects into the existing fingerprint array.
+            payload_array = ",".join(payloads)
+            submission_json = f"[{encoded(worker)},[{payload_array}],{encoded(channel)}]"
+            fingerprint = hashlib.sha256(submission_json.encode()).hexdigest()
             now = int(self._clock())
-            previous = db.execute("SELECT submission_hash FROM batches WHERE id = ?", (batch,)).fetchone()
+            previous = db.execute("SELECT submission_hash FROM batches WHERE id = ?", (batch_id,)).fetchone()
             if previous and previous["submission_hash"] != fingerprint:
                 raise PublicBridgeError("BATCH_CONFLICT", "This batch ID was already used for a different submission.")
             if not previous:
-                db.execute("INSERT INTO batches VALUES (?, ?, ?)", (batch, fingerprint, now))
+                db.execute("INSERT INTO batches VALUES (?, ?, ?)", (batch_id, fingerprint, now))
                 db.executemany(
                     "INSERT INTO tasks(id, batch, worker, payload) VALUES (?, ?, ?, ?)",
-                    [(f"{batch}:{index}", batch, worker, encoded(task))
-                     for index, task in enumerate(payloads, 1)],
+                    [(f"{batch_id}:{index}", batch_id, worker, payload)
+                     for index, payload in enumerate(payloads, 1)],
                 )
             return _notifications.reserve(
-                db, now=now, event=f"batch:{batch}", batch=batch, worker=worker, kind="new", channel=channel,
+                db, now=now, event=f"batch:{batch_id}", batch=batch_id, worker=worker, kind="new", channel=channel,
             )
 
     def ring(self, batch: str, worker: str, request_id: str, channel: str) -> str:

@@ -910,9 +910,9 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         self.git("commit", "-qam", "head")
         request = self.root / "request.md"
         request.write_text("Review.")
-        from babojubus import prepare as prepare_module
+        from babojubus import bounded_capture
 
-        run_git = prepare_module._run_bounded
+        run_git = bounded_capture.run
         for corruption in ("prefix", "mode", "id", "status", "duplicate", "missing", "framing"):
             with self.subTest(corruption=corruption):
                 def run(args, **kwargs):
@@ -936,7 +936,7 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
                         stdout = b"" if corruption == "missing" else record + boundary + b"\0" + patch
                     return code, stdout, stderr
 
-                with patch("babojubus.prepare._run_bounded", side_effect=run):
+                with patch("babojubus.bounded_capture.run", side_effect=run):
                     with self.assertRaisesRegex(ValueError, "^Git diff did not match the selected regular files\\.$"):
                         prepare_task(
                             self.root, "Example", request, ["selected"], model="gpt-6.3-astra",

@@ -7,7 +7,7 @@ from pydantic import TypeAdapter
 from .config import Config
 from .doorbell import Channel, DeliveryReceipt, Doorbell
 from .errors import BridgeRejection
-from .queue import LEGACY_TASK_ERROR, TERMINAL_STATES, BatchStatus, Instruction, Queue, Task
+from .queue import LEGACY_TASK_ERROR, TERMINAL_STATES, AdmittedBatch, BatchStatus, Instruction, Queue, Task, admit_batch
 
 
 BatchSubmission = TypedDict("BatchSubmission", {"batch_id": str, "notification": DeliveryReceipt})
@@ -33,9 +33,18 @@ class Dispatcher:
             raise BridgeRejection("Expected Task instances.")
         if any(getattr(task, "task_version", None) != 2 for task in tasks):
             raise BridgeRejection(LEGACY_TASK_ERROR)
-        notification_id = await asyncio.to_thread(self.queue.enqueue, batch_id, worker, tasks, channel)
+        admitted = await asyncio.to_thread(admit_batch, batch_id, tasks)
+        return await self._store_and_deliver(admitted, worker, channel)
+
+    async def send_admitted(self, batch: AdmittedBatch, worker: str, *, channel: Channel) -> BatchSubmission:
+        """Submit an already validated batch from the raw dispatcher CLI."""
+        self._validate_destination(worker, channel)
+        return await self._store_and_deliver(batch, worker, channel)
+
+    async def _store_and_deliver(self, batch: AdmittedBatch, worker: str, channel: Channel) -> BatchSubmission:
+        notification_id = await asyncio.to_thread(self.queue.enqueue_admitted, batch, worker, channel)
         notification = await self.doorbell.deliver(notification_id)
-        return {"batch_id": batch_id, "notification": notification}
+        return {"batch_id": batch.batch_id, "notification": notification}
 
     async def ring_doorbell(self, batch_id: str, worker: str, request_id: str, *, channel: Channel) -> DeliveryReceipt:
         self._validate_destination(worker, channel)

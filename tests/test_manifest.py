@@ -148,6 +148,48 @@ class ManifestTests(unittest.TestCase):
             self.load(created["sha256"])
         self.assertEqual(len(self.load(new_digest).tasks), 2)
 
+    def test_task_read_rechecks_opened_owner_and_closes_descriptor(self):
+        self.task_paths[0].chmod(0o644)
+        real_fstat = os.fstat
+        descriptors = []
+
+        def different_opened_owner(descriptor):
+            descriptors.append(descriptor)
+            fields = list(real_fstat(descriptor))
+            fields[stat.ST_UID] = os.geteuid() + 1
+            return os.stat_result(fields)
+
+        with patch("babojubus.private_workspace.os.fstat", side_effect=different_opened_owner), \
+                patch("babojubus.private_workspace.os.read", side_effect=AssertionError("Read unowned task bytes")):
+            with self.assertRaisesRegex(ValueError, "Task file must be owned by the current user"):
+                self.create()
+        descriptor, = descriptors
+        with self.assertRaises(OSError):
+            real_fstat(descriptor)
+        self.assertFalse((self.work / MANIFEST_NAME).exists())
+        created = self.create()
+        self.assertEqual(self.load(created["sha256"]).tasks, (_task(1), _task(2)))
+
+    def test_manifest_write_failure_does_not_roll_back_existing_workspace(self):
+        unrelated = self.work / "unrelated.txt"
+        unrelated.write_bytes(b"keep")
+        original = [path.read_bytes() for path in self.task_paths]
+        descriptors = []
+
+        def fail_chmod(descriptor, mode):
+            descriptors.append(descriptor)
+            raise OSError("manifest chmod failed")
+
+        with patch("babojubus.private_workspace.os.fchmod", side_effect=fail_chmod):
+            with self.assertRaisesRegex(OSError, "manifest chmod failed"):
+                self.create()
+        descriptor, = descriptors
+        with self.assertRaises(OSError):
+            os.fstat(descriptor)
+        self.assertEqual((self.work / MANIFEST_NAME).read_bytes(), b"")
+        self.assertEqual([path.read_bytes() for path in self.task_paths], original)
+        self.assertEqual(unrelated.read_bytes(), b"keep")
+
     def test_rejects_nonprivate_or_symlinked_work_directory(self):
         created = self.create()
         os.chmod(self.work, 0o755)
