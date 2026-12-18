@@ -470,7 +470,7 @@ class SkillBundleTests(unittest.TestCase):
                 "--config",
                 "--worker",
                 "--repo",
-                "--role",
+                "--at",
                 "--effort",
                 "--base",
                 "--head",
@@ -515,6 +515,8 @@ class SkillBundleTests(unittest.TestCase):
                 "--model",
                 "profiles.json",
                 "profile_id",
+                "task_version",
+                "Legacy task format; prepare and approve a new v2 task.",
             ]
             for token in required_tokens:
                 self.assertIn(token, combined, f"Expected invariant/token {token!r} missing from skill bundle.")
@@ -645,7 +647,7 @@ class SkillBundleTests(unittest.TestCase):
                 "manifest digest verifies the local payload and bindings only",
                 "permission, repository identity, or fetched content", "committed_paths",
                 "covered by the original user delegation", "specifically named worker or explicitly authorized pool")
-        reference_rolling = _section(reference, "## Rolling upgrade")
+        reference_rolling = _section(reference, "## Rolling upgrade and v2 cutover")
         require("docs/reference.md rolling upgrade", reference_rolling,
                 "read-only pinned GitHub access only with non-sensitive material", "mixed older versions",
                 "supplied snapshots")
@@ -854,7 +856,7 @@ class SkillBundleTests(unittest.TestCase):
             cfg = tmp_path / "config.json"
             cfg.write_text("{}\n", encoding="utf-8")
             spec = _write_task_specs(tmp_path, [{
-                "project": "BaboJUBus", "role": "reviewer", "instruction_file": "review.md", "include": [first_file],
+                "project": "BaboJUBus", "model": "gpt-6.2-astra", "instruction_file": "review.md", "include": [first_file],
             }])
             env = _isolated_git_env({
                 "TMPDIR": str(work_root),
@@ -1128,7 +1130,7 @@ class SkillBundleTests(unittest.TestCase):
                 work_root = fixture_root / "tmp"
                 work_root.mkdir()
                 spec = _write_task_specs(fixture_root, [{
-                    "project": "BaboJUBus", "role": "reviewer", "instruction_file": "review.md", "include": ["app.py"],
+                    "project": "BaboJUBus", "model": "gpt-6.2-astra", "instruction_file": "review.md", "include": ["app.py"],
                 }])
                 # Feed poisoned GIT_* variables directly into the real recipe environment.
                 env = _isolated_git_env({

@@ -71,8 +71,8 @@ class CliConfigTests(unittest.TestCase):
 
     def test_prepare_succeeds_without_config(self):
         task = Task(
-            role="reviewer", project="Example", instruction="Review the change.",
-            allowed_paths=["main.py"], artifacts={"main.py": "pass\n"},
+            task_version=2, project="Example", instruction="Review the change.",
+            model="gpt-6.3-astra", effort="high", allowed_paths=["main.py"], artifacts={"main.py": "pass\n"},
         )
         previous_cwd = os.getcwd()
         with tempfile.TemporaryDirectory() as tmp:
@@ -89,7 +89,7 @@ class CliConfigTests(unittest.TestCase):
                 ):
                     code, out, err = self._run_main([
                         "babojubus", "--config", "missing.json", "prepare", "--repo", ".",
-                        "--project", "Example", "--role", "reviewer",
+                        "--project", "Example", "--model", "gpt-6.3-astra",
                         "--instruction-file", "instructions.md", "--base", "HEAD", "--include", "main.py",
                     ])
             finally:
@@ -176,7 +176,16 @@ class CliConfigTests(unittest.TestCase):
                         stack.enter_context(patch.object(cli, "worker_server", worker_server))
                         stack.enter_context(patch.object(cli, "dispatch", dispatch))
                         stack.enter_context(patch.object(cli.Dispatcher, "batch_status", batch_status))
-                        code, out, err = self._run_main(["babojubus", "--config", config_name, *command])
+                        stdin = b""
+                        if command[0] == "dispatch":
+                            stdin = json.dumps({
+                                "task_version": 2, "project": "Example", "instruction": "Review.",
+                                "model": "gpt-6.3-astra", "effort": "high",
+                                "allowed_paths": ["main.py"], "artifacts": {"main.py": "pass\n"},
+                            }).encode("utf-8")
+                        code, out, err = self._run_main(
+                            ["babojubus", "--config", config_name, *command], stdin=stdin,
+                        )
                 finally:
                     os.chdir(previous_cwd)
 
@@ -195,8 +204,9 @@ class CliConfigTests(unittest.TestCase):
 
     def test_json_commands_use_utf8_with_legacy_stream_encodings(self):
         task = Task(
-            role="reviewer", project="한국어 프로젝트", instruction="변경 사항을 검토하세요.",
-            allowed_paths=["main.py"], artifacts={"main.py": "# 검토 대상\n"},
+            task_version=2, project="한국어 프로젝트", instruction="변경 사항을 검토하세요.",
+            model="gpt-6.3-astra", effort="high", allowed_paths=["main.py"],
+            artifacts={"main.py": "# 검토 대상\n"},
         )
         for encoding in ("ascii", "cp949"):
             with self.subTest(encoding=encoding), tempfile.TemporaryDirectory() as tmp:
@@ -205,7 +215,7 @@ class CliConfigTests(unittest.TestCase):
                 argv = ["babojubus", "--config", str(config_path)]
                 with patch.object(cli, "prepare_task", return_value=task):
                     code, prepared, err = self._run_main([
-                        *argv, "prepare", "--repo", ".", "--project", task.project, "--role", task.role,
+                        *argv, "prepare", "--repo", ".", "--project", task.project, "--model", task.model,
                         "--instruction-file", "instructions.md", "--base", "HEAD", "--include", "main.py",
                     ], encoding=encoding)
                 self.assertIsNone(code)

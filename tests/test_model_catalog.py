@@ -25,7 +25,6 @@ from babojubus.model_catalog import (
     read_bounded_stream,
     render_model_catalog,
     semantic_model_records,
-    validate_legacy_role_selection,
     validate_model_selection,
     validate_profile_selection,
     visible_models,
@@ -246,15 +245,15 @@ class ModelCatalogTests(unittest.TestCase):
             load_bundled_catalog()
         self.assertEqual(resource.mode, "rb")
 
-    def test_selection_rules_for_direct_legacy_profile_hidden_and_unknown_requests(self):
+    def test_selection_rules_for_direct_profile_hidden_and_unknown_requests(self):
         catalog = parse_model_catalog(json.dumps(_catalog()).encode("utf-8"))
         self.assertEqual(
             validate_model_selection(catalog, "alpha"),
-            ("reviewer", "alpha", "low"),
+            ("alpha", "low"),
         )
         self.assertEqual(
-            validate_model_selection(catalog, "alpha", effort="high", role="analyst"),
-            ("analyst", "alpha", "high"),
+            validate_model_selection(catalog, "alpha", effort="high"),
+            ("alpha", "high"),
         )
         with self.assertRaisesRegex(ValueError, "valid efforts: low, high"):
             validate_model_selection(catalog, "alpha", effort="max")
@@ -263,34 +262,29 @@ class ModelCatalogTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unknown model 'missing'"):
             validate_model_selection(catalog, "missing")
 
-        self.assertEqual(validate_legacy_role_selection(catalog, role="reviewer"), ("reviewer", "gpt-6.3-astra", "high"))
-        self.assertEqual(
-            validate_legacy_role_selection(catalog, role="reviewer", effort="medium"),
-            ("reviewer", "gpt-6.3-astra", "medium"),
-        )
-        with self.assertRaisesRegex(ValueError, "Default model 'gpt-6.3-astra' is missing"):
-            validate_legacy_role_selection(catalog, role="reviewer", effort="low")
-
         legacy_catalog = parse_model_catalog(json.dumps(_catalog([
             {"id": "gpt-6.3-astra", "visibility": "list", "default_effort": "low",
              "supported_efforts": ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]},
-            {"id": "limited", "visibility": "list", "default_effort": "medium",
-             "supported_efforts": ["low", "medium", "high", "xhigh"]},
-            {"id": "hidden", "visibility": "hide", "default_effort": "medium",
-             "supported_efforts": ["low", "medium", "high", "max"]},
+            {"id": "limited", "visibility": "list", "default_effort": "low",
+             "supported_efforts": ["low", "high", "xhigh"]},
+            {"id": "hidden", "visibility": "hide", "default_effort": "low",
+             "supported_efforts": ["low", "high", "max"]},
         ])).encode("utf-8"))
-        self.assertEqual(
-            validate_legacy_role_selection(legacy_catalog, role="analyst", effort="low"),
-            ("analyst", "gpt-6.3-astra", "low"),
-        )
-        with self.assertRaisesRegex(ValueError, "valid efforts: low, medium, high, xhigh, max, ultra, persistent"):
-            validate_legacy_role_selection(legacy_catalog, role="reviewer", effort="bogus")
         validate_profile_selection(legacy_catalog, "limited", "xhigh")
-        validate_profile_selection(legacy_catalog, "limited", "medium")
-        with self.assertRaisesRegex(ValueError, "valid efforts: low, medium, high, xhigh"):
+        validate_profile_selection(legacy_catalog, "limited", "high")
+        with self.assertRaisesRegex(ValueError, "valid efforts: low, high, xhigh"):
+            validate_profile_selection(legacy_catalog, "limited", "medium")
+        with self.assertRaisesRegex(ValueError, "valid efforts: low, high, xhigh"):
             validate_profile_selection(legacy_catalog, "limited", "persistent")
         validate_profile_selection(legacy_catalog, "unknown-custom-model", "future_effort")
         validate_profile_selection(legacy_catalog, "hidden", "max")
+        with self.assertRaisesRegex(ValueError, "valid efforts: low, high, max"):
+            validate_profile_selection(legacy_catalog, "hidden", "persistent")
+
+        with self.assertRaisesRegex(ValueError, "packaging error.*missing-builtin"):
+            validate_profile_selection(legacy_catalog, "missing-builtin", "high", builtin_profile="reviewer")
+        with self.assertRaisesRegex(ValueError, "packaging error.*limited"):
+            validate_profile_selection(legacy_catalog, "limited", "medium", builtin_profile="reviewer")
 
     def test_bounded_catalog_reads_stop_at_limit_plus_one(self):
         class TrackingStream:

@@ -25,7 +25,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 
 from babojubus._delivery import Notice, Outcome
 from babojubus._identity import authenticated_worker
-from babojubus._storage import _Store
+from babojubus._storage import STORAGE_APPLICATION_ID, _Store
 from babojubus.config import Config
 from babojubus.errors import BridgeRejection
 from babojubus.mcp_events import (
@@ -472,12 +472,163 @@ class EventSubscriptionsTests(unittest.IsolatedAsyncioTestCase):
             release.set()
             await asyncio.gather(pending, return_exceptions=True)
 
-    async def test_pre_upgrade_database_reopens_and_delivers_in_ordered_groups(self):
+    async def test_foreign_application_id_is_refused_and_fresh_store_claims_it(self):
+        root = Path(self.store.database).parent
+        foreign = str(root / "foreign-application.sqlite")
+        with closing(sqlite3.connect(foreign)) as db, db:
+            db.execute("PRAGMA application_id = 123456789")
+        raw_before = Path(foreign).read_bytes()
+        with self.assertRaisesRegex(ValueError, "Foreign queue database application ID 123456789"):
+            _Store(foreign)
+        self.assertEqual(Path(foreign).read_bytes(), raw_before)
+        with closing(sqlite3.connect(foreign)) as db:
+            self.assertEqual(db.execute("PRAGMA application_id").fetchone()[0], 123456789)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 0)
+            self.assertEqual(list(db.execute("SELECT name FROM sqlite_schema WHERE type = 'table'")), [])
+
+        fresh = str(root / "fresh-application.sqlite")
+        _Store(fresh)
+        with closing(sqlite3.connect(fresh)) as db:
+            self.assertEqual(db.execute("PRAGMA application_id").fetchone()[0], STORAGE_APPLICATION_ID)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 2)
+        _Store(fresh)
+
+        relabeled = str(root / "relabeled-v2.sqlite")
+        _Store(relabeled)
+        with closing(sqlite3.connect(relabeled)) as db, db:
+            db.execute("PRAGMA application_id = 987654321")
+        relabeled_before = Path(relabeled).read_bytes()
+        with self.assertRaisesRegex(ValueError, "Foreign queue database application ID 987654321"):
+            _Store(relabeled)
+        self.assertEqual(Path(relabeled).read_bytes(), relabeled_before)
+
+    async def test_concurrent_fresh_store_startup_succeeds_once(self):
+        database = str(Path(self.store.database).parent / "concurrent-start.sqlite")
+        barrier = threading.Barrier(4)
+        errors: list[BaseException] = []
+
+        def open_store():
+            barrier.wait(timeout=3)
+            try:
+                _Store(database)
+            except BaseException as error:
+                errors.append(error)
+
+        threads = [threading.Thread(target=open_store) for _ in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+        self.assertEqual(errors, [])
+        with closing(sqlite3.connect(database)) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertEqual(db.execute("PRAGMA application_id").fetchone()[0], STORAGE_APPLICATION_ID)
+
+    async def test_unrelated_schema_objects_are_never_initialized(self):
+        root = Path(self.store.database).parent
+        cases = {
+            "view": "CREATE VIEW unrelated AS SELECT 1",
+            "trigger-table": (
+                "CREATE TABLE unrelated (x INTEGER);"
+                "CREATE TRIGGER unrelated_trigger AFTER INSERT ON unrelated BEGIN SELECT 1; END;"
+            ),
+            "literal-prefix-table": "CREATE TABLE sqliteXevil (x INTEGER)",
+            "index-table": "CREATE TABLE unrelated (id INTEGER); CREATE INDEX unrelated_idx ON unrelated(id)",
+        }
+        for name, script in cases.items():
+            with self.subTest(case=name):
+                database = str(root / f"{name}.sqlite")
+                with closing(sqlite3.connect(database)) as db, db:
+                    db.executescript(script)
+                    objects_before = list(db.execute(
+                        "SELECT type, name FROM sqlite_schema ORDER BY type, name",
+                    ))
+                raw_before = Path(database).read_bytes()
+                with self.assertRaisesRegex(ValueError, "Legacy queue database format"):
+                    _Store(database)
+                self.assertEqual(Path(database).read_bytes(), raw_before)
+                with closing(sqlite3.connect(database)) as db:
+                    self.assertEqual(
+                        list(db.execute("SELECT type, name FROM sqlite_schema ORDER BY type, name")),
+                        objects_before,
+                    )
+
+    async def test_malformed_v2_schema_is_rejected_without_repair(self):
+        root = Path(self.store.database).parent
+        cases = {
+            "missing-column": (
+                'DROP TABLE tasks; '
+                'CREATE TABLE tasks ('
+                'id TEXT PRIMARY KEY, batch TEXT NOT NULL, worker TEXT NOT NULL, payload TEXT NOT NULL, '
+                "state TEXT NOT NULL DEFAULT 'queued', revision INTEGER NOT NULL DEFAULT 1, "
+                'claim_token TEXT, claimed_at INTEGER, lease_until INTEGER, result TEXT); '
+                'CREATE INDEX worker_queue ON tasks(worker, state, batch)'
+            ),
+            "missing-index": "DROP INDEX worker_queue",
+            "missing-unique": (
+                'DROP TABLE notifications; '
+                'CREATE TABLE notifications ('
+                'id TEXT PRIMARY KEY, event TEXT NOT NULL, batch TEXT NOT NULL, worker TEXT NOT NULL, '
+                'kind TEXT NOT NULL, channel TEXT NOT NULL, task TEXT, '
+                "state TEXT NOT NULL DEFAULT 'pending', detail TEXT, updated_at INTEGER NOT NULL)"
+            ),
+            "extra-trigger": (
+                'CREATE TRIGGER unexpected AFTER INSERT ON tasks BEGIN SELECT 1; END'
+            ),
+            "wrong-index-columns": (
+                'DROP INDEX event_verifications_age; '
+                'CREATE INDEX event_verifications_age ON event_verifications(worker)'
+            ),
+            "fk-action-drift": (
+                'DROP TABLE changes; '
+                'CREATE TABLE changes ('
+                'request_id TEXT PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE, '
+                'operation TEXT NOT NULL, value TEXT NOT NULL, revision INTEGER NOT NULL, created_at INTEGER NOT NULL)'
+            ),
+            "index-collation-drift": (
+                'DROP INDEX worker_queue; '
+                'CREATE INDEX worker_queue ON tasks(worker COLLATE NOCASE, state, batch)'
+            ),
+            "check-constraint-drift": (
+                'DROP TABLE event_subscriptions; '
+                'CREATE TABLE event_subscriptions ('
+                'id TEXT PRIMARY KEY, worker TEXT NOT NULL, url TEXT NOT NULL, secret BLOB NOT NULL, '
+                'verified_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, '
+                'previous_secret BLOB, rotate_until INTEGER, CHECK(length(worker) > 0)); '
+                'CREATE INDEX event_subscriptions_worker ON event_subscriptions(worker, expires_at)'
+            ),
+            "generated-column-drift": (
+                'DROP TABLE tasks; '
+                'CREATE TABLE tasks ('
+                'id TEXT PRIMARY KEY, batch TEXT NOT NULL REFERENCES batches(id), worker TEXT NOT NULL, '
+                'payload TEXT NOT NULL, state TEXT NOT NULL DEFAULT \'queued\', '
+                'revision INTEGER NOT NULL DEFAULT 1, claim_token TEXT, claimed_at INTEGER, '
+                'lease_until INTEGER, progress TEXT, result TEXT, '
+                'generated TEXT GENERATED ALWAYS AS (state) VIRTUAL); '
+                'CREATE INDEX worker_queue ON tasks(worker, state, batch)'
+            ),
+            "unique-collation-drift": (
+                'DROP TABLE notifications; '
+                'CREATE TABLE notifications ('
+                'id TEXT PRIMARY KEY, event TEXT NOT NULL, batch TEXT NOT NULL REFERENCES batches(id), '
+                'worker TEXT NOT NULL, kind TEXT NOT NULL, channel TEXT NOT NULL, '
+                'task TEXT REFERENCES tasks(id), state TEXT NOT NULL DEFAULT \'pending\', detail TEXT, '
+                'updated_at INTEGER NOT NULL, UNIQUE(event COLLATE NOCASE, worker))'
+            ),
+        }
+        for name, mutation in cases.items():
+            with self.subTest(case=name):
+                database = str(root / f"malformed-{name}.sqlite")
+                _Store(database)
+                with closing(sqlite3.connect(database)) as db, db:
+                    db.executescript(mutation)
+                raw_before = Path(database).read_bytes()
+                with self.assertRaisesRegex(ValueError, "Unrecognized v2 queue database schema"):
+                    _Store(database)
+                self.assertEqual(Path(database).read_bytes(), raw_before)
+
+    async def test_legacy_and_unknown_databases_are_rejected_without_mutation(self):
         database = str(Path(self.store.database).with_name("pre-upgrade.sqlite"))
-        task = Task(
-            role="reviewer", project="Legacy", instruction="Review.", allowed_paths=["file"],
-            artifacts={"file": "legacy"},
-        )
         with closing(sqlite3.connect(database)) as db, db:
             db.executescript("""
                 CREATE TABLE batches (id TEXT PRIMARY KEY, submission_hash TEXT NOT NULL, created_at INTEGER NOT NULL);
@@ -491,64 +642,40 @@ class EventSubscriptionsTests(unittest.IsolatedAsyncioTestCase):
                     verified_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
                     previous_secret BLOB, rotate_until INTEGER
                 );
-                CREATE INDEX event_subscriptions_worker ON event_subscriptions(worker, expires_at);
                 INSERT INTO batches VALUES ('legacy', 'fingerprint', 10000);
             """)
-            db.execute(
-                "INSERT INTO tasks(id,batch,worker,payload) VALUES ('legacy:1','legacy','dot',?)",
-                (task.model_dump_json(),),
-            )
-            rows = []
-            for index in reversed(range(10)):
-                url = f"{URL}/{index}"
-                digest = hashlib.sha256(encoded(["dot", EVENT, url]).encode()).hexdigest()
-                rows.append(("sub_" + digest, url, KEY, self.now + 60 + index))
-            db.executemany(
-                """INSERT INTO event_subscriptions(id,worker,url,secret,verified_at,expires_at)
-                   VALUES (?,'dot',?,?,10000,?)""",
-                rows,
-            )
-        _Store(database)
-        store = _Store(database)
-        queue = Queue(store, 1800, clock=lambda: self.now)
-        claim, = queue.claim("dot", 1)
-        self.assertEqual(queue.get_task("dot", claim["task_id"], claim["claim_token"])["artifacts"], task.artifacts)
-        events = self.open_events(store)
-        with self.assertRaisesRegex(ValueError, "Active webhook subscription limit"):
-            await events.subscribe("dot", url=URL, secret=signing_secret())
+        original = Path(database).read_bytes()
+        with self.assertRaisesRegex(ValueError, "Legacy queue database format"):
+            _Store(database)
+        self.assertEqual(Path(database).read_bytes(), original)
 
-        started = []
-        first_group = asyncio.Event()
-        release = asyncio.Event()
+        terminal_only = str(Path(self.store.database).with_name("terminal-only.sqlite"))
+        with closing(sqlite3.connect(terminal_only)) as db, db:
+            db.executescript("""
+                CREATE TABLE batches (id TEXT PRIMARY KEY, submission_hash TEXT NOT NULL, created_at INTEGER NOT NULL);
+                CREATE TABLE tasks (id TEXT PRIMARY KEY, batch TEXT NOT NULL, worker TEXT NOT NULL, payload TEXT NOT NULL);
+                INSERT INTO batches VALUES ('done', 'hash', 1);
+            """)
+        terminal_bytes = Path(terminal_only).read_bytes()
+        with self.assertRaisesRegex(ValueError, "Legacy queue database format"):
+            _Store(terminal_only)
+        self.assertEqual(Path(terminal_only).read_bytes(), terminal_bytes)
 
-        def respond(url, *_):
-            return 410 + int(url.rsplit("/", 1)[1]), b""
+        future = str(Path(self.store.database).with_name("future.sqlite"))
+        with closing(sqlite3.connect(future)) as db, db:
+            db.execute("PRAGMA user_version = 99")
+        future_bytes = Path(future).read_bytes()
+        with self.assertRaisesRegex(ValueError, "Unsupported queue database version 99"):
+            _Store(future)
+        self.assertEqual(Path(future).read_bytes(), future_bytes)
 
-        async def send(prepared):
-            outcome = await asyncio.to_thread(prepared.post)
-            started.append(outcome.detail)
-            if len(started) <= 8:
-                if len(started) == 8:
-                    first_group.set()
-                await release.wait()
-            return outcome
-
-        self.callback.delivery = respond
-        notice = Notice("legacy", "dot", "legacy", "new", None, self.now)
-        running = asyncio.create_task(events.deliver(notice, send=send))
-        try:
-            await asyncio.wait_for(first_group.wait(), 2)
-            self.assertCountEqual([call[0] for call in self.callback.calls], [f"{URL}/{index}" for index in range(8)])
-        finally:
-            release.set()
-            result = await running
-        self.assertEqual(len(started), 10)
-        self.assertEqual(result, Outcome("failed", "MCP event rejected (HTTP 410)."))
-        renewed = await events.subscribe("dot", url=rows[0][1], secret=signing_secret(NEW_KEY))
-        self.assertEqual(renewed.id, rows[0][0])
-        events.unsubscribe("dot", url=rows[0][1])
-        with self.assertRaisesRegex(ValueError, "Active webhook subscription limit"):
-            await events.subscribe("dot", url=URL, secret=signing_secret())
+        empty_v2 = str(Path(self.store.database).with_name("empty-v2.sqlite"))
+        with closing(sqlite3.connect(empty_v2)) as db, db:
+            db.execute("PRAGMA user_version = 2")
+        empty_bytes = Path(empty_v2).read_bytes()
+        with self.assertRaisesRegex(ValueError, "Unrecognized v2 queue database schema"):
+            _Store(empty_v2)
+        self.assertEqual(Path(empty_v2).read_bytes(), empty_bytes)
 
     def test_callback_fallback_and_shared_budget_at_the_socket(self):
         ipv6 = (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2606:4700::1111", 443, 0, 0))

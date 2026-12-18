@@ -12,6 +12,7 @@ from babojubus import profiles
 from babojubus.profiles import (
     MAX_PROFILES,
     MAX_PROFILES_BYTES,
+    PROFILES_V1_MIGRATION,
     ResolvedProfile,
     load_catalog,
     resolve_profile,
@@ -30,10 +31,10 @@ class ProfileTests(unittest.TestCase):
         self.path = self.directory / "profiles.json"
         self.config = self.directory / "config.json"
         self.write_catalog({
-            "version": 1,
+            "version": 2,
             "profiles": {
-                "fast-review": {"role": "reviewer", "model": "custom-model-v2", "effort": "medium"},
-                "paper-compare": {"role": "analyst", "model": "example-model-v3"},
+                "fast-review": {"model": "custom-model-v2", "effort": "medium"},
+                "paper-compare": {"model": "example-model-v3"},
             },
         })
 
@@ -53,7 +54,7 @@ class ProfileTests(unittest.TestCase):
                 patch.object(profiles, "load_catalog", side_effect=AssertionError("loaded catalog")):
             resolved = self.resolve("reviewer", "design-checker", "analyst")
         self.assertEqual(resolved, {
-            name: ResolvedProfile(profile_id=name, role=name, model="gpt-6.3-astra", effort="high")
+            name: ResolvedProfile(profile_id=name, model="gpt-6.3-astra", effort="high")
             for name in ("reviewer", "design-checker", "analyst")
         })
         with patch.object(profiles, "resolve_profiles_path", side_effect=AssertionError("resolved catalog path")):
@@ -66,11 +67,11 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(load.call_count, 1)
         self.assertEqual(resolved, {
             "fast-review": ResolvedProfile(
-                profile_id="fast-review", role="reviewer", model="custom-model-v2", effort="medium",
+                profile_id="fast-review", model="custom-model-v2", effort="medium",
             ),
             "reviewer": profiles.BUILTIN_PROFILES["reviewer"],
             "paper-compare": ResolvedProfile(
-                profile_id="paper-compare", role="analyst", model="example-model-v3", effort="high",
+                profile_id="paper-compare", model="example-model-v3", effort="high",
             ),
         })
 
@@ -147,7 +148,7 @@ class ProfileTests(unittest.TestCase):
             os.chmod(self.path, 0o600)
         with self.assertRaisesRegex(ValueError, "allowed size"):
             load_catalog(self.path)
-        self.path.write_bytes(b'{"version":1,"profiles":{"p":{"role":"reviewer","model":"\xff"}}}')
+        self.path.write_bytes(b'{"version":2,"profiles":{"p":{"model":"\xff"}}}')
         if os.name == "posix":
             os.chmod(self.path, 0o600)
         with self.assertRaisesRegex(ValueError, "valid UTF-8"):
@@ -155,15 +156,33 @@ class ProfileTests(unittest.TestCase):
         self.write_catalog("{not json", as_text=True)
         with self.assertRaisesRegex(ValueError, "not valid JSON"):
             load_catalog(self.path)
-        self.write_catalog('{"version":1,"profiles":{},"profiles":{}}', as_text=True)
+        self.write_catalog('{"version":2,"profiles":{},"profiles":{}}', as_text=True)
         with self.assertRaisesRegex(ValueError, "duplicate JSON key"):
             load_catalog(self.path)
 
+    def test_v1_profiles_reject_with_redacted_migration_diagnostic(self):
+        self.write_catalog({
+            "version": 1,
+            "profiles": {
+                "private-profile-id-marker": {
+                    "role": "reviewer", "model": "private-model-marker", "effort": "medium",
+                },
+            },
+        })
+        with self.assertRaises(ValueError) as error:
+            load_catalog(self.path)
+        self.assertEqual(str(error.exception), PROFILES_V1_MIGRATION)
+        message = str(error.exception)
+        for token in ("version 1", "remove role", "instructions", "version to 2", "validate"):
+            self.assertIn(token, message)
+        self.assertNotIn("private-profile-id-marker", message)
+        self.assertNotIn("private-model-marker", message)
+
     def test_duplicate_private_profile_key_is_redacted(self):
         self.write_catalog(
-            '{"version":1,"profiles":{'
-            '"private-profile-id-marker":{"role":"reviewer","model":"m"},'
-            '"private-profile-id-marker":{"role":"reviewer","model":"m"}}}',
+            '{"version":2,"profiles":{'
+            '"private-profile-id-marker":{"model":"m"},'
+            '"private-profile-id-marker":{"model":"m"}}}',
             as_text=True,
         )
         with self.assertRaisesRegex(
@@ -175,16 +194,18 @@ class ProfileTests(unittest.TestCase):
     def test_loader_sanitizes_schema_errors_and_enforces_catalog_limits(self):
         hidden_entries = {
             "private-profile-id": {
-                "role": "reviewer", "model": "private-model-marker", "effort": "low", "extra": "private-extra-marker",
+                "model": "private-model-marker", "effort": "low", "extra": "private-extra-marker",
             },
         }
         for value, private_value in (
-            ({"version": 2, "profiles": {}}, "private-version-marker"),
-            ({"version": 1, "profiles": {"reviewer": {"role": "reviewer", "model": "m"}}}, "reviewer"),
-            ({"version": 1, "profiles": {"bad id": {"role": "reviewer", "model": "m"}}}, "bad id"),
-            ({"version": 1, "profiles": hidden_entries}, "private-profile-id"),
-            ({"version": 1, "profiles": {}, "extra": "private-top-level-marker"}, "private-top-level-marker"),
-            ({"version": 1, "profiles": {"p": {"role": "writer", "model": "private-model-marker"}}}, "private-model-marker"),
+            ({"version": 3, "profiles": {}}, "private-version-marker"),
+            ({"version": 2, "profiles": {"reviewer": {"model": "m"}}}, "reviewer"),
+            ({"version": 2, "profiles": {"bad id": {"model": "m"}}}, "bad id"),
+            ({"version": 2, "profiles": hidden_entries}, "private-profile-id"),
+            ({"version": 2, "profiles": {}, "extra": "private-top-level-marker"}, "private-top-level-marker"),
+            ({"version": 2, "profiles": {"p": {"model": "private-model-marker", "role": None}}}, "private-model-marker"),
+            ({"version": 2, "profiles": {"p": {"model": "private-model-marker", "role": "reviewer"}}}, "private-model-marker"),
+            ({"version": 2, "profiles": {"p": {"model": "private-model-marker", "effort": "High"}}}, "private-model-marker"),
         ):
             with self.subTest(private_value=private_value):
                 self.write_catalog(value)
@@ -195,9 +216,9 @@ class ProfileTests(unittest.TestCase):
                 self.assertNotIn("private-", str(error.exception))
 
         at_limit = {
-            "version": 1,
+            "version": 2,
             "profiles": {
-                f"p{index}": {"role": "reviewer", "model": "model-1"}
+                f"p{index}": {"model": "model-1"}
                 for index in range(MAX_PROFILES + 1)
             },
         }
@@ -234,8 +255,8 @@ class ProfileTests(unittest.TestCase):
                 os.chmod(directory, 0o700)
             path = directory / "profiles.json"
             path.write_text(json.dumps({
-                "version": 1,
-                "profiles": {"private-profile": {"role": "reviewer", "model": "private-model-marker"}},
+                "version": 2,
+                "profiles": {"private-profile": {"model": "private-model-marker"}},
             }), encoding="utf-8")
             if os.name == "posix":
                 os.chmod(path, 0o600)

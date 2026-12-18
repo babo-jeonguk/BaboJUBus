@@ -7,7 +7,7 @@ from pydantic import TypeAdapter
 from .config import Config
 from .doorbell import Channel, DeliveryReceipt, Doorbell
 from .errors import BridgeRejection
-from .queue import TERMINAL_STATES, BatchStatus, Instruction, Queue, Task
+from .queue import LEGACY_TASK_ERROR, TERMINAL_STATES, BatchStatus, Instruction, Queue, Task
 
 
 BatchSubmission = TypedDict("BatchSubmission", {"batch_id": str, "notification": DeliveryReceipt})
@@ -31,6 +31,8 @@ class Dispatcher:
         self._validate_destination(worker, channel)
         if any(not isinstance(task, Task) for task in tasks):
             raise BridgeRejection("Expected Task instances.")
+        if any(getattr(task, "task_version", None) != 2 for task in tasks):
+            raise BridgeRejection(LEGACY_TASK_ERROR)
         notification_id = await asyncio.to_thread(self.queue.enqueue, batch_id, worker, tasks, channel)
         notification = await self.doorbell.deliver(notification_id)
         return {"batch_id": batch_id, "notification": notification}

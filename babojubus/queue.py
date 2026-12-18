@@ -9,7 +9,7 @@ from json import JSONDecodeError
 from pathlib import PurePosixPath
 from typing import Annotated, Any, Final, Literal, NamedTuple, NotRequired, TypedDict, get_args
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_serializer, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, model_serializer, model_validator
 
 from .errors import BridgeRejection, PublicBridgeError
 
@@ -18,13 +18,16 @@ from ._encoding import encoded as encoded, load_unique_json
 from ._notifications import NotificationStatus
 from ._storage import SCHEMA as SCHEMA, _Store
 from .config import identifier
-from .model_catalog import DEFAULT_EFFORT, DEFAULT_MODEL, EffortId, ModelId
-from .profiles import ProfileId, Role
+from .model_catalog import EffortId, ModelId
+from .profiles import ProfileId
 
 
 Clock = Callable[[], float]
 Parallelism = 6
+LEGACY_TASK_ERROR: Final = "Legacy task format; prepare and approve a new v2 task."
 MAX_TASK_PATHS = 100
+MAX_ARTIFACT_BYTES: Final = 512 * 1024
+_UTF8_CHUNK_CHARS = 8192
 DIFF_ARTIFACT = ".dot-bridge/diff.patch"
 Instruction = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=16000)]
 TerminalOutcome = Literal["completed", "unverified", "blocked"]
@@ -42,18 +45,18 @@ def validate_path(path: str):
 
 
 class Task(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    role: Role = Field(
-        description="reviewer: findings, impact and file:line; design-checker: blockers, alternatives and notes; analyst: requested read-only analysis.",
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+    task_version: Literal[2] = Field(
+        description="Application task wire version. Must be 2; legacy tasks must be reprepared and approved.",
     )
     project: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)] = Field(
         description="Project label only; not a repository locator or access grant.",
     )
     instruction: Instruction = Field(
-        description="Authorized objective and reporting contract; cannot expand repository, commit or path scope.",
+        description="Approved objective and reporting contract; cannot expand repository, commit or path scope.",
     )
-    model: ModelId = Field(default=DEFAULT_MODEL, description="Requested model, not execution evidence.")
-    effort: EffortId = Field(default=DEFAULT_EFFORT, description="Requested reasoning effort, not execution evidence.")
+    model: ModelId = Field(description="Requested model, not execution evidence.")
+    effort: EffortId = Field(description="Requested reasoning effort, not execution evidence.")
     allowed_paths: list[str] = Field(
         min_length=1, max_length=MAX_TASK_PATHS,
         description="1–100 unique normalized project-relative POSIX paths limiting artifact keys; not a permission boundary or sandbox and does not restrict independent access.",
@@ -68,8 +71,21 @@ class Task(BaseModel):
     )
     profile_id: ProfileId | None = Field(
         default=None,
-        description="Optional informational profile ID resolved before approval; not a permission grant or execution evidence.",
+        description="Optional informational request-profile provenance resolved before approval; not a permission grant or execution evidence.",
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_legacy_shape(cls, data):
+        if isinstance(data, dict):
+            version = data.get("task_version")
+            if "role" in data or "profile" in data:
+                if version == 2:
+                    raise ValueError("Task format v2 does not allow role or profile.")
+                raise ValueError(LEGACY_TASK_ERROR)
+            if "task_version" not in data or version == 1:
+                raise ValueError(LEGACY_TASK_ERROR)
+        return data
 
     @model_validator(mode="after")
     def validate_artifacts(self):
@@ -92,14 +108,13 @@ class Task(BaseModel):
             match = re.match(r"Base commit ([0-9a-f]+)\nHead commit ([0-9a-f]+)\n", diff)
             if not match or len(match.group(1)) not in (40, 64) or len(match.group(1)) != len(match.group(2)):
                 raise ValueError("committed_paths requires a valid prepared diff preamble.")
-        if sum(len(content.encode()) for content in self.artifacts.values()) > 512 * 1024:
-            raise ValueError("Keep the task's text artifacts within 512 KiB.")
-        return self
-
-    @model_validator(mode="after")
-    def validate_profile_tuple(self):
-        if self.profile_id is not None and not {"model", "effort"}.issubset(self.model_fields_set):
-            raise ValueError("A task with profile_id must include explicit role, model and effort.")
+        total_bytes = 0
+        for content in self.artifacts.values():
+            for start in range(0, len(content), _UTF8_CHUNK_CHARS):
+                chunk = content[start:start + _UTF8_CHUNK_CHARS]
+                total_bytes += len(chunk.encode("utf-8"))
+                if total_bytes > MAX_ARTIFACT_BYTES:
+                    raise ValueError("Keep the task's text artifacts within 512 KiB.")
         return self
 
     @model_serializer(mode="wrap")
@@ -111,33 +126,69 @@ class Task(BaseModel):
 
 
 def task_wire_payload(task: Task) -> dict[str, Any]:
-    """Return the legacy-compatible task payload without absent optional fields."""
+    """Return the canonical v2 task payload without absent optional fields."""
     payload = task.model_dump()
-    if task.profile_id is None:
+    if payload.get("profile_id") is None:
         payload.pop("profile_id", None)
     if not payload.get("committed_paths"):
         payload.pop("committed_paths", None)
     return payload
 
 
+def _is_legacy_error(error: ValidationError) -> bool:
+    return any(
+        issue.get("type") == "value_error" and LEGACY_TASK_ERROR in issue.get("msg", "")
+        for issue in error.errors()
+    )
+
+
 def parse_task_json(raw: str | bytes) -> Task:
-    """Parse task JSON while rejecting duplicate keys and preserving schema errors."""
+    """Parse strict v2 task JSON, rejecting duplicate keys and legacy tasks."""
     text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
     try:
         load_unique_json(text, document="Task JSON")
     except JSONDecodeError:
-        return Task.model_validate_json(text)
+        try:
+            return Task.model_validate_json(text)
+        except ValidationError as error:
+            raise ValueError(_task_validation_reason(error)) from None
     except RecursionError:
         raise ValueError("Task JSON is not valid JSON.") from None
-    return Task.model_validate_json(text)
+    try:
+        return Task.model_validate_json(text)
+    except ValidationError as error:
+        if _is_legacy_error(error):
+            raise ValueError(LEGACY_TASK_ERROR) from None
+        raise ValueError(_task_validation_reason(error)) from None
+
+
+def _task_validation_reason(error: ValidationError) -> str:
+    details = error.errors(include_input=False, include_context=False, include_url=False)
+    if details and details[0]["type"] == "json_invalid":
+        return "Task JSON is not valid JSON."
+    issues: list[str] = []
+    for issue in details:
+        location = ".".join(str(part) for part in issue["loc"]) or "task"
+        message = issue["msg"]
+        if message.startswith("Value error, "):
+            message = message[len("Value error, "):]
+        entry = f"{location}: {message}"
+        if entry not in issues:
+            issues.append(entry)
+    return "Invalid task JSON: " + "; ".join(issues) + "."
+
+
+def _stored_task(raw: str | bytes) -> Task:
+    """Strictly validate a stored v2 payload without legacy defaults or tolerant parsing."""
+    return parse_task_json(raw)
 
 
 class Result(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
     outcome: TerminalOutcome = Field(
-        description="completed requires a substantive answer with verified matching execution evidence. "
-        "Use unverified for an answer without complete matching evidence. "
-        "Use blocked only when unable to produce the requested answer.",
+        description="completed requires a substantive answer with independently verified matching actual model, effort and a verifiable completed-run reference. "
+        "Use unverified when an answer exists but evidence is missing, partial or mismatched. "
+        "Use blocked only when no answer was produced.",
     )
     body: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100000)] = Field(
         description="Substantive findings or the blocker and any partial findings. "
@@ -162,8 +213,8 @@ class Claim(TypedDict):
     revision: int
     claim_token: str
     lease_until: int
+    task_version: Literal[2]
     project: str
-    role: Role
     model: ModelId
     effort: EffortId
     profile_id: NotRequired[str]
@@ -175,7 +226,7 @@ class _TaskUpdate(TypedDict):
 
 
 class TaskView(TypedDict):
-    role: Role
+    task_version: Literal[2]
     project: str
     instruction: str
     model: ModelId
@@ -246,21 +297,21 @@ class _Claims:
         claims: list[Claim] = []
         expiration = self._now + self._lease_seconds
         for row in rows:
+            task = _stored_task(row["payload"])
             token = secrets.token_urlsafe(24)
             self._db.execute(
                 """UPDATE tasks SET state = 'claimed', claim_token = ?, claimed_at = ?, lease_until = ?
                    WHERE id = ?""",
                 (token, self._now, expiration, row["id"]),
             )
-            task = json.loads(row["payload"])
             claim: Claim = {
+                "task_version": task.task_version,
                 "task_id": row["id"], "batch_id": row["batch"], "revision": row["revision"],
                 "claim_token": token, "lease_until": expiration,
-                "project": task["project"], "role": task["role"],
-                "model": task.get("model", DEFAULT_MODEL), "effort": task.get("effort", DEFAULT_EFFORT),
+                "project": task.project, "model": task.model, "effort": task.effort,
             }
-            if task.get("profile_id") is not None:
-                claim["profile_id"] = task["profile_id"]
+            if task.profile_id is not None:
+                claim["profile_id"] = task.profile_id
             claims.append(claim)
         return claims
 
@@ -296,16 +347,22 @@ class _Claims:
                 (task_id,),
             )
         ]
-        payload = json.loads(task["payload"])
-        payload.setdefault("model", DEFAULT_MODEL)
-        payload.setdefault("effort", DEFAULT_EFFORT)
-        payload.setdefault("committed_paths", [])
-        if payload.get("profile_id") is None:
-            payload.pop("profile_id", None)
-        return {
-            **payload, "task_id": task_id, "batch_id": task["batch"],
+        payload = _stored_task(task["payload"])
+        view: TaskView = {
+            "task_version": payload.task_version,
+            "project": payload.project,
+            "instruction": payload.instruction,
+            "model": payload.model,
+            "effort": payload.effort,
+            "allowed_paths": list(payload.allowed_paths),
+            "artifacts": dict(payload.artifacts),
+            "committed_paths": list(payload.committed_paths),
+            "task_id": task_id, "batch_id": task["batch"],
             "revision": task["revision"], "lease_until": task["lease_until"], "updates": instructions,
         }
+        if payload.profile_id is not None:
+            view["profile_id"] = payload.profile_id
+        return view
 
     def renew(self, worker: str, task_id: str, token: str, progress: str) -> ProgressReceipt:
         task = self._owned(worker, task_id, token)
@@ -322,10 +379,10 @@ class _Claims:
             if body == task["result"]:
                 return {"task_id": task_id, "state": task["state"]}
             raise BridgeRejection("A different result was already submitted.")
-        requested = json.loads(task["payload"])
+        requested = _stored_task(task["payload"])
         matching = (
-            result.model == requested.get("model", DEFAULT_MODEL)
-            and result.effort == requested.get("effort", DEFAULT_EFFORT)
+            result.model == requested.model
+            and result.effort == requested.effort
             and bool(result.run_reference)
         )
         if result.outcome == "completed" and not matching:
@@ -386,11 +443,36 @@ class _Claims:
             self._live(task)
             or (allow_terminal and task["state"] in TERMINAL_STATES)
         ):
+            # Every claim-bound operation, including progress renewal, must prove the stored
+            # task is readable before mutating or renewing its lease.
+            _stored_task(task["payload"])
             return task
         raise BridgeRejection("Task claim is invalid, reassigned, expired, or already finished.")
 
     def _live(self, task: sqlite3.Row) -> bool:
         return task["state"] == "claimed" and task["lease_until"] > self._now
+
+
+def validate_batch_identity(batch_id: str, task_count: int) -> None:
+    identifier(batch_id)
+    if not 1 <= task_count <= Parallelism:
+        raise BridgeRejection("A batch must contain 1–6 tasks.")
+
+
+def validate_batch_submission(batch_id: str, tasks: list[Task]) -> list[dict[str, Any]]:
+    validate_batch_identity(batch_id, len(tasks))
+    payloads = []
+    for task in tasks:
+        if not isinstance(task, Task) or getattr(task, "task_version", None) != 2:
+            raise BridgeRejection(
+                LEGACY_TASK_ERROR if not isinstance(task, Task) else "Task wire version must be 2.",
+            )
+        payload = task_wire_payload(task)
+        validated = _stored_task(encoded(payload))
+        if validated.task_version != 2:
+            raise BridgeRejection("Task wire version must be 2.")
+        payloads.append(payload)
+    return payloads
 
 
 class Queue:
@@ -401,10 +483,7 @@ class Queue:
         self._clock = clock
 
     def enqueue(self, batch: str, worker: str, tasks: list[Task], channel: str) -> str:
-        identifier(batch)
-        if not 1 <= len(tasks) <= Parallelism:
-            raise BridgeRejection("A batch must contain 1–6 tasks.")
-        payloads = [task_wire_payload(task) for task in tasks]
+        payloads = validate_batch_submission(batch, tasks)
         fingerprint = hashlib.sha256(encoded([worker, payloads, channel]).encode()).hexdigest()
         with self._store.transaction() as db:
             now = int(self._clock())

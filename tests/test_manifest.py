@@ -30,9 +30,11 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 def _task(index: int) -> Task:
     return Task(
-        role="reviewer",
+        task_version=2,
         project="Example",
         instruction=f"Review task {index}.",
+        model="gpt-6.3-astra",
+        effort="high",
         allowed_paths=["main.py"],
         artifacts={"main.py": "pass\n"},
     )
@@ -172,7 +174,7 @@ class ManifestTests(unittest.TestCase):
             "missing-newline": original.rstrip("\n").encode("utf-8"),
             "nul-byte": original.encode("utf-8").replace(b"\n", b"\x00\n", 1),
             "carriage-return": original.replace("\n", "\r\n", 1).encode("utf-8"),
-            "duplicate-key": original.replace('"version": 1,', '"version": 1,\n  "version": 1,', 1).encode("utf-8"),
+            "duplicate-key": original.replace('"version": 2,', '"version": 2,\n  "version": 2,', 1).encode("utf-8"),
             "invalid-utf8": original.encode("utf-8") + b"\xff\n",
             "not-json": b"{not json}\n",
             "extra-key": (json.dumps({
@@ -180,7 +182,9 @@ class ManifestTests(unittest.TestCase):
             }, indent=2, sort_keys=True) + "\n").encode("utf-8"),
         }
         invalid_object = json.loads(original)
-        invalid_object["version"] = 2
+        invalid_object["version"] = 1
+        cases["old-version"] = (json.dumps(invalid_object, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        invalid_object["version"] = 3
         cases["wrong-version"] = (json.dumps(invalid_object, indent=2, sort_keys=True) + "\n").encode("utf-8")
         invalid_object = json.loads(original)
         invalid_object["tasks"] = []
@@ -279,9 +283,48 @@ class ManifestTests(unittest.TestCase):
             batch_id="batch-1", worker="personal-dot", tasks=[_task(1), _task(2)], channel="none",
         )
 
+    def test_failed_member_blocks_manifest_before_any_file_or_dispatch(self):
+        self.task_paths[1].write_text(json.dumps({
+            "role": "reviewer", "project": "Example", "instruction": "Legacy.",
+            "allowed_paths": ["main.py"], "artifacts": {"main.py": "pass\n"},
+        }), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Legacy task format; prepare and approve a new v2 task."):
+            self.create()
+        self.assertFalse((self.work / MANIFEST_NAME).exists())
+
+        self.task_paths[1].write_text(_task(2).model_dump_json(indent=2), encoding="utf-8")
+        created = self.create()
+        original = self.task_paths[1].read_bytes()
+        self.task_paths[1].write_bytes(original.replace(b"Review task 2.", b"Tampered task 2."))
+        with self.assertRaisesRegex(ValueError, "does not match the approved SHA-256"):
+            self.load(created["sha256"])
+        self.task_paths[1].write_bytes(original)
+        self.assertEqual(len(self.load(created["sha256"]).tasks), 2)
+
+    def test_manifest_rejects_legacy_task_bytes_and_old_manifest_version(self):
+        legacy = json.dumps({
+            "role": "reviewer", "project": "Example", "instruction": "Review.",
+            "allowed_paths": ["main.py"], "artifacts": {"main.py": "pass\n"},
+        })
+        self.task_paths[0].write_text(legacy, encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Legacy task format; prepare and approve a new v2 task."):
+            self.create()
+        self.assertFalse((self.work / MANIFEST_NAME).exists())
+
+        self.task_paths[0].write_text(_task(1).model_dump_json(indent=2), encoding="utf-8")
+        created = self.create()
+        path = self.work / MANIFEST_NAME
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        manifest["version"] = 1
+        raw = (json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        digest = self.write_raw_manifest(raw)
+        with self.assertRaisesRegex(ValueError, "Manifest version must be 2"):
+            self.load(digest)
+        self.assertNotEqual(created["sha256"], digest)
+
     def test_profile_tasks_roundtrip_and_duplicate_task_keys_are_rejected(self):
         profiled = Task(
-            role="analyst", project="Example", instruction="Analyze.", model="example-model-v2",
+            task_version=2, project="Example", instruction="Analyze.", model="example-model-v2",
             effort="medium", profile_id="paper-compare", allowed_paths=["main.py"], artifacts={"main.py": "pass\n"},
         )
         self.task_paths[0].write_text(profiled.model_dump_json(indent=2), encoding="utf-8")
