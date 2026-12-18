@@ -4,24 +4,22 @@ import json
 import sqlite3
 import subprocess
 import sys
-import time
 from pathlib import Path
 from typing import get_args
 
+from . import runtime
 from ._encoding import MAX_TASK_BYTES
-from ._storage import _Store
-from ._subscriptions import EventSubscriptions
 from .config import Config, resolve_config_path
-from .dispatcher import Dispatcher
+from .dispatcher import DispatcherOperations
 from .doctor import diagnose, render_text
 from .errors import BridgeError
-from .doorbell import Channel, Doorbell
+from .doorbell import Channel
 from .manifest import create_manifest, load_approved_manifest
 from .model_catalog import load_bundled_catalog, visible_models
 from .prepare import prepare_tasks, require_private_workspace, save_workspace
 from .prepare_inputs import git_source, load_task_specs, selector_fields, single_spec
-from .queue import AdmittedBatch, Queue, Task, admit_batch, parse_task_json, validate_batch_identity
-from .server import dispatcher_server, worker_server
+from .queue import AdmittedBatch, Task, admit_batch, parse_task_json, validate_batch_identity
+from .server import dispatcher_server
 
 
 _WIRE_CHUNK_BYTES = 64 * 1024
@@ -87,7 +85,7 @@ def load_dispatch_tasks(args) -> list[Task]:
     return tasks
 
 
-async def dispatch(args, dispatcher: Dispatcher, tasks: list[Task] | None = None):
+async def dispatch(args, dispatcher: DispatcherOperations, tasks: list[Task] | None = None):
     if tasks is None:
         batch = _load_dispatch_batch(args)
         return await dispatcher.send_admitted(batch, args.worker, channel=args.channel)
@@ -285,33 +283,26 @@ def main():
         else:
             config_path = Path(resolve_config_path(args.config))
         config = Config.load(config_path)
-        clock = time.time
-        dispatch_batch = _load_dispatch_batch(args) if args.command == "dispatch" else None
-        store = _Store(config.database)
-        queue = Queue(store, config.lease_seconds, clock=clock)
-        events = EventSubscriptions(store, clock=clock)
         if args.command == "worker":
-            if not 1 <= args.port <= 65535:
-                raise ValueError("Port must be between 1 and 65535.")
-            worker_server(queue, config, args.port, events=events, oauth=args.oauth, host=args.host).run(transport="streamable-http")
+            runtime.build_worker_server(config, args.port, oauth=args.oauth, host=args.host).run(transport="streamable-http")
+            return
+        dispatch_batch = _load_dispatch_batch(args) if args.command == "dispatch" else None
+        dispatcher = runtime.select_dispatcher(config)
+        if args.command == "dispatcher":
+            dispatcher_server(dispatcher).run(transport="stdio")
+        elif dispatch_batch is not None:
+            print(json.dumps(
+                asyncio.run(dispatcher.send_admitted(dispatch_batch, args.worker, channel=args.channel)),
+                ensure_ascii=False, indent=2,
+            ))
+        elif args.command == "submit":
+            print(json.dumps(
+                asyncio.run(dispatcher.batch_send(**send_args)),
+                ensure_ascii=False, indent=2,
+            ))
         else:
-            bell = Doorbell(store, config, clock=clock, events=events)
-            dispatcher = Dispatcher(queue, config, doorbell=bell)
-            if args.command == "dispatcher":
-                dispatcher_server(dispatcher).run(transport="stdio")
-            elif dispatch_batch is not None:
-                print(json.dumps(
-                    asyncio.run(dispatcher.send_admitted(dispatch_batch, args.worker, channel=args.channel)),
-                    ensure_ascii=False, indent=2,
-                ))
-            elif args.command == "submit":
-                print(json.dumps(
-                    asyncio.run(dispatcher.batch_send(**send_args)),
-                    ensure_ascii=False, indent=2,
-                ))
-            else:
-                status = dispatcher.batch_status(args.batch_id, wait=args.wait)
-                print(json.dumps(status, ensure_ascii=False, indent=2))
+            status = dispatcher.batch_status(args.batch_id, wait=args.wait)
+            print(json.dumps(status, ensure_ascii=False, indent=2))
     except (OSError, ValueError, sqlite3.Error, subprocess.TimeoutExpired) as error:
         if args.json_errors:
             if isinstance(error, BridgeError):

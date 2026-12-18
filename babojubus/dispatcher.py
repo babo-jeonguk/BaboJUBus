@@ -1,6 +1,6 @@
 import asyncio
 import time
-from typing import TypedDict, get_args
+from typing import Protocol, TypedDict, get_args
 
 from pydantic import TypeAdapter
 
@@ -14,6 +14,28 @@ BatchSubmission = TypedDict("BatchSubmission", {"batch_id": str, "notification":
 ChangeDelivery = TypedDict("ChangeDelivery", {"notifications": list[DeliveryReceipt]})
 
 _instruction_adapter = TypeAdapter(Instruction)
+
+
+class DispatcherOperations(Protocol):
+    async def batch_send(
+        self, batch_id: str, worker: str, tasks: list[Task], *, channel: Channel,
+    ) -> BatchSubmission: ...
+
+    async def send_admitted(
+        self, batch: AdmittedBatch, worker: str, *, channel: Channel,
+    ) -> BatchSubmission: ...
+
+    async def ring_doorbell(
+        self, batch_id: str, worker: str, request_id: str, *, channel: Channel,
+    ) -> DeliveryReceipt: ...
+
+    async def add_instruction(
+        self, task_id: str, request_id: str, instruction: Instruction,
+    ) -> ChangeDelivery: ...
+
+    async def reassign_task(self, task_id: str, request_id: str, worker: str) -> ChangeDelivery: ...
+
+    def batch_status(self, batch_id: str, *, wait: int = 0) -> BatchStatus: ...
 
 
 class Dispatcher:

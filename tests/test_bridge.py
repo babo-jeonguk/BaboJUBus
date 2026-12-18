@@ -444,6 +444,74 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(stored["state"], "completed")
             self.assertEqual((stored["result"]["model"], stored["result"]["effort"]), ("example-model-v2", "medium"))
 
+    async def test_failed_notification_then_worker_completion_and_fresh_cli_status(self):
+        detail = "No SMTP credential is configured for this Dot's ChatGPT owner address."
+        config_path = self.root / "config.json"
+        config_path.write_text(json.dumps({
+            "database": self.config.database,
+            "workers": {
+                "dot": {
+                    "token_env": "DOT_TEST_TOKEN", "oauth_subject": "test-dot",
+                    "dot_email": "receiver@workspace.dotmail.com", "owner_email": "owner@example.com",
+                },
+                "other": {"token_env": "OTHER_TEST_TOKEN"},
+            },
+            "smtp": {"host": "smtp.example.com", "password_env_by_sender": {}},
+        }), encoding="utf-8")
+        task_file = self.root / "task.json"
+        task_file.write_text(SAMPLE.model_dump_json(), encoding="utf-8")
+        cli = [sys.executable, "-m", "babojubus", "--config", str(config_path)]
+        dispatched = await asyncio.to_thread(
+            subprocess.run,
+            [*cli, "dispatch", "notify-fail", "--worker", "dot", "--channel", "auto", "--task", str(task_file)],
+            text=True, capture_output=True, timeout=15,
+        )
+        self.assertEqual(dispatched.returncode, 0, dispatched.stderr)
+        receipt = json.loads(dispatched.stdout)
+        self.assertEqual(receipt["batch_id"], "notify-fail")
+        self.assertEqual(receipt["notification"]["state"], "failed")
+        self.assertEqual(receipt["notification"]["detail"], detail)
+
+        result = {
+            "outcome": "completed", "body": "No defects found.",
+            "model": SAMPLE.model, "effort": SAMPLE.effort, "run_reference": "run-bridge-1",
+        }
+        with patch.dict(os.environ, {"DOT_TEST_TOKEN": TOKEN, "OTHER_TEST_TOKEN": OTHER}):
+            app = worker_server(self.queue, self.config, 8731, events=self.events).streamable_http_app()
+        headers = {"Authorization": f"Bearer {TOKEN}"}
+        async with app.router.lifespan_context(app), sdk_http_client(
+            app, "http://localhost:8731/mcp", headers=headers,
+        ) as worker:
+            claimed = await worker.call_tool("bridge_claim_tasks", {"batch_id": "notify-fail"})
+            self.assertFalse(claimed.is_error)
+            claim, = claimed.structured_content["tasks"]
+            keys = {name: claim[name] for name in ("task_id", "claim_token")}
+            fetched = await worker.call_tool("bridge_get_task", keys)
+            self.assertFalse(fetched.is_error)
+            self.assertEqual(fetched.structured_content["instruction"], SAMPLE.instruction)
+            accepted = await worker.call_tool("bridge_submit_result", {
+                **keys, "revision": claim["revision"], "result": result,
+            })
+            self.assertFalse(accepted.is_error)
+            self.assertEqual(accepted.structured_content, {"task_id": claim["task_id"], "state": "completed"})
+
+        status = await asyncio.to_thread(
+            subprocess.run, [*cli, "status", "notify-fail", "--wait", "1"],
+            text=True, capture_output=True, timeout=15,
+        )
+        self.assertEqual(status.returncode, 0, status.stderr)
+        snapshot = json.loads(status.stdout)
+        task, = snapshot["tasks"]
+        self.assertEqual(
+            (task["task_id"], task["worker"], task["state"], task["result"]),
+            (claim["task_id"], "dot", "completed", result),
+        )
+        notification, = snapshot["notifications"]
+        self.assertEqual(
+            (notification["id"], notification["state"], notification["detail"]),
+            (receipt["notification"]["id"], "failed", detail),
+        )
+
     async def test_worker_subscribes_and_dispatcher_sends_mcp_event(self):
         callback = ScriptedCallback()
         events = EventSubscriptions(self.store, clock=time.time, callback=callback)
