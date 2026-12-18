@@ -19,7 +19,7 @@ from pydantic import AnyHttpUrl, Field
 from ._identity import authenticated_worker
 from ._subscriptions import EventSubscriptions
 from .config import Config, oauth_workers, worker_tokens
-from .dispatcher import Dispatcher
+from .dispatcher import DispatcherOperations
 from .doorbell import Channel
 from .errors import BridgeRejection
 from .mcp_events import EventsMCPServer
@@ -152,7 +152,7 @@ class OAuthVerifier:
         )
 
 
-def dispatcher_server(dispatcher: Dispatcher) -> MCPServer:
+def dispatcher_server(dispatcher: DispatcherOperations) -> MCPServer:
     server = MCPServer("dot-bridge dispatcher", instructions=DISPATCHER_INSTRUCTIONS)
 
     @server.tool(annotations=IDEMPOTENT_NOTIFICATION)

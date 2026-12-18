@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
 from babojubus import __main__ as cli
+from babojubus import runtime
 from babojubus.dispatcher import Dispatcher
 from babojubus.manifest import (
     MANIFEST_NAME,
@@ -288,8 +289,9 @@ class ManifestTests(unittest.TestCase):
         ]
         dry_stdout = io.StringIO()
         with patch.object(sys, "argv", [*argv, "--dry-run"]), redirect_stdout(dry_stdout), \
+                patch.object(runtime, "select_dispatcher", side_effect=AssertionError("Dry run selected dispatcher")), \
                 patch.object(cli.Config, "load", side_effect=AssertionError("Dry run loaded config")), \
-                patch.object(cli, "_Store", side_effect=AssertionError("Dry run opened a queue")):
+                patch.object(runtime, "_Store", side_effect=AssertionError("Dry run opened a queue")):
             cli.main()
         projection = json.loads(dry_stdout.getvalue())["send_args"]
 
@@ -317,7 +319,7 @@ class ManifestTests(unittest.TestCase):
         with patch.object(sys, "argv", argv), redirect_stdout(io.StringIO()), \
                 patch.object(cli.Parser, "parse_args", keep_args), \
                 patch.object(cli.Config, "load", side_effect=load_after_changes) as load, \
-                patch.object(cli.Dispatcher, "batch_send", new_callable=AsyncMock) as dispatch:
+                patch.object(runtime.Dispatcher, "batch_send", new_callable=AsyncMock) as dispatch:
             dispatch.return_value = {"batch_id": "batch-1"}
             cli.main()
         load.assert_called_once_with(self.config)

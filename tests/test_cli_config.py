@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
 from babojubus import __main__ as cli
+from babojubus import runtime
 from babojubus.config import resolve_config_path
 from babojubus.queue import Task
 
@@ -56,7 +57,7 @@ class CliConfigTests(unittest.TestCase):
                     patch.dict(os.environ, {"BABOJUBUS_CONFIG": "relative/config.json"}),
                     patch.object(Path, "home", Mock(side_effect=RuntimeError("home directory is unavailable"))),
                     patch.object(cli, "resolve_config_path", resolver),
-                    patch.object(cli, "_Store", store),
+                    patch.object(runtime, "_Store", store),
                 ):
                     code, out, err = self._run_main(["babojubus", "--help"])
             finally:
@@ -85,7 +86,8 @@ class CliConfigTests(unittest.TestCase):
                     patch.dict(os.environ, {"BABOJUBUS_CONFIG": "relative/config.json"}),
                     patch.object(Path, "home", Mock(side_effect=RuntimeError("home directory is unavailable"))),
                     patch.object(cli, "resolve_config_path", resolver),
-                    patch.object(cli, "_Store", store),
+                    patch.object(runtime, "_Store", store),
+                    patch.object(runtime, "select_dispatcher", side_effect=AssertionError("selected dispatcher")),
                     patch.object(cli, "prepare_tasks", Mock(return_value=(task,))),
                 ):
                     code, out, err = self._run_main([
@@ -108,7 +110,7 @@ class CliConfigTests(unittest.TestCase):
                 store = Mock(side_effect=AssertionError("opened storage before validating the config"))
                 with (
                     patch.dict(os.environ, {"BABOJUBUS_CONFIG": "relative/config.json"}),
-                    patch.object(cli, "_Store", store),
+                    patch.object(runtime, "_Store", store),
                 ):
                     code, out, err = self._run_main(["babojubus", *command])
 
@@ -137,7 +139,7 @@ class CliConfigTests(unittest.TestCase):
                     store = Mock(side_effect=AssertionError("opened storage before validating the config"))
                     with (
                         patch.dict(os.environ, {"BABOJUBUS_CONFIG": str(fallback)}),
-                        patch.object(cli, "_Store", store),
+                        patch.object(runtime, "_Store", store),
                     ):
                         code, out, err = self._run_main(["babojubus", "--config", str(selected), *command])
 
@@ -163,7 +165,7 @@ class CliConfigTests(unittest.TestCase):
                 os.chdir(tmp_path)
                 expected_database = Path.cwd() / "selected.sqlite"
                 resolver = Mock(wraps=resolve_config_path)
-                store = Mock(wraps=cli._Store)
+                store = Mock(wraps=runtime._Store)
                 dispatcher_server = Mock()
                 worker_server = Mock()
                 deliver = AsyncMock(return_value={"state": "disabled"})
@@ -172,11 +174,11 @@ class CliConfigTests(unittest.TestCase):
                     with ExitStack() as stack:
                         stack.enter_context(patch.dict(os.environ, {"BABOJUBUS_CONFIG": "relative/config.json"}))
                         stack.enter_context(patch.object(cli, "resolve_config_path", resolver))
-                        stack.enter_context(patch.object(cli, "_Store", store))
+                        stack.enter_context(patch.object(runtime, "_Store", store))
                         stack.enter_context(patch.object(cli, "dispatcher_server", dispatcher_server))
-                        stack.enter_context(patch.object(cli, "worker_server", worker_server))
-                        stack.enter_context(patch.object(cli.Doorbell, "deliver", deliver))
-                        stack.enter_context(patch.object(cli.Dispatcher, "batch_status", batch_status))
+                        stack.enter_context(patch.object(runtime, "worker_server", worker_server))
+                        stack.enter_context(patch.object(runtime.Doorbell, "deliver", deliver))
+                        stack.enter_context(patch.object(runtime.Dispatcher, "batch_status", batch_status))
                         stdin = b""
                         if command[0] == "dispatch":
                             stdin = json.dumps({
@@ -230,7 +232,7 @@ class CliConfigTests(unittest.TestCase):
                 detail = "알림을 보냈습니다."
                 receipt = {"batch_id": "batch", "notification": {"detail": detail}}
                 with patch.object(
-                    cli.Doorbell, "deliver", new_callable=AsyncMock, return_value=receipt["notification"],
+                    runtime.Doorbell, "deliver", new_callable=AsyncMock, return_value=receipt["notification"],
                 ) as deliver:
                     code, dispatched, err = self._run_main(
                         [*argv, "dispatch", "batch", "--worker", "dot"], stdin=prepared.encode("utf-8"), encoding=encoding,
@@ -248,7 +250,7 @@ class CliConfigTests(unittest.TestCase):
 
                 body = "검토 결과입니다."
                 status = {"batch_id": "batch", "tasks": [{"result": {"body": body}}]}
-                with patch.object(cli.Dispatcher, "batch_status", return_value=status):
+                with patch.object(runtime.Dispatcher, "batch_status", return_value=status):
                     code, reported, err = self._run_main([*argv, "status", "batch"], encoding=encoding)
                 self.assertIsNone(code)
                 self.assertEqual(err, "")

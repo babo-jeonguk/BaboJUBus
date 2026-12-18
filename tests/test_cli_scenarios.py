@@ -101,7 +101,7 @@ class CliScenarios(unittest.TestCase):
         return path
 
     def test_diagnostics_are_local_and_redacted(self):
-        with patch("babojubus.__main__._Store", side_effect=AssertionError), patch("socket.socket.connect", side_effect=AssertionError):
+        with patch("babojubus.runtime._Store", side_effect=AssertionError), patch("socket.socket.connect", side_effect=AssertionError):
             missing = self.cli("doctor", "--json", exit_code=1)
             self.assertEqual(missing["checks"][0]["code"], "CONFIG_MISSING")
             self.write_config(workers={"dot": {"secret": "hidden"}})
@@ -155,7 +155,7 @@ class CliScenarios(unittest.TestCase):
             fixture = json.dumps({"workers": workers, "oauth": endpoints})
             with patch.object(Path, "read_text", return_value=fixture), \
                     patch("socket.socket.connect", side_effect=AssertionError("Unexpected network operation")), \
-                    patch("babojubus.__main__._Store", side_effect=AssertionError("Doctor opened the queue")):
+                    patch("babojubus.runtime._Store", side_effect=AssertionError("Doctor opened the queue")):
                 report = self.cli("doctor", "--json", exit_code=0 if ids else 1)
                 text = io.StringIO()
                 with patch.object(sys, "argv", ["babojubus", "--config", str(self.config), "doctor"]), \
@@ -228,7 +228,7 @@ class CliScenarios(unittest.TestCase):
         self.write_config(workers={"dot": {}})
         self.assertEqual(self.cli("status", "missing", exit_code=2)["error"]["code"], "UNKNOWN_BATCH")
 
-        with patch("babojubus.__main__._Store", side_effect=sqlite3.Error("hidden")):
+        with patch("babojubus.runtime._Store", side_effect=sqlite3.Error("hidden")):
             self.assertEqual(self.cli("status", "b", exit_code=2)["error"]["code"], "DATABASE_ERROR")
         args = ("prepare", "--repo", self.root, "--project", "demo", "--model", "gpt-6.2-astra",
                 "--instruction-file", self.root / "missing", "--base", "HEAD", "--include=a")
@@ -937,7 +937,7 @@ class CliScenarios(unittest.TestCase):
         self.assertEqual(status["tasks"][0]["state"], "queued")
 
     def test_models_command_lists_catalog_without_config(self):
-        with patch("babojubus.__main__._Store", side_effect=AssertionError("Opened queue")):
+        with patch("babojubus.runtime._Store", side_effect=AssertionError("Opened queue")):
             report = self.cli("models", "--json")
         self.assertEqual(report["source"]["kind"], "codex-bundled")
         self.assertEqual(report["source"]["version"], "0.178.0")
@@ -1167,7 +1167,7 @@ class CliScenarios(unittest.TestCase):
     def test_raw_dispatch_config_and_duplicate_stdin_precedence(self):
         common = ("dispatch", "batch", "--worker", "unknown", "--task", "-", "--task", "-")
         with patch("babojubus.__main__._read_wire_source", side_effect=AssertionError("Read a task")), \
-                patch("babojubus.__main__._Store", side_effect=AssertionError("Opened the store")):
+                patch("babojubus.runtime._Store", side_effect=AssertionError("Opened the store")):
             self.assertEqual(self.cli(*common, exit_code=2)["error"]["code"], "CONFIG_INVALID")
             self.write_config(workers={"dot": {}})
             self.assertEqual(self.cli(*common, exit_code=2, json_errors=False), "Read at most one task from stdin.\n")
@@ -1231,7 +1231,7 @@ class CliScenarios(unittest.TestCase):
         submit = ("submit", "batch", *bindings, "--approved-sha256", approved_sha)
         payloads = [json.loads(data) for data in originals]
         with patch("babojubus.__main__.Config.load", side_effect=AssertionError("Read config")), \
-                patch("babojubus.__main__._Store", side_effect=AssertionError("Opened the store")):
+                patch("babojubus.runtime._Store", side_effect=AssertionError("Opened the store")):
             self.assertEqual(self.cli(*submit, "--dry-run")["tasks"], payloads)
 
         def canonical(value):
@@ -1257,7 +1257,7 @@ class CliScenarios(unittest.TestCase):
             return {"id": notification_id, "state": "disabled"}
 
         raw = ("dispatch", "batch", "--worker", "dot", "--channel", "none")
-        with patch("babojubus.__main__.Doorbell.deliver", new=fake_deliver), \
+        with patch("babojubus.runtime.Doorbell.deliver", new=fake_deliver), \
                 patch.object(_Store, "transaction", new=record_transaction), \
                 patch.object(_notifications, "reserve", wraps=_notifications.reserve) as reserve:
             receipts = []
