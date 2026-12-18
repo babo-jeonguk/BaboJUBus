@@ -18,8 +18,9 @@ from .errors import BridgeError
 from .doorbell import Channel, Doorbell
 from .manifest import create_manifest, load_approved_manifest
 from .model_catalog import load_bundled_catalog, visible_models
-from .prepare import GitSource, load_task_specs, prepare_task, prepare_tasks, require_private_workspace, save_workspace
-from .queue import Queue, Task, parse_task_json, validate_batch_identity, validate_batch_submission
+from .prepare import prepare_tasks, require_private_workspace, save_workspace
+from .prepare_inputs import git_source, load_task_specs, selector_fields, single_spec
+from .queue import AdmittedBatch, Queue, Task, admit_batch, parse_task_json, validate_batch_identity
 from .server import dispatcher_server, worker_server
 
 
@@ -63,24 +64,33 @@ def _read_wire_source(source: str, limit: int) -> bytes:
         return _read_bounded_binary(handle, limit)
 
 
-def load_dispatch_tasks(args) -> list[Task]:
+def _read_dispatch_tasks(args) -> list[Task]:
     sources = args.task or ["-"]
     validate_batch_identity(args.batch_id, len(sources))
     if sources.count("-") > 1:
         raise ValueError("Read at most one task from stdin.")
     if "-" in sources and hasattr(sys.stdin, "reconfigure"):
         sys.stdin.reconfigure(encoding="utf-8")
-    tasks = [
+    return [
         parse_task_json(_read_wire_source(source, MAX_TASK_BYTES))
         for source in sources
     ]
-    validate_batch_submission(args.batch_id, tasks)
+
+
+def _load_dispatch_batch(args) -> AdmittedBatch:
+    return admit_batch(args.batch_id, _read_dispatch_tasks(args))
+
+
+def load_dispatch_tasks(args) -> list[Task]:
+    tasks = _read_dispatch_tasks(args)
+    admit_batch(args.batch_id, tasks)
     return tasks
 
 
 async def dispatch(args, dispatcher: Dispatcher, tasks: list[Task] | None = None):
     if tasks is None:
-        tasks = load_dispatch_tasks(args)
+        batch = _load_dispatch_batch(args)
+        return await dispatcher.send_admitted(batch, args.worker, channel=args.channel)
     return await dispatcher.batch_send(args.batch_id, args.worker, tasks, channel=args.channel)
 
 
@@ -219,39 +229,26 @@ def main():
                 if not args.output_workspace:
                     prepare.error("--tasks-file requires --output-workspace.")
             else:
-                if args.profile is not None and (args.model is not None or args.effort is not None):
-                    prepare.error("--profile cannot be combined with --model or --effort.")
-                if args.profile is None and args.model is None:
-                    if args.effort is not None:
-                        prepare.error("--effort requires --model NAME.")
-                    prepare.error("Choose --profile NAME or --model NAME.")
+                try:
+                    selectors = selector_fields(args.profile, args.model, args.effort)
+                except ValueError as error:
+                    prepare.error(str(error))
                 missing = ["--" + name.replace("_", "-") for name in required if getattr(args, name) is None]
                 if missing:
                     prepare.error("the following arguments are required: " + ", ".join(missing))
-            if args.at is not None and (args.base is not None or args.head is not None):
-                prepare.error("--at cannot be combined with --base or --head.")
-            if args.at is None and args.base is None:
-                if args.head is not None:
-                    prepare.error("--head requires --base.")
-                prepare.error("Choose --at REF or --base REF.")
-            if args.at is not None:
-                source = GitSource(args.repo, args.at, args.at, single_commit=True)
-            else:
-                source = GitSource(args.repo, args.base, "HEAD" if args.head is None else args.head)
+            try:
+                source = git_source(args.repo, at=args.at, base=args.base, head=args.head)
+            except ValueError as error:
+                prepare.error(str(error))
             if args.output_workspace:
                 require_private_workspace()
             if args.tasks_file is not None:
-                tasks = prepare_tasks(
-                    source, load_task_specs(args.tasks_file),
-                    profiles_file=args.profiles_file, config=args.config,
-                )
+                specs = load_task_specs(args.tasks_file)
             else:
-                tasks = (prepare_task(
-                    args.repo, args.project, args.instruction_file, args.include,
-                    profile=args.profile, model=args.model, effort=args.effort,
-                    base=args.base, head=args.head, at=args.at,
-                    attachments=args.artifact, profiles_file=args.profiles_file, config=args.config,
+                specs = (single_spec(
+                    args.project, args.instruction_file, args.include, args.artifact, selectors,
                 ),)
+            tasks = prepare_tasks(source, specs, profiles_file=args.profiles_file, config=args.config)
             if args.output_workspace:
                 files = save_workspace(tasks)
                 work = str(files[0].parent)
@@ -289,7 +286,7 @@ def main():
             config_path = Path(resolve_config_path(args.config))
         config = Config.load(config_path)
         clock = time.time
-        dispatch_tasks = load_dispatch_tasks(args) if args.command == "dispatch" else None
+        dispatch_batch = _load_dispatch_batch(args) if args.command == "dispatch" else None
         store = _Store(config.database)
         queue = Queue(store, config.lease_seconds, clock=clock)
         events = EventSubscriptions(store, clock=clock)
@@ -302,9 +299,9 @@ def main():
             dispatcher = Dispatcher(queue, config, doorbell=bell)
             if args.command == "dispatcher":
                 dispatcher_server(dispatcher).run(transport="stdio")
-            elif args.command == "dispatch":
+            elif dispatch_batch is not None:
                 print(json.dumps(
-                    asyncio.run(dispatch(args, dispatcher, dispatch_tasks)),
+                    asyncio.run(dispatcher.send_admitted(dispatch_batch, args.worker, channel=args.channel)),
                     ensure_ascii=False, indent=2,
                 ))
             elif args.command == "submit":

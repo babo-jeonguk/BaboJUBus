@@ -1,3 +1,5 @@
+import asyncio
+import hashlib
 import io
 import json
 import os
@@ -9,16 +11,21 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from contextlib import chdir, closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from babojubus.__main__ import main
+from babojubus.__main__ import dispatch, main
+from babojubus._storage import _Store
+from babojubus._subscriptions import EventSubscriptions
 from babojubus.config import Config
+from babojubus.dispatcher import Dispatcher
+from babojubus.doorbell import Doorbell
 from babojubus.manifest import MAX_TASK_BYTES
 from babojubus.model_catalog import parse_model_catalog
-from babojubus.prepare import DIFF_ARTIFACT, save_workspace
-from babojubus.queue import Task
+from babojubus.prepare import DIFF_ARTIFACT, prepare_task, save_workspace
+from babojubus.queue import Queue, Task, _notifications, encoded, task_wire_payload
 from babojubus.server import OAuthVerifier
 from tests.test_skill_bundle import _init_tiny_repo, _isolated_git_env
 
@@ -226,7 +233,7 @@ class CliScenarios(unittest.TestCase):
         args = ("prepare", "--repo", self.root, "--project", "demo", "--model", "gpt-6.2-astra",
                 "--instruction-file", self.root / "missing", "--base", "HEAD", "--include=a")
         self.assertEqual(self.cli(*args, exit_code=2)["error"]["code"], "IO_ERROR")
-        with patch("babojubus.prepare._run_bounded", side_effect=subprocess.TimeoutExpired("git", 30)):
+        with patch("babojubus.bounded_capture.run", side_effect=subprocess.TimeoutExpired("git", 30)):
             self.assertEqual(self.cli(*args, "--instruction-file", self.config, exit_code=2)["error"]["code"], "GIT_TIMEOUT")
 
     def test_cli_rejects_legacy_and_unknown_storage_without_mutation(self):
@@ -308,9 +315,9 @@ class CliScenarios(unittest.TestCase):
             "instruction_file": "second.md", "include": ["shared.py", "other.py"],
         }
         spec_path.write_text(json.dumps([first, second, {**second, "include": ["other.py"]}] * 2), encoding="utf-8")
-        from babojubus import prepare as prepare_module
+        from babojubus import bounded_capture
 
-        original_run = prepare_module._run_bounded
+        original_run = bounded_capture.run
         ref_lookups = []
 
         def move_ref_after_pin(command, **kwargs):
@@ -325,7 +332,7 @@ class CliScenarios(unittest.TestCase):
             return result
 
         args = ("prepare", "--repo", repo, "--base", "HEAD~1", "--tasks-file", spec_path, "--output-workspace")
-        with patch("babojubus.prepare._run_bounded", side_effect=move_ref_after_pin), \
+        with patch("babojubus.bounded_capture.run", side_effect=move_ref_after_pin), \
                 patch.object(tempfile, "tempdir", str(self.root)):
             result = self.cli(*args)
         self.assertEqual(ref_lookups, ["HEAD~1^{commit}", "HEAD^{commit}"])
@@ -361,17 +368,17 @@ class CliScenarios(unittest.TestCase):
         ).strip()
         request = self.root / "review.md"
         request.write_text("Design check.", encoding="utf-8")
-        from babojubus import prepare as prepare_module
+        from babojubus import bounded_capture
 
         lookups = []
-        original_run = prepare_module._run_bounded
+        original_run = bounded_capture.run
 
         def count_refs(command, **kwargs):
             if "--verify" in command:
                 lookups.append(command[-1])
             return original_run(command, **kwargs)
 
-        with patch("babojubus.prepare._run_bounded", side_effect=count_refs):
+        with patch("babojubus.bounded_capture.run", side_effect=count_refs):
             task = self.cli(
                 "prepare", "--repo", repo, "--project", "example", "--profile", "design-checker",
                 "--instruction-file", request, "--at", "HEAD", "--include", "app.py",
@@ -416,6 +423,77 @@ class CliScenarios(unittest.TestCase):
         )
 
     @unittest.skipUnless(os.name == "posix", "POSIX workspace writing")
+    def test_prepare_entry_points_share_task_bytes_and_ref_selection(self):
+        repo = _init_tiny_repo(self.root, commits=2)
+        instruction = self.root / "request.md"
+        instruction.write_text("변경 리뷰", encoding="utf-8")
+        attachment = self.root / "review=notes.md"
+        attachment.write_text("검토 메모", encoding="utf-8")
+        spec_file = self.root / "spec.json"
+        spec = {
+            "project": "example", "model": "gpt-6.2-astra", "instruction_file": instruction.name,
+            "include": ["app.py"], "artifacts": [{"path": "notes.md", "file": attachment.name}],
+        }
+        spec_file.write_text(json.dumps([spec]), encoding="utf-8")
+        common = ("prepare", "--repo", repo)
+        single = (
+            "--project", "example", "--model", spec["model"], "--instruction-file", instruction,
+            "--include", "app.py", "--artifact", f"notes.md={attachment}",
+        )
+        for refs, kwargs in (
+            (("--base", "HEAD~1"), {"base": "HEAD~1"}),
+            (("--at", "HEAD"), {"at": "HEAD"}),
+        ):
+            with self.subTest(refs=refs), patch.object(tempfile, "tempdir", str(self.root)):
+                task = prepare_task(
+                    repo, "example", instruction, ["app.py"], model=spec["model"],
+                    attachments=[f"notes.md={attachment}"], **kwargs,
+                )
+                stdout_task = self.cli(*common, *refs, *single)
+                single_work = self.cli(*common, *refs, *single, "--output-workspace")
+                batch_work = self.cli(*common, *refs, "--tasks-file", spec_file, "--output-workspace")
+                expected = (task.model_dump_json(indent=2) + "\n").encode("utf-8")
+                self.assertEqual(stdout_task, json.loads(expected))
+                self.assertEqual(Path(single_work["task"]).read_bytes(), expected)
+                self.assertEqual(Path(batch_work["tasks"][0]).read_bytes(), expected)
+                self.assertEqual(task.effort, "low")
+                self.assertEqual(task.artifacts["notes.md"], "검토 메모")
+                diff = task.artifacts[DIFF_ARTIFACT]
+                if "at" in kwargs:
+                    self.assertEqual(diff.splitlines()[0].split()[-1], diff.splitlines()[1].split()[-1])
+                else:
+                    self.assertIn("diff --git a/app.py b/app.py", diff)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX workspace writing")
+    def test_prepare_adapter_errors_precede_reads_and_workspace_creation(self):
+        repo = self.root / "missing-repo"
+        spec_file = self.root / "spec.json"
+        spec_file.write_text("[{", encoding="utf-8")
+        common = ("prepare", "--repo", repo)
+        batch = ("--tasks-file", spec_file, "--output-workspace")
+        with patch.object(tempfile, "tempdir", str(self.root)):
+            selector = self.cli(*common, "--effort", "high", "--at", "HEAD", "--head", "HEAD",
+                                exit_code=2, json_errors=False)
+            self.assertTrue(selector.endswith("--effort requires --model NAME.\n"))
+            ref = self.cli(*common, *batch, "--at", "HEAD", "--head", "HEAD", exit_code=2, json_errors=False)
+            self.assertTrue(ref.endswith("--at cannot be combined with --base or --head.\n"))
+            self.assertEqual(self.cli(*common, *batch, "--at", "HEAD", exit_code=2)["error"]["code"], "INVALID_INPUT")
+            spec = {
+                "project": "example", "model": "gpt-6.2-astra", "instruction_file": "missing.md",
+                "include": ["../outside"], "effort": None,
+            }
+            spec_file.write_text(json.dumps([spec]), encoding="utf-8")
+            self.assertIn("effort must not be null", self.cli(
+                *common, *batch, "--at", "HEAD", exit_code=2, json_errors=False,
+            ))
+            spec.pop("effort")
+            spec_file.write_text(json.dumps([spec]), encoding="utf-8")
+            self.assertIn("normalized project-relative file paths", self.cli(
+                *common, *batch, "--at", "HEAD", exit_code=2, json_errors=False,
+            ))
+        self.assertEqual(list(self.root.glob("babojubus-*")), [])
+
+    @unittest.skipUnless(os.name == "posix", "POSIX workspace writing")
     def test_prepare_batch_rejects_invalid_inputs_before_publication(self):
         repo = _init_tiny_repo(self.root)
         spec_path = self.root / "tasks.json"
@@ -440,7 +518,10 @@ class CliScenarios(unittest.TestCase):
                 self.assertEqual(list(self.root.glob("babojubus-*")), [])
             spec_path.write_text(json.dumps([spec]), encoding="utf-8")
             result = self.cli(*args, "--output-workspace")
+            spec_path.write_text(json.dumps([spec] * 6), encoding="utf-8")
+            six = self.cli(*args, "--output-workspace")
         self.assertEqual(result["tasks"], [str(Path(result["work"]) / "task-1.json")])
+        self.assertEqual(six["tasks"], [str(Path(six["work"]) / f"task-{i}.json") for i in range(1, 7)])
         self.assertFalse(self.database.exists())
 
     @unittest.skipUnless(os.name == "posix", "POSIX workspace preparation")
@@ -466,8 +547,8 @@ class CliScenarios(unittest.TestCase):
                 spec_path.write_text(prefix + suffix, encoding="utf-8")
                 with patch.object(Path, "read_bytes", read_spec_only), \
                         patch.object(Path, "read_text", side_effect=AssertionError("Read a source file")), \
-                        patch("babojubus.prepare._run_bounded", side_effect=AssertionError("Ran Git")), \
-                        patch("babojubus.prepare.tempfile.mkdtemp", side_effect=AssertionError("Created workspace")):
+                        patch("babojubus.bounded_capture.run", side_effect=AssertionError("Ran Git")), \
+                        patch("babojubus.private_workspace.tempfile.mkdtemp", side_effect=AssertionError("Created workspace")):
                     self.assertEqual(self.cli(*args, exit_code=2)["error"]["code"], "INVALID_INPUT")
                     self.assertIn(message, self.cli(*args, exit_code=2, json_errors=False))
 
@@ -511,8 +592,8 @@ class CliScenarios(unittest.TestCase):
         with patch("babojubus.prepare.POSIX", False), \
                 patch.object(Path, "read_bytes", side_effect=AssertionError("Read a spec or instruction")), \
                 patch.object(Path, "read_text", side_effect=AssertionError("Read an attachment")), \
-                patch("babojubus.prepare._run_bounded", side_effect=AssertionError("Ran Git")), \
-                patch("babojubus.prepare.tempfile.mkdtemp", side_effect=AssertionError("Created workspace")):
+                patch("babojubus.bounded_capture.run", side_effect=AssertionError("Ran Git")), \
+                patch("babojubus.private_workspace.tempfile.mkdtemp", side_effect=AssertionError("Created workspace")):
             self.assertEqual(self.cli(*prepare, *batch, exit_code=2)["error"]["code"], "INVALID_ARGUMENTS")
             self.assertEqual(self.cli(*prepare, *batch, "--include", "app.py", "--output-workspace",
                                       exit_code=2)["error"]["code"], "INVALID_ARGUMENTS")
@@ -541,8 +622,8 @@ class CliScenarios(unittest.TestCase):
 
         with patch.object(Path, "read_bytes", read_spec_only), \
                 patch.object(Path, "read_text", side_effect=AssertionError("Read an attachment")), \
-                patch("babojubus.prepare._run_bounded", side_effect=AssertionError("Ran Git")), \
-                patch("babojubus.prepare.tempfile.mkdtemp", side_effect=AssertionError("Created workspace")):
+                patch("babojubus.bounded_capture.run", side_effect=AssertionError("Ran Git")), \
+                patch("babojubus.private_workspace.tempfile.mkdtemp", side_effect=AssertionError("Created workspace")):
             self.assertEqual(self.cli(*args, exit_code=2)["error"]["code"], "INVALID_INPUT")
             self.assertIn("at most 100 allowed paths", self.cli(*args, exit_code=2, json_errors=False))
 
@@ -576,7 +657,7 @@ class CliScenarios(unittest.TestCase):
 
         with note.open("ab") as file:
             file.write(b"a")
-        with patch("babojubus.prepare.tempfile.mkdtemp", side_effect=AssertionError("Created workspace")):
+        with patch("babojubus.private_workspace.tempfile.mkdtemp", side_effect=AssertionError("Created workspace")):
             self.assertEqual(self.cli(*batch, exit_code=2)["error"]["code"], "INVALID_INPUT")
             self.assertIn("Task 2 exceeds the 2 MiB limit", self.cli(*batch, exit_code=2, json_errors=False))
         single = self.cli(*prepare, "--model", "gpt-6.2-astra", "--project", "example", "--include", "app.py",
@@ -602,7 +683,7 @@ class CliScenarios(unittest.TestCase):
 
                 yield Mock(wraps=file, write=write)
 
-        with patch("babojubus.prepare.open", create=True, new=open_with_failed_write):
+        with patch("babojubus.private_workspace.open", create=True, new=open_with_failed_write):
             with self.assertRaisesRegex(OSError, "write unavailable"):
                 save_workspace([task, task], parent=self.root)
         self.assertEqual(list(self.root.iterdir()), [])
@@ -617,7 +698,7 @@ class CliScenarios(unittest.TestCase):
                 path.write_text("Unrelated content", encoding="utf-8")
             return open(path, *args, **kwargs)
 
-        with patch("babojubus.prepare.open", create=True, new=open_with_collision):
+        with patch("babojubus.private_workspace.open", create=True, new=open_with_collision):
             with self.assertRaisesRegex(OSError, "Could not clean up the incomplete prepared workspace") as error:
                 save_workspace([task, task], parent=self.root)
         work, = self.root.iterdir()
@@ -783,7 +864,7 @@ class CliScenarios(unittest.TestCase):
         args = ("prepare", "--repo", self.root, "--base", "HEAD", "--tasks-file", spec, "--output-workspace")
         with patch("babojubus.prepare._PinnedSource", side_effect=AssertionError("Read Git source")), \
                 patch.object(Path, "read_text", side_effect=AssertionError("Read instruction or attachment")), \
-                patch("babojubus.prepare._run_bounded", side_effect=AssertionError("Ran Git")):
+                patch("babojubus.bounded_capture.run", side_effect=AssertionError("Ran Git")):
             diagnostic = self.cli(*args, exit_code=2, json_errors=False)
         self.assertEqual(diagnostic, "Unknown profile: missing.\n")
 
@@ -1023,7 +1104,7 @@ class CliScenarios(unittest.TestCase):
         with patch("babojubus.prepare.load_bundled_catalog", return_value=catalog), \
                 patch("babojubus.prepare._PinnedSource", side_effect=AssertionError("Read Git source")), \
                 patch.object(Path, "read_text", side_effect=AssertionError("Read instruction or attachment")), \
-                patch("babojubus.prepare._run_bounded", side_effect=AssertionError("Ran Git")):
+                patch("babojubus.bounded_capture.run", side_effect=AssertionError("Ran Git")):
             diagnostic = self.cli(
                 "prepare", "--repo", repo, "--base", "HEAD", "--tasks-file", invalid_spec,
                 "--output-workspace", exit_code=2, json_errors=False,
@@ -1083,33 +1164,159 @@ class CliScenarios(unittest.TestCase):
         )
         self.assertFalse(self.database.exists())
 
+    def test_raw_dispatch_config_and_duplicate_stdin_precedence(self):
+        common = ("dispatch", "batch", "--worker", "unknown", "--task", "-", "--task", "-")
+        with patch("babojubus.__main__._read_wire_source", side_effect=AssertionError("Read a task")), \
+                patch("babojubus.__main__._Store", side_effect=AssertionError("Opened the store")):
+            self.assertEqual(self.cli(*common, exit_code=2)["error"]["code"], "CONFIG_INVALID")
+            self.write_config(workers={"dot": {}})
+            self.assertEqual(self.cli(*common, exit_code=2, json_errors=False), "Read at most one task from stdin.\n")
+        self.assertFalse(self.database.exists())
+
+    def test_dispatch_helper_admits_file_input_once_and_uses_explicit_tasks(self):
+        self.write_config(workers={"dot": {}})
+        config = Config.load(self.config)
+        store = _Store(config.database)
+        queue = Queue(store, config.lease_seconds)
+        events = EventSubscriptions(store, clock=time.time)
+        dispatcher = Dispatcher(queue, config, doorbell=Doorbell(store, config, clock=time.time, events=events))
+        task = Task(task_version=2, project="demo", instruction="Review", model="m", effort="high",
+                    allowed_paths=["a"], artifacts={"a": "example"})
+        path = self.root / "task.json"
+        path.write_text(task.model_dump_json(), encoding="utf-8")
+        args = SimpleNamespace(batch_id="batch", worker="dot", channel="none", task=[str(path)])
+        with patch("babojubus.queue.task_wire_payload", wraps=task_wire_payload) as serialize:
+            stored = asyncio.run(dispatch(args, dispatcher))
+            serialize.assert_called_once()
+
+        path.unlink()
+        with patch.object(dispatcher, "batch_send", wraps=dispatcher.batch_send) as send:
+            self.assertEqual(asyncio.run(dispatch(args, dispatcher, [task])), stored)
+            send.assert_awaited_once_with("batch", "dot", [task], channel="none")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX workspace verification")
+    def test_prepared_manifest_submission_and_raw_retry_share_stored_batch(self):
+        repo = _init_tiny_repo(self.root, commits=2)
+        (self.root / "review.md").write_text("검토 요청", encoding="utf-8")
+        spec_file = self.root / "tasks.json"
+        spec = {"project": "First", "model": "gpt-6.2-astra", "instruction_file": "review.md", "include": ["app.py"]}
+        spec_file.write_text(json.dumps([spec, {**spec, "project": "Second"}]), encoding="utf-8")
+        self.write_config(workers={"dot": {}, "other": {}})
+        with patch.object(tempfile, "tempdir", str(self.root)):
+            work = self.cli("prepare", "--repo", repo, "--base", "HEAD~1", "--tasks-file", spec_file, "--output-workspace")
+        paths = [Path(path) for path in work["tasks"]]
+        self.assertEqual([path.name for path in paths], ["task-1.json", "task-2.json"])
+        self.assertEqual(stat.S_IMODE(Path(work["work"]).stat().st_mode), 0o700)
+        self.assertEqual([stat.S_IMODE(path.stat().st_mode) for path in paths], [0o600, 0o600])
+        paths[0] = paths[0].rename(paths[0].with_name("첫 번째.json"))
+        originals = [path.read_bytes() for path in paths]
+        self.assertTrue(all(data.endswith(b"\n") for data in originals))
+        cli_path = self.root / "cli"
+        cli_path.touch(mode=0o700)
+        bindings = ("--cli", cli_path, "--work", work["work"], "--worker", "dot", "--channel", "none")
+        expected_doc = {
+            "version": 2, "cli": str(cli_path), "config": str(self.config), "batch_id": "batch",
+            "worker": "dot", "channel": "none", "work": str(Path(work["work"]).resolve()),
+            "tasks": [{"path": str(path.resolve()), "sha256": hashlib.sha256(data).hexdigest()}
+                      for path, data in zip(paths, originals)],
+        }
+        expected_manifest = (
+            json.dumps(expected_doc, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
+        ).encode("utf-8")
+        approved_sha = hashlib.sha256(expected_manifest).hexdigest()
+        manifest = self.cli("manifest", "--batch-id", "batch", *bindings, "--task", paths[0], "--task", paths[1])
+        manifest_bytes = Path(manifest["manifest"]).read_bytes()
+        self.assertEqual(manifest_bytes, expected_manifest)
+        self.assertEqual(manifest["sha256"], approved_sha)
+        submit = ("submit", "batch", *bindings, "--approved-sha256", approved_sha)
+        payloads = [json.loads(data) for data in originals]
+        with patch("babojubus.__main__.Config.load", side_effect=AssertionError("Read config")), \
+                patch("babojubus.__main__._Store", side_effect=AssertionError("Opened the store")):
+            self.assertEqual(self.cli(*submit, "--dry-run")["tasks"], payloads)
+
+        def canonical(value):
+            return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+        expected_rows = [(f"batch:{i}", canonical(payload)) for i, payload in enumerate(payloads, start=1)]
+        expected_hash = hashlib.sha256(canonical(["dot", payloads, "none"]).encode("utf-8")).hexdigest()
+        deliveries = []
+        transactions = []
+        transaction = _Store.transaction
+
+        def record_transaction(store):
+            transactions.append(store.database)
+            return transaction(store)
+
+        async def fake_deliver(_doorbell, notification_id):
+            with closing(sqlite3.connect(self.database)) as db:
+                self.assertEqual(db.execute("SELECT id, payload FROM tasks ORDER BY id").fetchall(), expected_rows)
+                self.assertEqual(db.execute("SELECT submission_hash FROM batches").fetchall(), [(expected_hash,)])
+                self.assertEqual(db.execute("SELECT id, event, channel FROM notifications").fetchall(),
+                                 [(notification_id, "batch:batch", "none")])
+            deliveries.append(notification_id)
+            return {"id": notification_id, "state": "disabled"}
+
+        raw = ("dispatch", "batch", "--worker", "dot", "--channel", "none")
+        with patch("babojubus.__main__.Doorbell.deliver", new=fake_deliver), \
+                patch.object(_Store, "transaction", new=record_transaction), \
+                patch.object(_notifications, "reserve", wraps=_notifications.reserve) as reserve:
+            receipts = []
+            for count, command in enumerate((submit, submit, (*raw, "--task", paths[0], "--task", paths[1])), 1):
+                with patch("babojubus.queue.task_wire_payload", wraps=task_wire_payload) as serialize, \
+                        patch("babojubus.queue.encoded", wraps=encoded) as encode:
+                    receipts.append(self.cli(*command))
+                self.assertEqual(serialize.call_count, len(paths))
+                self.assertEqual([call.args[0] for call in encode.call_args_list if isinstance(call.args[0], dict)],
+                                 payloads)
+                self.assertEqual(transactions, [str(self.database)] * count)
+                self.assertEqual(len(deliveries), count)
+                self.assertEqual(reserve.call_count, count)
+            self.assertEqual(self.cli(*raw, "--task", paths[1], "--task", paths[0], exit_code=2)["error"]["code"],
+                             "BATCH_CONFLICT")
+            self.assertEqual(reserve.call_count, len(receipts))
+        first = receipts[0]
+        self.assertEqual(receipts, [first] * 3)
+        notification = first["notification"]["id"]
+        queue = Queue(str(self.database), lease_seconds=1800)
+        tasks = [Task.model_validate_json(data) for data in originals]
+        self.assertEqual(queue.enqueue("batch", "dot", tasks, "none"), notification)
+        self.assertEqual(deliveries, [notification] * 3)
+        self.assertEqual([path.read_bytes() for path in paths], originals)
+        self.assertEqual(Path(manifest["manifest"]).read_bytes(), manifest_bytes)
+
     @unittest.skipUnless(os.name == "posix", "POSIX workspace preparation")
     def test_prepare_bounds_spec_instruction_and_attachment_reads(self):
         repo = _init_tiny_repo(self.root)
         request = self.root / "review.md"
         request.write_text("Review.", encoding="utf-8")
         spec = self.root / "tasks.json"
-        spec.write_text(json.dumps([{
+        spec_bytes = json.dumps([{
             "project": "example", "model": "gpt-6.2-astra",
             "instruction_file": "review.md", "include": ["app.py"],
-        }]), encoding="utf-8")
-        with patch("babojubus.prepare.MAX_SPEC_BYTES", 8), \
-                patch("babojubus.prepare._PinnedSource", side_effect=AssertionError("Read Git source")):
-            diagnostic = self.cli(
-                "prepare", "--repo", repo, "--base", "HEAD", "--tasks-file", spec,
-                "--output-workspace", exit_code=2, json_errors=False,
-            )
-        self.assertIn("Task spec file exceeds the allowed size.", diagnostic)
+        }]).encode("utf-8").ljust(2 * 1024 * 1024, b" ")
+        spec.write_bytes(spec_bytes)
+        batch = ("prepare", "--repo", repo, "--base", "HEAD", "--tasks-file", spec, "--output-workspace")
+        with patch.object(tempfile, "tempdir", str(self.root)):
+            workspace = self.cli(*batch)
+            saved = json.loads(Path(workspace["tasks"][0]).read_bytes())
+            self.assertEqual(saved["instruction"], "Review.")
+            spec.write_bytes(spec_bytes + b" ")
+            self.assertIn("Task spec file exceeds the allowed size.",
+                          self.cli(*batch, exit_code=2, json_errors=False))
 
-        request.write_bytes(b"x" * 100)
-        with patch("babojubus.prepare.MAX_INSTRUCTION_BYTES", 16), \
-                patch("babojubus.prepare._PinnedSource", side_effect=AssertionError("Read Git source")):
-            diagnostic = self.cli(
-                "prepare", "--repo", repo, "--project", "example", "--model", "gpt-6.2-astra",
-                "--instruction-file", request, "--base", "HEAD", "--include", "app.py",
-                exit_code=2, json_errors=False,
-            )
-        self.assertIn("Instruction exceeds the allowed size.", diagnostic)
+        single = ("prepare", "--repo", repo, "--project", "example", "--model", "gpt-6.2-astra",
+                  "--instruction-file", request, "--base", "HEAD", "--include", "app.py")
+        instruction = "\U0001F50D" * 16_000
+        instruction_bytes = instruction.encode("utf-8")
+        request.write_bytes(instruction_bytes)
+        self.assertEqual(self.cli(*single)["instruction"], instruction)
+        for extra in (b"x", b"\xff"):
+            with self.subTest(extra=extra):
+                request.write_bytes(instruction_bytes + extra)
+                self.assertIn("Instruction exceeds the allowed size.",
+                              self.cli(*single, exit_code=2, json_errors=False))
+        request.write_bytes(b"x" * 16_001)
+        self.assertIn("at most 16000 characters", self.cli(*single, exit_code=2, json_errors=False))
 
         request.write_text("Review.", encoding="utf-8")
         attachment = self.root / "big-note.txt"
@@ -1150,8 +1357,56 @@ class CliScenarios(unittest.TestCase):
         self.assertTrue(all(0 <= size <= 201 for size in read_sizes), read_sizes)
 
     @unittest.skipUnless(os.name == "posix", "POSIX Git and workspace preparation")
+    def test_prepare_shares_git_and_relative_attachment_byte_budget_per_task(self):
+        repo = _init_tiny_repo(self.root, commits=2)
+        spec_root = self.root / "specs"
+        spec_root.mkdir()
+        (self.root / "review.md").write_text("From CWD.", encoding="utf-8")
+        (spec_root / "review.md").write_text("From spec parent.", encoding="utf-8")
+        (self.root / "note.txt").write_text("CWD note.", encoding="utf-8")
+        prefix = "검토"
+        (spec_root / "note.txt").write_text(prefix, encoding="utf-8")
+        attachment = spec_root / "remaining.txt"
+        common = ("prepare", "--repo", repo, "--base", "HEAD~1")
+        single = (*common, "--project", "example", "--model", "gpt-6.2-astra",
+                  "--instruction-file", "review.md", "--include", "app.py")
+
+        with chdir(self.root), patch.object(tempfile, "tempdir", str(self.root)):
+            artifacts = self.cli(*single)["artifacts"]
+            self.assertEqual(set(artifacts), {"app.py", DIFF_ARTIFACT})
+            self.assertIn("diff --git", artifacts[DIFF_ARTIFACT])
+            git_bytes = sum(len(value.encode("utf-8")) for value in artifacts.values())
+            from_cwd = self.cli(*single, "--artifact", "notes.txt=note.txt")
+            self.assertEqual(from_cwd["instruction"], "From CWD.")
+            self.assertEqual(from_cwd["artifacts"]["notes.txt"], "CWD note.")
+
+            remaining = 512 * 1024 - git_bytes - len(prefix.encode("utf-8"))
+            content = "x" * remaining
+            attachment.write_text(content, encoding="utf-8")
+            spec = {
+                "project": "example", "model": "gpt-6.2-astra", "instruction_file": "review.md",
+                "include": ["app.py"], "artifacts": [
+                    {"path": "notes.txt", "file": "note.txt"},
+                    {"path": "extra.txt", "file": "remaining.txt"},
+                ],
+            }
+            spec_file = spec_root / "tasks.json"
+            spec_file.write_text(json.dumps([spec, spec]), encoding="utf-8")
+            batch = (*common, "--tasks-file", spec_file.relative_to(self.root), "--output-workspace")
+            workspace = self.cli(*batch)
+            self.assertEqual(len(workspace["tasks"]), 2)
+            for path in workspace["tasks"]:
+                task = json.loads(Path(path).read_bytes())
+                self.assertEqual(task["instruction"], "From spec parent.")
+                self.assertEqual(task["artifacts"], {**artifacts, "notes.txt": prefix, "extra.txt": content})
+
+            attachment.write_text(content + "x", encoding="utf-8")
+            self.assertIn("Keep the task's text artifacts within 512 KiB.",
+                          self.cli(*batch, exit_code=2, json_errors=False))
+
+    @unittest.skipUnless(os.name == "posix", "POSIX Git and workspace preparation")
     def test_prepare_bounds_git_blob_and_diff_outputs(self):
-        from babojubus import prepare as prepare_module
+        from babojubus import bounded_capture
 
         repo = _init_tiny_repo(self.root, filenames=("large.py",), commits=1)
         git_env = _isolated_git_env()
@@ -1161,14 +1416,14 @@ class CliScenarios(unittest.TestCase):
         request = self.root / "review.md"
         request.write_text("Review.", encoding="utf-8")
         calls = []
-        original_run = prepare_module._run_bounded
+        original_run = bounded_capture.run
 
         def record_run(command, **kwargs):
             calls.append((list(command), kwargs.get("max_stdout")))
             return original_run(command, **kwargs)
 
         with patch("babojubus.prepare.MAX_ARTIFACT_BYTES", 256), \
-                patch.object(prepare_module, "_run_bounded", side_effect=record_run):
+                patch.object(bounded_capture, "run", side_effect=record_run):
             diagnostic = self.cli(
                 "prepare", "--repo", repo, "--project", "example", "--model", "gpt-6.2-astra",
                 "--instruction-file", request, "--base", "HEAD", "--head", "HEAD",
@@ -1183,7 +1438,7 @@ class CliScenarios(unittest.TestCase):
         subprocess.run(["git", "-C", str(repo), "commit", "-qm", "delete"], env=git_env, check=True)
         calls.clear()
         with patch("babojubus.prepare.MAX_ARTIFACT_BYTES", 256), \
-                patch.object(prepare_module, "_run_bounded", side_effect=record_run):
+                patch.object(bounded_capture, "run", side_effect=record_run):
             diagnostic = self.cli(
                 "prepare", "--repo", repo, "--project", "example", "--model", "gpt-6.2-astra",
                 "--instruction-file", request, "--base", "HEAD~1", "--head", "HEAD",
@@ -1231,7 +1486,7 @@ class CliScenarios(unittest.TestCase):
         self.assertFalse(self.database.exists())
 
     def test_bounded_runner_propagates_read_error_and_reader_owns_close(self):
-        from babojubus.prepare import _run_bounded
+        from babojubus.bounded_capture import run
 
         class FakeProcess:
             def __init__(self, stdout, stderr, *, running=True):
@@ -1256,13 +1511,14 @@ class CliScenarios(unittest.TestCase):
         class ErrorStream:
             def __init__(self, error):
                 self.error = error
-                self.closed = False
+                self.close_calls = 0
 
             def read(self, size):
                 raise self.error
 
             def close(self):
-                self.closed = True
+                self.close_calls += 1
+                raise OSError("pipe close failed")
 
         class FiniteStream:
             def __init__(self, chunks):
@@ -1278,18 +1534,18 @@ class CliScenarios(unittest.TestCase):
         stdout = ErrorStream(OSError("pipe read failed"))
         stderr = FiniteStream([b""])
         process = FakeProcess(stdout, stderr, running=True)
-        with patch("babojubus.prepare.subprocess.Popen", return_value=process):
+        with patch("babojubus.bounded_capture.subprocess.Popen", return_value=process):
             with self.assertRaisesRegex(OSError, "pipe read failed"):
-                _run_bounded(
+                run(
                     ["fake"], env={}, timeout=1, max_stdout=100, stdout_message="too big",
                 )
         self.assertTrue(process.killed)
-        self.assertTrue(stdout.closed)
+        self.assertEqual(stdout.close_calls, 1)
         self.assertTrue(stderr.closed)
 
     @unittest.skipUnless(os.name == "posix" and hasattr(os, "fork"), "POSIX fork writer test")
     def test_bounded_runner_grandchild_writer_fails_closed_within_bound(self):
-        from babojubus import prepare as prepare_module
+        from babojubus import bounded_capture
 
         script = (
             "import os, sys, time\n"
@@ -1382,7 +1638,7 @@ class CliScenarios(unittest.TestCase):
                 def run_runner():
                     started = time.monotonic()
                     try:
-                        outcome["value"] = prepare_module._run_bounded(
+                        outcome["value"] = bounded_capture.run(
                             [sys.executable, "-c", script], env=env, timeout=timeout,
                             max_stdout=1000, stdout_message="stdout limit",
                         )
@@ -1396,7 +1652,7 @@ class CliScenarios(unittest.TestCase):
                 direct_pid = grandchild_pid = None
                 startup_deadline = 0.0
                 try:
-                    with patch("babojubus.prepare.subprocess.Popen", side_effect=recording_popen):
+                    with patch("babojubus.bounded_capture.subprocess.Popen", side_effect=recording_popen):
                         worker.start()
                         # Independent watchdog around the gated runner thread.
                         self.assertTrue(done.wait(timeout=8.0), "runner did not return to watchdog")
@@ -1450,14 +1706,14 @@ class CliScenarios(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "posix", "POSIX selector setup path test")
     def test_bounded_runner_selector_setup_failure_cleans_process_and_streams(self):
-        from babojubus import prepare as prepare_module
+        from babojubus import bounded_capture
 
         real_popen = subprocess.Popen
         env = dict(os.environ)
         for failure in (
-            patch.object(prepare_module.selectors, "DefaultSelector",
+            patch.object(bounded_capture.selectors, "DefaultSelector",
                          side_effect=KeyboardInterrupt("selector setup interrupted")),
-            patch.object(prepare_module.os, "set_blocking",
+            patch.object(bounded_capture.os, "set_blocking",
                          side_effect=OSError("set_blocking failed")),
         ):
             with self.subTest(failure=failure):
@@ -1469,10 +1725,10 @@ class CliScenarios(unittest.TestCase):
                     return process
 
                 with failure, \
-                        patch("babojubus.prepare.subprocess.Popen", side_effect=recording_popen):
+                        patch("babojubus.bounded_capture.subprocess.Popen", side_effect=recording_popen):
                     started = time.monotonic()
                     with self.assertRaises(BaseException) as caught:
-                        prepare_module._run_bounded(
+                        bounded_capture.run(
                             [sys.executable, "-c", "import time; time.sleep(5)"], env=env,
                             timeout=2, max_stdout=100, stdout_message="too big",
                         )
@@ -1487,7 +1743,7 @@ class CliScenarios(unittest.TestCase):
                 self.assertTrue(process.stderr.closed)
 
     def test_bounded_runner_reader_start_failure_closes_only_supervisor_streams(self):
-        from babojubus import prepare as prepare_module
+        from babojubus import bounded_capture
 
         release = threading.Event()
 
@@ -1541,11 +1797,11 @@ class CliScenarios(unittest.TestCase):
 
         started = time.monotonic()
         try:
-            with patch("babojubus.prepare.os.name", "nt"), \
-                    patch("babojubus.prepare.subprocess.Popen", return_value=process), \
-                    patch("babojubus.prepare.threading.Thread.start", fail_second_start):
+            with patch("babojubus.bounded_capture.os.name", "nt"), \
+                    patch("babojubus.bounded_capture.subprocess.Popen", return_value=process), \
+                    patch("babojubus.bounded_capture.threading.Thread.start", fail_second_start):
                 with self.assertRaisesRegex(RuntimeError, "later reader failed"):
-                    prepare_module._run_bounded(
+                    bounded_capture.run(
                         ["fake"], env={}, timeout=1, max_stdout=100, stdout_message="too big",
                     )
             self.assertLess(time.monotonic() - started, 1.0)
@@ -1561,27 +1817,115 @@ class CliScenarios(unittest.TestCase):
             release.set()
 
     def test_bounded_runner_exact_limits_and_oversize(self):
-        from babojubus.prepare import _run_bounded
+        from babojubus import bounded_capture
 
         env = dict(os.environ)
-        code, stdout, stderr = _run_bounded(
-            [sys.executable, "-c", "import sys;sys.stdout.write('x'*64);sys.stderr.write('y'*32)"],
-            env=env, timeout=5, max_stdout=64, stdout_message="stdout limit", max_stderr=32,
-        )
-        self.assertEqual((code, len(stdout), len(stderr)), (0, 64, 32))
-        with self.assertRaisesRegex(ValueError, "^stdout limit$"):
-            _run_bounded(
-                [sys.executable, "-c", "import sys;sys.stdout.write('x'*65);sys.stderr.write('y'*32)"],
-                env=env, timeout=5, max_stdout=64, stdout_message="stdout limit", max_stderr=32,
-            )
-        with self.assertRaisesRegex(ValueError, "Git output exceeds the allowed size"):
-            _run_bounded(
-                [sys.executable, "-c", "import sys;sys.stdout.write('x'*64);sys.stderr.write('y'*33)"],
-                env=env, timeout=5, max_stdout=64, stdout_message="stdout limit", max_stderr=32,
-            )
+        backends = (("selector", nullcontext()),) if os.name == "posix" else ()
+        backends += (("threads", patch.object(bounded_capture, "_run_bounded_posix", return_value=None)),)
+        for name, backend in backends:
+            with self.subTest(backend=name), backend:
+                def capture(stdout, stderr, max_stdout=64, max_stderr=32):
+                    script = f"import os; os.write(1, {stdout!r}); os.write(2, {stderr!r}); raise SystemExit(7)"
+                    return bounded_capture.run(
+                        [sys.executable, "-c", script], env=env, timeout=5, max_stdout=max_stdout,
+                        stdout_message="stdout limit", max_stderr=max_stderr,
+                    )
+
+                self.assertEqual(capture(b"x" * 64, b"y" * 32), (7, b"x" * 64, b"y" * 32))
+                self.assertEqual(capture(b"", b"", 0, -1), (7, b"", b""))
+                with self.assertRaisesRegex(ValueError, "^stdout limit$"):
+                    capture(b"x" * 65, b"y" * 32)
+                with self.assertRaisesRegex(ValueError, "^stdout limit$"):
+                    capture(b"x", b"", 0, 0)
+                with self.assertRaisesRegex(ValueError, "^Git output exceeds the allowed size"):
+                    capture(b"x" * 64, b"y" * 33)
+                with self.assertRaisesRegex(ValueError, "^Git output exceeds the allowed size"):
+                    capture(b"", b"y", 0, 0)
+
+    def test_bounded_runner_prioritizes_stdout_when_both_streams_overflow(self):
+        self.assertEqual(str(self._competing_capture_failures(ValueError, expire=False)), "stdout limit")
+
+    def test_bounded_runner_prioritizes_timeout_with_both_readers_claimed(self):
+        error = self._competing_capture_failures(subprocess.TimeoutExpired, expire=True)
+        self.assertEqual((error.cmd, error.timeout), (["fake"], 1))
+
+    def _competing_capture_failures(self, expected, *, expire):
+        from babojubus import bounded_capture
+
+        process = Mock(returncode=None)
+        process.poll.side_effect = lambda: process.returncode
+        streams = {"stdout": process.stdout, "stderr": process.stderr}
+        entered = {key: threading.Event() for key in streams}
+        release = threading.Event()
+        read_by, closed_by, released_reads = {}, {}, {}
+        readers = []
+        joined_before_return = []
+        clock = SimpleNamespace(now=0.0)
+
+        def read(key, _size):
+            read_by[key] = threading.get_ident()
+            entered[key].set()
+            released_reads[key] = release.wait(timeout=5)
+            return b"x" if released_reads[key] else b""
+
+        def close(key):
+            closed_by[key] = threading.get_ident()
+            if key == "stderr":
+                raise OSError("Close failed after stderr overflow")
+
+        def release_readers():
+            release.set()
+            for reader in readers:
+                reader.join(timeout=2)
+            joined_before_return.append(all(not reader.is_alive() for reader in readers))
+
+        real_start = threading.Thread.start
+
+        def start(reader):
+            real_start(reader)
+            readers.append(reader)
+            if len(readers) == 2:
+                for key, event in entered.items():
+                    self.assertTrue(event.wait(timeout=2), f"{key} never entered read")
+                if expire:
+                    clock.now = 2.0
+                else:
+                    release_readers()
+
+        def kill():
+            process.returncode = -9
+            if expire:
+                release_readers()
+
+        process.kill.side_effect = kill
+        for key, stream in streams.items():
+            stream.fileno.side_effect = OSError("No selector fd")
+            stream.read.side_effect = lambda size, key=key: read(key, size)
+            stream.close.side_effect = lambda key=key: close(key)
+
+        try:
+            with patch.object(bounded_capture.subprocess, "Popen", return_value=process), \
+                    patch.object(bounded_capture, "time", SimpleNamespace(monotonic=lambda: clock.now)), \
+                    patch.object(threading.Thread, "start", start), self.assertRaises(expected) as failure:
+                bounded_capture.run(["fake"], env={}, timeout=1, max_stdout=0, max_stderr=0,
+                                    stdout_message="stdout limit")
+            process.kill.assert_called_once_with()
+            self.assertEqual(joined_before_return, [True])
+            self.assertEqual(released_reads, dict.fromkeys(streams, True))
+            self.assertEqual(set(read_by.values()), {reader.ident for reader in readers})
+            self.assertEqual(len(set(read_by.values())), 2)
+            self.assertEqual(closed_by, read_by)
+            for stream in streams.values():
+                stream.read.assert_called_once_with(1)
+                stream.close.assert_called_once_with()
+        finally:
+            release.set()
+            for reader in readers:
+                reader.join(timeout=2)
+        return failure.exception
 
     def test_bounded_runner_claimed_post_native_reader_start_residual_ownership(self):
-        from babojubus import prepare as prepare_module
+        from babojubus import bounded_capture
 
         release = threading.Event()
         read_started = threading.Event()
@@ -1629,11 +1973,11 @@ class CliScenarios(unittest.TestCase):
 
         started = time.monotonic()
         try:
-            with patch("babojubus.prepare.os.name", "nt"), \
-                    patch("babojubus.prepare.subprocess.Popen", return_value=process), \
-                    patch("babojubus.prepare.threading.Thread.start", start_then_interrupt):
+            with patch("babojubus.bounded_capture.os.name", "nt"), \
+                    patch("babojubus.bounded_capture.subprocess.Popen", return_value=process), \
+                    patch("babojubus.bounded_capture.threading.Thread.start", start_then_interrupt):
                 with self.assertRaisesRegex(KeyboardInterrupt, "post-native-start interruption"):
-                    prepare_module._run_bounded(
+                    bounded_capture.run(
                         ["fake"], env={}, timeout=1, max_stdout=100, stdout_message="too big",
                     )
             self.assertLess(time.monotonic() - started, 1.0)
@@ -1650,23 +1994,21 @@ class CliScenarios(unittest.TestCase):
             release.set()
 
     def test_bounded_runner_unclaimed_limbo_handoff_cancelled_before_late_reader(self):
-        from babojubus import prepare as prepare_module
+        from babojubus import bounded_capture
 
         gate = threading.Event()
 
         class ObservableStream:
             def __init__(self):
                 self.read_calls = 0
-                self.close_calls = 0
-                self.closed = False
+                self.closed_by = []
 
             def read(self, size):
                 self.read_calls += 1
                 return b""
 
             def close(self):
-                self.close_calls += 1
-                self.closed = True
+                self.closed_by.append(threading.get_ident())
 
         class FakeProcess:
             def __init__(self, stdout, stderr):
@@ -1712,30 +2054,33 @@ class CliScenarios(unittest.TestCase):
             return real_start(thread)
 
         started = time.monotonic()
+        supervisor = threading.get_ident()
         try:
-            with patch("babojubus.prepare.os.name", "nt"), \
-                    patch("babojubus.prepare.subprocess.Popen", return_value=process), \
-                    patch("babojubus.prepare.threading.Thread.start", limbo_start):
+            with patch("babojubus.bounded_capture.os.name", "nt"), \
+                    patch("babojubus.bounded_capture.subprocess.Popen", return_value=process), \
+                    patch("babojubus.bounded_capture.threading.Thread.start", limbo_start):
                 with self.assertRaisesRegex(KeyboardInterrupt, "limbo launch interrupted"):
-                    prepare_module._run_bounded(
+                    bounded_capture.run(
                         ["fake"], env={}, timeout=1, max_stdout=100, stdout_message="too big",
                     )
             self.assertLess(time.monotonic() - started, 1.0)
             self.assertTrue(process.killed)
-            self.assertEqual((stdout.read_calls, stdout.close_calls), (0, 1))
-            self.assertEqual((stderr.read_calls, stderr.close_calls), (0, 1))
+            for stream in (stdout, stderr):
+                self.assertEqual((stream.read_calls, stream.closed_by), (0, [supervisor]))
             # The native thread was paused before target claim. Cleanup cancels the
             # pending handoffs; when the late reader resumes it must not touch streams.
             gate.set()
             late_thread[0].join(timeout=2)
             self.assertFalse(late_thread[0].is_alive())
-            self.assertEqual((stdout.read_calls, stdout.close_calls), (0, 1))
-            self.assertEqual((stderr.read_calls, stderr.close_calls), (0, 1))
+            for stream in (stdout, stderr):
+                self.assertEqual((stream.read_calls, stream.closed_by), (0, [supervisor]))
         finally:
             gate.set()
+            for reader in late_thread:
+                reader.join(timeout=2)
 
     def test_bounded_runner_non_posix_fallback_waits_bounded_without_supervisor_close(self):
-        from babojubus.prepare import _run_bounded
+        from babojubus.bounded_capture import run
 
         never = threading.Event()
 
@@ -1770,10 +2115,10 @@ class CliScenarios(unittest.TestCase):
         process = FakeProcess(stdout, stderr)
         started = time.monotonic()
         try:
-            with patch("babojubus.prepare.os.name", "nt"), \
-                    patch("babojubus.prepare.subprocess.Popen", return_value=process):
+            with patch("babojubus.bounded_capture.os.name", "nt"), \
+                    patch("babojubus.bounded_capture.subprocess.Popen", return_value=process):
                 with self.assertRaises((subprocess.TimeoutExpired, ValueError)):
-                    _run_bounded(
+                    run(
                         ["fake"], env={}, timeout=0.05, max_stdout=100, stdout_message="too big",
                     )
             self.assertLess(time.monotonic() - started, 1.0)

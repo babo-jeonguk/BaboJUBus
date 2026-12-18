@@ -14,10 +14,10 @@ from typing import Any, TypedDict
 
 from ._encoding import MAX_TASK_BYTES as MAX_TASK_BYTES, load_unique_json
 from .config import identifier
+from .private_workspace import MANIFEST_NAME as MANIFEST_NAME, inspect_work
 from .queue import Task, parse_task_json
 
 
-MANIFEST_NAME = "manifest.json"
 MANIFEST_VERSION = 2
 BINDING_KEYS = ("cli", "config", "batch_id", "worker", "channel", "work")
 MANIFEST_KEYS = frozenset(("version", *BINDING_KEYS, "tasks"))
@@ -104,76 +104,6 @@ def _require_posix() -> None:
         raise ValueError("Private work-directory verification is only supported on POSIX platforms.")
 
 
-def _validate_private_work_directory(work: Path) -> Path:
-    _require_posix()
-    if not work.is_absolute():
-        raise ValueError("The work directory must be an absolute path.")
-    try:
-        before = os.lstat(work)
-    except OSError as error:
-        raise ValueError(f"Cannot inspect work directory: {error.strerror or error}.") from None
-    if stat.S_ISLNK(before.st_mode):
-        raise ValueError("The work directory must not be a symlink.")
-    if not stat.S_ISDIR(before.st_mode):
-        raise ValueError("The work path must be a directory.")
-    if before.st_uid != os.geteuid():
-        raise ValueError("The work directory must be owned by the current user.")
-    if stat.S_IMODE(before.st_mode) & 0o077:
-        raise ValueError("The work directory must not grant group or other permissions.")
-    resolved = work.resolve(strict=True)
-    after = os.lstat(resolved)
-    if not stat.S_ISDIR(after.st_mode) or after.st_ino != before.st_ino or after.st_dev != before.st_dev:
-        raise ValueError("The work directory identity changed during validation.")
-    return resolved
-
-
-def _regular_file(path: Path, *, parent: Path, name: str, max_bytes: int) -> bytes:
-    try:
-        info = os.lstat(path)
-    except OSError as error:
-        raise ValueError(f"Cannot inspect {name}: {error.strerror or error}.") from None
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-        raise ValueError(f"{name} must be a regular file (not a symlink).")
-    if info.st_uid != os.geteuid():
-        raise ValueError(f"{name} must be owned by the current user.")
-    if info.st_size > max_bytes:
-        raise ValueError(f"{name} exceeds the allowed size.")
-    try:
-        resolved_parent = path.parent.resolve(strict=True)
-    except OSError as error:
-        raise ValueError(f"Cannot resolve {name} parent: {error.strerror or error}.") from None
-    if resolved_parent != parent:
-        raise ValueError(f"{name} must be directly inside the approved work directory.")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        descriptor = os.open(path, flags)
-    except OSError as error:
-        raise ValueError(f"Cannot open {name}: {error.strerror or error}.") from None
-    try:
-        opened = os.fstat(descriptor)
-        if not stat.S_ISREG(opened.st_mode):
-            raise ValueError(f"{name} must be a regular file.")
-        if opened.st_uid != os.geteuid():
-            raise ValueError(f"{name} must be owned by the current user.")
-        if opened.st_size > max_bytes:
-            raise ValueError(f"{name} exceeds the allowed size.")
-        chunks = []
-        total = 0
-        while True:
-            chunk = os.read(descriptor, min(65536, max_bytes + 1 - total))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            total += len(chunk)
-            if total > max_bytes:
-                raise ValueError(f"{name} exceeds the allowed size.")
-        return b"".join(chunks)
-    except OSError as error:
-        raise ValueError(f"Cannot read {name}: {error.strerror or error}.") from None
-    finally:
-        os.close(descriptor)
-
-
 def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -188,7 +118,8 @@ def create_manifest(
     )
     if not 1 <= len(tasks) <= 6:
         raise ValueError("A manifest requires 1–6 task files.")
-    work_real = _validate_private_work_directory(work)
+    checked = inspect_work(work)
+    work_real = checked.root
     task_entries = []
     seen: set[Path] = set()
     for index, raw in enumerate(tasks, start=1):
@@ -206,7 +137,7 @@ def create_manifest(
         if resolved in seen:
             raise ValueError("Task paths must be unique.")
         seen.add(resolved)
-        data = _regular_file(resolved, parent=work_real, name="Task file", max_bytes=MAX_TASK_BYTES)
+        data = checked.read_child(resolved, label="Task file", max_bytes=MAX_TASK_BYTES)
         try:
             parse_task_json(data)
         except (ValueError, UnicodeDecodeError) as error:
@@ -223,22 +154,7 @@ def create_manifest(
         "tasks": task_entries,
     }
     content = (json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    path = work_real / MANIFEST_NAME
-    try:
-        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
-        raise ValueError(f"Manifest already exists: {path}") from None
-    except OSError as error:
-        raise ValueError(f"Cannot create manifest: {error.strerror or error}.") from None
-    try:
-        if hasattr(os, "fchmod"):
-            os.fchmod(descriptor, 0o600)
-        with os.fdopen(descriptor, "wb") as handle:
-            descriptor = -1
-            handle.write(content)
-    finally:
-        if descriptor >= 0:
-            os.close(descriptor)
+    path = checked.create_manifest_exclusive(content)
     return {"manifest": str(path), "sha256": _sha256(content)}
 
 
@@ -278,9 +194,10 @@ def load_approved_manifest(
     )
     if not isinstance(approved_sha256, str) or not SHA256_PATTERN.fullmatch(approved_sha256):
         raise ValueError("approved-sha256 must be a 64-character lowercase SHA-256 digest.")
-    work_real = _validate_private_work_directory(work)
+    checked = inspect_work(work)
+    work_real = checked.root
     manifest_path = work_real / MANIFEST_NAME
-    raw = _regular_file(manifest_path, parent=work_real, name="Manifest", max_bytes=MAX_MANIFEST_BYTES)
+    raw = checked.read_child(manifest_path, label="Manifest", max_bytes=MAX_MANIFEST_BYTES)
     if not hmac.compare_digest(_sha256(raw), approved_sha256):
         raise ValueError("Approved manifest SHA-256 does not match the manifest file.")
     manifest = _parse_manifest(raw)
@@ -308,7 +225,7 @@ def load_approved_manifest(
         seen.add(path)
         if path.parent != work_real:
             raise ValueError(f"Manifest task entry {index} is outside the approved work directory.")
-        data = _regular_file(path, parent=work_real, name=f"Task {index}", max_bytes=MAX_TASK_BYTES)
+        data = checked.read_child(path, label=f"Task {index}", max_bytes=MAX_TASK_BYTES)
         if not hmac.compare_digest(_sha256(data), digest):
             raise ValueError(f"Task {index} payload does not match the approved SHA-256.")
         try:

@@ -1,10 +1,11 @@
 import io
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 import unittest
-from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, closing, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -85,7 +86,7 @@ class CliConfigTests(unittest.TestCase):
                     patch.object(Path, "home", Mock(side_effect=RuntimeError("home directory is unavailable"))),
                     patch.object(cli, "resolve_config_path", resolver),
                     patch.object(cli, "_Store", store),
-                    patch.object(cli, "prepare_task", Mock(return_value=task)),
+                    patch.object(cli, "prepare_tasks", Mock(return_value=(task,))),
                 ):
                     code, out, err = self._run_main([
                         "babojubus", "--config", "missing.json", "prepare", "--repo", ".",
@@ -165,7 +166,7 @@ class CliConfigTests(unittest.TestCase):
                 store = Mock(wraps=cli._Store)
                 dispatcher_server = Mock()
                 worker_server = Mock()
-                dispatch = AsyncMock(return_value={"batch_id": "batch"})
+                deliver = AsyncMock(return_value={"state": "disabled"})
                 batch_status = Mock(return_value={"batch_id": "batch"})
                 try:
                     with ExitStack() as stack:
@@ -174,7 +175,7 @@ class CliConfigTests(unittest.TestCase):
                         stack.enter_context(patch.object(cli, "_Store", store))
                         stack.enter_context(patch.object(cli, "dispatcher_server", dispatcher_server))
                         stack.enter_context(patch.object(cli, "worker_server", worker_server))
-                        stack.enter_context(patch.object(cli, "dispatch", dispatch))
+                        stack.enter_context(patch.object(cli.Doorbell, "deliver", deliver))
                         stack.enter_context(patch.object(cli.Dispatcher, "batch_status", batch_status))
                         stdin = b""
                         if command[0] == "dispatch":
@@ -199,6 +200,9 @@ class CliConfigTests(unittest.TestCase):
                 elif command[0] == "worker":
                     worker_server.return_value.run.assert_called_once_with(transport="streamable-http")
                     self.assertEqual(out, "")
+                elif command[0] == "dispatch":
+                    deliver.assert_awaited_once()
+                    self.assertEqual(json.loads(out), {"batch_id": "batch", "notification": {"state": "disabled"}})
                 else:
                     self.assertEqual(json.loads(out), {"batch_id": "batch"})
 
@@ -213,7 +217,7 @@ class CliConfigTests(unittest.TestCase):
                 config_path = Path(tmp) / "config.json"
                 config_path.write_text('{"workers":{"dot":{}}}', encoding="utf-8")
                 argv = ["babojubus", "--config", str(config_path)]
-                with patch.object(cli, "prepare_task", return_value=task):
+                with patch.object(cli, "prepare_tasks", return_value=(task,)):
                     code, prepared, err = self._run_main([
                         *argv, "prepare", "--repo", ".", "--project", task.project, "--model", task.model,
                         "--instruction-file", "instructions.md", "--base", "HEAD", "--include", "main.py",
@@ -225,13 +229,20 @@ class CliConfigTests(unittest.TestCase):
 
                 detail = "알림을 보냈습니다."
                 receipt = {"batch_id": "batch", "notification": {"detail": detail}}
-                with patch.object(cli.Dispatcher, "batch_send", new_callable=AsyncMock, return_value=receipt) as send:
+                with patch.object(
+                    cli.Doorbell, "deliver", new_callable=AsyncMock, return_value=receipt["notification"],
+                ) as deliver:
                     code, dispatched, err = self._run_main(
                         [*argv, "dispatch", "batch", "--worker", "dot"], stdin=prepared.encode("utf-8"), encoding=encoding,
                     )
                 self.assertIsNone(code)
                 self.assertEqual(err, "")
-                send.assert_awaited_once_with("batch", "dot", [task], channel="auto")
+                with closing(sqlite3.connect(config_path.with_name("state.sqlite3"))) as db:
+                    payload, worker = db.execute("SELECT payload, worker FROM tasks").fetchone()
+                    self.assertEqual((Task.model_validate_json(payload), worker), (task, "dot"))
+                    notification_id, channel = db.execute("SELECT id, channel FROM notifications").fetchone()
+                    self.assertEqual(channel, "auto")
+                deliver.assert_awaited_once_with(notification_id)
                 self.assertIn(detail, dispatched)
                 self.assertEqual(json.loads(dispatched), receipt)
 

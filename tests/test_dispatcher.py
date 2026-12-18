@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import os
 import sqlite3
@@ -7,9 +8,11 @@ import sys
 import tempfile
 import threading
 import unittest
+import warnings
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from mcp import Client, StdioServerParameters
 
@@ -19,7 +22,7 @@ from babojubus.dispatcher import Dispatcher
 from babojubus.doorbell import Doorbell
 from babojubus.errors import BridgeError, BridgeRejection, PublicBridgeError
 from babojubus.mcp_events import EventSubscriptions
-from babojubus.queue import Queue, Result
+from babojubus.queue import LEGACY_TASK_ERROR, Queue, Result, Task, validate_batch_submission
 from test_doorbell import INBOX, PASSWORD_ENV, SENDER, TASK, ScriptedSMTPFactory
 from babojubus.server import bridge_call, dispatcher_server
 from test_mcp_events import URL, ScriptedCallback, during_reserved_write, signing_secret
@@ -97,6 +100,52 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
                 await self.submit(**({"tasks": [TASK, second]} | changes))
             self.assertEqual(self.dispatcher.batch_status("batch"), before)
 
+    async def test_wire_admission_preserves_first_error_and_prevents_partial_submission(self):
+        legacy = TASK.model_copy(update={"task_version": 1})
+        mutated = TASK.model_copy(deep=True)
+        path = mutated.allowed_paths[0]
+        mutated.allowed_paths.append(path)
+        with patch.object(self.dispatcher.doorbell, "deliver", new_callable=AsyncMock) as deliver:
+            for tasks, error in (
+                ([legacy, {}], "Expected Task instances"),
+                ([legacy], LEGACY_TASK_ERROR),
+            ):
+                with self.assertRaisesRegex(ValueError, error):
+                    await self.submit("bad id", tasks=tasks)
+            with self.assertRaisesRegex(ValueError, "allowed_paths contains duplicates"):
+                await self.submit(tasks=[TASK, mutated])
+            deliver.assert_not_awaited()
+        for batch, tasks, error in (
+            ("bad id", [legacy, {}], "80 letters"),
+            ("batch", [legacy, {}], "Task wire version must be 2"),
+            ("batch", [{}, legacy], LEGACY_TASK_ERROR),
+            ("batch", [mutated, legacy], "allowed_paths contains duplicates"),
+        ):
+            with self.assertRaisesRegex(ValueError, error):
+                self.queue.enqueue(batch, "dot", tasks, "none")
+        with closing(sqlite3.connect(self.config.database)) as db:
+            for table in ("batches", "tasks", "notifications"):
+                self.assertEqual(db.execute(f"SELECT COUNT(*) FROM {table}").fetchone(), (0,))
+
+    async def test_canonical_storage_omits_absent_fields_and_preserves_path_order(self):
+        task = Task(
+            task_version=2, model="m", effort="high", project="Résumé", instruction="Review.",
+            allowed_paths=["z", "a"], artifacts={"z": "last", "a": "first"},
+        )
+        expected = ('{"allowed_paths":["z","a"],"artifacts":{"a":"first","z":"last"},'
+                    '"effort":"high","instruction":"Review.","model":"m","project":"Résumé","task_version":2}')
+        # The validation facade has historically returned the Python-mode payload.
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message="Pydantic serializer warnings", category=UserWarning)
+            payload, = validate_batch_submission("batch", [task.model_copy(update={"allowed_paths": ("z", "a")})])
+        self.assertEqual(payload["allowed_paths"], ("z", "a"))
+        result = await self.submit(tasks=[task])
+        self.assertEqual(self.queue.enqueue("batch", "dot", [task], "none"), result["notification"]["id"])
+        expected_hash = hashlib.sha256(f'["dot",[{expected}],"none"]'.encode("utf-8")).hexdigest()
+        with closing(sqlite3.connect(self.config.database)) as db:
+            self.assertEqual(db.execute("SELECT id, payload FROM tasks").fetchall(), [("batch:1", expected)])
+            self.assertEqual(db.execute("SELECT submission_hash FROM batches").fetchall(), [(expected_hash,)])
+
     async def test_invalid_inputs_and_worker_precedence(self):
         for batch, worker, tasks, channel, error in (
             ("bad id", "bad", [], "unsupported", "channel"),
@@ -122,6 +171,49 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
             await self.dispatcher.batch_send("batch", "dot", [TASK])
         with self.assertRaisesRegex(TypeError, "channel"):
             await self.dispatcher.ring_doorbell("batch", "dot", "ring")
+
+    async def test_task_and_admitted_submission_reject_destination_before_storage(self):
+        from babojubus.queue import admit_batch
+
+        admitted = admit_batch("batch", [TASK])
+        with patch.object(self.store, "transaction", wraps=self.store.transaction) as transaction, \
+                patch.object(self.dispatcher.doorbell, "deliver", new_callable=AsyncMock) as deliver:
+            for worker, channel, message in (
+                ("missing", "none", "Unknown worker"),
+                ("missing", "unsupported", "Expected notification channel"),
+            ):
+                with self.subTest(worker=worker, channel=channel):
+                    with self.assertRaisesRegex(BridgeRejection, message) as ordinary:
+                        await self.submit(worker=worker, channel=channel)
+                    with self.assertRaises(type(ordinary.exception)) as prepared:
+                        await self.dispatcher.send_admitted(admitted, worker, channel=channel)
+                    self.assertEqual(str(prepared.exception), str(ordinary.exception))
+                    if isinstance(ordinary.exception, BridgeError):
+                        self.assertEqual(prepared.exception.code, ordinary.exception.code)
+            transaction.assert_not_called()
+            deliver.assert_not_awaited()
+        with closing(sqlite3.connect(self.config.database)) as db:
+            for table in ("batches", "tasks", "notifications"):
+                self.assertEqual(db.execute(f"SELECT COUNT(*) FROM {table}").fetchone(), (0,))
+
+    async def test_concurrent_task_and_admitted_submissions_reuse_pending_notification(self):
+        from babojubus.queue import admit_batch
+
+        admitted = admit_batch("batch", [TASK])
+        with patch.object(self.dispatcher.doorbell, "deliver", new_callable=AsyncMock) as deliver:
+            async def receipt(notification_id):
+                return {"id": notification_id, "state": "disabled"}
+
+            deliver.side_effect = receipt
+            ordinary, prepared = await asyncio.gather(
+                self.submit(), self.dispatcher.send_admitted(admitted, "dot", channel="none"),
+            )
+            self.assertEqual(ordinary, prepared)
+            with closing(sqlite3.connect(self.config.database)) as db:
+                self.assertEqual(db.execute("SELECT id FROM batches").fetchall(), [("batch",)])
+                self.assertEqual(db.execute("SELECT id FROM tasks").fetchall(), [("batch:1",)])
+                (notification_id,), = db.execute("SELECT id FROM notifications").fetchall()
+            self.assertEqual([call.args for call in deliver.await_args_list], [(notification_id,)] * 2)
 
     async def test_ring_replay_before_active_check(self):
         await self.submit()
