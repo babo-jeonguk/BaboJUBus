@@ -1,6 +1,7 @@
 import asyncio
 import inspect
 import ipaddress
+import json
 import re
 from dataclasses import dataclass
 from hmac import compare_digest
@@ -15,7 +16,11 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from pydantic import AnyHttpUrl, Field
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from starlette.routing import Route
 
+from ._hub_nodes import PROTOCOL_VERSION, HubNodes
 from ._identity import authenticated_worker
 from ._subscriptions import EventSubscriptions
 from .config import Config, oauth_workers, worker_tokens
@@ -152,6 +157,109 @@ class OAuthVerifier:
         )
 
 
+class HubASGIErrorShield:
+    """Never expose unhandled Hub exception details to logs or clients."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        started = False
+
+        async def guarded_send(message):
+            nonlocal started
+            if message["type"] == "http.response.start":
+                started = True
+            await send(message)
+
+        try:
+            await self.app(scope, receive, guarded_send)
+        except Exception:
+            if started:
+                raise
+            body = json.dumps({"error": {"code": "HUB_ERROR", "message": "Hub request failed."}}).encode()
+            await send({
+                "type": "http.response.start",
+                "status": 500,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(body)).encode()),
+                    (b"cache-control", b"no-store"),
+                ],
+            })
+            await send({"type": "http.response.body", "body": body})
+
+
+def _hub_bearer(request: Request) -> str | None:
+    header = request.headers.get("authorization")
+    if not isinstance(header, str):
+        return None
+    prefix, separator, token = header.partition(" ")
+    if not separator or prefix.lower() != "bearer":
+        return None
+    if not token or token != token.strip() or any(char.isspace() for char in token):
+        return None
+    return token
+
+
+def _hub_json_error(status: int, code: str, message: str) -> JSONResponse:
+    return JSONResponse(
+        {"error": {"code": code, "message": message}},
+        status_code=status,
+        headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+    )
+
+
+def hub_node_routes(nodes: HubNodes) -> list[Route]:
+    """Versioned node identity endpoints; separate from Worker and operator authority."""
+    authority = urlsplit(nodes.origin).netloc
+
+    def host_error(request: Request) -> JSONResponse | None:
+        if request.headers.get("host") != authority:
+            return _hub_json_error(421, "HOST_MISMATCH", "Request host does not match the Hub origin.")
+        return None
+
+    async def enroll(request: Request) -> JSONResponse:
+        rejected = host_error(request)
+        if rejected is not None:
+            return rejected
+        token = _hub_bearer(request)
+        if token is None:
+            return _hub_json_error(401, "AUTH_REQUIRED", "Bearer invitation required.")
+        try:
+            enrollment = await asyncio.to_thread(nodes.redeem, token)
+        except BridgeRejection:
+            return _hub_json_error(401, "INVITE_INVALID", "Invitation is invalid or expired.")
+        except Exception:
+            return _hub_json_error(500, "HUB_ERROR", "Hub request failed.")
+        return JSONResponse(
+            enrollment.response(),
+            headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+        )
+
+    async def whoami(request: Request) -> JSONResponse:
+        rejected = host_error(request)
+        if rejected is not None:
+            return rejected
+        token = _hub_bearer(request)
+        if token is None:
+            return _hub_json_error(401, "AUTH_REQUIRED", "Node authentication required.")
+        try:
+            principal = await asyncio.to_thread(nodes.authenticate, token)
+        except (BridgeRejection, ValueError):
+            return _hub_json_error(401, "NODE_AUTH_REQUIRED", "Node authentication required.")
+        except Exception:
+            return _hub_json_error(500, "HUB_ERROR", "Hub request failed.")
+        return JSONResponse(principal.public(), headers={"Cache-Control": "no-store"})
+
+    return [
+        Route("/hub/v1/nodes/enroll", enroll, methods=["POST"]),
+        Route("/hub/v1/nodes/whoami", whoami, methods=["GET"]),
+    ]
+
+
 def dispatcher_server(dispatcher: DispatcherOperations) -> MCPServer:
     server = MCPServer("dot-bridge dispatcher", instructions=DISPATCHER_INSTRUCTIONS)
 
@@ -265,7 +373,7 @@ def _classify_bind_host(value: str, port: int) -> _BindHost:
 
 def worker_server(
     queue: Queue, config: Config, port: int, *, events: EventSubscriptions, oauth: bool = False,
-    host: str = "127.0.0.1",
+    host: str = "127.0.0.1", hub_origin: str | None = None,
 ) -> EventsMCPServer:
     bind = _classify_bind_host(host, port)
     if bind.requires_oauth and not oauth:
@@ -274,6 +382,8 @@ def worker_server(
     hosts = [f"127.0.0.1:{port}", f"localhost:{port}"]
     if bind.authority is not None:
         hosts.append(bind.authority)
+    if hub_origin is not None:
+        hosts.append(urlsplit(hub_origin).netloc)
     scope = None
     if oauth:
         if not config.oauth:

@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 from typing import get_args
 
+from . import remote as remote_client
 from . import runtime
 from ._encoding import MAX_TASK_BYTES
 from .config import Config, resolve_config_path
@@ -129,6 +130,31 @@ def main():
         help="Bind address (default 127.0.0.1); bare IP or ASCII hostname. Non-loopback addresses require --oauth; put a TLS proxy in front.",
     )
     worker.add_argument("--oauth", action="store_true", help="Use the configured OAuth issuer instead of static tokens")
+    hub = commands.add_parser("hub", help="Run or administer a self-hosted Hub (requires a Hub mode config)")
+    hub_commands = hub.add_subparsers(dest="hub_command", required=True)
+    hub_commands.add_parser("start", help="Start the Hub HTTPS service and protected Worker endpoint")
+    hub_commands.add_parser("status", help="Inspect local Hub configured/reachable/ready status without opening storage")
+    hub_invite = hub_commands.add_parser("invite", help="Issue one expiring single-use node invitation")
+    hub_invite.add_argument("--ttl", type=int, default=3600, metavar="SECONDS", help="Invitation lifetime in seconds")
+    hub_invite.add_argument(
+        "--output", type=Path, required=True, metavar="FILE",
+        help="Required new owner-only private file receiving the raw one-time invitation line",
+    )
+    hub_commands.add_parser("nodes", help="List enrolled nodes without secrets")
+    hub_rotate = hub_commands.add_parser("rotate", help="Issue a replacement invitation for an existing node")
+    hub_rotate.add_argument("node_id")
+    hub_rotate.add_argument("--ttl", type=int, default=3600, metavar="SECONDS", help="Invitation lifetime in seconds")
+    hub_rotate.add_argument(
+        "--output", type=Path, required=True, metavar="FILE",
+        help="Required new owner-only private file receiving the raw one-time invitation line",
+    )
+    hub_revoke = hub_commands.add_parser("revoke", help="Immediately revoke a node and its outstanding invitations")
+    hub_revoke.add_argument("node_id")
+    remote = commands.add_parser("remote", help="Connect a Dispatcher node to a Hub over verified HTTPS")
+    remote_commands = remote.add_subparsers(dest="remote_command", required=True)
+    remote_commands.add_parser("connect", help="Redeem an invitation from hidden input and save a protected credential")
+    remote_commands.add_parser("status", help="Show local remote settings and fresh server-confirmed node identity")
+    remote_commands.add_parser("disconnect", help="Remove local remote connection credentials only")
     submit = commands.add_parser("dispatch", help="Register task JSON and request a worker notification.")
     submit.add_argument("batch_id", help="Unique batch ID; reuse it if retrying the same submission")
     submit.add_argument("--worker", required=True)
@@ -178,8 +204,71 @@ def main():
     submit.add_argument("--dry-run", action="store_true", help="Validate the approved manifest and task payloads without dispatching")
     args = parser.parse_args()
     try:
-        if args.command in ("doctor", "models", "prepare", "dispatch", "status", "manifest", "submit") and hasattr(sys.stdout, "reconfigure"):
+        if args.command in (
+            "doctor", "models", "prepare", "dispatch", "status", "manifest", "submit", "hub", "remote",
+        ) and hasattr(sys.stdout, "reconfigure"):
             sys.stdout.reconfigure(encoding="utf-8")
+        if args.command == "hub":
+            config_path = Path(resolve_config_path(args.config))
+            config = Config.load(config_path)
+            if config.mode != "hub":
+                raise BridgeError("HUB_MODE_REQUIRED", "Hub mode configuration is required for hub commands.")
+            if args.hub_command == "status":
+                print(json.dumps(runtime.hub_status(config), ensure_ascii=False, indent=2))
+                return
+            runtime.require_hub_operator(config)
+            if args.hub_command == "start":
+                runtime.start_hub(config)
+                return
+            nodes = runtime.open_hub_nodes(config)
+            if args.hub_command in ("invite", "rotate"):
+                published: dict = {}
+
+                def publish(invitation):
+                    published["path"] = runtime.write_protected_output(
+                        args.output, (invitation.invitation + "\n").encode("utf-8"),
+                    )
+
+                if args.hub_command == "invite":
+                    invitation = nodes.issue_invite(None, args.ttl, publish=publish)
+                    extra: dict = {}
+                else:
+                    invitation = nodes.rotate(args.node_id, args.ttl, publish=publish)
+                    extra = {"status": "rotation_pending", "completed": False}
+                record = {"version": 1, "kind": "hub-node-invitation", **invitation.public(), **extra}
+                metadata = {key: value for key, value in record.items() if key not in ("invitation", "version", "kind")}
+                metadata["invitation_file"] = published["path"]
+                metadata["invitation_written"] = True
+                print(json.dumps(metadata, ensure_ascii=False, indent=2))
+                return
+            if args.hub_command == "nodes":
+                print(json.dumps(nodes.list_nodes(), ensure_ascii=False, indent=2))
+                return
+            if args.hub_command == "revoke":
+                print(json.dumps(nodes.revoke(args.node_id), ensure_ascii=False, indent=2))
+                return
+        if args.command == "remote":
+            config_path = Path(resolve_config_path(args.config))
+            config = Config.load(config_path)
+            if config.mode != "remote":
+                raise BridgeError("REMOTE_MODE_REQUIRED", "Remote mode configuration is required for remote commands.")
+            if args.remote_command == "connect":
+                print(remote_client.trust_notice(config.remote.origin), file=sys.stderr, flush=True)
+                invitation = remote_client.read_invitation(sys.stdin)
+                result = remote_client.connect(config, config_path, invitation)
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+                return
+            if args.remote_command == "status":
+                report = remote_client.status(config, config_path)
+                print(json.dumps(report, ensure_ascii=False, indent=2))
+                if not report["server_confirmed"]:
+                    parser.exit(1)
+                return
+            if args.remote_command == "disconnect":
+                print(json.dumps(
+                    remote_client.disconnect(config, config_path), ensure_ascii=False, indent=2,
+                ))
+                return
         if args.command == "doctor":
             report = diagnose(args.config, include_profiles=args.profiles, profiles_file=args.profiles_file)
             if args.json:
@@ -283,6 +372,16 @@ def main():
         else:
             config_path = Path(resolve_config_path(args.config))
         config = Config.load(config_path)
+        if config.mode != "standalone":
+            if config.mode == "remote":
+                raise BridgeError(
+                    "REMOTE_DISPATCH_UNAVAILABLE",
+                    "Remote Hub Dispatcher work operations are unavailable; no local queue was opened.",
+                )
+            raise BridgeError(
+                "HUB_LOCAL_UNAVAILABLE",
+                "Hub configurations do not open a local Dispatcher or Worker queue; use hub start.",
+            )
         if args.command == "worker":
             runtime.build_worker_server(config, args.port, oauth=args.oauth, host=args.host).run(transport="streamable-http")
             return

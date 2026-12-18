@@ -8,7 +8,7 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
-from babojubus._storage import HUB_STORAGE_APPLICATION_ID, STORAGE_APPLICATION_ID, _Store
+from babojubus._storage import HUB_STORAGE_APPLICATION_ID, HUB_STORAGE_VERSION, STORAGE_APPLICATION_ID, _Store
 from babojubus.config import Config
 from babojubus.dispatcher import Dispatcher
 from babojubus.doorbell import Doorbell
@@ -362,7 +362,7 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
 
     def test_hub_schema_mode_and_standalone_compatibility(self):
         with closing(sqlite3.connect(self.database)) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], HUB_STORAGE_VERSION)
             self.assertEqual(
                 db.execute("PRAGMA application_id").fetchone()[0], HUB_STORAGE_APPLICATION_ID,
             )
@@ -399,6 +399,24 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "Unrecognized Hub queue database schema"):
             _Store(broken_path, mode="hub", key_source=self.key, clock=self.clock)
         self.assertEqual(Path(broken_path).read_bytes(), broken_before)
+
+    def test_hub_v2_schema_evolves_to_current_version_and_preserves_hub_id(self):
+        store_id = self.store.store_id
+        self.a_queue.enqueue("kept", "dot", [TASK], "none")
+        with closing(sqlite3.connect(self.database)) as db, db:
+            for table in ("hub_node_credentials", "hub_node_invites", "hub_nodes"):
+                db.execute(f"DROP TABLE {table}")
+            db.execute("PRAGMA user_version = 2")
+        migrated = _Store(self.database, mode="hub", key_source=self.key, clock=self.clock)
+        self.assertEqual(migrated.store_id, store_id)
+        self.assertEqual(
+            HubQueue(migrated, 1800, "node-a", clock=self.clock).status("kept")["tasks"][0]["state"],
+            "queued",
+        )
+        with closing(sqlite3.connect(self.database)) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], HUB_STORAGE_VERSION)
+            self.assertEqual(db.execute("SELECT store_id FROM hub_format").fetchone()[0], store_id)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM hub_nodes").fetchone()[0], 0)
 
     async def test_generated_ref_collision_allocates_fresh_ref_and_notice_formatting(self):
         with patch("babojubus.queue._new_hub_ref", side_effect=["batch-collision", "batch-collision", "batch-fresh"]):

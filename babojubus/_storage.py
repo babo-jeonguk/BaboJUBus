@@ -37,7 +37,8 @@ STORAGE_APPLICATION_ID = 0x424A4232
 # "BJBH" application sentinel for the explicit Hub format. Hub keeps the v2
 # relational shape plus dedicated protection, retention and ownership tables, and is
 # never opened implicitly by standalone code or vice versa.
-HUB_STORAGE_VERSION = 2
+HUB_V2_STORAGE_VERSION = 2
+HUB_STORAGE_VERSION = 3
 HUB_STORAGE_APPLICATION_ID = 0x424A4248
 
 SCHEMA_STATEMENTS = (
@@ -133,8 +134,22 @@ HUB_SCHEMA_STATEMENTS = (
     PRIMARY KEY(kind, lookup)
 )""",
 )
+HUB_V2_SCHEMA_STATEMENTS = HUB_SCHEMA_STATEMENTS
+HUB_NODE_SCHEMA_STATEMENTS = (
+    """CREATE TABLE IF NOT EXISTS hub_nodes (
+    id TEXT PRIMARY KEY, record TEXT NOT NULL
+)""",
+    """CREATE TABLE IF NOT EXISTS hub_node_credentials (
+    node_id TEXT PRIMARY KEY REFERENCES hub_nodes(id), verifier TEXT NOT NULL UNIQUE,
+    generation INTEGER NOT NULL, record TEXT NOT NULL
+)""",
+    """CREATE TABLE IF NOT EXISTS hub_node_invites (
+    verifier TEXT PRIMARY KEY, record TEXT NOT NULL
+)""",
+)
+HUB_SCHEMA_STATEMENTS = HUB_V2_SCHEMA_STATEMENTS + HUB_NODE_SCHEMA_STATEMENTS
 HUB_SCHEMA = ";\n".join(HUB_SCHEMA_STATEMENTS) + ";\n"
-HUB_DISPATCHER_BATCHES_STATEMENT = HUB_SCHEMA_STATEMENTS[-3]
+HUB_DISPATCHER_BATCHES_STATEMENT = HUB_V2_SCHEMA_STATEMENTS[-3]
 EXPECTED_TABLES = frozenset((
     "batches", "tasks", "changes", "notifications", "deliveries",
     "event_subscriptions", "event_verifications",
@@ -205,7 +220,7 @@ EXPECTED_COLUMNS = {
         ("result", "TEXT", 0, None, 0),
     ),
 }
-HUB_EXPECTED_COLUMNS = {
+HUB_V2_EXPECTED_COLUMNS = {
     **EXPECTED_COLUMNS,
     "tasks": (
         ("id", "TEXT", 0, None, 1),
@@ -249,8 +264,28 @@ HUB_EXPECTED_COLUMNS = {
         ("expired_at", "INTEGER", 1, None, 0),
     ),
 }
-HUB_EXPECTED_TABLES = EXPECTED_TABLES | {
+HUB_V2_EXPECTED_TABLES = EXPECTED_TABLES | {
     "dispatcher_batches", "hub_format", "hub_tombstones",
+}
+HUB_EXPECTED_COLUMNS = {
+    **HUB_V2_EXPECTED_COLUMNS,
+    "hub_nodes": (
+        ("id", "TEXT", 0, None, 1),
+        ("record", "TEXT", 1, None, 0),
+    ),
+    "hub_node_credentials": (
+        ("node_id", "TEXT", 0, None, 1),
+        ("verifier", "TEXT", 1, None, 0),
+        ("generation", "INTEGER", 1, None, 0),
+        ("record", "TEXT", 1, None, 0),
+    ),
+    "hub_node_invites": (
+        ("verifier", "TEXT", 0, None, 1),
+        ("record", "TEXT", 1, None, 0),
+    ),
+}
+HUB_EXPECTED_TABLES = HUB_V2_EXPECTED_TABLES | {
+    "hub_nodes", "hub_node_credentials", "hub_node_invites",
 }
 
 # Non-primary unique constraint/index signatures.
@@ -259,9 +294,15 @@ EXPECTED_UNIQUE = {
 }
 for _table in EXPECTED_TABLES:
     EXPECTED_UNIQUE.setdefault(_table, frozenset())
-HUB_EXPECTED_UNIQUE = {
-    **{table: EXPECTED_UNIQUE.get(table, frozenset()) for table in HUB_EXPECTED_TABLES},
+HUB_V2_EXPECTED_UNIQUE = {
+    **{table: EXPECTED_UNIQUE.get(table, frozenset()) for table in HUB_V2_EXPECTED_TABLES},
     "dispatcher_batches": frozenset({("ref",)}),
+}
+HUB_EXPECTED_UNIQUE = {
+    **HUB_V2_EXPECTED_UNIQUE,
+    "hub_nodes": frozenset(),
+    "hub_node_credentials": frozenset({("verifier",)}),
+    "hub_node_invites": frozenset(),
 }
 
 # Explicit named indexes: name -> (table, ordered columns).
@@ -271,10 +312,11 @@ EXPECTED_INDEXES = {
     "event_verifications_owner": ("event_verifications", ("worker", "subscription_id")),
     "event_verifications_age": ("event_verifications", ("created_at",)),
 }
-HUB_EXPECTED_INDEXES = {
+HUB_V2_EXPECTED_INDEXES = {
     **EXPECTED_INDEXES,
     "tasks_terminal": ("tasks", ("state", "terminal_at")),
 }
+HUB_EXPECTED_INDEXES = HUB_V2_EXPECTED_INDEXES
 
 # Foreign keys: table -> frozenset((from, table, to, on_update, on_delete, match)).
 EXPECTED_FOREIGN_KEYS = {
@@ -289,11 +331,19 @@ EXPECTED_FOREIGN_KEYS = {
     }),
     "tasks": frozenset({("batch", "batches", "id", "NO ACTION", "NO ACTION", "NONE")}),
 }
-HUB_EXPECTED_FOREIGN_KEYS = {
+HUB_V2_EXPECTED_FOREIGN_KEYS = {
     **EXPECTED_FOREIGN_KEYS,
     "dispatcher_batches": frozenset({("ref", "batches", "id", "NO ACTION", "NO ACTION", "NONE")}),
     "hub_format": frozenset(),
     "hub_tombstones": frozenset(),
+}
+HUB_EXPECTED_FOREIGN_KEYS = {
+    **HUB_V2_EXPECTED_FOREIGN_KEYS,
+    "hub_nodes": frozenset(),
+    "hub_node_credentials": frozenset({
+        ("node_id", "hub_nodes", "id", "NO ACTION", "NO ACTION", "NONE"),
+    }),
+    "hub_node_invites": frozenset(),
 }
 
 
@@ -313,6 +363,7 @@ def _expected_schema_sql(statements=SCHEMA_STATEMENTS) -> dict[tuple[str, str], 
 
 
 EXPECTED_SCHEMA_SQL = _expected_schema_sql()
+HUB_V2_EXPECTED_SCHEMA_SQL = _expected_schema_sql(HUB_V2_SCHEMA_STATEMENTS)
 HUB_EXPECTED_SCHEMA_SQL = _expected_schema_sql(HUB_SCHEMA_STATEMENTS)
 
 
@@ -607,6 +658,35 @@ class _Store:
             expected_schema_sql=HUB_EXPECTED_SCHEMA_SQL,
         )
 
+    def _validate_hub_v2_schema(self, db: sqlite3.Connection, objects: list[tuple[str, str, str]]) -> None:
+        self._validate_schema(
+            db, objects,
+            label="Hub queue",
+            expected_tables=HUB_V2_EXPECTED_TABLES,
+            expected_columns=HUB_V2_EXPECTED_COLUMNS,
+            expected_unique=HUB_V2_EXPECTED_UNIQUE,
+            expected_indexes=HUB_V2_EXPECTED_INDEXES,
+            expected_foreign_keys=HUB_V2_EXPECTED_FOREIGN_KEYS,
+            expected_schema_sql=HUB_V2_EXPECTED_SCHEMA_SQL,
+        )
+
+    def _authenticate_hub_format(self, db: sqlite3.Connection) -> None:
+        from ._hub_storage import authenticate_records, format_mac
+        rows = list(db.execute(
+            "SELECT singleton, format_version, store_id, mac FROM hub_format",
+        ))
+        if len(rows) != 1 or rows[0]["singleton"] != "1":
+            raise HubStorageError("Hub storage format record is missing or corrupt.")
+        row = rows[0]
+        store_id = row["store_id"]
+        expected_mac = format_mac(self._hub_keys, store_id, row["format_version"])
+        if row["format_version"] != FORMAT_VERSION or not isinstance(row["mac"], str) or not hmac.compare_digest(
+            row["mac"].encode("utf-8"), expected_mac.encode("utf-8"),
+        ):
+            raise HubStorageError("Hub storage authentication failed; the key is missing or incorrect.")
+        self._store_id = store_id
+        return store_id
+
     def _initialize_hub(self, db: sqlite3.Connection) -> None:
         version = db.execute("PRAGMA user_version").fetchone()[0]
         application_id = db.execute("PRAGMA application_id").fetchone()[0]
@@ -651,25 +731,22 @@ class _Store:
                 "Legacy queue database format is not supported by v2. Archive the old store and start v2 "
                 "on a fresh database path with fresh batch IDs.",
             )
+        if version == HUB_V2_STORAGE_VERSION:
+            self._validate_hub_v2_schema(db, objects)
+            self._authenticate_hub_format(db)
+            authenticate_records(self, db, version=2)
+            for statement in HUB_NODE_SCHEMA_STATEMENTS:
+                db.execute(statement)
+            db.execute(f"PRAGMA user_version = {HUB_STORAGE_VERSION}")
+            db.commit()
+            return
         if version != HUB_STORAGE_VERSION:
             raise ValueError(
                 f"Unsupported queue database version {version}; v2 requires a fresh database path.",
             )
         self._validate_hub_schema(db, objects)
-        rows = list(db.execute(
-            "SELECT singleton, format_version, store_id, mac FROM hub_format",
-        ))
-        if len(rows) != 1 or rows[0]["singleton"] != "1":
-            raise HubStorageError("Hub storage format record is missing or corrupt.")
-        row = rows[0]
-        store_id = row["store_id"]
-        expected_mac = format_mac(self._hub_keys, store_id, row["format_version"])
-        if row["format_version"] != FORMAT_VERSION or not isinstance(row["mac"], str) or not hmac.compare_digest(
-            row["mac"].encode("utf-8"), expected_mac.encode("utf-8"),
-        ):
-            raise HubStorageError("Hub storage authentication failed; the key is missing or incorrect.")
-        self._store_id = store_id
-        authenticate_records(self, db)
+        self._authenticate_hub_format(db)
+        authenticate_records(self, db, version=3)
         db.rollback()
 
     def _initialize(self, db: sqlite3.Connection) -> None:

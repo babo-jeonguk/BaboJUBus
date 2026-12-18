@@ -215,6 +215,14 @@ def format_mac(keys: _HubKeys, store_id: str, format_version: int) -> str:
     return keyed_mac(keys, store_id, "format", format_version)
 
 
+def node_invite_verifier(keys: _HubKeys, store_id: str, secret: str) -> str:
+    return keyed_mac(keys, store_id, "node-invite", secret)
+
+
+def node_credential_verifier(keys: _HubKeys, store_id: str, secret: str) -> str:
+    return keyed_mac(keys, store_id, "node-credential", secret)
+
+
 def claim_verifier(
     keys: _HubKeys, store_id: str, task_id: str, worker: str, token: str,
 ) -> str:
@@ -411,6 +419,35 @@ class RecordAccessor:
     ) -> bytes:
         return self._open_bytes("event_subscriptions", subscription_id, slot, stored)
 
+    # Hub node identity and invitation records ------------------------------
+    def protect_node_invite(self, secret: str) -> str:
+        if not self._hub:
+            raise HubStorageError("Hub invitation verifiers require a Hub store.")
+        return node_invite_verifier(self._keys(), self._store_id(), secret)
+
+    def protect_node_credential(self, secret: str) -> str:
+        if not self._hub:
+            raise HubStorageError("Hub node verifiers require a Hub store.")
+        return node_credential_verifier(self._keys(), self._store_id(), secret)
+
+    def seal_node(self, node_id: str, value: str) -> str:
+        return self._seal_text("hub_nodes", node_id, "record", value)
+
+    def open_node(self, node_id: str, stored: str) -> str:
+        return self._open_text("hub_nodes", node_id, "record", stored)
+
+    def seal_node_credential(self, node_id: str, value: str) -> str:
+        return self._seal_text("hub_node_credentials", node_id, "record", value)
+
+    def open_node_credential(self, node_id: str, stored: str) -> str:
+        return self._open_text("hub_node_credentials", node_id, "record", stored)
+
+    def seal_node_invite(self, verifier: str, value: str) -> str:
+        return self._seal_text("hub_node_invites", verifier, "record", value)
+
+    def open_node_invite(self, verifier: str, stored: str) -> str:
+        return self._open_text("hub_node_invites", verifier, "record", stored)
+
 
 def encoded_worker(value: str) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -435,7 +472,86 @@ def _authenticate_task(accessor: RecordAccessor, row: Any) -> None:
         accessor.open_task_result(task_id, row["result"])
 
 
-def _authenticate_records(store: Any, db: Any) -> None:
+def _node_record_json(accessor: RecordAccessor, kind: str, opener, record_id: str, field: str, stored: Any) -> dict[str, Any]:
+    raw = opener(record_id, stored)
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        raise HubStorageError("Protected Hub record could not be authenticated.") from None
+    if not isinstance(data, dict) or data.get("kind") != kind or data.get("version") != 1:
+        raise HubStorageError("Protected Hub record could not be authenticated.")
+    return data
+
+
+def _authenticate_node_records(accessor: RecordAccessor, db: Any) -> None:
+    nodes: dict[str, dict[str, Any]] = {}
+    for row in db.execute("SELECT id, record FROM hub_nodes"):
+        node_id = row["id"]
+        if not isinstance(node_id, str) or not node_id:
+            raise HubStorageError("Protected Hub record could not be authenticated.")
+        data = _node_record_json(accessor, "node", accessor.open_node, node_id, "record", row["record"])
+        if (
+            data.get("id") != node_id
+            or not isinstance(data.get("owner"), str) or not data["owner"]
+            or isinstance(data.get("generation"), bool)
+            or not isinstance(data.get("generation"), int) or data["generation"] < 1
+            or data.get("state") not in ("active", "revoked")
+            or isinstance(data.get("created_at"), bool) or not isinstance(data.get("created_at"), int)
+            or isinstance(data.get("updated_at"), bool) or not isinstance(data.get("updated_at"), int)
+        ):
+            raise HubStorageError("Protected Hub record could not be authenticated.")
+        nodes[node_id] = data
+    for row in db.execute(
+        "SELECT node_id, verifier, generation, record FROM hub_node_credentials",
+    ):
+        node_id = row["node_id"]
+        verifier = row["verifier"]
+        generation = row["generation"]
+        data = _node_record_json(
+            accessor, "credential", accessor.open_node_credential, node_id, "record", row["record"],
+        )
+        if (
+            data.get("node_id") != node_id or data.get("verifier") != verifier
+            or isinstance(data.get("generation"), bool) or not isinstance(data.get("generation"), int)
+            or data.get("generation") != generation
+            or isinstance(data.get("issued_at"), bool) or not isinstance(data.get("issued_at"), int)
+            or node_id not in nodes
+            or nodes[node_id]["state"] != "active"
+            or nodes[node_id]["generation"] != generation
+        ):
+            raise HubStorageError("Protected Hub record could not be authenticated.")
+    for row in db.execute("SELECT verifier, record FROM hub_node_invites"):
+        verifier = row["verifier"]
+        data = _node_record_json(
+            accessor, "invite", accessor.open_node_invite, verifier, "record", row["record"],
+        )
+        mode = data.get("mode")
+        target = data.get("target")
+        expected = data.get("expected_generation")
+        if (
+            data.get("verifier") != verifier
+            or not isinstance(data.get("invite_ref"), str) or not data["invite_ref"]
+            or not isinstance(data.get("owner"), str) or not data["owner"]
+            or mode not in ("enroll", "rotate")
+            or data.get("state") not in ("unused", "used", "revoked")
+            or isinstance(data.get("expires_at"), bool) or not isinstance(data.get("expires_at"), int)
+            or isinstance(data.get("created_at"), bool) or not isinstance(data.get("created_at"), int)
+            or (mode == "enroll" and (target is not None or expected is not None))
+            or (
+                mode == "rotate" and (
+                    not isinstance(target, str) or target not in nodes
+                    or isinstance(expected, bool) or not isinstance(expected, int) or expected < 1
+                )
+            )
+        ):
+            raise HubStorageError("Protected Hub record could not be authenticated.")
+        if mode == "rotate" and data.get("state") == "unused":
+            node = nodes[target]
+            if node["state"] != "active" or node["generation"] != expected:
+                raise HubStorageError("Protected Hub record could not be authenticated.")
+
+
+def _authenticate_records(store: Any, db: Any, *, version: int = 3) -> None:
     accessor = RecordAccessor(store, db)
     for row in db.execute("SELECT * FROM tasks"):
         _authenticate_task(accessor, row)
@@ -452,11 +568,13 @@ def _authenticate_records(store: Any, db: Any) -> None:
             raise HubStorageError("Protected Hub record could not be authenticated.")
         if has_previous:
             accessor.open_subscription_secret(sub_id, "previous_secret", row["previous_secret"])
+    if version >= 3:
+        _authenticate_node_records(accessor, db)
 
 
-def authenticate_records(store: Any, db: Any) -> None:
+def authenticate_records(store: Any, db: Any, *, version: int = 3) -> None:
     try:
-        _authenticate_records(store, db)
+        _authenticate_records(store, db, version=version)
     except HubStorageError:
         raise
     except Exception:

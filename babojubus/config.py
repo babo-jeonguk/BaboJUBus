@@ -5,6 +5,7 @@ import sys
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
+from typing import Literal
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
@@ -26,6 +27,47 @@ def _resolve_database_path(value: str, directory: PurePath) -> str:
     if path.drive or path.root:
         raise ValueError("The database must be an absolute path or a relative path without a drive or root.")
     return str(directory / path)
+
+
+def _resolve_config_path_value(value: str, directory: PurePath, field: str) -> str:
+    """Resolve a private path field lexically relative to the config directory."""
+    if not isinstance(value, str) or not value.strip() or "\x00" in value:
+        raise ValueError(f"{field} must be a non-blank path without NUL characters.")
+    path = type(directory)(value)
+    if path.is_absolute():
+        return value
+    if path.drive or path.root:
+        raise ValueError(f"{field} must be an absolute path or a relative path without a drive or root.")
+    return str(directory / path)
+
+
+def canonical_https_origin(value: str) -> str:
+    """Return a canonical HTTPS origin without path, query, fragment or credentials."""
+    if not isinstance(value, str) or not value or any(ord(char) < 33 for char in value):
+        raise ValueError("Expected a canonical HTTPS origin without credentials, path, query or fragment.")
+    try:
+        parts = urlsplit(value)
+        port = parts.port
+    except ValueError:
+        raise ValueError("Expected a canonical HTTPS origin with a valid port.") from None
+    if (
+        parts.scheme != "https" or not parts.hostname or parts.username is not None
+        or parts.password is not None or parts.query or parts.fragment
+        or parts.path not in ("", "/") or value.endswith("?") or value.endswith("#")
+        or value.endswith("@")
+    ):
+        raise ValueError("Expected a canonical HTTPS origin without credentials, path, query or fragment.")
+    host = parts.hostname.lower()
+    if not host or any(char in host for char in "/\\@?#") or host.endswith("."):
+        raise ValueError("Expected a canonical HTTPS origin with a valid hostname.")
+    try:
+        host = host.encode("idna").decode("ascii")
+    except UnicodeError:
+        raise ValueError("Expected a canonical HTTPS origin with a valid hostname.") from None
+    if ":" in host:
+        host = f"[{host}]"
+    authority = host if port in (None, 443) else f"{host}:{port}"
+    return f"https://{authority}"
 
 
 def resolve_config_path(
@@ -174,27 +216,148 @@ class OAuth(BaseModel):
         return value
 
 
+class HubTls(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    cert_file: str
+    key_file: str
+
+
+class HubListen(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    mode: Literal["direct-tls", "ingress"] = "direct-tls"
+    host: str = "127.0.0.1"
+    port: int = Field(default=8743, ge=1, le=65535)
+    unix_socket: str | None = None
+    trusted_upstream: bool = False
+    tls: HubTls | None = None
+
+    @field_validator("host")
+    @classmethod
+    def validate_host(cls, value: str) -> str:
+        if not value or value != value.strip() or any(char.isspace() for char in value):
+            raise ValueError("Hub listen host must be a non-blank address or hostname.")
+        return value
+
+    @model_validator(mode="after")
+    def validate_listen(self):
+        if self.mode == "direct-tls":
+            if self.tls is None:
+                raise ValueError("Direct TLS Hub listeners require tls.cert_file and tls.key_file.")
+            if self.unix_socket is not None or self.trusted_upstream:
+                raise ValueError("A direct TLS Hub listener cannot use unix_socket or trusted_upstream.")
+        else:
+            if self.tls is not None:
+                raise ValueError("An ingress Hub listener must terminate TLS at the trusted ingress, not in tls settings.")
+            if not self.trusted_upstream:
+                raise ValueError("An ingress Hub listener requires trusted_upstream=true for its isolated upstream.")
+            if self.unix_socket is not None:
+                if self.unix_socket.strip() == "":
+                    raise ValueError("unix_socket must be a non-blank path.")
+            elif self.host not in ("127.0.0.1", "::1", "localhost"):
+                raise ValueError("An ingress Hub listener requires a loopback host (127.0.0.1, ::1 or localhost) or a unix_socket.")
+        return self
+
+
+class HubSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    origin: str
+    key_file: str
+    listen: HubListen = Field(default_factory=HubListen)
+
+    @field_validator("origin")
+    @classmethod
+    def validate_origin(cls, value: str) -> str:
+        return canonical_https_origin(value)
+
+    @field_validator("key_file")
+    @classmethod
+    def validate_key_file(cls, value: str) -> str:
+        if not value.strip() or "\x00" in value:
+            raise ValueError("Hub key_file must be a non-blank path without NUL characters.")
+        return value
+
+
+class RemoteSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    origin: str
+    ca_file: str | None = None
+    credential_file: str
+
+    @field_validator("origin")
+    @classmethod
+    def validate_origin(cls, value: str) -> str:
+        return canonical_https_origin(value)
+
+    @field_validator("ca_file")
+    @classmethod
+    def validate_ca_file(cls, value: str | None) -> str | None:
+        if value is not None and (not value.strip() or "\x00" in value):
+            raise ValueError("Remote ca_file must be a non-blank path without NUL characters.")
+        return value
+
+    @field_validator("credential_file")
+    @classmethod
+    def validate_credential_file(cls, value: str) -> str:
+        if not value.strip() or "\x00" in value:
+            raise ValueError("Remote credential_file must be a non-blank path without NUL characters.")
+        return value
+
+
 class Config(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    mode: Literal["standalone", "hub", "remote"] = "standalone"
     database: str = "state.sqlite3"
-    workers: dict[str, Worker]
+    workers: dict[str, Worker] = Field(default_factory=dict)
     smtp: Smtp | None = None
     oauth: OAuth | None = None
     lease_seconds: int = Field(default=1800, ge=60, le=86400)
+    hub: HubSettings | None = None
+    remote: RemoteSettings | None = None
 
-    @field_validator("workers")
-    @classmethod
-    def validate_workers(cls, workers):
-        if not workers:
-            raise ValueError("Register at least one worker.")
-        for worker_id in workers:
+    @model_validator(mode="after")
+    def validate_mode_selection(self):
+        if self.hub is not None and self.remote is not None:
+            raise ValueError("Choose either hub or remote settings, not both.")
+        if self.mode == "standalone":
+            if self.hub is not None or self.remote is not None:
+                raise ValueError("Standalone mode cannot include hub or remote settings.")
+            if not self.workers:
+                raise ValueError("Register at least one worker.")
+        elif self.mode == "hub":
+            if self.hub is None:
+                raise ValueError("Hub mode requires hub settings.")
+            if self.remote is not None:
+                raise ValueError("Hub mode cannot include remote settings.")
+            if not self.workers:
+                raise ValueError("Register at least one worker.")
+        else:
+            if self.remote is None:
+                raise ValueError("Remote mode requires remote settings.")
+            if self.hub is not None:
+                raise ValueError("Remote mode cannot include hub settings.")
+            forbidden = sorted(set(self.model_fields_set) & {
+                "database", "workers", "smtp", "oauth", "lease_seconds",
+            })
+            if forbidden:
+                raise ValueError(
+                    "Remote mode cannot include local Hub, Worker or notification settings: "
+                    + ", ".join(forbidden) + "."
+                )
+        for worker_id in self.workers:
             identifier(worker_id)
         for name in ("token_env", "oauth_subject", "dot_email"):
-            values = [getattr(worker, name) for worker in workers.values() if getattr(worker, name)]
+            values = [getattr(worker, name) for worker in self.workers.values() if getattr(worker, name)]
             if name == "dot_email":
                 values = [value.lower() for value in values]
             if len(values) != len(set(values)):
                 raise ValueError(f"Each worker needs its own {name}.")
+        return self
+
+    @field_validator("workers")
+    @classmethod
+    def validate_workers(cls, workers):
+        for worker_id in workers:
+            identifier(worker_id)
         return workers
 
     @classmethod
@@ -216,7 +379,32 @@ class Config(BaseModel):
                 reason = f"Invalid config fields: {issues}."
         else:
             try:
-                config.database = _resolve_database_path(config.database, path.parent)
+                if config.mode != "remote":
+                    config.database = _resolve_database_path(config.database, path.parent)
+                if config.hub is not None:
+                    config.hub.key_file = _resolve_config_path_value(
+                        config.hub.key_file, path.parent, "hub.key_file",
+                    )
+                    listen = config.hub.listen
+                    if listen.unix_socket is not None:
+                        listen.unix_socket = _resolve_config_path_value(
+                            listen.unix_socket, path.parent, "hub.listen.unix_socket",
+                        )
+                    if listen.tls is not None:
+                        listen.tls.cert_file = _resolve_config_path_value(
+                            listen.tls.cert_file, path.parent, "hub.listen.tls.cert_file",
+                        )
+                        listen.tls.key_file = _resolve_config_path_value(
+                            listen.tls.key_file, path.parent, "hub.listen.tls.key_file",
+                        )
+                if config.remote is not None:
+                    config.remote.credential_file = _resolve_config_path_value(
+                        config.remote.credential_file, path.parent, "remote.credential_file",
+                    )
+                    if config.remote.ca_file is not None:
+                        config.remote.ca_file = _resolve_config_path_value(
+                            config.remote.ca_file, path.parent, "remote.ca_file",
+                        )
             except ValueError as error:
                 reason = str(error)
             else:
@@ -233,9 +421,16 @@ class Config(BaseModel):
         if field == "workers" and nested:
             field = "workers.<worker>"
             nested = nested[1:]
-        model = {"workers.<worker>": Worker, "smtp": Smtp, "oauth": OAuth}.get(field)
+        model = {
+            "workers.<worker>": Worker, "smtp": Smtp, "oauth": OAuth,
+            "hub": HubSettings, "remote": RemoteSettings,
+        }.get(field)
         if model is not None and nested and nested[0] in model.model_fields:
             return f"{field}.{nested[0]}"
+        if field == "hub" and nested and nested[0] == "listen" and len(nested) > 1:
+            return f"hub.listen.{nested[1]}"
+        if field == "hub" and nested and nested[0] == "listen" and len(nested) > 3:
+            return f"hub.listen.{nested[2]}.{nested[3]}"
         return str(field)
 
     def worker(self, worker_id: str) -> Worker:
