@@ -445,7 +445,6 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((stored["result"]["model"], stored["result"]["effort"]), ("example-model-v2", "medium"))
 
     async def test_failed_notification_then_worker_completion_and_fresh_cli_status(self):
-        password_env = "BRIDGE_TEST_MISSING_PASSWORD"
         detail = "No SMTP credential is configured for this Dot's ChatGPT owner address."
         config_path = self.root / "config.json"
         config_path.write_text(json.dumps({
@@ -457,17 +456,15 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
                 },
                 "other": {"token_env": "OTHER_TEST_TOKEN"},
             },
-            "smtp": {"host": "smtp.example.com", "password_env_by_sender": {"owner@example.com": password_env}},
+            "smtp": {"host": "smtp.example.com", "password_env_by_sender": {}},
         }), encoding="utf-8")
         task_file = self.root / "task.json"
         task_file.write_text(SAMPLE.model_dump_json(), encoding="utf-8")
         cli = [sys.executable, "-m", "babojubus", "--config", str(config_path)]
-        env = {**os.environ, "DOT_TEST_TOKEN": TOKEN, "OTHER_TEST_TOKEN": OTHER}
-        env.pop(password_env, None)
         dispatched = await asyncio.to_thread(
             subprocess.run,
             [*cli, "dispatch", "notify-fail", "--worker", "dot", "--channel", "auto", "--task", str(task_file)],
-            env=env, text=True, capture_output=True, timeout=15,
+            text=True, capture_output=True, timeout=15,
         )
         self.assertEqual(dispatched.returncode, 0, dispatched.stderr)
         receipt = json.loads(dispatched.stdout)
@@ -500,7 +497,7 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
 
         status = await asyncio.to_thread(
             subprocess.run, [*cli, "status", "notify-fail", "--wait", "1"],
-            env=env, text=True, capture_output=True, timeout=15,
+            text=True, capture_output=True, timeout=15,
         )
         self.assertEqual(status.returncode, 0, status.stderr)
         snapshot = json.loads(status.stdout)
