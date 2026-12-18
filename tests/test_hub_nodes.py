@@ -1,0 +1,1297 @@
+import asyncio
+import concurrent.futures
+import datetime
+import errno
+import getpass
+import io
+import ipaddress
+import json
+import os
+import socket
+import sqlite3
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from contextlib import asynccontextmanager, closing
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import warnings
+from contextlib import closing
+from pathlib import Path
+from unittest.mock import patch
+
+import httpx
+import httpx2
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.x509.oid import NameOID
+from mcp import Client
+from mcp.client.streamable_http import streamable_http_client
+
+from babojubus import remote, runtime
+from babojubus._hub_nodes import HubNodes, PROTOCOL_VERSION
+from babojubus._hub_storage import HubStorageError, generate_hub_key
+from babojubus._storage import _Store, open_hub
+from babojubus.config import Config
+from babojubus.errors import BridgeError, BridgeRejection
+from babojubus.queue import HubQueue, Queue, Result, Task
+
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKER_TOKEN = "worker-token-marker-7f3a9c2e4b6d8f0a1c3e5b7d9f2a4c6e"
+TASK_MARKER = "ACCEPTED-A-WORK-MARKER-5e2d"
+RESULT_MARKER = "ACCEPTED-A-RESULT-MARKER-9b7c"
+FAKE_ENROLL_CREDENTIAL = "cred_" + "E" * 43
+FAKE_VALID_CREDENTIAL = "cred_" + "V" * 43
+
+
+def _credential(marker: str) -> str:
+    return "cred_" + marker * 43
+
+
+def _task():
+    return Task(
+        task_version=2, project="Hub integration",
+        instruction=f"Review the supplied file for {TASK_MARKER}.",
+        model="gpt-6.3-astra", effort="high", allowed_paths=["main.py"],
+        artifacts={"main.py": "value = 1\n"},
+    )
+
+
+def _result():
+    return Result(
+        outcome="completed", body=f"Findings: {RESULT_MARKER}.",
+        model="gpt-6.3-astra", effort="high", run_reference="run-accepted-a",
+    )
+
+
+def _write_private(path: Path, text: str):
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(path.parent, 0o700)
+    path.write_text(text, encoding="utf-8")
+    os.chmod(path, 0o600)
+
+
+def _write_config(path: Path, value):
+    _write_private(path, json.dumps(value))
+
+
+def _certificates(root: Path):
+    now = datetime.datetime.now(datetime.UTC)
+    ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Test Hub CA")])
+    ca = (
+        x509.CertificateBuilder().subject_name(ca_name).issuer_name(ca_name)
+        .public_key(ca_key.public_key()).serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(minutes=1))
+        .not_valid_after(now + datetime.timedelta(days=1))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .add_extension(
+            x509.KeyUsage(
+                digital_signature=True, content_commitment=False, key_encipherment=False,
+                data_encipherment=False, key_agreement=False, key_cert_sign=True,
+                crl_sign=False, encipher_only=False, decipher_only=False,
+            ),
+            critical=True,
+        )
+        .sign(ca_key, hashes.SHA256())
+    )
+    server_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    server_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
+    server = (
+        x509.CertificateBuilder().subject_name(server_name).issuer_name(ca_name)
+        .public_key(server_key.public_key()).serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(minutes=1))
+        .not_valid_after(now + datetime.timedelta(days=1))
+        .add_extension(
+            x509.SubjectAlternativeName([
+                x509.DNSName("localhost"), x509.IPAddress(ipaddress.ip_address("127.0.0.1")),
+            ]),
+            critical=False,
+        )
+        .sign(ca_key, hashes.SHA256())
+    )
+    ca_cert = x509.load_pem_x509_certificate(ca.public_bytes(serialization.Encoding.PEM))
+    true_ca_pem = ca.public_bytes(serialization.Encoding.PEM)
+    server_cert_pem = server.public_bytes(serialization.Encoding.PEM)
+    server_key_pem = server_key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+    (root / "ca.crt").write_bytes(true_ca_pem)
+    os.chmod(root / "ca.crt", 0o600)
+    _write_private(root / "tls.crt", server_cert_pem.decode("ascii"))
+    _write_private(root / "tls.key", server_key_pem.decode("ascii"))
+    # Independent CA used for invalid-certificate tests.
+    other_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    other_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Other CA")])
+    other = (
+        x509.CertificateBuilder().subject_name(other_name).issuer_name(other_name)
+        .public_key(other_key.public_key()).serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(minutes=1))
+        .not_valid_after(now + datetime.timedelta(days=1))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .sign(other_key, hashes.SHA256())
+    )
+    (root / "other-ca.crt").write_bytes(other.public_bytes(serialization.Encoding.PEM))
+    os.chmod(root / "other-ca.crt", 0o600)
+    return ca_cert, server_cert_pem, server_key_pem
+
+
+def _free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def _run_cli(config_path: Path, *args: str, stdin: str = "", env=None, timeout=30):
+    return subprocess.run(
+        [sys.executable, "-m", "babojubus", "--config", str(config_path), *args],
+        cwd=ROOT, input=stdin, capture_output=True, text=True, timeout=timeout,
+        env=env,
+    )
+
+
+class HubNodeLifecycleTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        os.chmod(self.root, 0o700)
+        self.key_path = self.root / "hub.key"
+        generate_hub_key(self.key_path)
+        self.database = str(self.root / "hub.sqlite3")
+        self.now = 10_000
+        self.clock = lambda: self.now
+        self.store = open_hub(self.database, key_source=self.key_path, clock=self.clock)
+        self.origin = "https://hub.example.test"
+        self.nodes = HubNodes(self.store, origin=self.origin, clock=self.clock)
+
+    def test_invite_exact_expiry_concurrent_redeem_rotation_revocation_and_markers(self):
+        expiring = self.nodes.issue_invite(ttl=10)
+        self.now += 10
+        with self.assertRaisesRegex(BridgeRejection, "invalid or expired"):
+            self.nodes.redeem(expiring.invitation)
+        usable = self.nodes.issue_invite(ttl=10)
+        self.now -= 1
+        enrollment = self.nodes.redeem(usable.invitation)
+        self.assertEqual(enrollment.node_id, self.nodes.authenticate(enrollment.credential).node_id)
+        with self.assertRaisesRegex(BridgeRejection, "invalid or expired"):
+            self.nodes.redeem(usable.invitation)
+        with self.assertRaisesRegex(BridgeRejection, "authentication required"):
+            self.nodes.authenticate(usable.invitation)
+        with self.assertRaisesRegex(BridgeRejection, "invalid or expired"):
+            self.nodes.redeem(enrollment.credential)
+
+        concurrent_invite = self.nodes.issue_invite(ttl=60)
+        barrier = threading.Barrier(2)
+
+        def redeem_once():
+            store = open_hub(self.database, key_source=self.key_path, clock=self.clock)
+            nodes = HubNodes(store, origin=self.origin, clock=self.clock)
+            barrier.wait(timeout=5)
+            try:
+                return nodes.redeem(concurrent_invite.invitation)
+            except BridgeRejection:
+                return None
+
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            outcomes = list(pool.map(lambda _: redeem_once(), range(2)))
+        winner = next(item for item in outcomes if item is not None)
+        self.assertEqual(sum(item is not None for item in outcomes), 1)
+        self.assertEqual(len(self.nodes.list_nodes()), 2)
+
+        # Rotation preserves node ID/owner across restart, invalidates old bearer and stales other invites.
+        target = winner.node_id
+        old_credential = winner.credential
+        first_rotation = self.nodes.rotate(target, ttl=60)
+        stale_rotation = self.nodes.rotate(target, ttl=60)
+        rotated = self.nodes.redeem(first_rotation.invitation)
+        self.assertEqual(rotated.node_id, target)
+        self.assertNotEqual(rotated.credential, old_credential)
+        with self.assertRaisesRegex(BridgeRejection, "authentication required"):
+            self.nodes.authenticate(old_credential)
+        self.assertEqual(self.nodes.authenticate(rotated.credential).node_id, target)
+        with self.assertRaisesRegex(BridgeRejection, "invalid or expired"):
+            self.nodes.redeem(stale_rotation.invitation)
+        self.assertEqual(self.nodes.authenticate(enrollment.credential).node_id, enrollment.node_id)
+
+        # Accepted work remains after revocation; recovery invites and auth fail across reopen.
+        queue = HubQueue(self.store, 1800, target, clock=self.clock)
+        queue.enqueue("accepted", "dot", [_task()], "none")
+        pending_recovery = self.nodes.rotate(target, ttl=60)
+        revoked = self.nodes.revoke(target)
+        self.assertEqual(revoked["state"], "revoked")
+        with self.assertRaisesRegex(BridgeRejection, "authentication required"):
+            self.nodes.authenticate(rotated.credential)
+        with self.assertRaisesRegex(BridgeRejection, "invalid or expired"):
+            self.nodes.redeem(pending_recovery.invitation)
+        reopened_store = open_hub(self.database, key_source=self.key_path, clock=self.clock)
+        reopened = HubNodes(reopened_store, origin=self.origin, clock=self.clock)
+        with self.assertRaisesRegex(BridgeRejection, "authentication required"):
+            reopened.authenticate(rotated.credential)
+        self.assertEqual(
+            HubQueue(reopened_store, 1800, target, clock=self.clock).status("accepted")["tasks"][0]["state"],
+            "queued",
+        )
+        states = {item["node_id"]: item["state"] for item in reopened.list_nodes()}
+        self.assertEqual(states[target], "revoked")
+        self.assertEqual(states[enrollment.node_id], "active")
+
+        # Forged principals cannot reach the node-to-queue seam.
+        from babojubus._hub_nodes import NodePrincipal
+        with self.assertRaises(TypeError):
+            NodePrincipal("hub", self.origin, target, 1)
+        self.assertEqual(reopened.queue_for(
+            reopened.authenticate(enrollment.credential), 1800, clock=self.clock,
+        ).owner, enrollment.node_id)
+
+        # Raw secrets stay out of Hub storage files.
+        markers = [
+            expiring.invitation, usable.invitation, enrollment.credential, concurrent_invite.invitation,
+            winner.credential, first_rotation.invitation, stale_rotation.invitation,
+            rotated.credential, pending_recovery.invitation,
+        ]
+        for path in self.root.glob("hub.sqlite3*"):
+            data = path.read_bytes()
+            for marker in markers:
+                self.assertNotIn(marker.encode(), data)
+        for value in reopened.list_nodes():
+            self.assertNotIn("credential", json.dumps(value))
+
+    def test_wrong_key_refused_without_writes(self):
+        invite = self.nodes.issue_invite(ttl=60)
+        before = Path(self.database).read_bytes()
+        wrong = generate_hub_key()
+        with self.assertRaises(HubStorageError):
+            open_hub(self.database, key_source=wrong, clock=self.clock)
+        self.assertEqual(Path(self.database).read_bytes(), before)
+        self.assertEqual(self.nodes.redeem(invite.invitation).origin, self.origin)
+
+    def test_publish_failure_rolls_back_issue_and_rotation_without_touching_credentials(self):
+        def invite_count():
+            with closing(sqlite3.connect(self.database)) as db:
+                return db.execute("SELECT COUNT(*) FROM hub_node_invites").fetchone()[0]
+
+        before = invite_count()
+
+        def fail_publish(_invitation):
+            raise BridgeError("INVITATION_OUTPUT_FAILED", "Protected invitation output failed.")
+
+        with self.assertRaises(BridgeError):
+            self.nodes.issue_invite(ttl=60, publish=fail_publish)
+        self.assertEqual(invite_count(), before)
+
+        seen = []
+        issued = self.nodes.issue_invite(ttl=60, publish=lambda item: seen.append(item.invitation))
+        self.assertEqual(seen, [issued.invitation])
+        self.assertEqual(invite_count(), before + 1)
+        enrollment = self.nodes.redeem(issued.invitation)
+        before_rotation = invite_count()
+        with self.assertRaises(BridgeError):
+            self.nodes.rotate(enrollment.node_id, ttl=60, publish=fail_publish)
+        self.assertEqual(invite_count(), before_rotation)
+        node = next(item for item in self.nodes.list_nodes() if item["node_id"] == enrollment.node_id)
+        self.assertEqual(node["generation"], 1)
+        self.assertIsNone(node["pending_invitation_expires_at"])
+        self.assertEqual(self.nodes.authenticate(enrollment.credential).node_id, enrollment.node_id)
+
+    def test_mode_selection_and_config_relative_paths(self):
+        for data in (
+            {"mode": "hub", "workers": {"dot": {}}},
+            {"mode": "remote"},
+            {"mode": "standalone", "workers": {"dot": {}}, "remote": {
+                "origin": "https://hub.example.test", "credential_file": "cred.json"}},
+            {"workers": {"dot": {}}, "hub": {
+                "origin": "https://hub.example.test", "key_file": "hub.key"}},
+            {"mode": "remote", "remote": {
+                "origin": "https://hub.example.test", "credential_file": "cred.json"},
+             "database": "state.sqlite3"},
+            {"mode": "remote", "remote": {
+                "origin": "https://hub.example.test", "credential_file": "cred.json"},
+             "workers": {"dot": {}}},
+            {"mode": "hub", "hub": {
+                "origin": "http://hub.example.test", "key_file": "hub.key"}, "workers": {"dot": {}}},
+        ):
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                Config.model_validate(data)
+
+        config_path = self.root / "config.json"
+        _write_config(config_path, {
+            "mode": "hub", "database": "state/hub.sqlite3", "workers": {"dot": {}},
+            "hub": {
+                "origin": "HTTPS://Hub.Example.Test:443/", "key_file": "keys/hub.key",
+                "listen": {
+                    "mode": "ingress", "trusted_upstream": True, "host": "127.0.0.1",
+                    "port": 8743, "unix_socket": "run/hub.sock",
+                },
+            },
+        })
+        hub_config = Config.load(config_path)
+        self.assertEqual(hub_config.hub.origin, "https://hub.example.test")
+        self.assertEqual(hub_config.hub.key_file, str(self.root / "keys/hub.key"))
+        self.assertEqual(hub_config.hub.listen.unix_socket, str(self.root / "run/hub.sock"))
+        self.assertEqual(hub_config.database, str(self.root / "state/hub.sqlite3"))
+
+        remote_path = self.root / "remote.json"
+        _write_config(remote_path, {
+            "mode": "remote",
+            "remote": {
+                "origin": "https://hub.example.test/", "ca_file": "ca/ca.crt",
+                "credential_file": "secrets/credential.json",
+            },
+        })
+        remote_config = Config.load(remote_path)
+        self.assertEqual(remote_config.remote.origin, "https://hub.example.test")
+        self.assertEqual(remote_config.remote.ca_file, str(self.root / "ca/ca.crt"))
+        self.assertEqual(remote_config.remote.credential_file, str(self.root / "secrets/credential.json"))
+        self.assertEqual(remote_config.workers, {})
+
+        with self.assertRaises(ValueError):
+            Config.model_validate({
+                "mode": "hub", "workers": {"dot": {}},
+                "hub": {
+                    "origin": "https://hub.example.test", "key_file": "hub.key",
+                    "listen": {"mode": "ingress", "trusted_upstream": True, "host": "0.0.0.0"},
+                },
+            })
+
+
+class _FakeHubHandler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        return
+    def _respond(self, status, document=None, headers=None):
+        body = json.dumps(document).encode() if document is not None else b""
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        for key, value in (headers or {}).items():
+            self.send_header(key, value)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        mode = self.server.mode
+        if mode == "redirect":
+            self._respond(302, headers={"Location": self.server.origin + "/hub/v1/nodes/whoami"})
+            return
+        if mode in ("valid_slow", "valid_delay"):
+            with self.server.state_lock:
+                self.server.active += 1
+                self.server.max_active = max(self.server.max_active, self.server.active)
+            try:
+                if mode == "valid_slow":
+                    self.server.enter_event.set()
+                    self.server.release_event.wait(5)
+                else:
+                    time.sleep(0.15)
+            finally:
+                with self.server.state_lock:
+                    self.server.active -= 1
+            self._respond(200, {
+                "node_id": "node_fakevalid", "credential": FAKE_VALID_CREDENTIAL,
+                "hub_id": "hub_fakevalid", "origin": self.server.origin,
+                "protocol_version": PROTOCOL_VERSION,
+            })
+            return
+        self._respond(200, {
+            "node_id": "node_fake", "credential": FAKE_ENROLL_CREDENTIAL,
+            "hub_id": "hub_fake", "origin": self.server.origin,
+            "protocol_version": PROTOCOL_VERSION,
+        })
+
+    def do_GET(self):
+        if self.server.mode in ("valid_slow", "valid_delay"):
+            self._respond(200, {
+                "node_id": "node_fakevalid", "hub_id": "hub_fakevalid",
+                "origin": self.server.origin, "protocol_version": PROTOCOL_VERSION,
+            })
+            return
+        if self.server.mode == "mismatch":
+            self._respond(200, {
+                "node_id": "node_wrong", "hub_id": "hub_fake",
+                "origin": self.server.origin, "protocol_version": PROTOCOL_VERSION,
+            })
+            return
+        self._respond(404)
+
+
+class RemoteSafetyTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        os.chmod(self.root, 0o700)
+        _certificates(self.root)
+
+    def _remote_config(self, name: str, *, origin: str = "https://hub.example.test"):
+        directory = self.root / name
+        directory.mkdir(mode=0o700)
+        config_path = directory / "config.json"
+        _write_config(config_path, {"mode": "remote", "remote": {
+            "origin": origin, "ca_file": "../ca.crt", "credential_file": "credential.json",
+        }})
+        config = Config.load(config_path)
+        return config, config_path, Path(config.remote.credential_file)
+
+    def _fake_server(self, mode: str):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _FakeHubHandler)
+        server.mode = mode
+        server.origin = f"https://127.0.0.1:{server.server_address[1]}"
+        server.state_lock = threading.Lock()
+        server.active = 0
+        server.max_active = 0
+        server.enter_event = threading.Event()
+        server.release_event = threading.Event()
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.load_cert_chain(str(self.root / "tls.crt"), str(self.root / "tls.key"))
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        def stop():
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+        self.addCleanup(stop)
+        return server
+
+    def test_unconfirmed_response_node_id_is_never_emitted_or_interpolated(self):
+        origin = "https://hub.example.test"
+        marker = "untrusted-response-marker/unsafe"
+        invalid_documents = [
+            {"node_id": marker, "credential": FAKE_ENROLL_CREDENTIAL, "hub_id": "hub_ok",
+             "origin": origin, "protocol_version": PROTOCOL_VERSION},
+            {"node_id": f"node_ok\n{marker}", "credential": FAKE_ENROLL_CREDENTIAL, "hub_id": "hub_ok",
+             "origin": origin, "protocol_version": PROTOCOL_VERSION},
+            {"node_id": "node_ok", "credential": FAKE_ENROLL_CREDENTIAL, "hub_id": "hub_ok",
+             "origin": "http://hub.example.test", "protocol_version": PROTOCOL_VERSION},
+        ]
+        for document in invalid_documents:
+            with self.subTest(document=document):
+                with self.assertRaises(remote._IncompleteEnrollment) as caught:
+                    remote._parse_enrollment(document, origin)
+                self.assertIsNone(caught.exception.node_id)
+                message = remote._incomplete_message(caught.exception.node_id)
+                self.assertNotIn(marker, message)
+                self.assertIn("NODE_ID", message)
+        self.assertNotIn(marker, remote._incomplete_message(marker))
+        self.assertIn("node_valid", remote._incomplete_message("node_valid"))
+
+    def test_getpass_fallback_rejected_before_reading_and_noninteractive_retained(self):
+        class Terminal:
+            def __init__(self):
+                self.consumed = False
+            def isatty(self):
+                return True
+            def readline(self):
+                self.consumed = True
+                return "inv_terminal_secret\n"
+
+        terminal = Terminal()
+
+        def fallback_getpass(prompt, stream=None):
+            warnings.warn("Can not control echo on the terminal.", getpass.GetPassWarning)
+            return terminal.readline()
+
+        with patch.object(getpass, "getpass", side_effect=fallback_getpass):
+            with self.assertRaises(BridgeError) as caught:
+                remote.read_invitation(terminal)
+        self.assertEqual(caught.exception.code, "REMOTE_SECURE_INPUT_UNAVAILABLE")
+        self.assertFalse(terminal.consumed)
+
+        class ProtectedPipe:
+            def __init__(self):
+                self.limit = None
+            def isatty(self):
+                return False
+            def readline(self, limit=-1):
+                self.limit = limit
+                return "inv_protected_stdin\n"
+
+        pipe = ProtectedPipe()
+        self.assertEqual(remote.read_invitation(pipe), "inv_protected_stdin")
+        self.assertEqual(pipe.limit, 1027)
+
+    def test_redirected_invitation_read_is_bounded_with_exact_limit_and_whitespace(self):
+        class RecordingStringIO(io.StringIO):
+            def __init__(self, data):
+                super().__init__(data)
+                self.limit = None
+            def readline(self, limit=-1):
+                self.limit = limit
+                return super().readline(limit)
+
+        for data, expected, remaining in (
+            ("A" * 1024 + "\n", "A" * 1024, ""),
+            ("B" * 1024 + "\r\n", "B" * 1024, ""),
+            ("C" * 1024, "C" * 1024, ""),
+            ("  inv_trimmed  \r\nsecond line\n", "inv_trimmed", "second line\n"),
+            ("A" * 1024 + "\r\nZ", "A" * 1024, "Z"),
+        ):
+            with self.subTest(data_length=len(data)):
+                stream = RecordingStringIO(data)
+                self.assertEqual(remote.read_invitation(stream), expected)
+                self.assertEqual(stream.limit, 1027)
+                self.assertEqual(stream.readline(), remaining)
+
+        for data in (
+            "A" * 1025 + "\n",
+            "A" * 1025 + "\r\nZ",
+            " " * 1025,
+            " " * 1024 + "inv_ok",
+            "inv_ok" + " " * 1022,
+        ):
+            with self.subTest(rejected_length=len(data)):
+                stream = RecordingStringIO(data)
+                with self.assertRaises(BridgeError) as caught:
+                    remote.read_invitation(stream)
+                self.assertIn("too long", str(caught.exception))
+                self.assertEqual(stream.limit, 1027)
+
+        class NonconformingStream:
+            def __init__(self):
+                self.limit = None
+            def isatty(self):
+                return False
+            def readline(self, limit=-1):
+                self.limit = limit
+                return "A" * 1028
+
+        over = NonconformingStream()
+        with self.assertRaises(BridgeError) as caught:
+            remote.read_invitation(over)
+        self.assertIn("too long", str(caught.exception))
+        self.assertEqual(over.limit, 1027)
+
+    def test_credential_lock_uses_physical_parent_and_basename_for_aliases(self):
+        actual = self.root / "actual"
+        private = actual / "private"
+        private.mkdir(parents=True, mode=0o700)
+        os.chmod(actual, 0o700)
+        os.chmod(private, 0o700)
+        alias = self.root / "alias"
+        try:
+            alias.symlink_to(actual, target_is_directory=True)
+        except (NotImplementedError, OSError) as error:
+            self.skipTest(f"Symlinks are unavailable: {error}")
+        first_target = private / "credential.json"
+        second_target = alias / "private" / "credential.json"
+        self.assertEqual(
+            remote._credential_lock_path(first_target),
+            remote._credential_lock_path(second_target),
+        )
+        other_basename = private / "other-credential.json"
+        self.assertEqual(
+            remote._credential_lock_path(first_target),
+            remote._credential_lock_path(other_basename),
+        )
+        entered = threading.Event()
+        release = threading.Event()
+        order = []
+
+        def holder():
+            with remote._credential_lock(first_target):
+                order.append("holder")
+                entered.set()
+                release.wait(5)
+
+        def waiter():
+            entered.wait(5)
+            with remote._credential_lock(second_target):
+                order.append("waiter")
+
+        first = threading.Thread(target=holder)
+        second = threading.Thread(target=waiter)
+        first.start()
+        self.assertTrue(entered.wait(5))
+        second.start()
+        time.sleep(0.1)
+        self.assertEqual(order, ["holder"])
+        release.set()
+        first.join(10)
+        second.join(10)
+        self.assertEqual(order, ["holder", "waiter"])
+        self.assertFalse(first.is_alive() or second.is_alive())
+
+    def test_invalid_received_credentials_rejected_without_node_identity(self):
+        origin = "https://hub.example.test"
+        base = {
+            "node_id": "node_ok", "hub_id": "hub_ok", "origin": origin,
+            "protocol_version": PROTOCOL_VERSION,
+        }
+        self.assertEqual(
+            remote._parse_enrollment({**base, "credential": FAKE_ENROLL_CREDENTIAL}, origin).node_id,
+            "node_ok",
+        )
+        for credential in (
+            "", "cred", "cred_short", "cred_" + "A" * 42, "cred_" + "A" * 44,
+            "cred_" + "A" * 42 + "!", "cred_" + "A" * 42 + "é", "cred_" + "A" * 42 + "\n",
+        ):
+            with self.subTest(credential=credential):
+                with self.assertRaises(remote._IncompleteEnrollment) as caught:
+                    remote._parse_enrollment({**base, "credential": credential}, origin)
+                self.assertIsNone(caught.exception.node_id)
+                self.assertNotIn("node_ok", remote._incomplete_message(caught.exception.node_id))
+
+    def test_malformed_invitation_header_failure_is_generic_and_redacted(self):
+        server = self._fake_server("valid_delay")
+        config, config_path, target = self._remote_config("header-failure", origin=server.origin)
+        for invitation in ("inv_bad\nsecret-marker", "inv_é-secret-marker"):
+            with self.subTest(invitation=invitation):
+                with self.assertRaises(BridgeError) as caught:
+                    remote.connect(config, config_path, invitation)
+                self.assertEqual(caught.exception.code, "ENROLLMENT_INCOMPLETE")
+                self.assertNotIn("secret-marker", str(caught.exception))
+                self.assertNotIn("inv_é", str(caught.exception))
+                self.assertIn("babojubus hub nodes", str(caught.exception))
+                self.assertFalse(target.exists())
+
+    def test_credential_lock_serializes_per_path_and_no_clobber_revalidates(self):
+        config, config_path, target = self._remote_config("locked-unit")
+        order = []
+        entered = threading.Event()
+        attempted = threading.Event()
+        release = threading.Event()
+
+        def holder():
+            with remote._credential_lock(target):
+                order.append("holder-start")
+                entered.set()
+                release.wait(5)
+                order.append("holder-end")
+
+        def waiter():
+            entered.wait(5)
+            attempted.set()
+            with remote._credential_lock(target):
+                order.append("waiter")
+
+        first = threading.Thread(target=holder)
+        second = threading.Thread(target=waiter)
+        first.start()
+        self.assertTrue(entered.wait(5))
+        second.start()
+        self.assertTrue(attempted.wait(5))
+        time.sleep(0.1)
+        self.assertEqual(order, ["holder-start"])
+        release.set()
+        first.join(10)
+        second.join(10)
+        self.assertEqual(order, ["holder-start", "holder-end", "waiter"])
+        self.assertFalse(first.is_alive() or second.is_alive())
+
+        remote._persist_credential(
+            config, config_path, origin=config.remote.origin, hub_id="hub_one",
+            node_id="node_one", credential=_credential("1"), replacing=False,
+        )
+        first_bytes = target.read_bytes()
+        with self.assertRaises(remote._LocalCredentialError):
+            remote._persist_credential(
+                config, config_path, origin=config.remote.origin, hub_id="hub_one",
+                node_id="node_one", credential=_credential("2"), replacing=False,
+            )
+        self.assertEqual(target.read_bytes(), first_bytes)
+        remote._persist_credential(
+            config, config_path, origin=config.remote.origin, hub_id="hub_one",
+            node_id="node_two", credential=_credential("3"), replacing=True,
+        )
+        self.assertEqual(remote._read_credential(config, config_path).node_id, "node_two")
+
+        _write_private(target, "unrelated-marker")
+        with self.assertRaises(remote._LocalCredentialError):
+            remote._persist_credential(
+                config, config_path, origin=config.remote.origin, hub_id="hub_one",
+                node_id="node_three", credential=_credential("4"), replacing=True,
+            )
+        self.assertEqual(target.read_text(encoding="utf-8"), "unrelated-marker")
+        with self.assertRaises(BridgeError) as caught:
+            remote.disconnect(config, config_path)
+        self.assertEqual(caught.exception.code, "REMOTE_DISCONNECT_REFUSED")
+        self.assertEqual(target.read_text(encoding="utf-8"), "unrelated-marker")
+
+    def test_connect_and_disconnect_serialize_across_network(self):
+        server = self._fake_server("valid_slow")
+        config, config_path, target = self._remote_config("locked-network", origin=server.origin)
+        connected = {}
+        disconnected = {}
+
+        def run_connect():
+            connected["value"] = remote.connect(config, config_path, "inv_locked_one")
+
+        def run_disconnect():
+            disconnected["value"] = remote.disconnect(config, config_path)
+
+        first = threading.Thread(target=run_connect)
+        first.start()
+        self.assertTrue(server.enter_event.wait(5))
+        second = threading.Thread(target=run_disconnect)
+        second.start()
+        time.sleep(0.15)
+        self.assertNotIn("value", disconnected)
+        server.release_event.set()
+        first.join(10)
+        second.join(10)
+        self.assertFalse(first.is_alive() or second.is_alive())
+        self.assertTrue(connected["value"]["connected"])
+        self.assertTrue(disconnected["value"]["credential_removed"])
+        self.assertFalse(target.exists())
+
+    def test_concurrent_connects_sharing_credential_path_are_serialized(self):
+        server = self._fake_server("valid_delay")
+        config, config_path, target = self._remote_config("locked-connect", origin=server.origin)
+        results = []
+        errors = []
+
+        def run(index):
+            try:
+                results.append(remote.connect(config, config_path, f"inv_concurrent_{index}"))
+            except Exception as error:  # pragma: no cover - assertion helper
+                errors.append(error)
+
+        threads = [threading.Thread(target=run, args=(index,)) for index in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 2)
+        self.assertEqual(server.max_active, 1)
+        self.assertTrue(all(result["connected"] for result in results))
+        self.assertIsNotNone(remote._read_credential(config, config_path))
+
+
+class HubLockAndProtectionTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        os.chmod(self.root, 0o700)
+        generate_hub_key(self.root / "hub.key")
+        self.listener = socket.socket()
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen(1)
+        self.addCleanup(self.listener.close)
+        self.port = self.listener.getsockname()[1]
+        self.origin = f"https://127.0.0.1:{self.port}"
+        self.config_path = self.root / "hub.json"
+        _write_config(self.config_path, {
+            "mode": "hub", "database": "hub.sqlite3", "workers": {"dot": {}},
+            "hub": {
+                "origin": self.origin, "key_file": "hub.key",
+                "listen": {
+                    "mode": "ingress", "trusted_upstream": True,
+                    "host": "127.0.0.1", "port": self.port,
+                },
+            },
+        })
+        self.config = Config.load(self.config_path)
+
+    def test_status_uses_lock_marker_reachability_without_pid_probe_and_scoped_cleanup(self):
+        state_path = runtime.hub_state_path(self.config)
+        with patch.object(runtime.os, "kill", side_effect=AssertionError("PID probe must not run")):
+            with runtime._hub_instance_lock(self.config) as instance_id:
+                lock_path = runtime.hub_lock_path(self.config)
+                self.assertTrue(lock_path.exists())
+                self.assertEqual(lock_path.stat().st_mode & 0o777, 0o600)
+                runtime._write_hub_state(
+                    state_path, instance_id=instance_id, origin=self.origin, ready=False,
+                )
+                status = runtime.hub_status(self.config)
+                self.assertEqual(
+                    {key: status[key] for key in ("configured", "reachable", "ready")},
+                    {"configured": True, "reachable": True, "ready": False},
+                )
+                self.assertNotIn("pid", status)
+                runtime._write_hub_state(
+                    state_path, instance_id=instance_id, origin=self.origin, ready=True,
+                )
+                status = runtime.hub_status(self.config)
+                self.assertTrue(status["ready"])
+                marker_before = state_path.read_bytes()
+                with self.assertRaises(BridgeError) as caught:
+                    with runtime._hub_instance_lock(self.config):
+                        pass
+                self.assertEqual(caught.exception.code, "HUB_ALREADY_RUNNING")
+                self.assertEqual(state_path.read_bytes(), marker_before)
+
+                other_instance = "b" * 32
+                runtime._write_hub_state(
+                    state_path, instance_id=other_instance, origin=self.origin, ready=True,
+                )
+                other_marker = state_path.read_bytes()
+                runtime.remove_hub_state(state_path, instance_id=instance_id)
+                self.assertEqual(state_path.read_bytes(), other_marker)
+                runtime._write_hub_state(
+                    state_path, instance_id=instance_id, origin=self.origin, ready=True,
+                )
+            self.assertTrue(lock_path.exists())
+            stale = runtime.hub_status(self.config)
+            self.assertFalse(stale["reachable"])
+            self.assertFalse(stale["ready"])
+            runtime.remove_hub_state(state_path, instance_id=instance_id)
+            self.assertFalse(state_path.exists())
+
+    def test_status_skips_lock_probe_without_marker_and_start_retries_transient_contention(self):
+        with patch.object(runtime, "_hub_lock_state", side_effect=AssertionError("lock probe ran")):
+            status = runtime.hub_status(self.config)
+        self.assertEqual(
+            {key: status[key] for key in ("configured", "reachable", "ready")},
+            {"configured": True, "reachable": False, "ready": False},
+        )
+        real_flock = runtime.fcntl.flock
+        attempts = {"count": 0}
+
+        def flaky_flock(descriptor, operation):
+            if (operation & runtime.fcntl.LOCK_EX) and (operation & runtime.fcntl.LOCK_NB) and attempts["count"] == 0:
+                attempts["count"] += 1
+                raise BlockingIOError(errno.EAGAIN, "busy")
+            return real_flock(descriptor, operation)
+
+        with patch.object(runtime.fcntl, "flock", side_effect=flaky_flock):
+            with runtime._hub_instance_lock(self.config) as instance_id:
+                self.assertEqual(len(instance_id), 32)
+        self.assertEqual(attempts["count"], 1)
+
+    def test_start_reports_busy_for_stalled_shared_reader(self):
+        descriptor = runtime._open_private_lock(runtime.hub_lock_path(self.config), create=True)
+        try:
+            runtime.fcntl.flock(descriptor, runtime.fcntl.LOCK_SH | runtime.fcntl.LOCK_NB)
+            with patch.object(runtime, "_HUB_LOCK_RETRY_SECONDS", 0):
+                with self.assertRaises(BridgeError) as caught:
+                    with runtime._hub_instance_lock(self.config):
+                        pass
+            self.assertEqual(caught.exception.code, "HUB_LOCK_BUSY")
+        finally:
+            try:
+                runtime.fcntl.flock(descriptor, runtime.fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(descriptor)
+
+    def test_require_hub_operator_fails_closed_when_key_protection_cannot_be_verified(self):
+        with patch.object(runtime.os, "name", "nt"):
+            with self.assertRaises(BridgeError) as caught:
+                runtime.require_hub_operator(self.config)
+        self.assertEqual(caught.exception.code, "HUB_KEY_PROTECTION_UNSUPPORTED")
+
+
+class HubCliIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        os.chmod(self.root, 0o700)
+        generate_hub_key(self.root / "hub.key")
+        self.ca_cert, self.cert_pem, self.key_pem = _certificates(self.root)
+        self.port = _free_port()
+        self.origin = f"https://127.0.0.1:{self.port}"
+        self.hub_config_path = self.root / "hub.json"
+        _write_config(self.hub_config_path, {
+            "mode": "hub", "database": "hub.sqlite3",
+            "workers": {"dot": {"token_env": "HUB_TEST_DOT_TOKEN"}},
+            "hub": {
+                "origin": self.origin, "key_file": "hub.key",
+                "listen": {
+                    "mode": "direct-tls", "host": "127.0.0.1", "port": self.port,
+                    "tls": {"cert_file": "tls.crt", "key_file": "tls.key"},
+                },
+            },
+        })
+        self.env = os.environ.copy()
+        self.env["HUB_TEST_DOT_TOKEN"] = WORKER_TOKEN
+        self.process = None
+        self.hub_output = ""
+
+    def tearDown(self):
+        self._stop_hub()
+
+    def _start_hub(self):
+        self.process = subprocess.Popen(
+            [sys.executable, "-m", "babojubus", "--config", str(self.hub_config_path), "hub", "start"],
+            cwd=ROOT, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            if self.process.poll() is not None:
+                out, err = self.process.communicate()
+                self.fail(f"Hub exited early: {out}\n{err}")
+            try:
+                with socket.create_connection(("127.0.0.1", self.port), timeout=0.2):
+                    break
+            except OSError:
+                time.sleep(0.05)
+        else:
+            self.fail("Hub did not start listening")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            result = _run_cli(self.hub_config_path, "hub", "status")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            if json.loads(result.stdout)["ready"]:
+                return
+            time.sleep(0.05)
+        self.fail("Hub did not publish ready status")
+
+    def _stop_hub(self):
+        if self.process is None:
+            return
+        process = self.process
+        self.process = None
+        if process.poll() is None:
+            process.terminate()
+            try:
+                out, err = process.communicate(timeout=8)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                out, err = process.communicate()
+        else:
+            out, err = process.communicate()
+        self.hub_output += out + err
+
+    def _remote_config(self, name: str):
+        directory = self.root / name
+        directory.mkdir(mode=0o700)
+        config = directory / "config.json"
+        _write_config(config, {"mode": "remote", "remote": {
+            "origin": self.origin, "ca_file": "../ca.crt", "credential_file": "credential.json",
+        }})
+        return config, directory / "credential.json"
+
+    def _invite(self, output: Path, ttl=120):
+        result = _run_cli(self.hub_config_path, "hub", "invite", "--ttl", str(ttl), "--output", str(output))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        metadata = json.loads(result.stdout)
+        self.assertNotIn("invitation", metadata)
+        self.assertNotIn("inv_", result.stdout)
+        self.assertEqual((output.stat().st_mode & 0o777), 0o600)
+        raw = output.read_text(encoding="utf-8")
+        self.assertTrue(raw.endswith("\n"))
+        self.assertEqual(len(raw.splitlines()), 1)
+        invitation = raw.strip()
+        self.assertTrue(invitation.startswith("inv_"))
+        return invitation
+
+    def _connect(self, config: Path, invitation: str):
+        return _run_cli(config, "remote", "connect", stdin=invitation + "\n")
+
+    async def test_two_nodes_https_restart_rotation_revocation_worker_and_markers(self):
+        self._start_hub()
+        status = _run_cli(self.hub_config_path, "hub", "status")
+        self.assertEqual(status.returncode, 0, status.stderr)
+        self.assertEqual(json.loads(status.stdout)["configured"], True)
+
+        # Invitation commands require an explicit protected output file and never print the secret.
+        missing_output = _run_cli(self.hub_config_path, "hub", "invite")
+        self.assertEqual(missing_output.returncode, 2)
+        self.assertNotIn("inv_", missing_output.stdout + missing_output.stderr)
+
+        invite_a_path = self.root / "invite-a.txt"
+        invite_b_path = self.root / "invite-b.txt"
+        invite_a = self._invite(invite_a_path)
+        invite_b = self._invite(invite_b_path)
+        config_a, credential_a_path = self._remote_config("node-a")
+        config_b, credential_b_path = self._remote_config("node-b")
+
+        connect_a = self._connect(config_a, invite_a)
+        self.assertEqual(connect_a.returncode, 0, connect_a.stderr)
+        self.assertIn(self.origin, connect_a.stderr)
+        self.assertIn("Trust boundary", connect_a.stderr)
+        self.assertNotIn(invite_a, connect_a.stdout + connect_a.stderr)
+        connected_a = json.loads(connect_a.stdout)
+        connect_b = self._connect(config_b, invite_b)
+        self.assertEqual(connect_b.returncode, 0, connect_b.stderr)
+        connected_b = json.loads(connect_b.stdout)
+        self.assertEqual(connected_a["hub_id"], connected_b["hub_id"])
+        self.assertNotEqual(connected_a["node_id"], connected_b["node_id"])
+        credential_a = json.loads(credential_a_path.read_text())["credential"]
+        credential_b = json.loads(credential_b_path.read_text())["credential"]
+        self.assertNotIn(credential_a, connect_a.stdout + connect_a.stderr)
+        self.assertNotIn(credential_b, connect_b.stdout + connect_b.stderr)
+
+        for config in (config_a, config_b):
+            report = _run_cli(config, "remote", "status")
+            self.assertEqual(report.returncode, 0, report.stderr)
+            self.assertTrue(json.loads(report.stdout)["server_confirmed"])
+        nodes_result = _run_cli(self.hub_config_path, "hub", "nodes")
+        listed = json.loads(nodes_result.stdout)
+        self.assertEqual({item["node_id"] for item in listed}, {
+            connected_a["node_id"], connected_b["node_id"],
+        })
+        self.assertNotIn(credential_a, nodes_result.stdout)
+        self.assertNotIn(credential_b, nodes_result.stdout)
+
+        # Restart preserves both independently authenticated identities.
+        self._stop_hub()
+        self._start_hub()
+        for config, expected in ((config_a, connected_a), (config_b, connected_b)):
+            report = _run_cli(config, "remote", "status")
+            self.assertEqual(report.returncode, 0, report.stderr)
+            confirmed = json.loads(report.stdout)
+            self.assertTrue(confirmed["server_confirmed"])
+            self.assertEqual(confirmed["node_id"], expected["node_id"])
+            self.assertEqual(confirmed["hub_id"], expected["hub_id"])
+
+        # Reused invitation is rejected and leaves no credential.
+        config_reuse, credential_reuse = self._remote_config("node-reuse")
+        rejected = self._connect(config_reuse, invite_a)
+        self.assertEqual(rejected.returncode, 2)
+        self.assertFalse(credential_reuse.exists())
+
+        # Completed rotation invalidates old bearer and preserves node ID; stale invite rejected.
+        rotation_path = self.root / "rotate-a.txt"
+        rotate = _run_cli(
+            self.hub_config_path, "hub", "rotate", connected_a["node_id"], "--output", str(rotation_path),
+        )
+        self.assertEqual(rotate.returncode, 0, rotate.stderr)
+        rotate_metadata = json.loads(rotate.stdout)
+        self.assertEqual((rotate_metadata["status"], rotate_metadata["completed"]), ("rotation_pending", False))
+        self.assertNotIn("inv_", rotate.stdout)
+        rotation_invite = rotation_path.read_text(encoding="utf-8").strip()
+        valid_path = self.root / "valid-other.txt"
+        valid_other_invite = self._invite(valid_path)
+        # Use a real pending rotation invite for the later revocation check.
+        stale_rotation_path = self.root / "rotate-recovery.txt"
+        stale_rotation = _run_cli(
+            self.hub_config_path, "hub", "rotate", connected_a["node_id"], "--output", str(stale_rotation_path),
+        )
+        self.assertEqual(stale_rotation.returncode, 0, stale_rotation.stderr)
+        stale_rotation_invite = stale_rotation_path.read_text(encoding="utf-8").strip()
+
+        reconnect_a = self._connect(config_a, rotation_invite)
+        self.assertEqual(reconnect_a.returncode, 0, reconnect_a.stderr)
+        self.assertEqual(json.loads(reconnect_a.stdout)["node_id"], connected_a["node_id"])
+        rotated_credential = json.loads(credential_a_path.read_text())["credential"]
+        self.assertNotEqual(rotated_credential, credential_a)
+        ssl_context = ssl.create_default_context(cafile=str(self.root / "ca.crt"))
+        with httpx.Client(verify=ssl_context, trust_env=False, follow_redirects=False) as client:
+            for old_token in (credential_a, WORKER_TOKEN, invite_a):
+                old = client.get(
+                    self.origin + "/hub/v1/nodes/whoami",
+                    headers={"Authorization": f"Bearer {old_token}"},
+                )
+                self.assertEqual(old.status_code, 401)
+            new = client.get(
+                self.origin + "/hub/v1/nodes/whoami", headers={"Authorization": f"Bearer {rotated_credential}"},
+            )
+            self.assertEqual(new.status_code, 200)
+            self.assertEqual(new.json()["node_id"], connected_a["node_id"])
+            forwarded = client.get(
+                self.origin + "/hub/v1/nodes/whoami",
+                headers={"Authorization": f"Bearer {rotated_credential}", "X-Forwarded-Host": "evil.example"},
+            )
+            self.assertEqual(forwarded.json()["origin"], self.origin)
+            wrong_host = client.get(
+                self.origin + "/hub/v1/nodes/whoami",
+                headers={"Authorization": f"Bearer {rotated_credential}", "Host": "evil.example"},
+            )
+            self.assertEqual(wrong_host.status_code, 421)
+            worker_on_node = client.post(
+                self.origin + "/hub/v1/nodes/enroll",
+                headers={"Authorization": f"Bearer {rotated_credential}"}, content=b"",
+            )
+            self.assertEqual(worker_on_node.status_code, 401)
+            node_on_worker = client.post(
+                self.origin + "/mcp",
+                headers={
+                    "Authorization": f"Bearer {rotated_credential}",
+                    "Content-Type": "application/json", "Accept": "application/json, text/event-stream",
+                },
+                json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            )
+            self.assertEqual(node_on_worker.status_code, 401)
+            self.assertEqual(client.get(self.origin + "/hub/v1/nodes").status_code, 404)
+
+        # Accepted work under A is seeded before revocation and must survive it.
+        worker_store = open_hub(str(self.root / "hub.sqlite3"), key_source=self.root / "hub.key")
+        HubQueue(worker_store, 1800, connected_a["node_id"]).enqueue("accepted-a", "dot", [_task()], "none")
+
+        revoke_stale = _run_cli(self.hub_config_path, "hub", "rotate", connected_a["node_id"],
+                                "--output", str(stale_rotation_path.with_name("revoke-pending.json")))
+        self.assertEqual(revoke_stale.returncode, 0, revoke_stale.stderr)
+        revoke_pending = stale_rotation_path.with_name("revoke-pending.json").read_text(
+            encoding="utf-8",
+        ).strip()
+        revoked = _run_cli(self.hub_config_path, "hub", "revoke", connected_a["node_id"])
+        self.assertEqual(revoked.returncode, 0, revoked.stderr)
+        self.assertEqual(json.loads(revoked.stdout)["state"], "revoked")
+        config_pending, pending_cred = self._remote_config("node-pending")
+        self.assertEqual(self._connect(config_pending, revoke_pending).returncode, 2)
+        self.assertFalse(pending_cred.exists())
+        revoked_status = _run_cli(config_a, "remote", "status")
+        self.assertEqual(revoked_status.returncode, 1)
+        revoked_report = json.loads(revoked_status.stdout)
+        self.assertFalse(revoked_report["server_confirmed"])
+        self.assertEqual(revoked_report["error"], "REMOTE_AUTH_REJECTED")
+        self.assertEqual(_run_cli(config_b, "remote", "status").returncode, 0)
+
+        # Revocation persists across restart while B and accepted A work remain usable.
+        self._stop_hub()
+        self._start_hub()
+        self.assertEqual(_run_cli(config_a, "remote", "status").returncode, 1)
+        self.assertEqual(_run_cli(config_b, "remote", "status").returncode, 0)
+
+        @asynccontextmanager
+        async def worker_transport():
+            async with httpx2.AsyncClient(
+                base_url=self.origin, verify=ssl_context, trust_env=False, follow_redirects=False,
+                headers={"Authorization": f"Bearer {WORKER_TOKEN}"}, timeout=10,
+            ) as http:
+                async with streamable_http_client(self.origin + "/mcp", http_client=http) as streams:
+                    yield streams
+
+        async with Client(worker_transport(), mode="legacy") as worker:
+            claimed = await worker.call_tool("bridge_claim_tasks", {"limit": 1})
+            self.assertFalse(claimed.is_error)
+            claim, = claimed.structured_content["tasks"]
+            read = await worker.call_tool("bridge_get_task", {
+                "task_id": claim["task_id"], "claim_token": claim["claim_token"],
+            })
+            self.assertFalse(read.is_error)
+            self.assertIn(TASK_MARKER, read.structured_content["instruction"])
+            submitted = await worker.call_tool("bridge_submit_result", {
+                "task_id": claim["task_id"], "claim_token": claim["claim_token"],
+                "revision": claim["revision"], "result": _result().model_dump(mode="json"),
+            })
+            self.assertFalse(submitted.is_error)
+            self.assertEqual(submitted.structured_content["state"], "completed")
+        persisted = HubQueue(
+            open_hub(str(self.root / "hub.sqlite3"), key_source=self.root / "hub.key"),
+            1800, connected_a["node_id"],
+        ).status("accepted-a")
+        self.assertEqual(persisted["tasks"][0]["state"], "completed")
+        self.assertIn(RESULT_MARKER, persisted["tasks"][0]["result"]["body"])
+
+        # Wrong CA fails before consuming the invitation.
+        config_wrong_ca, wrong_cred = self._remote_config("node-wrong-ca")
+        _write_config(config_wrong_ca, {"mode": "remote", "remote": {
+            "origin": self.origin, "ca_file": "../other-ca.crt", "credential_file": "credential.json",
+        }})
+        wrong_tls = self._connect(config_wrong_ca, valid_other_invite)
+        self.assertEqual(wrong_tls.returncode, 2)
+        self.assertFalse(wrong_cred.exists())
+        config_tls_ok, _ = self._remote_config("node-tls-ok")
+        self.assertEqual(self._connect(config_tls_ok, valid_other_invite).returncode, 0)
+
+        # Expired invitation at wall-clock boundary is rejected.
+        expired_invite_path = self.root / "expired-invite.txt"
+        expired_invite = self._invite(expired_invite_path, ttl=1)
+        time.sleep(1.1)
+        config_expired, expired_cred = self._remote_config("node-expired")
+        expired = self._connect(config_expired, expired_invite)
+        self.assertEqual(expired.returncode, 2)
+        self.assertFalse(expired_cred.exists())
+
+        # Unrelated files, the config itself and another node's credential are never overwritten.
+        before_config = config_b.read_bytes()
+        unsafe_config = self.root / "unsafe-conflict.json"
+        _write_config(unsafe_config, {"mode": "remote", "remote": {
+            "origin": self.origin, "ca_file": "ca.crt", "credential_file": "unsafe-conflict.json",
+        }})
+        collision_invite = self._invite(self.root / "collision.txt")
+        self.assertEqual(self._connect(unsafe_config, collision_invite).returncode, 2)
+        self.assertEqual(json.loads(unsafe_config.read_text())["mode"], "remote")
+        unrelated = self.root / "unrelated.txt"
+        _write_private(unrelated, "unrelated-marker")
+        unrelated_config, _ = self._remote_config("node-unrelated")
+        _write_config(unrelated_config, {"mode": "remote", "remote": {
+            "origin": self.origin, "ca_file": "../ca.crt", "credential_file": "../unrelated.txt",
+        }})
+        self.assertEqual(self._connect(unrelated_config, collision_invite).returncode, 2)
+        self.assertEqual(unrelated.read_text(), "unrelated-marker")
+        other_config_path, _ = self._remote_config("node-other-cred")
+        _write_config(other_config_path, {"mode": "remote", "remote": {
+            "origin": self.origin, "ca_file": "../ca.crt", "credential_file": "../node-b/credential.json",
+        }})
+        before_b_credential = credential_b_path.read_bytes()
+        self.assertEqual(self._connect(other_config_path, collision_invite).returncode, 2)
+        self.assertEqual(credential_b_path.read_bytes(), before_b_credential)
+        self.assertEqual(_run_cli(other_config_path, "remote", "disconnect").returncode, 2)
+        self.assertEqual(credential_b_path.read_bytes(), before_b_credential)
+        self.assertEqual(_run_cli(config_b, "remote", "status").returncode, 0)
+        # Failed preflight did not consume the invitation.
+        config_after_conflicts, _ = self._remote_config("node-after-conflicts")
+        self.assertEqual(self._connect(config_after_conflicts, collision_invite).returncode, 0)
+        self.assertEqual(config_b.read_bytes(), before_config)
+
+        # Disconnect removes only local credential; remote mode remains and B still works on Hub.
+        disconnected = _run_cli(config_b, "remote", "disconnect")
+        self.assertEqual(disconnected.returncode, 0, disconnected.stderr)
+        self.assertTrue(json.loads(disconnected.stdout)["credential_removed"])
+        self.assertFalse(credential_b_path.exists())
+        self.assertEqual(_run_cli(config_b, "remote", "status").returncode, 1)
+        self.assertEqual(json.loads(config_b.read_text())["mode"], "remote")
+        self.assertEqual(_run_cli(config_after_conflicts, "remote", "status").returncode, 0)
+
+        # Disconnected remote CLI/stdio work fails explicitly without standalone storage.
+        marker_config_dir = config_b.parent
+        dispatch = _run_cli(config_b, "dispatch", "batch-remote", "--worker", "dot", stdin=_task().model_dump_json())
+        self.assertEqual(dispatch.returncode, 2)
+        self.assertIn("Remote Hub Dispatcher work operations are unavailable", dispatch.stderr)
+        self.assertFalse((marker_config_dir / "state.sqlite3").exists())
+        status_remote = _run_cli(config_b, "status", "batch-remote")
+        self.assertEqual(status_remote.returncode, 2)
+        stdio = _run_cli(config_b, "dispatcher", timeout=10)
+        self.assertEqual(stdio.returncode, 2)
+        self.assertIn("Remote Hub Dispatcher work operations are unavailable", stdio.stderr)
+        self.assertFalse((marker_config_dir / "state.sqlite3").exists())
+
+        # Invalid TLS/redirect/mismatch flows leave no credential and do not disclose secrets.
+        fake_invite = "inv_fake_input_marker_do_not_leak"
+        for mode, code in (("redirect", "REMOTE_REDIRECTED"), ("mismatch", "ENROLLMENT_INCOMPLETE")):
+            server = ThreadingHTTPServer(("127.0.0.1", 0), _FakeHubHandler)
+            server.mode = mode
+            server.origin = f"https://127.0.0.1:{server.server_address[1]}"
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
+            context.load_cert_chain(str(self.root / "tls.crt"), str(self.root / "tls.key"))
+            server.socket = context.wrap_socket(server.socket, server_side=True)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                fake_dir = self.root / f"fake-{mode}"
+                fake_dir.mkdir(mode=0o700)
+                fake_config = fake_dir / "config.json"
+                _write_config(fake_config, {"mode": "remote", "remote": {
+                    "origin": server.origin, "ca_file": "../ca.crt", "credential_file": "credential.json",
+                }})
+                result = self._connect(fake_config, fake_invite)
+                self.assertEqual(result.returncode, 2)
+                self.assertFalse((fake_dir / "credential.json").exists())
+                self.assertNotIn(fake_invite, result.stdout + result.stderr)
+                self.assertNotIn(FAKE_ENROLL_CREDENTIAL, result.stdout + result.stderr)
+                if code == "ENROLLMENT_INCOMPLETE":
+                    self.assertIn("Enrollment is incomplete", result.stderr)
+                    self.assertIn("babojubus hub nodes", result.stderr)
+                    self.assertNotIn("node_fake", result.stderr)
+                    self.assertNotIn("node_wrong", result.stderr)
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=5)
+
+        # Protected output file refuses to overwrite an unrelated file.
+        protected_collision = self.root / "protected-existing.txt"
+        _write_private(protected_collision, "existing")
+        refused_output = _run_cli(
+            self.hub_config_path, "hub", "invite", "--output", str(protected_collision),
+        )
+        self.assertEqual(refused_output.returncode, 2)
+        self.assertEqual(protected_collision.read_text(), "existing")
+
+        self._stop_hub()
+        markers = [
+            invite_a, invite_b, credential_a, rotated_credential, credential_b,
+            rotation_invite, stale_rotation_invite, collision_invite, expired_invite,
+            fake_invite, FAKE_ENROLL_CREDENTIAL, FAKE_VALID_CREDENTIAL,
+        ]
+        hub_files = list(self.root.glob("hub.sqlite3*"))
+        self.assertTrue(hub_files)
+        for path in hub_files:
+            data = path.read_bytes()
+            for marker in markers:
+                self.assertNotIn(marker.encode(), data, f"secret leaked into {path.name}")
+        for marker in markers:
+            self.assertNotIn(marker, self.hub_output)
+
+
+if __name__ == "__main__":
+    unittest.main()

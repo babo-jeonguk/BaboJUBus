@@ -34,6 +34,9 @@ Older versions defaulted bare commands to `./.babojubus/config.json`. Before upg
 | `workers` | Yes | — | Map of worker IDs (`1`–`80` chars: `[A-Za-z0-9][A-Za-z0-9_.-]*`) to worker definitions. At least one worker is required. |
 | `oauth` | For `--oauth` | `null` | OAuth 2.1 verifier settings (`issuer`, `jwks_url`, `resource_url`, optional `scope` defaulting to `"bridge:worker"`). All URLs must use HTTPS without credentials, queries, or fragments; `resource_url` path must be `/mcp`. |
 | `smtp` | For Dot Mail | `null` | Outbound SMTP settings (`host`, `port` default `465`, `implicit_tls` default `true`, `password_env_by_sender` map of sender email → env var name). |
+| `mode` | No | `"standalone"` | Explicit `"standalone"`, `"hub"` or `"remote"`. Contradictory combinations of `hub`, `remote`, local storage or Worker/notification settings are rejected. |
+| `hub` | For `mode: "hub"` | `null` | Required Hub settings: canonical HTTPS `origin`, separate protected `key_file`, and `listen` (`direct-tls` with `tls.cert_file`/`tls.key_file`, or `ingress` with `trusted_upstream: true` and a loopback `host` or `unix_socket`). Paths resolve relative to the config file. |
+| `remote` | For `mode: "remote"` | `null` | Required remote node settings: canonical HTTPS `origin`, optional `ca_file`, and protected local `credential_file`. Remote configs forbid Hub database, key, Worker, OAuth, SMTP and lease settings. Paths resolve relative to the config file. |
 
 Each entry under `workers.<worker_id>` accepts:
 
@@ -100,6 +103,48 @@ Add `smtp`, `dot_email`, and `owner_email` to your `config.json` (preserving you
 
 Keep SMTP secrets out of the worker environment. Run `doctor --json` in the submitting shell after configuring SMTP.
 
+### Hub and remote node modes
+
+Standalone remains the default when `mode` is omitted. Hub mode keeps the existing Worker MCP tools, OAuth audience/scopes/subject mapping and central notification settings, and adds protected node identity routes on the same HTTPS service. Generate a separate 32-byte Hub key with `babojubus._hub_storage.generate_hub_key` and keep it owner-only (`0600`). HTTP/Hub state is stored in the protected `database`; its root key is never in config, database or logs.
+
+```json
+{
+  "mode": "hub",
+  "database": "hub.sqlite3",
+  "workers": {"personal-dot": {"oauth_subject": "user-subject-id"}},
+  "oauth": {
+    "issuer": "https://login.example.com",
+    "jwks_url": "https://login.example.com/jwks",
+    "resource_url": "https://hub.example.com/mcp"
+  },
+  "hub": {
+    "origin": "https://hub.example.com",
+    "key_file": "hub.key",
+    "listen": {
+      "mode": "direct-tls",
+      "host": "0.0.0.0",
+      "port": 8743,
+      "tls": {"cert_file": "tls.crt", "key_file": "tls.key"}
+    }
+  }
+}
+```
+
+Use `listen.mode: "ingress"` with `trusted_upstream: true` only behind an HTTPS ingress that forwards the canonical Host header to an isolated loopback port or Unix socket; do not expose a plaintext credential-bearing listener on a non-loopback address. The canonical origin always comes from config, never forwarded headers.
+
+```json
+{
+  "mode": "remote",
+  "remote": {
+    "origin": "https://hub.example.com",
+    "ca_file": "hub-ca.crt",
+    "credential_file": "hub-node-credential.json"
+  }
+}
+```
+
+Remote mode stores no Hub database or key and no Worker/SMTP secrets. `remote connect` verifies system or explicit CA trust, reads the invitation from hidden input or protected stdin redirection, checks `whoami` identity, and saves an owner-only credential file bound to the config path, origin, Hub ID and node ID. One fixed owner-only lock file per verified physical credential directory serializes connect and disconnect across preflight, enrollment and install; first creation uses no-clobber creation and replacement requires revalidating the existing bound credential before atomic replacement. POSIX `0700` directory/`0600` files are verified; if protection cannot be assured, no credential is persisted. Existing config, CA or unrelated files and other configs' credentials are never overwritten or removed. Recovery guidance is generic until authenticated `whoami` confirms the node; only a verified node ID is named after local persistence failure, and unvalidated response text is never reflected. If terminal echo cannot be disabled, connect refuses before reading the invitation and requires protected stdin redirection. `remote status` separates local credential state from fresh server confirmation and never reads work batches. `remote disconnect` removes only local credentials, keeps remote mode and Hub data, and reports failure. This release has no remote work dispatcher; remote CLI/stdio work commands fail explicitly without opening standalone storage or sending review content.
+
 ## Profiles (`profiles.json`)
 
 Choose one selector per task. Put the objective and reporting requirements in the instruction file.
@@ -146,6 +191,25 @@ The check opens no database and makes no network requests. Service health, HTTPS
 ### `models`
 
 `babojubus models [--json] [--include-hidden]` lists the bundled catalog version, IDs and supported efforts offline. Hidden models remain unavailable for direct selection. Check actual availability with the runtime.
+
+### `hub`
+
+All `hub` commands require `mode: "hub"`. `hub status` reads config, checks the stable owner-only POSIX `flock` lock state and instance marker, and probes listener reachability without opening or creating the store or probing PIDs; it reports `configured`, `reachable`, `ready` and `origin` and does not claim external TLS verification. Only one Hub instance can own a database at a time; readiness is published after listener startup and cleaned up only by the owning instance. Local operator key protection is verified on POSIX and fails closed when it cannot be verified.
+
+- `hub start` opens the protected Hub store, reuses the existing Worker MCP/OAuth and notification wiring, and serves the versioned node identity routes (`/hub/v1/nodes/enroll`, `/hub/v1/nodes/whoami`) beside `/mcp`. Direct TLS requires certificate and key; ingress mode requires explicit `trusted_upstream` and a loopback or Unix-socket upstream. Access logging is disabled and unexpected errors return fixed messages.
+- `hub invite --output FILE [--ttl SECONDS]` issues one expiring single-use invitation. `--output` is required and creates a new owner-only protected file (`0600` in a `0700` directory) containing only the raw invitation line plus newline for protected stdin redirection. The secret is never printed; stdout carries metadata (`invite_ref`, `node_id`, `expires_at`, `mode`, `invitation_file`). Protected output publication happens before the issuance transaction commits, so output failure leaves no invitation or pending rotation. `hub rotate NODE_ID --output FILE [--ttl SECONDS]` issues a replacement tied to the node's current generation, adds `status: "rotation_pending"` and completes only when redeemed.
+
+```sh
+babojubus --config /absolute/private/hub.json hub invite --output /absolute/private/invite.txt
+babojubus --config /absolute/private/remote.json remote connect < /absolute/private/invite.txt
+```
+- `hub nodes` lists node IDs, state, generation, timestamps and pending invitation expiry without secrets. `hub revoke NODE_ID` immediately denies the node, removes its verifier and invalidates outstanding recovery invitations across restarts while leaving accepted tasks and ownership mappings intact.
+
+Local operator commands require an owner-only Hub key file. Enrollment consumes an invitation atomically; concurrent redemption has one winner, expired/reused invitations fail, and a rotation invalidates the previous credential without changing the node ID or other nodes. If an enrollment response or local save fails, do not replay the invitation: inspect `hub nodes`, then rotate or revoke the node. Use `hub revoke` for compromise; remove a lost device's node server-side.
+
+### `remote`
+
+All `remote` commands require `mode: "remote"`. `remote connect` prints the canonical destination and trust boundary before taking the invitation from hidden input or a protected stdin redirection, rejects redirects, origin changes, invalid certificates, URL credentials/query/fragments and identity mismatches, then confirms identity through authenticated `whoami` before saving the local credential. Failures report incomplete enrollment and recovery rather than automatically replaying. `remote status` exits `0` only when the destination and current node identity are freshly server-confirmed (local credential state is shown separately); otherwise it prints the report and exits `1`. `remote disconnect` validates that the file is a credential bound to this config before removing it, leaves config and Hub data untouched, and returns a nonzero exit if removal fails.
 
 ### `prepare`
 
