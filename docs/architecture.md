@@ -27,6 +27,10 @@ The local CLI and MCP dispatcher submit work to the same private queue the worke
 
 Protect the config, database, backups and workspaces. The database contains task contents and webhook signing secrets. Keep SMTP credentials on the submitting side and worker credentials on the worker side.
 
+## Multiple Dispatcher nodes
+
+A Hub Dispatcher is bound once to one trusted node identity, separate from the assigned Worker. Callers submit and poll using node-local batch IDs; the queue maps each owner and local ID to a stable Hub-wide batch reference used for task IDs, notices and targeted Worker claims. Status, reminders, instructions and reassignment are authorized against that owner before any replay or change, so another node's work is indistinguishable from an unknown identifier. Retries and notification deduplication are owner-scoped across restarts. Reassignment changes the Worker but preserves node ownership. Node authentication, transport, encryption and standalone-to-Hub migration are separate concerns.
+
 ## Review authority
 
 Snapshots are primary. `allowed_paths` limits payload keys. `committed_paths` identifies candidates for supplementary read-only GitHub checks under the [review access rules](reference.md#review-access). Neither field grants permissions. The bridge cannot enforce or audit independent Git, connector or filesystem access.

@@ -8,7 +8,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import InitVar, dataclass, field
 from json import JSONDecodeError
 from pathlib import PurePosixPath
-from typing import Annotated, Any, Final, Literal, NamedTuple, NotRequired, TypedDict, get_args
+from typing import Annotated, Any, Final, Literal, NamedTuple, NotRequired, Protocol, TypedDict, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, model_serializer, model_validator
 
@@ -313,6 +313,20 @@ class BatchStatus(TypedDict):
     notifications: list[NotificationStatus]
 
 
+class DispatcherQueue(Protocol):
+    """Queue capability used by Dispatcher submissions and follow-ups."""
+
+    def enqueue_admitted(self, batch: AdmittedBatch, worker: str, channel: str) -> str: ...
+
+    def status(self, batch: str) -> BatchStatus: ...
+
+    def ring(self, batch: str, worker: str, request_id: str, channel: str) -> str: ...
+
+    def change(
+        self, task_id: str, request_id: str, operation: Literal["instruction", "reassign"], value: str,
+    ) -> list[str]: ...
+
+
 class _Changed(NamedTuple):
     batch: str
     worker: str
@@ -359,8 +373,11 @@ class _Claims:
             claims.append(claim)
         return claims
 
-    def status(self, batch: str) -> list[TaskStatus]:
-        self._expire()
+    def status(self, batch: str, *, expire_all: bool = True) -> list[TaskStatus]:
+        if expire_all:
+            self._expire()
+        else:
+            self._expire(batch=batch)
         return [
             TaskStatus(
                 task_id=row["task_id"], worker=row["worker"], state=row["state"], revision=row["revision"],
@@ -374,11 +391,12 @@ class _Claims:
             )
         ]
 
-    def _expire(self, worker: str | None = None) -> None:
+    def _expire(self, worker: str | None = None, batch: str | None = None) -> None:
         self._db.execute(
             """UPDATE tasks SET state = 'queued', claim_token = NULL, lease_until = NULL, progress = NULL
-               WHERE state = 'claimed' AND lease_until <= ? AND (? IS NULL OR worker = ?)""",
-            (self._now, worker, worker),
+               WHERE state = 'claimed' AND lease_until <= ?
+                 AND (? IS NULL OR worker = ?) AND (? IS NULL OR batch = ?)""",
+            (self._now, worker, worker, batch, batch),
         )
 
     def read(self, worker: str, task_id: str, token: str) -> TaskView:
@@ -447,25 +465,39 @@ class _Claims:
 
     def change(
         self, task_id: str, request_id: str, operation: Literal["instruction", "reassign"], value: str,
+        *, owner: str | None = None,
     ) -> _Changed | None:
         if operation not in ("instruction", "reassign"):
             raise BridgeRejection("Unknown task change operation.")
+        task = None
+        if owner is not None:
+            # Authorize task existence by owning node before replaying a completed task's request,
+            # but do not require the task to still be active until a new request is applied.
+            task = self._db.execute(
+                """SELECT tasks.* FROM tasks
+                   JOIN dispatcher_batches ON tasks.batch = dispatcher_batches.ref
+                   WHERE tasks.id = ? AND dispatcher_batches.owner = ?""",
+                (task_id, owner),
+            ).fetchone()
+            if task is None:
+                raise BridgeRejection("Expected an active task.")
         previous = self._db.execute("SELECT * FROM changes WHERE request_id = ?", (request_id,)).fetchone()
         if previous:
             if (previous["task"], previous["operation"], previous["value"]) != (task_id, operation, value):
                 raise BridgeRejection("This change request ID was already used.")
             return None
-        task = self._db.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if owner is None:
+            task = self._db.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
         if not task or task["state"] not in ("queued", "claimed"):
             raise BridgeRejection("Expected an active task.")
         revision = task["revision"] + 1
+        if operation == "reassign" and task["worker"] == value:
+            raise BridgeRejection("The task is already assigned to that worker.")
         self._db.execute(
             "INSERT INTO changes VALUES (?, ?, ?, ?, ?, ?)",
             (request_id, task_id, operation, value, revision, self._now),
         )
         if operation == "reassign":
-            if task["worker"] == value:
-                raise BridgeRejection("The task is already assigned to that worker.")
             self._db.execute(
                 """UPDATE tasks SET worker = ?, revision = ?, state = 'queued', claim_token = NULL,
                        claimed_at = NULL, lease_until = NULL, progress = NULL WHERE id = ?""",
@@ -497,77 +529,185 @@ class _Claims:
         return task["state"] == "claimed" and task["lease_until"] > self._now
 
 
-class Queue:
-    def __init__(self, database: str | _Store, lease_seconds: int, *, clock: Clock = time.time):
-        self._store = database if isinstance(database, _Store) else _Store(database)
-        self.database: str = self._store.database
+def _new_hub_ref() -> str:
+    return f"batch-{secrets.token_hex(16)}"
+
+
+def _allocate_hub_ref(db: sqlite3.Connection) -> str:
+    while True:
+        ref = _new_hub_ref()
+        if not db.execute("SELECT 1 FROM batches WHERE id = ?", (ref,)).fetchone():
+            return ref
+
+
+class _DispatcherCore:
+    """Shared dispatcher operations; subclasses bind storage identity and ownership."""
+
+    def __init__(
+        self, store: _Store, lease_seconds: int, *, clock: Clock = time.time, owner: str | None = None,
+    ):
+        self._store = store
+        self.database: str = store.database
         self.lease_seconds = lease_seconds
         self._clock = clock
+        self._owner = owner
+
+    @property
+    def owner(self) -> str | None:
+        return self._owner
+
+    def _require_dispatcher(self) -> None:
+        if self._store.is_hub and self._owner is None:
+            raise BridgeRejection("A Hub dispatcher queue requires a bound node identity.")
+
+    def _batch_ref(self, db: sqlite3.Connection, local_id: str) -> str | None:
+        if self._store.is_hub:
+            row = db.execute(
+                "SELECT ref FROM dispatcher_batches WHERE owner = ? AND local_id = ?",
+                (self._owner, local_id),
+            ).fetchone()
+            return row["ref"] if row else None
+        row = db.execute("SELECT id FROM batches WHERE id = ?", (local_id,)).fetchone()
+        return row["id"] if row else None
+
+    def _allocate_batch_ref(self, db: sqlite3.Connection, local_id: str) -> str:
+        return _allocate_hub_ref(db) if self._store.is_hub else local_id
+
+    def _bind_batch(self, db: sqlite3.Connection, local_id: str, ref: str) -> None:
+        if self._store.is_hub:
+            db.execute(
+                "INSERT INTO dispatcher_batches(owner, local_id, ref) VALUES (?, ?, ?)",
+                (self._owner, local_id, ref),
+            )
+
+    def _event(self, namespace: str, key: str) -> str:
+        if self._store.is_hub:
+            return encoded([self._owner, namespace, key])
+        return f"{namespace}:{key}"
+
+    def _change_keys(self, request_id: str) -> tuple[str, str]:
+        event = self._event("change", request_id)
+        return (event if self._store.is_hub else request_id, event)
+
+    def _ring_target(self, db: sqlite3.Connection, local_id: str, request_id: str) -> tuple[str, str]:
+        if self._store.is_hub:
+            ref = self._batch_ref(db, local_id)
+            if ref is None:
+                raise BridgeRejection("No active tasks in this batch for the specified worker.")
+            return ref, self._event("ring", request_id)
+        return local_id, self._event("ring", request_id)
 
     def enqueue(self, batch: str, worker: str, tasks: list[Task], channel: str) -> str:
         return self.enqueue_admitted(admit_batch(batch, tasks), worker, channel)
 
     def enqueue_admitted(self, batch: AdmittedBatch, worker: str, channel: str) -> str:
         """Store a batch from admit_batch and reserve its notification atomically."""
-        batch_id = batch.batch_id
-        payloads = batch.payloads
+        self._require_dispatcher()
         with self._store.transaction() as db:
-            # Inline the validated JSON objects into the existing fingerprint array.
-            payload_array = ",".join(payloads)
-            submission_json = f"[{encoded(worker)},[{payload_array}],{encoded(channel)}]"
-            fingerprint = hashlib.sha256(submission_json.encode()).hexdigest()
             now = int(self._clock())
-            previous = db.execute("SELECT submission_hash FROM batches WHERE id = ?", (batch_id,)).fetchone()
-            if previous and previous["submission_hash"] != fingerprint:
+            return self._enqueue_admitted_in(db, batch, worker, channel, now)
+
+    def _enqueue_admitted_in(
+        self, db: sqlite3.Connection, batch: AdmittedBatch, worker: str, channel: str, now: int,
+    ) -> str:
+        local_id = batch.batch_id
+        payloads = batch.payloads
+        # Inline the validated JSON objects into the existing fingerprint array.
+        payload_array = ",".join(payloads)
+        submission_json = f"[{encoded(worker)},[{payload_array}],{encoded(channel)}]"
+        fingerprint = hashlib.sha256(submission_json.encode()).hexdigest()
+        ref = self._batch_ref(db, local_id)
+        if ref is not None:
+            previous = db.execute("SELECT submission_hash FROM batches WHERE id = ?", (ref,)).fetchone()
+            if previous is None or previous["submission_hash"] != fingerprint:
                 raise PublicBridgeError("BATCH_CONFLICT", "This batch ID was already used for a different submission.")
-            if not previous:
-                db.execute("INSERT INTO batches VALUES (?, ?, ?)", (batch_id, fingerprint, now))
-                db.executemany(
-                    "INSERT INTO tasks(id, batch, worker, payload) VALUES (?, ?, ?, ?)",
-                    [(f"{batch_id}:{index}", batch_id, worker, payload)
-                     for index, payload in enumerate(payloads, 1)],
-                )
-            return _notifications.reserve(
-                db, now=now, event=f"batch:{batch_id}", batch=batch_id, worker=worker, kind="new", channel=channel,
+        else:
+            ref = self._allocate_batch_ref(db, local_id)
+            db.execute("INSERT INTO batches VALUES (?, ?, ?)", (ref, fingerprint, now))
+            self._bind_batch(db, local_id, ref)
+            db.executemany(
+                "INSERT INTO tasks(id, batch, worker, payload) VALUES (?, ?, ?, ?)",
+                [(f"{ref}:{index}", ref, worker, payload)
+                 for index, payload in enumerate(payloads, 1)],
             )
+        return _notifications.reserve(
+            db, now=now, event=self._event("batch", ref), batch=ref, worker=worker, kind="new", channel=channel,
+        )
 
     def ring(self, batch: str, worker: str, request_id: str, channel: str) -> str:
         identifier(request_id)
+        self._require_dispatcher()
         with self._store.transaction() as db:
             now = int(self._clock())
-            event = f"ring:{request_id}"
-            previous = _notifications.replay_ring(db, event=event, batch=batch, worker=worker, channel=channel)
-            if previous is not None:
-                return previous
-            if not db.execute(
-                "SELECT 1 FROM tasks WHERE batch = ? AND worker = ? AND state IN ('queued', 'claimed')",
-                (batch, worker),
-            ).fetchone():
-                raise BridgeRejection("No active tasks in this batch for the specified worker.")
-            return _notifications.reserve(
-                db, now=now, event=event, batch=batch, worker=worker, kind="manual", channel=channel,
-            )
+            return self._ring_in(db, batch, worker, request_id, channel, now)
+
+    def _ring_in(
+        self, db: sqlite3.Connection, batch: str, worker: str, request_id: str, channel: str, now: int,
+    ) -> str:
+        ref, event = self._ring_target(db, batch, request_id)
+        previous = _notifications.replay_ring(db, event=event, batch=ref, worker=worker, channel=channel)
+        if previous is not None:
+            return previous
+        if not db.execute(
+            "SELECT 1 FROM tasks WHERE batch = ? AND worker = ? AND state IN ('queued', 'claimed')",
+            (ref, worker),
+        ).fetchone():
+            raise BridgeRejection("No active tasks in this batch for the specified worker.")
+        return _notifications.reserve(
+            db, now=now, event=event, batch=ref, worker=worker, kind="manual", channel=channel,
+        )
 
     def change(
         self, task_id: str, request_id: str, operation: Literal["instruction", "reassign"], value: str,
     ) -> list[str]:
         identifier(request_id)
-        event = f"change:{request_id}"
+        self._require_dispatcher()
         with self._store.transaction() as db:
             now = int(self._clock())
-            changed = _Claims(db, now, self.lease_seconds).change(task_id, request_id, operation, value)
-            if changed is None:
-                return _notifications.ids_for_event(db, event)
-            ids = [_notifications.reserve(
-                db, now=now, event=event, batch=changed.batch, worker=changed.worker,
-                kind="new_assignment" if operation == "reassign" else "update", channel="auto", task=task_id,
-            )]
-            if changed.revoked_worker is not None:
-                ids.append(_notifications.reserve(
-                    db, now=now, event=event, batch=changed.batch, worker=changed.revoked_worker,
-                    kind="revoked", channel="auto", task=task_id,
-                ))
-            return ids
+            return self._change_in(db, task_id, request_id, operation, value, now)
+
+    def _change_in(
+        self, db: sqlite3.Connection, task_id: str, request_id: str,
+        operation: Literal["instruction", "reassign"], value: str, now: int,
+    ) -> list[str]:
+        change_key, event = self._change_keys(request_id)
+        changed = _Claims(db, now, self.lease_seconds).change(
+            task_id, change_key, operation, value,
+            owner=self._owner if self._store.is_hub else None,
+        )
+        if changed is None:
+            return _notifications.ids_for_event(db, event)
+        ids = [_notifications.reserve(
+            db, now=now, event=event, batch=changed.batch, worker=changed.worker,
+            kind="new_assignment" if operation == "reassign" else "update", channel="auto", task=task_id,
+        )]
+        if changed.revoked_worker is not None:
+            ids.append(_notifications.reserve(
+                db, now=now, event=event, batch=changed.batch, worker=changed.revoked_worker,
+                kind="revoked", channel="auto", task=task_id,
+            ))
+        return ids
+
+    def status(self, batch: str) -> BatchStatus:
+        self._require_dispatcher()
+        with self._store.transaction() as db:
+            now = int(self._clock())
+            return self._status_in(db, batch, now)
+
+    def _status_in(self, db: sqlite3.Connection, batch: str, now: int) -> BatchStatus:
+        ref = self._batch_ref(db, batch)
+        if ref is None:
+            raise PublicBridgeError("UNKNOWN_BATCH", "Unknown batch.")
+        tasks = _Claims(db, now, self.lease_seconds).status(ref, expire_all=not self._store.is_hub)
+        return {"batch_id": batch, "tasks": tasks, "notifications": _notifications.project(db, ref)}
+
+
+class Queue(_DispatcherCore):
+    def __init__(
+        self, database: str | _Store, lease_seconds: int, *, clock: Clock = time.time,
+    ):
+        store = database if isinstance(database, _Store) else _Store(database)
+        super().__init__(store, lease_seconds, clock=clock)
 
     def claim(self, worker: str, limit: int, batch: str | None = None) -> list[Claim]:
         if not 1 <= limit <= Parallelism:
@@ -591,10 +731,19 @@ class Queue:
             now = int(self._clock())
             return _Claims(db, now, self.lease_seconds).finish(worker, task_id, claim_token, revision, result)
 
-    def status(self, batch: str) -> BatchStatus:
-        with self._store.transaction() as db:
-            if not db.execute("SELECT 1 FROM batches WHERE id = ?", (batch,)).fetchone():
-                raise PublicBridgeError("UNKNOWN_BATCH", "Unknown batch.")
-            now = int(self._clock())
-            tasks = _Claims(db, now, self.lease_seconds).status(batch)
-            return {"batch_id": batch, "tasks": tasks, "notifications": _notifications.project(db, batch)}
+
+class HubQueue(_DispatcherCore):
+    """Dispatcher queue bound once to one trusted Hub node owner."""
+
+    def __init__(
+        self, database: str | _Store, lease_seconds: int, owner: str, *, clock: Clock = time.time,
+    ):
+        if not isinstance(owner, str) or not owner:
+            raise ValueError("A Hub dispatcher queue requires a non-empty owner identity.")
+        if isinstance(database, _Store):
+            store = database
+            if not store.is_hub:
+                raise ValueError("A Hub dispatcher queue requires a Hub database store.")
+        else:
+            store = _Store(database, mode="hub")
+        super().__init__(store, lease_seconds, clock=clock, owner=owner)
