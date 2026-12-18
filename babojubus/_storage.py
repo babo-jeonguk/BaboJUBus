@@ -1,9 +1,14 @@
 import os
-import re
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
+from enum import Enum
 from pathlib import Path
+
+
+class StoreMode(str, Enum):
+    STANDALONE = "standalone"
+    HUB = "hub"
 
 
 STORAGE_VERSION = 2
@@ -11,6 +16,11 @@ STORAGE_VERSION = 2
 # (untagged) is accepted for fresh initialization and exact-schema v2 compatibility;
 # any other foreign application_id is refused before writes.
 STORAGE_APPLICATION_ID = 0x424A4232
+# "BJBH" application sentinel for the explicit Hub format. Hub keeps the v2
+# relational shape plus the dispatcher_batches ownership table, and is never
+# opened implicitly by standalone code or vice versa.
+HUB_STORAGE_VERSION = 2
+HUB_STORAGE_APPLICATION_ID = 0x424A4248
 
 SCHEMA_STATEMENTS = (
     """CREATE TABLE IF NOT EXISTS batches (
@@ -51,6 +61,13 @@ SCHEMA_STATEMENTS = (
     "CREATE INDEX IF NOT EXISTS event_verifications_age ON event_verifications(created_at)",
 )
 SCHEMA = ";\n".join(SCHEMA_STATEMENTS) + ";\n"
+HUB_DISPATCHER_BATCHES_STATEMENT = """CREATE TABLE IF NOT EXISTS dispatcher_batches (
+    owner TEXT NOT NULL, local_id TEXT NOT NULL,
+    ref TEXT NOT NULL UNIQUE REFERENCES batches(id),
+    PRIMARY KEY(owner, local_id)
+)"""
+HUB_SCHEMA_STATEMENTS = (*SCHEMA_STATEMENTS, HUB_DISPATCHER_BATCHES_STATEMENT)
+HUB_SCHEMA = ";\n".join(HUB_SCHEMA_STATEMENTS) + ";\n"
 EXPECTED_TABLES = frozenset((
     "batches", "tasks", "changes", "notifications", "deliveries",
     "event_subscriptions", "event_verifications",
@@ -151,14 +168,33 @@ EXPECTED_FOREIGN_KEYS = {
     "tasks": frozenset({("batch", "batches", "id", "NO ACTION", "NO ACTION", "NONE")}),
 }
 
+HUB_EXPECTED_TABLES = EXPECTED_TABLES | {"dispatcher_batches"}
+HUB_EXPECTED_COLUMNS = {
+    **EXPECTED_COLUMNS,
+    "dispatcher_batches": (
+        ("owner", "TEXT", 1, None, 1),
+        ("local_id", "TEXT", 1, None, 2),
+        ("ref", "TEXT", 1, None, 0),
+    ),
+}
+HUB_EXPECTED_UNIQUE = {
+    **EXPECTED_UNIQUE,
+    "dispatcher_batches": frozenset({("ref",)}),
+}
+HUB_EXPECTED_FOREIGN_KEYS = {
+    **EXPECTED_FOREIGN_KEYS,
+    "dispatcher_batches": frozenset({("ref", "batches", "id", "NO ACTION", "NO ACTION", "NONE")}),
+}
+HUB_EXPECTED_INDEXES = dict(EXPECTED_INDEXES)
+
 
 def _normalize_sql(sql: str) -> str:
     return " ".join(sql.split())
 
 
-def _expected_schema_sql() -> dict[tuple[str, str], str]:
+def _expected_schema_sql(statements=SCHEMA_STATEMENTS) -> dict[tuple[str, str], str]:
     expected: dict[tuple[str, str], str] = {}
-    for statement in SCHEMA_STATEMENTS:
+    for statement in statements:
         tokens = statement.split()
         kind = tokens[1].lower()
         name = tokens[5]
@@ -168,6 +204,7 @@ def _expected_schema_sql() -> dict[tuple[str, str], str]:
 
 
 EXPECTED_SCHEMA_SQL = _expected_schema_sql()
+HUB_EXPECTED_SCHEMA_SQL = _expected_schema_sql(HUB_SCHEMA_STATEMENTS)
 
 
 def _normalize_default(value):
@@ -184,7 +221,13 @@ def _is_internal_schema_name(name: str) -> bool:
 
 
 class _Store:
-    def __init__(self, database: str):
+    def __init__(self, database: str, *, mode: StoreMode | str = StoreMode.STANDALONE):
+        if not isinstance(mode, StoreMode):
+            try:
+                mode = StoreMode(mode)
+            except ValueError:
+                raise ValueError("Unknown queue database mode; expected standalone or hub.") from None
+        self._mode = mode
         self._database = database
         Path(database).parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         if not os.path.exists(database):
@@ -206,6 +249,14 @@ class _Store:
     def database(self) -> str:
         return self._database
 
+    @property
+    def mode(self) -> StoreMode:
+        return self._mode
+
+    @property
+    def is_hub(self) -> bool:
+        return self._mode is StoreMode.HUB
+
     def _connect(self) -> sqlite3.Connection:
         db = sqlite3.connect(self._database, timeout=5)
         db.row_factory = sqlite3.Row
@@ -223,11 +274,23 @@ class _Store:
             for row in db.execute("SELECT type, name, tbl_name FROM sqlite_schema ORDER BY type, name")
         ]
 
-    def _validate_v2_schema(self, db: sqlite3.Connection, objects: list[tuple[str, str, str]]) -> None:
+    def _validate_schema(
+        self,
+        db: sqlite3.Connection,
+        objects: list[tuple[str, str, str]],
+        *,
+        label: str,
+        expected_tables: frozenset[str],
+        expected_columns: dict[str, tuple],
+        expected_unique: dict[str, frozenset],
+        expected_indexes: dict[str, tuple[str, tuple[str, ...]]],
+        expected_foreign_keys: dict[str, frozenset],
+        expected_schema_sql: dict[tuple[str, str], str],
+    ) -> None:
         expected_objects = {
-            ("table", table, table) for table in EXPECTED_TABLES
+            ("table", table, table) for table in expected_tables
         } | {
-            ("index", name, table) for name, (table, _columns) in EXPECTED_INDEXES.items()
+            ("index", name, table) for name, (table, _columns) in expected_indexes.items()
         }
         actual_objects = {
             (kind, name, table)
@@ -236,15 +299,15 @@ class _Store:
         }
         if actual_objects != expected_objects:
             raise ValueError(
-                "Unrecognized v2 queue database schema; refusing to use the existing database. "
-                "Start v2 on a fresh database path.",
+                f"Unrecognized {label} database schema; refusing to use the existing database. "
+                f"Start {label} on a fresh database path.",
             )
-        for table in sorted(EXPECTED_TABLES):
+        for table in sorted(expected_tables):
             table_rows = list(db.execute(f'PRAGMA table_xinfo("{table}")'))
             if any(int(row["hidden"]) != 0 for row in table_rows):
                 raise ValueError(
-                    f"Unrecognized v2 queue database schema for table {table}; "
-                    "generated or hidden columns are not supported. Start v2 on a fresh database path.",
+                    f"Unrecognized {label} database schema for table {table}; "
+                    f"generated or hidden columns are not supported. Start {label} on a fresh database path.",
                 )
             columns = tuple(
                 (
@@ -256,10 +319,10 @@ class _Store:
                 )
                 for row in table_rows
             )
-            if columns != EXPECTED_COLUMNS[table]:
+            if columns != expected_columns[table]:
                 raise ValueError(
-                    f"Unrecognized v2 queue database schema for table {table}; refusing to use the existing database. "
-                    "Start v2 on a fresh database path.",
+                    f"Unrecognized {label} database schema for table {table}; refusing to use the existing database. "
+                    f"Start {label} on a fresh database path.",
                 )
             # Order primary-key columns by their declared pk sequence, matching index_info order.
             ordered_pk = tuple(
@@ -282,18 +345,18 @@ class _Store:
                         if info["key"] == 1
                     ):
                         raise ValueError(
-                            f"Unrecognized v2 queue database schema for table {table}; "
+                            f"Unrecognized {label} database schema for table {table}; "
                             "uniqueness index collation or ordering is not canonical. "
-                            "Start v2 on a fresh database path.",
+                            f"Start {label} on a fresh database path.",
                         )
-            expected_unique = list(EXPECTED_UNIQUE[table])
+            expected_unique_for_table = list(expected_unique[table])
             if pk_columns:
-                expected_unique.append(pk_columns)
-            if sorted(unique_constraints) != sorted(expected_unique):
+                expected_unique_for_table.append(pk_columns)
+            if sorted(unique_constraints) != sorted(expected_unique_for_table):
                 raise ValueError(
-                    f"Unrecognized v2 queue database schema for table {table}; "
+                    f"Unrecognized {label} database schema for table {table}; "
                     "required uniqueness constraints are missing or changed. "
-                    "Start v2 on a fresh database path.",
+                    f"Start {label} on a fresh database path.",
                 )
             foreign_keys = {
                 (
@@ -302,49 +365,73 @@ class _Store:
                 )
                 for row in db.execute(f'PRAGMA foreign_key_list("{table}")')
             }
-            if foreign_keys != EXPECTED_FOREIGN_KEYS[table]:
+            if foreign_keys != expected_foreign_keys[table]:
                 raise ValueError(
-                    f"Unrecognized v2 queue database schema for table {table}; "
+                    f"Unrecognized {label} database schema for table {table}; "
                     "required foreign keys or actions are missing or changed. "
-                    "Start v2 on a fresh database path.",
+                    f"Start {label} on a fresh database path.",
                 )
-        for name, (table, expected_columns) in EXPECTED_INDEXES.items():
+        for name, (table, expected_index_columns) in expected_indexes.items():
             rows = list(db.execute(f'PRAGMA index_list("{table}")'))
             match = next((row for row in rows if row["name"] == name), None)
             if match is None or match["unique"] != 0 or match["origin"] != "c" or match["partial"] != 0:
                 raise ValueError(
-                    f"Unrecognized v2 queue database schema; required index {name} is missing or incompatible. "
-                    "Start v2 on a fresh database path.",
+                    f"Unrecognized {label} database schema; required index {name} is missing or incompatible. "
+                    f"Start {label} on a fresh database path.",
                 )
             columns = tuple(
                 row["name"] for row in db.execute(f'PRAGMA index_info("{name}")')
             )
-            if columns != expected_columns:
+            if columns != expected_index_columns:
                 raise ValueError(
-                    f"Unrecognized v2 queue database schema; required index {name} is missing or incompatible. "
-                    "Start v2 on a fresh database path.",
+                    f"Unrecognized {label} database schema; required index {name} is missing or incompatible. "
+                    f"Start {label} on a fresh database path.",
                 )
             xinfo = [
                 row for row in db.execute(f'PRAGMA index_xinfo("{name}")') if row["key"] == 1
             ]
-            if tuple(row["name"] for row in xinfo) != expected_columns or any(
+            if tuple(row["name"] for row in xinfo) != expected_index_columns or any(
                 int(row["desc"]) != 0 or str(row["coll"]) != "BINARY" for row in xinfo
             ):
                 raise ValueError(
-                    f"Unrecognized v2 queue database schema; required index {name} has changed collation, ordering, or expressions. "
-                    "Start v2 on a fresh database path.",
+                    f"Unrecognized {label} database schema; required index {name} has changed collation, ordering, or expressions. "
+                    f"Start {label} on a fresh database path.",
                 )
         schema_rows = {
             (row["type"], row["name"]): row["sql"]
             for row in db.execute("SELECT type, name, sql FROM sqlite_schema WHERE sql IS NOT NULL")
         }
-        for key, expected_sql in EXPECTED_SCHEMA_SQL.items():
+        for key, expected_sql in expected_schema_sql.items():
             actual_sql = schema_rows.get(key)
             if actual_sql is None or _normalize_sql(actual_sql) != expected_sql:
                 raise ValueError(
-                    f"Unrecognized v2 queue database schema; canonical DDL for {key[0]} {key[1]} is missing or changed. "
-                    "Start v2 on a fresh database path.",
+                    f"Unrecognized {label} database schema; canonical DDL for {key[0]} {key[1]} is missing or changed. "
+                    f"Start {label} on a fresh database path.",
                 )
+
+    def _validate_v2_schema(self, db: sqlite3.Connection, objects: list[tuple[str, str, str]]) -> None:
+        self._validate_schema(
+            db, objects,
+            label="v2 queue",
+            expected_tables=EXPECTED_TABLES,
+            expected_columns=EXPECTED_COLUMNS,
+            expected_unique=EXPECTED_UNIQUE,
+            expected_indexes=EXPECTED_INDEXES,
+            expected_foreign_keys=EXPECTED_FOREIGN_KEYS,
+            expected_schema_sql=EXPECTED_SCHEMA_SQL,
+        )
+
+    def _validate_hub_schema(self, db: sqlite3.Connection, objects: list[tuple[str, str, str]]) -> None:
+        self._validate_schema(
+            db, objects,
+            label="Hub queue",
+            expected_tables=HUB_EXPECTED_TABLES,
+            expected_columns=HUB_EXPECTED_COLUMNS,
+            expected_unique=HUB_EXPECTED_UNIQUE,
+            expected_indexes=HUB_EXPECTED_INDEXES,
+            expected_foreign_keys=HUB_EXPECTED_FOREIGN_KEYS,
+            expected_schema_sql=HUB_EXPECTED_SCHEMA_SQL,
+        )
 
     def _initialize(self, db: sqlite3.Connection) -> None:
         # Acquire the write lock before classifying the database so two writers cannot race
@@ -353,6 +440,44 @@ class _Store:
         try:
             version = db.execute("PRAGMA user_version").fetchone()[0]
             application_id = db.execute("PRAGMA application_id").fetchone()[0]
+            if self.is_hub:
+                if application_id == STORAGE_APPLICATION_ID:
+                    raise ValueError(
+                        f"Foreign queue database application ID {application_id}; "
+                        "a standalone queue database cannot be opened as Hub. "
+                        "Start Hub on a fresh database path.",
+                    )
+                if application_id not in (0, HUB_STORAGE_APPLICATION_ID):
+                    raise ValueError(
+                        f"Foreign queue database application ID {application_id}; refusing to use the existing database. "
+                        "Start Hub on a fresh BaboJUBus database path.",
+                    )
+                objects = self._schema_objects(db)
+                if version == 0 and not objects:
+                    for statement in HUB_SCHEMA_STATEMENTS:
+                        db.execute(statement)
+                    db.execute(f"PRAGMA user_version = {HUB_STORAGE_VERSION}")
+                    db.execute(f"PRAGMA application_id = {HUB_STORAGE_APPLICATION_ID}")
+                    db.commit()
+                    return
+                if version == HUB_STORAGE_VERSION:
+                    self._validate_hub_schema(db, objects)
+                    db.rollback()
+                    return
+                if version == 0 or version == 1:
+                    raise ValueError(
+                        "Legacy queue database format is not supported by v2. Archive the old store and start v2 "
+                        "on a fresh database path with fresh batch IDs.",
+                    )
+                raise ValueError(
+                    f"Unsupported queue database version {version}; v2 requires a fresh database path.",
+                )
+            if application_id == HUB_STORAGE_APPLICATION_ID:
+                raise ValueError(
+                    f"Foreign queue database application ID {application_id}; "
+                    "a Hub queue database cannot be opened as standalone. "
+                    "Start v2 on a fresh database path.",
+                )
             if application_id not in (0, STORAGE_APPLICATION_ID):
                 raise ValueError(
                     f"Foreign queue database application ID {application_id}; refusing to use the existing database. "

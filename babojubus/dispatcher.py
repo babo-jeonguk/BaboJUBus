@@ -7,7 +7,9 @@ from pydantic import TypeAdapter
 from .config import Config
 from .doorbell import Channel, DeliveryReceipt, Doorbell
 from .errors import BridgeRejection
-from .queue import LEGACY_TASK_ERROR, TERMINAL_STATES, AdmittedBatch, BatchStatus, Instruction, Queue, Task, admit_batch
+from .queue import (
+    LEGACY_TASK_ERROR, TERMINAL_STATES, AdmittedBatch, BatchStatus, DispatcherQueue, Instruction, Task, admit_batch,
+)
 
 
 BatchSubmission = TypedDict("BatchSubmission", {"batch_id": str, "notification": DeliveryReceipt})
@@ -39,7 +41,7 @@ class DispatcherOperations(Protocol):
 
 
 class Dispatcher:
-    def __init__(self, queue: Queue, config: Config, *, doorbell: Doorbell):
+    def __init__(self, queue: DispatcherQueue, config: Config, *, doorbell: Doorbell):
         self.queue = queue
         self.config = config
         self.doorbell = doorbell
