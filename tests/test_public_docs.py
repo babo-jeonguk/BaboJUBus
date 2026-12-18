@@ -1,0 +1,73 @@
+"""Check public Markdown contracts in the existing unittest gate."""
+
+import json
+from pathlib import Path
+import re
+import unittest
+
+from babojubus.config import Config
+from babojubus.profiles import Catalog
+
+
+ROOT = Path(__file__).resolve().parents[1]
+README = ROOT / "README.md"
+REFERENCE = ROOT / "docs/reference.md"
+ARCHITECTURE = ROOT / "docs/architecture.md"
+DEVELOPMENT = ROOT / "docs/development.md"
+
+
+def prose(path):
+    return re.sub(r"^```.*?^```$", "", path.read_text(encoding="utf-8"), flags=re.M | re.S)
+
+
+def anchors(path):
+    # Simple ATX headings used by these guides.
+    for heading in re.findall(r"^#+ (.+)$", prose(path), re.M):
+        yield re.sub(r"[^\w -]", "", heading.lower()).replace(" ", "-")
+
+
+class PublicDocsTests(unittest.TestCase):
+    def test_local_links_and_fragments(self):
+        for path in (README, REFERENCE, ARCHITECTURE, DEVELOPMENT):
+            for link in re.findall(r"\[[^\]]+\]\(([^)]+)\)", prose(path)):
+                if link.startswith("https://"):
+                    continue
+                with self.subTest(path=path.name, link=link):
+                    name, _, fragment = link.partition("#")
+                    target = (path.parent / name).resolve() if name else path
+                    self.assertTrue(target.is_relative_to(ROOT) and target.exists())
+                    if fragment:
+                        self.assertIn(fragment, set(anchors(target)))
+
+    def test_guide_boundaries(self):
+        for path in (README, REFERENCE, ARCHITECTURE, DEVELOPMENT):
+            text = path.read_text(encoding="utf-8")
+            with self.subTest(path=path.name):
+                self.assertNotRegex(text, r"\bbabojubus/[\w/]+\.py\b|(?im:^#+ Repository layout$)")
+                self.assertNotRegex(text, r"(?m)^\|[-: |]+\|\n\n\|")
+                if path == ARCHITECTURE:
+                    self.assertNotRegex(text, r"(?m)^```(?!text$)\w+")
+                if path != DEVELOPMENT:
+                    self.assertNotRegex(text, r"\bscripts/[\w./-]+\.(?:py|sh|ps1)\b")
+
+    def test_first_run_and_access_contract(self):
+        sections = list(anchors(README))
+        flow = ["requirements", "install", "connect-chatgpt-dot", "quick-test", "everyday-use"]
+        self.assertEqual([name for name in sections if name in flow], flow)
+        self.assertIn("docs/reference.md#review-access", prose(README))
+        self.assertIn("reference.md#review-access", prose(ARCHITECTURE))
+        access = prose(REFERENCE).split("### Review access\n", 1)[1].split("\n### ", 1)[0]
+        for term in ("allowed_paths", "committed_paths", "GitHub", "SHAs", "read-only"):
+            self.assertIn(term, access)
+
+    def test_configuration_examples(self):
+        readme = README.read_text(encoding="utf-8")
+        oauth = json.loads(re.search(r"<<'JSON'\n(.*?)\nJSON\n", readme, re.S)[1])
+        Config.model_validate(oauth)
+        for path in (README, REFERENCE):
+            for block in re.findall(r"```json\n(.*?)\n```", path.read_text(encoding="utf-8"), re.S):
+                value = json.loads(block)
+                if isinstance(value, dict) and "workers" in value:
+                    Config.model_validate({**oauth, **value} if "smtp" in value else value)
+                if isinstance(value, dict) and "profiles" in value:
+                    Catalog.model_validate(value)

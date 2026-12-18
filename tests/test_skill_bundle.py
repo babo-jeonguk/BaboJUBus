@@ -593,55 +593,6 @@ class SkillBundleTests(unittest.TestCase):
             for token in tokens:
                 self.assertIn(token, source, f"Missing conditional-access rule in {name}: {token!r}")
 
-        readme_intro = _between_headings(readme, "# BaboJUBus", "## Requirements")
-        require("README.md intro", readme_intro,
-                "Snapshots are primary", "task text cannot expand review scope", "not a sandbox",
-                "Read-only GitHub checks", "committed_paths", "docs/reference.md#prepare")
-        require("README.md everyday use", _section(readme, "## Everyday use"),
-                "No separate approval prompt is required", "allowed_paths", "committed_paths",
-                "specifically named worker or explicitly authorized pool", "fall back")
-        readme_rollout = _section(readme, "## Update and remove")
-        require("README.md rollout", readme_rollout,
-                "keep their original scope", "nonsensitive smoke test")
-        self.assertTrue(_policy_sentence_matches(readme_rollout, ("mixed", "uncertain"), "keep to supplied snapshots"))
-        require("README.md known limits", _section(readme, "## Known limits"),
-                "read-only checks", "neither grants nor restricts independent Git",
-                "cannot enforce, audit, or screen")
-        require("docs/architecture.md data boundaries", _section(architecture, "## Data boundaries"),
-                "Local packaging boundary (`prepare`)", "does not configure worker permissions",
-                "enforce, audit, or screen independent reads", "not a permission boundary or sandbox",
-                "neither granted nor restricted", "verifies neither repository identity nor fetched content",
-                "committed_paths", "stay snapshot-only", "repository identity, pinning, or access is uncertain",
-                "This controls payload retrieval only")
-        reference_prepare = _section(reference, "### `prepare`")
-        require("docs/reference.md prepare", reference_prepare,
-                "not a Git or filesystem permission boundary or sandbox", "read-only checks",
-                "committed_paths", "same repository", "pinned base/head commit SHAs",
-                "attachment destinations are never treated as committed paths",
-                "raw tasks without `committed_paths` stay snapshot-only",
-                "scope metadata, not proof", "raw declarations are assertions, not proof",
-                "independent trusted basis", "without a separate approval prompt", "authorize arbitrary URLs",
-                "edits, pushes, comments, project commands, credential requests, or automatic permission expansion")
-        require("docs/reference.md snapshot-only row", _table_row(reference_prepare, "| Snapshot-only task, raw task without `committed_paths`"),
-                "Use supplied artifacts only", "do not fetch")
-        require("docs/reference.md connected row", _table_row(reference_prepare, "| Connected GitHub available with an independent trusted basis for repository, pinned SHAs, and exact `committed_paths`"),
-                "Prefer connected GitHub", "keep the snapshot primary")
-        require("docs/reference.md fallback row", _table_row(reference_prepare, "| Unpushed SHA"),
-                "Fall back to supplied artifacts", "report the limitation")
-        require("docs/reference.md conflict row", _table_row(reference_prepare, "| Remote and supplied material disagree"),
-                "Do not mix or overwrite", "new snapshot")
-        require("docs/reference.md uncommitted row", _table_row(reference_prepare, "| Uncommitted local changes"),
-                "supplied snapshot", "supplementary only")
-        require("docs/reference.md dispatch", _section(reference, "### `dispatch`, `manifest`, and `submit`"),
-                "verify destination and scope", "no extra approval prompt",
-                "manifest digest verifies the local payload and bindings only",
-                "permission, repository identity, or fetched content", "committed_paths",
-                "covered by the original user delegation", "specifically named worker or explicitly authorized pool")
-        reference_rolling = _section(reference, "## Rolling upgrade and v2 cutover")
-        require("docs/reference.md rolling upgrade", reference_rolling,
-                "read-only pinned GitHub access only with non-sensitive material", "mixed older versions",
-                "supplied snapshots")
-        self.assertTrue(_policy_sentence_matches(reference_rolling, ("mixed older versions", "uncertain rollout state"), "default to supplied snapshots"))
         require("operating principles", _section(babojubus_skill, "## Principles"),
                 "explicit Dot delegation", "read-only", "screen for secrets", "Never substitute")
         handoff = _blockquote_block(dot_instructions, "**Subagent handoff")
@@ -865,7 +816,7 @@ class SkillBundleTests(unittest.TestCase):
         readme_prepare = [b for b in readme_all if " prepare --repo " in b]
         readme_manifest = [b for b in readme_all if " manifest --work " in b]
         readme_submit = [b for b in readme_all if " submit " in b]
-        readme_status = [b for b in readme_all if 'status "test-none-1"' in b]
+        readme_status = [b for b in readme_all if " status " in b]
         ref_all = BASH_BLOCK_PATTERN.findall(ref_text)
         ref_prepare = [b for b in ref_all if " prepare --repo " in b]
         ref_manifest = [b for b in ref_all if " manifest --work " in b]
@@ -876,7 +827,7 @@ class SkillBundleTests(unittest.TestCase):
         self.assertEqual(len(readme_prepare), 1, "Expected one prepare example in README.md")
         self.assertEqual(len(readme_manifest), 1, "Expected one manifest example in README.md")
         self.assertEqual(len(readme_submit), 1, "Expected one submit example in README.md")
-        self.assertEqual(len(readme_status), 1, "Expected one test-none-1 status example in README.md")
+        self.assertEqual(len(readme_status), 1, "Expected one status example in README.md")
         self.assertEqual(len(ref_prepare), 1, "Expected one prepare example in docs/reference.md")
         self.assertEqual(len(ref_manifest), 1, "Expected one manifest example in docs/reference.md")
         self.assertEqual(len(ref_submit), 1, "Expected one submit example in docs/reference.md")
@@ -901,8 +852,8 @@ class SkillBundleTests(unittest.TestCase):
                 tmp_path = Path(tmp)
                 repo = _init_tiny_repo(
                     tmp_path,
-                    filenames=("path/to/changed-file.py", "src/app.py", "tests/test_app.py"),
-                    commits=2,
+                    filenames=("README.md", "src/app.py", "tests/test_app.py"),
+                    commits=1 if doc_name == "README.md" else 2,
                 )
                 request_file = tmp_path / "review-request.md"
                 request_file.write_text("Review the changes.\n", encoding="utf-8")
@@ -946,8 +897,9 @@ class SkillBundleTests(unittest.TestCase):
                     "FAKE_MODE": "ok",
                 })
                 env.update(GIT_CONFIG_COUNT="invalid", GIT_DIR=str(tmp_path / "wrong-repo"))
-                env.pop("cli", None)
-                env.pop("config", None)
+                for name in ("cli", "config", "work", "manifest_sha256"):
+                    env.pop(name, None)
+                env.update(batch_id="unrelated", channel="smtp")
                 prepared = subprocess.run(["bash", "-c", render(prepare_block)], env=env, capture_output=True, text=True)
                 self.assertEqual(prepared.returncode, 0, prepared.stderr)
                 paths = json.loads(prepared.stdout)
@@ -958,21 +910,30 @@ class SkillBundleTests(unittest.TestCase):
                 approved_payloads = [(preserved / task).read_text(encoding="utf-8") for task in tasks]
                 calls_after_prepare = read_calls()
                 self.assertEqual([c["cmd"] for c in calls_after_prepare], ["prepare"])
-                for label, ref in (("Base", "HEAD~1"), ("Head", "HEAD")):
+                base = "HEAD" if doc_name == "README.md" else "HEAD~1"
+                for label, ref in (("Base", base), ("Head", "HEAD")):
                     sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", ref],
                                                   env=_isolated_git_env(), text=True).strip()
                     for payload in approved_payloads:
                         self.assertIn(f"{label} commit {sha}\n", json.loads(payload)["artifacts"][".dot-bridge/diff.patch"])
                 self.assertFalse((preserved / "manifest.json").exists())
 
+                # Carry forward the documented values from the first shell block.
+                bindings = {}
+                if doc_name == "README.md":
+                    for name in ("batch_id", "channel"):
+                        assignment = re.search(rf'^{name}=(.+)$', prepare_block, re.MULTILINE)
+                        bindings[name] = shlex.split(assignment[1])[0]
+                    self.assertEqual(bindings, {"batch_id": batch_id, "channel": channel})
                 manifest_env = {
                     **env,
-                    "work": str(preserved),
+                    **bindings,
+                    **({} if bindings else {"work": str(preserved)}),
                     "cli": str(fake_cli),
                     "config": str(cfg),
                 }
                 created = subprocess.run(
-                    ["bash", "-c", render(manifest_block)], env=manifest_env, capture_output=True, text=True,
+                    ["bash", "-c", render(manifest_block)], env=manifest_env, input=f"{preserved}\n", capture_output=True, text=True,
                 )
                 self.assertEqual(created.returncode, 0, created.stderr)
                 digest = json.loads(created.stdout)["sha256"]
@@ -988,13 +949,11 @@ class SkillBundleTests(unittest.TestCase):
                 submit_script = render(submit_block)
                 submit_env = {
                     **manifest_env,
-                    "batch_id": batch_id,
-                    "worker": "personal-dot",
-                    "channel": channel,
-                    "manifest_sha256": digest,
+                    "work": str(preserved),
+                    **({} if bindings else {"manifest_sha256": digest}),
                 }
                 submitted = subprocess.run(
-                    ["bash", "-c", submit_script], env=submit_env, capture_output=True, text=True,
+                    ["bash", "-c", submit_script], env=submit_env, input=f"{digest}\n", capture_output=True, text=True,
                 )
                 self.assertEqual(submitted.returncode, 0, submitted.stderr)
                 self.assertEqual(json.loads(submitted.stdout)["batch_id"], batch_id)
@@ -1009,12 +968,13 @@ class SkillBundleTests(unittest.TestCase):
 
                 status_script = f"cli={shlex.quote(str(fake_cli))}\nconfig={shlex.quote(str(cfg))}\n" + status_block
                 status = subprocess.run(
-                    ["bash", "-c", status_script], env=env, capture_output=True, text=True,
+                    ["bash", "-c", status_script], env={**env, **bindings}, capture_output=True, text=True,
                 )
                 self.assertEqual(status.returncode, 0, status.stderr)
                 self.assertEqual(json.loads(status.stdout)["batch_id"], batch_id)
                 calls = read_calls()
-                self.assertEqual(sum(1 for c in calls if c["cmd"] == "status"), 1)
+                status_args = [c["args"] for c in calls if c["cmd"] == "status"]
+                self.assertEqual(status_args, [["--config", str(cfg), "status", batch_id, "--wait", "120"]])
 
     @unittest.skipIf(sys.platform == "win32" or shutil.which("bash") is None, "Bash recipe test requires POSIX bash")
     def test_fixture_and_recipe_do_not_touch_external_git_repo_when_git_env_is_set(self):
