@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import errno
 import json
 import logging
@@ -27,8 +28,9 @@ from .config import Config
 from .dispatcher import Dispatcher, DispatcherOperations
 from .doorbell import Doorbell
 from .errors import BridgeError, BridgeRejection
+from .manifest import Remote, Standalone, resolve_standalone_database, standalone_destination
 from .queue import Queue
-from .server import HubASGIErrorShield, hub_node_routes, worker_server
+from .server import HubASGIErrorShield, hub_node_routes, hub_work_routes, worker_server
 
 try:
     import fcntl
@@ -52,20 +54,62 @@ def _require_standalone(config: Config, operation: str) -> None:
         )
 
 
-def _local_parts(config: Config):
+def _local_parts(config: Config, *, database: str | None = None):
     clock = time.time
-    store = _Store(config.database)
+    store = _Store(config.database if database is None else database)
     queue = Queue(store, config.lease_seconds, clock=clock)
     events = EventSubscriptions(store, clock=clock)
     return store, queue, events, clock
 
 
-def select_dispatcher(config: Config) -> DispatcherOperations:
-    """Select the Dispatcher backend; standalone is the unconditional default."""
+def select_dispatcher(
+    config: Config, *, config_path: str | os.PathLike[str] | None = None,
+    expected_destination: Standalone | Remote | None = None,
+) -> DispatcherOperations:
+    """Select once: pinned remote HTTPS client or the local standalone adapter."""
+    if config.mode == "remote":
+        from . import remote as remote_client
+        from ._remote_dispatcher import RemoteDispatcher
+        if not isinstance(expected_destination, Remote):
+            raise BridgeError(
+                "REMOTE_DESTINATION_REQUIRED",
+                "A verified remote destination is required; no local queue was opened.",
+            )
+        if config_path is None:
+            raise BridgeError(
+                "REMOTE_CONFIG_REQUIRED",
+                "Select a remote Dispatcher with its configuration path; no local queue was opened.",
+            )
+        current = remote_client.bound_destination(config, config_path)
+        if current != expected_destination:
+            raise BridgeError(
+                "REMOTE_DESTINATION_MISMATCH",
+                "The enrolled node identity does not match the expected destination; no work was sent.",
+            )
+        return RemoteDispatcher(config, config_path, expected_destination)
+    if isinstance(expected_destination, Remote):
+        raise BridgeError(
+            "REMOTE_DESTINATION_MISMATCH",
+            "A remote destination cannot be used with a non-remote configuration.",
+        )
     _require_standalone(config, "Dispatcher work")
-    store, queue, events, clock = _local_parts(config)
+    if config_path is None:
+        raise BridgeError(
+            "CONFIG_REQUIRED",
+            "Select a standalone Dispatcher with its configuration path; no local queue was opened.",
+        )
+    resolved_database = resolve_standalone_database(config)
+    current_standalone = standalone_destination(
+        os.fspath(config_path), config, resolved_database=resolved_database,
+    )
+    if isinstance(expected_destination, Standalone) and expected_destination != current_standalone:
+        raise BridgeError(
+            "STANDALONE_DESTINATION_MISMATCH",
+            "The selected standalone queue does not match the approved destination; no local queue was opened.",
+        )
+    store, queue, events, clock = _local_parts(config, database=resolved_database)
     doorbell = Doorbell(store, config, clock=clock, events=events)
-    return Dispatcher(queue, config, doorbell=doorbell)
+    return Dispatcher(queue, config, doorbell=doorbell, destination=current_standalone)
 
 
 def build_worker_server(config: Config, port: int, *, oauth: bool = False, host: str = "127.0.0.1"):
@@ -397,6 +441,27 @@ def hub_status(config: Config) -> dict[str, Any]:
     }
 
 
+_HUB_DRAIN_LIMIT = 20
+_HUB_DRAIN_INTERVAL = 0.25
+
+
+async def _hub_delivery_loop(parts: HubParts, wake_event: asyncio.Event) -> None:
+    while True:
+        try:
+            await parts.doorbell.drain_pending(_HUB_DRAIN_LIMIT)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+        try:
+            await asyncio.wait_for(wake_event.wait(), timeout=_HUB_DRAIN_INTERVAL)
+        except asyncio.TimeoutError:
+            pass
+        except asyncio.CancelledError:
+            raise
+        wake_event.clear()
+
+
 def build_hub_app(config: Config, *, parts: HubParts | None = None, clock=time.time):
     if config.mode != "hub" or config.hub is None:
         raise BridgeError("HUB_MODE_REQUIRED", "Hub mode configuration is required.")
@@ -408,14 +473,27 @@ def build_hub_app(config: Config, *, parts: HubParts | None = None, clock=time.t
         oauth=bool(config.oauth), host=host, hub_origin=config.hub.origin,
     )
     worker_app = server.streamable_http_app()
+    wake_event = asyncio.Event()
 
     @asynccontextmanager
     async def lifespan(app):
         async with worker_app.router.lifespan_context(worker_app):
-            yield
+            delivery_task = asyncio.create_task(_hub_delivery_loop(parts, wake_event))
+            try:
+                yield
+            finally:
+                delivery_task.cancel()
+                try:
+                    await delivery_task
+                except asyncio.CancelledError:
+                    pass
 
     app = Starlette(
-        routes=[*hub_node_routes(parts.nodes), Mount("/", app=worker_app)],
+        routes=[
+            *hub_node_routes(parts.nodes),
+            *hub_work_routes(parts, config, wake=wake_event.set),
+            Mount("/", app=worker_app),
+        ],
         lifespan=lifespan,
     )
     return HubASGIErrorShield(app)

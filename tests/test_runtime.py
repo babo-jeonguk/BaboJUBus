@@ -1,3 +1,4 @@
+import asyncio
 import io
 import json
 import os
@@ -12,10 +13,12 @@ from mcp import Client, StdioServerParameters
 
 from babojubus import runtime
 from babojubus.__main__ import main
+from babojubus._storage import _Store
+from babojubus.config import Config
 from babojubus.dispatcher import BatchSubmission, ChangeDelivery
 from babojubus.doorbell import Channel, DeliveryReceipt
 from babojubus.errors import BridgeRejection
-from babojubus.manifest import create_manifest
+from babojubus.manifest import create_manifest, standalone_destination
 from babojubus.queue import AdmittedBatch, BatchStatus, Instruction, Task, admit_batch
 
 
@@ -95,7 +98,7 @@ class RecordingBackend:
 def serve_stdio(log_path, config_path):
     backend = RecordingBackend(Path(log_path))
 
-    def select(config):
+    def select(config, *, config_path=None, expected_destination=None):
         backend.record("select", database=config.database)
         return backend
 
@@ -210,6 +213,49 @@ class RuntimeSelectionTests(RuntimeFixture, unittest.TestCase):
             )
             self.assertEqual((code, out), (2, ""))
         self.assertFalse(self.database.exists())
+
+    @unittest.skipUnless(os.name == "posix", "POSIX symlink alias")
+    def test_standalone_selection_keeps_resolved_queue_after_alias_retarget(self):
+        queue_a = self.root / "queue-a"
+        queue_b = self.root / "queue-b"
+        for directory in (queue_a, queue_b):
+            directory.mkdir(mode=0o700)
+            os.chmod(directory, 0o700)
+        alias = self.root / "queue-current"
+        alias.symlink_to(queue_a, target_is_directory=True)
+        config_path = self.root / "alias-config.json"
+        config_path.write_text(json.dumps({
+            "database": str(alias / "state.sqlite3"),
+            "workers": {"dot": {}},
+        }), encoding="utf-8")
+        config = Config.load(config_path)
+        expected = standalone_destination(str(config_path), config)
+        with patch(
+            "babojubus.dispatcher.standalone_destination",
+            side_effect=AssertionError("re-resolved standalone destination"),
+        ):
+            dispatcher = runtime.select_dispatcher(
+                config, config_path=config_path, expected_destination=expected,
+            )
+
+        # Another valid standalone queue already exists at the new alias target.
+        _Store(str(queue_b / "state.sqlite3"))
+        replacement = self.root / "queue-next"
+        replacement.symlink_to(queue_b, target_is_directory=True)
+        os.replace(replacement, alias)
+        self.assertNotEqual(standalone_destination(str(config_path), config), expected)
+
+        sent = asyncio.run(dispatcher.batch_send(
+            "batch-after-retarget", "dot", [TASK_ONE], channel="none", destination=expected,
+        ))
+        self.assertEqual(sent["batch_id"], "batch-after-retarget")
+        self.assertEqual(
+            dispatcher.batch_status("batch-after-retarget")["batch_id"], "batch-after-retarget",
+        )
+        for directory, expected_count in ((queue_a, 1), (queue_b, 0)):
+            with _Store(str(directory / "state.sqlite3")).transaction(read_only=True) as db:
+                count = db.execute("SELECT COUNT(*) FROM batches").fetchone()[0]
+            self.assertEqual(count, expected_count, directory.name)
 
     def test_worker_builds_locally_without_selector_or_doorbell(self):
         server = Mock()

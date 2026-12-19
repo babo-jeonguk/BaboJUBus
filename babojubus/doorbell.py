@@ -62,6 +62,7 @@ class Doorbell:
         smtp_factory: SMTPFactory = _open_smtp,
     ):
         self._delivery = _notifications.Delivery(store, clock=clock)
+        self._store = store
         self._config = config
         self._events = events
         self._smtp_factory = smtp_factory
@@ -70,6 +71,36 @@ class Doorbell:
         return await self._delivery.deliver_once(
             notification_id, worker_for=self._config.worker, send_channels=self._send_channels,
         )
+
+    def notification_receipt(self, notification_id: str) -> DeliveryReceipt:
+        """Read the committed durable state of one reserved notification."""
+        with self._store.transaction(read_only=True) as db:
+            receipt = _notifications.receipt(db, notification_id)
+            if receipt is None:
+                return {
+                    "id": notification_id, "state": "disabled",
+                    "detail": "Notification suppressed because the work expired.",
+                }
+            return receipt
+
+    async def drain_pending(self, limit: int = 20) -> list[DeliveryReceipt]:
+        """Deliver bounded never-started pending reservations without replaying sent ones."""
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+            raise ValueError("Drain limit must be a positive integer.")
+        bounded = min(limit, 100)
+        notification_ids = await asyncio.to_thread(self._pending_ids, bounded)
+        receipts: list[DeliveryReceipt] = []
+        for notification_id in notification_ids:
+            try:
+                receipts.append(await self.deliver(notification_id))
+            except ValueError:
+                # Expiry or a concurrent delivery removed/settled the reservation.
+                continue
+        return receipts
+
+    def _pending_ids(self, limit: int) -> list[str]:
+        with self._store.transaction(read_only=True) as db:
+            return _notifications.pending_ids(db, limit)
 
     async def _send_channels(
         self, notice: Notice, channel: str, worker: Worker, attempt: _notifications.Attempt,

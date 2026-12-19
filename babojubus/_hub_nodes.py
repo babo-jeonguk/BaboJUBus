@@ -23,6 +23,10 @@ from .errors import BridgeRejection
 
 PROTOCOL_VERSION = 1
 CREDENTIAL_PATTERN = re.compile(r"cred_[A-Za-z0-9_-]{43}\Z")
+
+
+class NodeAuthenticationError(BridgeRejection):
+    """Current node bearer, state or generation is no longer authorized."""
 _MAX_SECRET_LENGTH = 1024
 _INVITATION_STATES = frozenset({"unused", "used", "revoked"})
 _PRINCIPAL_TOKEN = object()
@@ -486,8 +490,34 @@ class HubNodes:
             self._invalidate_rotation_invites(accessor, db, node_id, timestamp)
         return {"node_id": node_id, "state": "revoked", "generation": node["generation"]}
 
+    def authorize_principal_in(self, db, principal: NodePrincipal) -> None:
+        """Recheck the immutable principal and current generation inside a work transaction."""
+        if (
+            not isinstance(principal, NodePrincipal) or principal._token is not _PRINCIPAL_TOKEN
+            or principal.hub_id != self.hub_id or principal.origin != self._origin
+            or principal.protocol_version != PROTOCOL_VERSION
+        ):
+            raise NodeAuthenticationError("Node authentication required.")
+        row = self._node_row(db, principal.node_id)
+        if row is None:
+            raise NodeAuthenticationError("Node authentication required.")
+        try:
+            node = self._open_node(self._store.accessor(db), row)
+        except HubStorageError:
+            raise NodeAuthenticationError("Node authentication required.") from None
+        credential = db.execute(
+            "SELECT generation FROM hub_node_credentials WHERE node_id = ?",
+            (principal.node_id,),
+        ).fetchone()
+        if (
+            node["state"] != "active"
+            or node["generation"] != principal.generation
+            or credential is None or credential["generation"] != principal.generation
+        ):
+            raise NodeAuthenticationError("Node authentication required.")
+
     def queue_for(self, principal: NodePrincipal, lease_seconds: int, *, clock=time.time):
-        """Bind a verified #22 Hub queue owner; #28 connects work routes here."""
+        """Bind an owner-scoped Hub Dispatcher queue that rechecks the live principal."""
         if not isinstance(principal, NodePrincipal) or principal._token is not _PRINCIPAL_TOKEN:
             raise TypeError("A verified NodePrincipal is required.")
         if (
@@ -496,4 +526,7 @@ class HubNodes:
         ):
             raise BridgeRejection("Node principal does not belong to this Hub.")
         from .queue import HubQueue
-        return HubQueue(self._store, lease_seconds, principal.node_id, clock=clock)
+        return HubQueue(
+            self._store, lease_seconds, principal.node_id, clock=clock,
+            authorize=lambda db: self.authorize_principal_in(db, principal),
+        )

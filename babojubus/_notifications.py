@@ -8,7 +8,7 @@ from typing import Literal, Protocol, TypedDict, TypeVar
 from ._delivery import Notice, Outcome
 from ._storage import _Store
 from .config import Worker
-from .errors import BridgeRejection
+from .errors import BridgeRejection, PublicBridgeError
 
 
 Transport = Literal["mcp-events", "smtp"]
@@ -23,6 +23,7 @@ _SAFE_DETAILS = frozenset({
     "MCP event delivery was not acknowledged.",
     "MCP event destination failed validation.",
     "Notification delivery failed.",
+    "Worker is not registered; notification failed.",
 })
 _SAFE_EXCEPTION_NAMES = frozenset({
     "OSError", "SSLError", "SMTPServerDisconnected", "SMTPDataError",
@@ -43,6 +44,7 @@ _SAFE_DETAIL_PATTERNS = (
 _NOTIFICATION_STATES = frozenset({"pending", "sending", "accepted", "failed", "uncertain", "disabled"})
 _DELIVERY_STATES = frozenset({"sending", "accepted", "failed", "uncertain", "disabled"})
 _TRANSPORTS = frozenset({"mcp-events", "smtp"})
+_MISSING_WORKER_DETAIL = "Worker is not registered; notification failed."
 
 
 def _safe_transport(transport: object) -> str:
@@ -95,6 +97,22 @@ def _receipt(row: sqlite3.Row) -> DeliveryReceipt:
     return {"id": row["id"], "state": state, "detail": _safe_detail(state, row["detail"])}
 
 
+def receipt(db: sqlite3.Connection, notification_id: str) -> DeliveryReceipt | None:
+    row = db.execute(
+        "SELECT id, state, detail FROM notifications WHERE id = ?", (notification_id,),
+    ).fetchone()
+    return None if row is None else _receipt(row)
+
+
+def pending_ids(db: sqlite3.Connection, limit: int) -> list[str]:
+    return [
+        row["id"] for row in db.execute(
+            "SELECT id FROM notifications WHERE state = 'pending' ORDER BY rowid LIMIT ?",
+            (limit,),
+        )
+    ]
+
+
 def reserve(
     db: sqlite3.Connection, *, now: int, event: str, batch: str, worker: str,
     kind: str, channel: str, task: str | None = None,
@@ -124,20 +142,43 @@ def ids_for_event(db: sqlite3.Connection, event: str) -> list[str]:
     return [row["id"] for row in db.execute("SELECT id FROM notifications WHERE event = ? ORDER BY rowid", (event,))]
 
 
-def project(db: sqlite3.Connection, batch: str) -> list[NotificationStatus]:
+def project(
+    db: sqlite3.Connection, batch: str, *,
+    notification_limit: int | None = None, attempt_limit: int | None = None,
+) -> list[NotificationStatus]:
+    if notification_limit is None:
+        rows = db.execute(
+            """SELECT id, worker, kind, task, state, detail, updated_at FROM notifications
+               WHERE batch = ? ORDER BY rowid""",
+            (batch,),
+        )
+    else:
+        rows = db.execute(
+            """SELECT id, worker, kind, task, state, detail, updated_at FROM (
+                   SELECT rowid AS position, id, worker, kind, task, state, detail, updated_at
+                   FROM notifications WHERE batch = ? ORDER BY rowid DESC LIMIT ?
+               ) ORDER BY position""",
+            (batch, notification_limit),
+        )
     notifications = []
-    for row in db.execute(
-        """SELECT id, worker, kind, task, state, detail, updated_at FROM notifications
-           WHERE batch = ? ORDER BY rowid""",
-        (batch,),
-    ):
+    for row in rows:
         receipt = _receipt(row)
+        if attempt_limit is None:
+            attempt_rows = db.execute(
+                """SELECT transport, state, detail, updated_at FROM deliveries
+                   WHERE notification = ? ORDER BY sequence""",
+                (row["id"],),
+            )
+        else:
+            attempt_rows = db.execute(
+                """SELECT transport, state, detail, updated_at FROM (
+                       SELECT sequence, transport, state, detail, updated_at FROM deliveries
+                       WHERE notification = ? ORDER BY sequence DESC LIMIT ?
+                   ) ORDER BY sequence""",
+                (row["id"], attempt_limit),
+            )
         attempts = []
-        for attempt in db.execute(
-            """SELECT transport, state, detail, updated_at FROM deliveries
-               WHERE notification = ? ORDER BY sequence""",
-            (row["id"],),
-        ):
+        for attempt in attempt_rows:
             attempt_state = _safe_state(attempt["state"], delivery=True)
             attempts.append(AttemptStatus(
                 transport=_safe_transport(attempt["transport"]), state=attempt_state,
@@ -193,7 +234,21 @@ class Delivery:
                     }
             if row["state"] != "pending":
                 return _receipt(row)
-            worker = worker_for(row["worker"])
+            try:
+                worker = worker_for(row["worker"])
+            except PublicBridgeError as error:
+                if not self._store.is_hub or error.code != "UNKNOWN_WORKER":
+                    raise
+                update = db.execute(
+                    """UPDATE notifications SET state = 'failed', detail = ?, updated_at = ?
+                       WHERE id = ? AND state = 'pending'""",
+                    (_MISSING_WORKER_DETAIL, now, notification_id),
+                )
+                if update.rowcount != 1:
+                    raise RuntimeError("Expected a pending notification.")
+                return {
+                    "id": notification_id, "state": "failed", "detail": _MISSING_WORKER_DETAIL,
+                }
             notice = Notice(
                 id=row["id"], worker=row["worker"], batch=row["batch"], kind=row["kind"],
                 task=row["task"], reserved_at=row["updated_at"],

@@ -200,7 +200,7 @@ class SetupSkillBundleTests(unittest.TestCase):
                 (work_dir / "task-1.md").write_text(instruction_text, encoding="utf-8")
 
                 cfg_path = str(tmp_path / "config.json")
-                Path(cfg_path).write_text("{}\n", encoding="utf-8")
+                Path(cfg_path).write_text('{"workers":{"personal-dot":{}}}\n', encoding="utf-8")
                 task_path = work_dir / "task-1.json"
                 batch_id = f"verify-{channel}-1"
                 env = _isolated_git_env({

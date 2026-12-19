@@ -3,10 +3,24 @@ from typing import Any
 
 
 MAX_TASK_BYTES = 2 * 1024 * 1024
+MAX_WORK_REQUEST_BYTES = 12 * MAX_TASK_BYTES + 512 * 1024
+MAX_WORK_RESPONSE_BYTES = 16 * 1024 * 1024
+MAX_WORK_ERROR_BYTES = 16 * 1024
 
 
 class DuplicateJsonKeyError(ValueError):
     """Raised when a JSON object repeats a key during unique-key parsing."""
+
+
+def bounded_utf8(value: object, *, max_bytes: int | None = None) -> bool:
+    """Return whether value is UTF-8 encodable text within an optional byte limit."""
+    if not isinstance(value, str):
+        return False
+    try:
+        size = len(value.encode("utf-8"))
+    except UnicodeError:
+        return False
+    return max_bytes is None or size <= max_bytes
 
 
 def encoded(value: Any) -> str:

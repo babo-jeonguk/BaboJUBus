@@ -87,6 +87,7 @@ DISPATCHER_TOOLS = {
             "worker": "Registered destination worker ID.",
             "tasks": "1–6 ordered v2 Task objects; keep order unchanged on retry.",
             "channel": NOTICE_CHANNEL,
+            "destination": "Pass the approved destination unchanged from dry-run. Omit only for a raw submission to this Dispatcher.",
         },
     ),
     "bridge_ring_doorbell": (
@@ -170,7 +171,7 @@ WORKER_TOOLS = {
     ),
 }
 OPTIONAL_PARAMETERS = {
-    "bridge_batch_send": {"channel"},
+    "bridge_batch_send": {"channel", "destination"},
     "bridge_ring_doorbell": {"channel"},
     "bridge_claim_tasks": {"limit", "batch_id"},
 }
@@ -236,6 +237,8 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(channel["enum"], ["auto", "events", "smtp", "none"])
         self.assert_instruction_schema(schemas["bridge_add_instruction"]["properties"]["instruction"])
         send = schemas["bridge_batch_send"]
+        self.assertIn("destination", send["properties"])
+        self.assertNotIn("destination", send.get("required", []))
         self.assert_model_descriptions(send, send["properties"]["tasks"]["items"]["$ref"], "Task", {
             "task_version": "Application task wire version. Must be 2; legacy tasks must be reprepared and approved.",
             "project": "Project label only; not a repository locator or access grant.",

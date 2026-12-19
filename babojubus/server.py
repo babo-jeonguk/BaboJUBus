@@ -5,7 +5,7 @@ import json
 import re
 from dataclasses import dataclass
 from hmac import compare_digest
-from typing import Annotated, Any
+from typing import Annotated, Any, get_args
 from urllib.parse import urlsplit
 
 import jwt
@@ -15,20 +15,28 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
-from pydantic import AnyHttpUrl, Field
+from pydantic import AnyHttpUrl, Field, TypeAdapter
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from ._hub_nodes import PROTOCOL_VERSION, HubNodes
+from ._encoding import (
+    MAX_TASK_BYTES,
+    MAX_WORK_ERROR_BYTES,
+    MAX_WORK_REQUEST_BYTES,
+    bounded_utf8,
+    load_unique_json,
+)
+from ._hub_nodes import PROTOCOL_VERSION, HubNodes, NodeAuthenticationError
 from ._identity import authenticated_worker
 from ._subscriptions import EventSubscriptions
-from .config import Config, oauth_workers, worker_tokens
+from .config import Config, identifier, oauth_workers, worker_tokens
 from .dispatcher import DispatcherOperations
 from .doorbell import Channel
-from .errors import BridgeRejection
+from .errors import BridgeRejection, PublicBridgeError
+from .manifest import Destination
 from .mcp_events import EventsMCPServer
-from .queue import Instruction, Queue, Result, Task
+from .queue import Instruction, Queue, Result, Task, admit_batch, parse_task_json
 
 
 DISPATCHER_INSTRUCTIONS = (
@@ -260,6 +268,279 @@ def hub_node_routes(nodes: HubNodes) -> list[Route]:
     ]
 
 
+_WORK_PATHS = {
+    "submit": "/hub/v1/work/submit",
+    "status": "/hub/v1/work/status",
+    "ring": "/hub/v1/work/ring",
+    "instruction": "/hub/v1/work/instruction",
+    "reassign": "/hub/v1/work/reassign",
+}
+
+
+class _WorkRequestError(Exception):
+    def __init__(self, status: int, code: str, message: str):
+        self.status = status
+        self.code = code
+        self.message = message
+        super().__init__(message)
+
+
+_WORK_REJECTION_CODES = (
+    ("already used", "REQUEST_CONFLICT"),
+    ("No active tasks in this batch for the specified worker.", "NO_ACTIVE_TASKS"),
+    ("Expected an active task.", "TASK_UNAVAILABLE"),
+    ("Task claim is invalid", "TASK_UNAVAILABLE"),
+    ("has expired", "REQUEST_EXPIRED"),
+    ("Task result has expired.", "REQUEST_EXPIRED"),
+)
+
+
+def _work_rejection_code(error: BaseException) -> str:
+    if isinstance(error, PublicBridgeError):
+        return error.code
+    message = str(error)
+    for needle, code in _WORK_REJECTION_CODES:
+        if needle in message:
+            return code
+    return "REQUEST_REJECTED"
+
+
+def _work_json_error(status: int, code: str, message: str) -> JSONResponse:
+    return _hub_json_error(status, code, message)
+
+
+_instruction_adapter = TypeAdapter(Instruction)
+
+
+def _work_channel(value: Any) -> str:
+    if not isinstance(value, str) or value not in get_args(Channel):
+        raise _WorkRequestError(400, "INVALID_REQUEST", "Invalid notification channel.")
+    return value
+
+
+def _work_identifier(value: Any) -> str:
+    if not isinstance(value, str):
+        raise _WorkRequestError(400, "INVALID_REQUEST", "Invalid request fields.")
+    try:
+        return identifier(value)
+    except BridgeRejection:
+        raise _WorkRequestError(400, "INVALID_REQUEST", "Invalid request fields.") from None
+
+
+def _work_task_id(value: Any) -> str:
+    if (
+        not isinstance(value, str) or not 1 <= len(value) <= 512
+        or not bounded_utf8(value)
+        or any(ord(char) < 32 or ord(char) == 127 for char in value)
+    ):
+        raise _WorkRequestError(400, "INVALID_REQUEST", "Invalid request fields.")
+    return value
+
+
+def _work_worker_id(value: Any) -> str:
+    if not isinstance(value, str) or not value or not bounded_utf8(value):
+        raise _WorkRequestError(400, "INVALID_REQUEST", "Invalid request fields.")
+    return value
+
+
+async def _read_work_body(request: Request) -> dict[str, Any]:
+    length_header = request.headers.get("content-length")
+    if length_header is not None:
+        try:
+            length = int(length_header)
+        except ValueError:
+            raise _WorkRequestError(400, "INVALID_REQUEST", "Invalid request body.") from None
+        if length < 0:
+            raise _WorkRequestError(400, "INVALID_REQUEST", "Invalid request body.")
+        if length > MAX_WORK_REQUEST_BYTES:
+            raise _WorkRequestError(413, "REQUEST_TOO_LARGE", "Request body is too large.")
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        if not isinstance(chunk, (bytes, bytearray)):
+            raise _WorkRequestError(400, "INVALID_REQUEST", "Invalid request body.")
+        total += len(chunk)
+        if total > MAX_WORK_REQUEST_BYTES:
+            raise _WorkRequestError(413, "REQUEST_TOO_LARGE", "Request body is too large.")
+        chunks.append(bytes(chunk))
+    raw = b"".join(chunks)
+    if not raw:
+        raise _WorkRequestError(400, "INVALID_REQUEST", "Invalid request body.")
+    try:
+        document = load_unique_json(raw.decode("utf-8"), document="Work request")
+    except (UnicodeError, ValueError, RecursionError):
+        raise _WorkRequestError(400, "INVALID_REQUEST", "Invalid request body.") from None
+    if not isinstance(document, dict):
+        raise _WorkRequestError(400, "INVALID_REQUEST", "Invalid request body.")
+    return document
+
+
+def _check_work_destination(document: dict[str, Any], principal, nodes: HubNodes) -> None:
+    destination = document.get("destination")
+    if not isinstance(destination, dict) or set(destination) != {
+        "kind", "origin", "hub_id", "node_id", "protocol_version",
+    }:
+        raise _WorkRequestError(400, "INVALID_REQUEST", "Invalid request fields.")
+    if any(
+        not bounded_utf8(destination.get(field))
+        for field in ("kind", "origin", "hub_id", "node_id")
+    ):
+        raise _WorkRequestError(400, "INVALID_REQUEST", "Invalid request fields.")
+    if (
+        destination.get("kind") != "remote"
+        or destination.get("origin") != nodes.origin
+        or destination.get("hub_id") != nodes.hub_id
+        or destination.get("node_id") != principal.node_id
+        or type(destination.get("protocol_version")) is not int
+        or destination.get("protocol_version") != principal.protocol_version
+    ):
+        raise _WorkRequestError(
+            409, "DESTINATION_MISMATCH", "Request destination does not match this authenticated Hub node.",
+        )
+
+
+def hub_work_routes(parts, config: Config, *, wake=None) -> list[Route]:
+    """Authenticated node-to-Dispatcher work API; owner authority comes only from the bearer."""
+    nodes = parts.nodes
+    authority = urlsplit(nodes.origin).netloc
+
+    def host_error(request: Request) -> JSONResponse | None:
+        if request.headers.get("host") != authority:
+            return _work_json_error(421, "HOST_MISMATCH", "Request host does not match the Hub origin.")
+        return None
+
+    async def receipt(notification_id: str):
+        return await asyncio.to_thread(parts.doorbell.notification_receipt, notification_id)
+
+    async def wake_delivery() -> None:
+        if wake is None:
+            return
+        try:
+            result = wake()
+            if inspect.isawaitable(result):
+                await result
+        except Exception:
+            pass
+
+    async def handle(request: Request, operation: str) -> JSONResponse:
+        rejected = host_error(request)
+        if rejected is not None:
+            return rejected
+        token = _hub_bearer(request)
+        if token is None:
+            return _work_json_error(401, "AUTH_REQUIRED", "Node authentication required.")
+        try:
+            principal = await asyncio.to_thread(nodes.authenticate, token)
+        except (BridgeRejection, ValueError):
+            return _work_json_error(401, "NODE_AUTH_REQUIRED", "Node authentication required.")
+        except Exception:
+            return _work_json_error(500, "HUB_ERROR", "Hub request failed.")
+        try:
+            document = await _read_work_body(request)
+            expected_fields = {
+                "submit": {"batch_id", "worker", "channel", "tasks"},
+                "status": {"batch_id"},
+                "ring": {"batch_id", "worker", "request_id", "channel"},
+                "instruction": {"task_id", "request_id", "instruction"},
+                "reassign": {"task_id", "request_id", "worker"},
+            }[operation]
+            if set(document) != expected_fields | {"destination"}:
+                raise _WorkRequestError(400, "INVALID_REQUEST", "Invalid request fields.")
+            _check_work_destination(document, principal, nodes)
+            queue = nodes.queue_for(principal, config.lease_seconds, clock=parts.clock)
+            if operation == "submit":
+                batch_id = _work_identifier(document["batch_id"])
+                worker = _work_worker_id(document["worker"])
+                channel = _work_channel(document["channel"])
+                raw_tasks = document["tasks"]
+                if not isinstance(raw_tasks, list) or not 1 <= len(raw_tasks) <= 6:
+                    raise _WorkRequestError(400, "INVALID_TASK", "A batch must contain 1–6 tasks.")
+                tasks: list[Task] = []
+                for raw_task in raw_tasks:
+                    if not bounded_utf8(raw_task, max_bytes=MAX_TASK_BYTES):
+                        raise _WorkRequestError(400, "INVALID_TASK", "Invalid task payload.")
+                    try:
+                        tasks.append(parse_task_json(raw_task))
+                    except (ValueError, UnicodeError, RecursionError):
+                        raise _WorkRequestError(400, "INVALID_TASK", "Invalid task payload.") from None
+                try:
+                    admitted = admit_batch(batch_id, tasks)
+                except BridgeRejection as error:
+                    raise _WorkRequestError(
+                        400, _work_rejection_code(error), str(error),
+                    ) from None
+                notification_id = await asyncio.to_thread(
+                    queue.enqueue_admitted, admitted, worker, channel,
+                    validate_worker=config.worker,
+                )
+                result = {"batch_id": batch_id, "notification": await receipt(notification_id)}
+                await wake_delivery()
+                return JSONResponse(
+                    result, headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+                )
+            if operation == "status":
+                batch_id = _work_identifier(document["batch_id"])
+                result = await asyncio.to_thread(queue.status, batch_id)
+                return JSONResponse(
+                    result, headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+                )
+            if operation == "ring":
+                batch_id = _work_identifier(document["batch_id"])
+                worker = _work_worker_id(document["worker"])
+                request_id = _work_identifier(document["request_id"])
+                channel = _work_channel(document["channel"])
+                notification_id = await asyncio.to_thread(
+                    queue.ring, batch_id, worker, request_id, channel,
+                    validate_worker=config.worker,
+                )
+                result = await receipt(notification_id)
+                await wake_delivery()
+                return JSONResponse(
+                    result, headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+                )
+            task_id = _work_task_id(document["task_id"])
+            request_id = _work_identifier(document["request_id"])
+            if operation == "instruction":
+                try:
+                    value = _instruction_adapter.validate_python(document["instruction"])
+                except Exception:
+                    raise _WorkRequestError(400, "INVALID_REQUEST", "Invalid instruction.") from None
+                notification_ids = await asyncio.to_thread(
+                    queue.change, task_id, request_id, "instruction", value,
+                )
+            else:
+                worker = _work_worker_id(document["worker"])
+                notification_ids = await asyncio.to_thread(
+                    queue.change, task_id, request_id, "reassign", worker,
+                    validate_worker=config.worker,
+                )
+            result = {"notifications": [await receipt(item) for item in notification_ids]}
+            await wake_delivery()
+            return JSONResponse(
+                result, headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+            )
+        except NodeAuthenticationError:
+            return _work_json_error(401, "NODE_AUTH_REQUIRED", "Node authentication required.")
+        except _WorkRequestError as error:
+            return _work_json_error(error.status, error.code, error.message)
+        except BridgeRejection as error:
+            return _work_json_error(
+                400, _work_rejection_code(error), str(error),
+            )
+        except Exception:
+            return _work_json_error(500, "HUB_ERROR", "Hub request failed.")
+
+    def endpoint(operation: str):
+        async def call(request: Request) -> JSONResponse:
+            return await handle(request, operation)
+        return call
+
+    return [
+        Route(_WORK_PATHS[name], endpoint(name), methods=["POST"])
+        for name in ("submit", "status", "ring", "instruction", "reassign")
+    ]
+
+
 def dispatcher_server(dispatcher: DispatcherOperations) -> MCPServer:
     server = MCPServer("dot-bridge dispatcher", instructions=DISPATCHER_INSTRUCTIONS)
 
@@ -269,13 +550,22 @@ def dispatcher_server(dispatcher: DispatcherOperations) -> MCPServer:
         worker: Annotated[str, Field(description="Registered destination worker ID.")],
         tasks: Annotated[list[Task], Field(description="1–6 ordered v2 Task objects; keep order unchanged on retry.")],
         channel: Annotated[Channel, Field(description=NOTICE_CHANNEL)] = "auto",
+        destination: Annotated[
+            Destination | None,
+            Field(description="Pass the approved destination unchanged from dry-run. Omit only for a raw submission to this Dispatcher."),
+        ] = None,
     ) -> dict[str, Any]:
         (
             "Register 1–6 ordered, authorized snapshot reviews and request notification. Screen before sending; "
             "read-only GitHub checks for committed_paths in the same repository and pinned commits follow task scope, and this does not restrict independent worker permissions. "
             "Retry identical worker, tasks and channel with the same batch_id; changed submissions conflict. Check status if delivery is unclear."
         )
-        return await bridge_call(dispatcher.batch_send, batch_id, worker, tasks, channel=channel)
+        if destination is None:
+            return await bridge_call(dispatcher.batch_send, batch_id, worker, tasks, channel=channel)
+        return await bridge_call(
+            dispatcher.batch_send, batch_id, worker, tasks,
+            channel=channel, destination=destination,
+        )
 
     @server.tool(annotations=IDEMPOTENT_NOTIFICATION)
     async def bridge_ring_doorbell(

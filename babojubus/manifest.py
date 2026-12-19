@@ -10,22 +10,63 @@ import re
 import stat
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import Any, Literal, TypedDict
 
 from ._encoding import MAX_TASK_BYTES as MAX_TASK_BYTES, load_unique_json
-from .config import identifier
+from ._hub_nodes import PROTOCOL_VERSION
+from .config import Config, canonical_https_origin, identifier
 from .private_workspace import MANIFEST_NAME as MANIFEST_NAME, inspect_work
 from .queue import Task, parse_task_json
 
 
 MANIFEST_VERSION = 2
+DESTINATION_MANIFEST_VERSION = 3
 BINDING_KEYS = ("cli", "config", "batch_id", "worker", "channel", "work")
 MANIFEST_KEYS = frozenset(("version", *BINDING_KEYS, "tasks"))
+DESTINATION_MANIFEST_KEYS = MANIFEST_KEYS | {"destination"}
 TASK_KEYS = frozenset(("path", "sha256"))
 SHA256_PATTERN = re.compile(r"[0-9a-f]{64}")
 CHANNELS = ("auto", "smtp", "events", "none")
 MAX_MANIFEST_BYTES = 256 * 1024
 POSIX = os.name == "posix"
+_DESTINATION_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
+
+
+@dataclass(frozen=True)
+class Standalone:
+    """Approval destination for one local standalone Dispatcher queue/config identity."""
+
+    identity: str | None = None
+    kind: Literal["standalone"] = field(init=False, default="standalone")
+
+    def public(self) -> dict[str, Any]:
+        document: dict[str, Any] = {"kind": "standalone"}
+        if self.identity is not None:
+            document["identity"] = self.identity
+        return document
+
+
+@dataclass(frozen=True)
+class Remote:
+    """Approval destination bound to one enrolled Hub node identity."""
+
+    origin: str
+    hub_id: str
+    node_id: str
+    protocol_version: int = PROTOCOL_VERSION
+    kind: Literal["remote"] = field(init=False, default="remote")
+
+    def public(self) -> dict[str, Any]:
+        return {
+            "kind": "remote",
+            "origin": self.origin,
+            "hub_id": self.hub_id,
+            "node_id": self.node_id,
+            "protocol_version": self.protocol_version,
+        }
+
+
+Destination = Standalone | Remote
 
 
 @dataclass(frozen=True)
@@ -36,6 +77,7 @@ class VerifiedBindings:
     worker: str
     channel: str
     work: Path
+    destination: Destination = Standalone()
 
 
 class _SendArgs(TypedDict):
@@ -59,6 +101,62 @@ class ApprovedSubmission:
             "batch_id": self.bindings.batch_id, "worker": self.bindings.worker,
             "tasks": list(self.tasks), "channel": self.bindings.channel,
         }
+
+
+def resolve_standalone_database(config: Config) -> str:
+    """Resolve a standalone database path once for queue identity and store binding."""
+    return str(Path(config.database).resolve(strict=False))
+
+
+def standalone_destination(
+    config_path: str, config: Config, *, resolved_database: str | None = None,
+) -> Standalone:
+    """Derive a stable local queue/config identity without exposing either path."""
+    canonical_config = str(Path(config_path).resolve(strict=False))
+    if resolved_database is None:
+        resolved_database = resolve_standalone_database(config)
+    payload = json.dumps(
+        [canonical_config, resolved_database], ensure_ascii=False, separators=(",", ":"),
+    ).encode("utf-8")
+    identity = _sha256(b"babojubus-standalone-destination-v1\x00" + payload)
+    return Standalone(identity)
+
+
+def _parse_destination(value: Any) -> Destination:
+    if not isinstance(value, dict):
+        raise ValueError("Manifest destination must be an object.")
+    kind = value.get("kind")
+    if kind == "standalone":
+        if not set(value) <= {"kind", "identity"}:
+            raise ValueError("Manifest standalone destination has invalid fields.")
+        identity = value.get("identity")
+        if identity is not None and (
+            not isinstance(identity, str) or not SHA256_PATTERN.fullmatch(identity)
+        ):
+            raise ValueError("Manifest standalone destination identity is invalid.")
+        return Standalone(identity)
+    if kind != "remote":
+        raise ValueError("Manifest destination kind must be standalone or remote.")
+    if set(value) != {"kind", "origin", "hub_id", "node_id", "protocol_version"}:
+        raise ValueError("Manifest remote destination has invalid fields.")
+    origin = value["origin"]
+    hub_id = value["hub_id"]
+    node_id = value["node_id"]
+    protocol_version = value["protocol_version"]
+    try:
+        canonical_origin = canonical_https_origin(origin)
+    except ValueError:
+        raise ValueError("Manifest remote destination origin is invalid.") from None
+    if canonical_origin != origin:
+        raise ValueError("Manifest remote destination origin is invalid.")
+    if (
+        not isinstance(hub_id, str) or not _DESTINATION_ID_PATTERN.fullmatch(hub_id)
+        or not isinstance(node_id, str) or not _DESTINATION_ID_PATTERN.fullmatch(node_id)
+    ):
+        raise ValueError("Manifest remote destination identity is invalid.")
+    if type(protocol_version) is not int or protocol_version != PROTOCOL_VERSION:
+        raise ValueError("Manifest remote destination protocol version is invalid.")
+    return Remote(origin, hub_id, node_id, protocol_version)
 
 
 def _has_control(value: str) -> bool:
@@ -111,11 +209,20 @@ def _sha256(data: bytes) -> str:
 def create_manifest(
     work: Path, *, cli: str, config: str, batch_id: str, worker: str, channel: str, tasks: list[Path],
 ) -> dict[str, Any]:
-    """Record approved bindings and task hashes in a new manifest file."""
+    """Record approved bindings, destination and task hashes in a new manifest file."""
     _require_posix()
     cli_value, config_value, batch_value, worker_value, channel_value = _validate_bindings(
         cli=cli, config=config, batch_id=batch_id, worker=worker, channel=channel,
     )
+    config_object = Config.load_verified(Path(config_value))
+    destination: Destination = Standalone()
+    version = MANIFEST_VERSION
+    if config_object.mode == "remote":
+        from . import remote as remote_client
+        destination = remote_client.bound_destination(config_object, config_value)
+        version = DESTINATION_MANIFEST_VERSION
+    elif config_object.mode != "standalone":
+        raise ValueError("Hub mode configuration cannot approve a local Dispatcher manifest.")
     if not 1 <= len(tasks) <= 6:
         raise ValueError("A manifest requires 1–6 task files.")
     checked = inspect_work(work)
@@ -144,7 +251,7 @@ def create_manifest(
             raise ValueError(f"Task file {index} is not a valid v2 task JSON: {error}.") from None
         task_entries.append({"path": str(resolved), "sha256": _sha256(data)})
     manifest = {
-        "version": MANIFEST_VERSION,
+        "version": version,
         "cli": cli_value,
         "config": config_value,
         "batch_id": batch_value,
@@ -153,6 +260,8 @@ def create_manifest(
         "work": str(work_real),
         "tasks": task_entries,
     }
+    if version == DESTINATION_MANIFEST_VERSION:
+        manifest["destination"] = destination.public()
     content = (json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
     path = checked.create_manifest_exclusive(content)
     return {"manifest": str(path), "sha256": _sha256(content)}
@@ -177,10 +286,12 @@ def _parse_manifest(raw: bytes) -> dict[str, Any]:
         raise ValueError(f"Manifest is not valid JSON: {error.msg}.") from None
     if not isinstance(parsed, dict):
         raise ValueError("Manifest must be a JSON object.")
-    if set(parsed) != MANIFEST_KEYS:
+    version = parsed.get("version")
+    if type(version) is not int or version not in (MANIFEST_VERSION, DESTINATION_MANIFEST_VERSION):
+        raise ValueError(f"Manifest version must be {MANIFEST_VERSION} or {DESTINATION_MANIFEST_VERSION}.")
+    expected_keys = MANIFEST_KEYS if version == MANIFEST_VERSION else DESTINATION_MANIFEST_KEYS
+    if set(parsed) != expected_keys:
         raise ValueError("Manifest keys do not match the required schema.")
-    if type(parsed["version"]) is not int or parsed["version"] != MANIFEST_VERSION:
-        raise ValueError(f"Manifest version must be {MANIFEST_VERSION}.")
     return parsed
 
 
@@ -201,12 +312,46 @@ def load_approved_manifest(
     if not hmac.compare_digest(_sha256(raw), approved_sha256):
         raise ValueError("Approved manifest SHA-256 does not match the manifest file.")
     manifest = _parse_manifest(raw)
-    bindings = VerifiedBindings(cli_value, config_value, batch_value, worker_value, channel_value, work_real)
+    approved_bindings = {
+        "cli": cli_value, "config": config_value, "batch_id": batch_value,
+        "worker": worker_value, "channel": channel_value,
+    }
     for key in BINDING_KEYS[:-1]:
-        if manifest[key] != getattr(bindings, key):
+        if manifest[key] != approved_bindings[key]:
             raise ValueError(f"Approved {key} does not match the manifest.")
     if _validate_absolute(manifest["work"], "work") != str(work_real):
         raise ValueError("Approved work directory does not match the manifest.")
+    config_object = Config.load_verified(Path(config_value))
+    destination: Destination
+    if manifest["version"] == MANIFEST_VERSION:
+        if config_object.mode == "remote":
+            raise ValueError(
+                "Remote submission requires a fresh destination-bound manifest; recreate and approve it offline.",
+            )
+        if config_object.mode != "standalone":
+            raise ValueError("Hub mode configuration cannot dispatch a local submission.")
+        destination = standalone_destination(config_value, config_object)
+    else:
+        destination = _parse_destination(manifest["destination"])
+        if isinstance(destination, Remote):
+            from . import remote as remote_client
+            if config_object.mode != "remote":
+                raise ValueError("Approved remote destination does not match this configuration.")
+            current = remote_client.bound_destination(config_object, config_value)
+            if current != destination:
+                raise ValueError("Approved destination does not match the currently enrolled remote identity.")
+        else:
+            if config_object.mode == "remote":
+                raise ValueError("Approved standalone destination does not match a remote configuration.")
+            if config_object.mode != "standalone":
+                raise ValueError("Hub mode configuration cannot dispatch a local submission.")
+            current_standalone = standalone_destination(config_value, config_object)
+            if destination.identity is not None and destination.identity != current_standalone.identity:
+                raise ValueError("Approved standalone destination does not match this configuration.")
+            destination = current_standalone
+    bindings = VerifiedBindings(
+        cli_value, config_value, batch_value, worker_value, channel_value, work_real, destination,
+    )
     entries = manifest["tasks"]
     if not isinstance(entries, list) or not 1 <= len(entries) <= 6:
         raise ValueError("Manifest must list 1–6 ordered task entries.")
