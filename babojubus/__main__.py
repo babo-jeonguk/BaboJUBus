@@ -134,6 +134,58 @@ def main():
     hub_commands = hub.add_subparsers(dest="hub_command", required=True)
     hub_commands.add_parser("start", help="Start the Hub HTTPS service and protected Worker endpoint")
     hub_commands.add_parser("status", help="Inspect local Hub configured/reachable/ready status without opening storage")
+    hub_backup = hub_commands.add_parser("backup", help="Create a consistent authenticated Hub backup bundle")
+    hub_backup.add_argument("--out", type=Path, required=True, metavar="NEW", help="New backup bundle path")
+    hub_backup.add_argument(
+        "--config-out", dest="config_out", type=Path, metavar="NEW",
+        help="Optional separate protected copy of the matching Hub configuration",
+    )
+    hub_backup.add_argument(
+        "--stopped",
+        dest="stopped", action="store_true",
+        help="Confirm all Hub writers and notification senders are stopped",
+    )
+    hub_restore = hub_commands.add_parser(
+        "restore", help="Validate a backup and stage an isolated restored Hub without overwriting anything",
+    )
+    hub_restore.add_argument("--from", dest="source", type=Path, required=True, metavar="SNAPSHOT")
+    hub_restore.add_argument("--stage", type=Path, required=True, metavar="NEW")
+    hub_restore.add_argument("--check-only", action="store_true", help="Validate and inventory without staging")
+    hub_restore.add_argument(
+        "--expected-hub-id", dest="expected_hub_id",
+    )
+    hub_restore.add_argument(
+        "--expected-origin", dest="expected_origin",
+    )
+    hub_restore.add_argument(
+        "--revoke-node", action="append", default=[], metavar="NODE_ID",
+        help="Apply a known later credential revocation to the staged copy before activation",
+    )
+    hub_restore.add_argument(
+        "--apply-retention", action="store_true",
+        help="Apply normal completion retention expiry to the staged copy only",
+    )
+    hub_migrate = hub_commands.add_parser(
+        "migrate-standalone", help="Stage stopped standalone v2 work into a clone of an authenticated Hub",
+    )
+    hub_migrate.add_argument("--source-config", type=Path, required=True, metavar="OLD")
+    hub_migrate.add_argument("--owners", required=True, metavar="MAP", help="JSON file mapping every legacy batch to an active node ID")
+    hub_migrate.add_argument("--stage", type=Path, required=True, metavar="NEW")
+    hub_migrate.add_argument("--check-only", action="store_true", help="Validate and inventory without staging")
+    hub_migrate.add_argument(
+        "--stopped",
+        dest="stopped", action="store_true",
+        help="Confirm all standalone and Hub writers and senders are stopped",
+    )
+    hub_migrate.add_argument(
+        "--missing-timestamp-policy", dest="missing_timestamp_policy",
+        default="block", metavar="POLICY",
+        help="How terminal tasks with no completion timestamp are handled: block (default) or expire",
+    )
+    hub_migrate.add_argument(
+        "--completed-at", type=Path, metavar="FILE",
+        help="Optional protected JSON map of terminal standalone task IDs to trustworthy completion timestamps",
+    )
     hub_invite = hub_commands.add_parser("invite", help="Issue one expiring single-use node invitation")
     hub_invite.add_argument("--ttl", type=int, default=3600, metavar="SECONDS", help="Invitation lifetime in seconds")
     hub_invite.add_argument(
@@ -210,6 +262,27 @@ def main():
             sys.stdout.reconfigure(encoding="utf-8")
         if args.command == "hub":
             config_path = Path(resolve_config_path(args.config))
+            if args.hub_command in ("backup", "restore", "migrate-standalone"):
+                from . import hub_maintenance
+                if args.hub_command == "backup":
+                    report = hub_maintenance.backup(
+                        config_path, args.out, config_out=args.config_out, stopped=args.stopped,
+                    )
+                elif args.hub_command == "restore":
+                    report = hub_maintenance.stage_restore(
+                        config_path, args.source, args.stage, check_only=args.check_only,
+                        expected_hub_id=args.expected_hub_id, expected_origin=args.expected_origin,
+                        revoke_nodes=args.revoke_node, apply_retention=args.apply_retention,
+                    )
+                else:
+                    report = hub_maintenance.stage_migration(
+                        config_path, args.source_config, args.owners, args.stage,
+                        check_only=args.check_only,
+                        missing_timestamp_policy=args.missing_timestamp_policy,
+                        completed_at=args.completed_at, stopped=args.stopped,
+                    )
+                print(json.dumps(report, ensure_ascii=False, indent=2))
+                return
             config = Config.load(config_path)
             if config.mode != "hub":
                 raise BridgeError("HUB_MODE_REQUIRED", "Hub mode configuration is required for hub commands.")
