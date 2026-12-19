@@ -160,7 +160,10 @@ def require_hub_operator(config: Config) -> None:
 def hub_parts(config: Config, *, clock=time.time) -> HubParts:
     if config.mode != "hub" or config.hub is None:
         raise BridgeError("HUB_MODE_REQUIRED", "Hub mode configuration is required.")
-    store = open_hub(config.database, key_source=config.hub.key_file, clock=clock)
+    store = open_hub(
+        config.database, key_source=config.hub.key_file,
+        completed_retention=config.completed_retention, clock=clock,
+    )
     queue = Queue(store, config.lease_seconds, clock=clock)
     events = EventSubscriptions(store, clock=clock)
     doorbell = Doorbell(store, config, clock=clock, events=events)
@@ -171,7 +174,10 @@ def hub_parts(config: Config, *, clock=time.time) -> HubParts:
 def open_hub_nodes(config: Config, *, clock=time.time) -> HubNodes:
     if config.mode != "hub" or config.hub is None:
         raise BridgeError("HUB_MODE_REQUIRED", "Hub mode configuration is required.")
-    store = open_hub(config.database, key_source=config.hub.key_file, clock=clock)
+    store = open_hub(
+        config.database, key_source=config.hub.key_file,
+        completed_retention=config.completed_retention, clock=clock,
+    )
     return HubNodes(store, origin=config.hub.origin, clock=clock)
 
 

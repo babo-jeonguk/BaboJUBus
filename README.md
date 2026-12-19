@@ -224,6 +224,7 @@ Keep the worker and HTTPS proxy or tunnel running while Dot works. Once the test
 ## Documentation
 
 - [Configuration and reference](docs/reference.md) — options, tools, recovery and upgrades.
+- [Backup, restore and migration](docs/reference.md#backup-restore-and-standalone-migration) — offline Hub recovery and standalone queue migration.
 - [Architecture and security](docs/architecture.md) — who can see what and when.
 - [Development](docs/development.md) — contributor setup and checks.
 

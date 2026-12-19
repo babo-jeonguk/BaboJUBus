@@ -31,6 +31,7 @@ Older versions defaulted bare commands to `./.babojubus/config.json`. Before upg
 | --- | --- | --- | --- |
 | `database` | No | `"state.sqlite3"` | SQLite database filename or relative path (drive/root-free, resolved against `config.json`'s lexical parent) or explicit absolute path. Blank, NUL, and ambiguous Windows drive-relative/rooted-without-drive paths are rejected. A standalone Dispatcher resolves the database path once at selection and uses that same resolved path for its destination identity and store connections; retargeting a filesystem alias afterward does not redirect that running Dispatcher, while replacing the database at the resolved canonical path itself is not detected (queue identity remains path-based, with no persistent UUID or schema change). |
 | `lease_seconds` | No | `1800` | Claim lease duration in seconds (`60`–`86400`). |
+| `completed_retention` | No | 7 days (`604800`) | Hub completed-task retention in positive whole seconds, or `null` to disable automatic content expiry. Booleans, non-integers and non-positive values are rejected. |
 | `workers` | Yes | — | Map of worker IDs (`1`–`80` chars: `[A-Za-z0-9][A-Za-z0-9_.-]*`) to worker definitions. At least one worker is required. |
 | `oauth` | For `--oauth` | `null` | OAuth 2.1 verifier settings (`issuer`, `jwks_url`, `resource_url`, optional `scope` defaulting to `"bridge:worker"`). All URLs must use HTTPS without credentials, queries, or fragments; `resource_url` path must be `/mcp`. |
 | `smtp` | For Dot Mail | `null` | Outbound SMTP settings (`host`, `port` default `465`, `implicit_tls` default `true`, `password_env_by_sender` map of sender email → env var name). |
@@ -207,6 +208,10 @@ babojubus --config /absolute/private/remote.json remote connect < /absolute/priv
 
 Local operator commands require an owner-only Hub key file. Enrollment consumes an invitation atomically; concurrent redemption has one winner, expired/reused invitations fail, and a rotation invalidates the previous credential without changing the node ID or other nodes. If an enrollment response or local save fails, do not replay the invitation: inspect `hub nodes`, then rotate or revoke the node. Use `hub revoke` for compromise; remove a lost device's node server-side.
 
+- `hub backup --out NEW [--config-out NEW] --stopped` creates a new owner-only snapshot bundle. `--stopped` confirms that all Hub writers and notification senders are stopped; the command also takes SQLite's writer lock and refuses a running Hub instance, an active writer, an existing output or conflicting sidecars. `--config-out` writes a separate protected copy of the matching configuration outside the database bundle.
+- `hub restore --from SNAPSHOT --stage NEW [--check-only] [--expected-hub-id ID] [--expected-origin ORIGIN] [--revoke-node ID] [--apply-retention]` validates a backup and stages an isolated authenticated Hub generation without modifying the snapshot, live database or configuration. It starts no Hub service or sender.
+- `hub migrate-standalone --source-config OLD --owners MAP --stage NEW --stopped [--check-only] [--missing-timestamp-policy block|expire] [--completed-at FILE]` stages a stopped standalone v2 queue into a consistent clone of an existing Hub without changing the source queue, source configuration, destination Hub or destination configuration.
+
 ### `remote`
 
 All `remote` commands require `mode: "remote"`. `remote connect` prints the canonical destination and trust boundary before taking the invitation from hidden input or a protected stdin redirection, rejects redirects, origin changes, invalid certificates, URL credentials/query/fragments and identity mismatches, then confirms identity through authenticated `whoami` before saving the local credential. Failures report incomplete enrollment and recovery rather than automatically replaying. `remote status` exits `0` only when the destination and current node identity are freshly server-confirmed (local credential state is shown separately); otherwise it prints the report and exits `1`. `remote disconnect` validates that the file is a credential bound to this config before removing it, leaves config and Hub data untouched, and returns a nonzero exit if removal fails.
@@ -322,6 +327,82 @@ Inspect task states, progress, results, and notification delivery attempts. Like
 - Terminate HTTPS at the proxy, restrict the plain HTTP port and forward both `/mcp` and `/.well-known/oauth-protected-resource/mcp`. For a remote proxy select a reachable bind and forward the configured resource authority as `Host`.
 - Maximum request body 1 MiB. OAuth tokens up to 16 KiB must meet the [authentication checks](#troubleshooting).
 
+
+## Backup, restore and standalone migration
+
+These local operator commands are deliberately offline. They verify protected records with the separately held Hub key, validate exact schemas, integrity and foreign keys before publication, and print redacted inventories. They do not start a sender, contact a remote host or overwrite an existing output.
+
+Use a filesystem with atomic no-replace directory publication and directory sync support, such as Linux with `renameat2`. Use Python 3.12+ with SQLite `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE` for an existing WAL. If the runtime cannot preserve the WAL, maintenance refuses to proceed. Keep the database and all sidecars together and retry with a supported runtime. Migration hashes committed database images in memory. Allow room for the largest database and its serialized copy.
+
+### Prepare and back up
+
+1. Stop all Hub writers, standalone writers, Workers that can claim work, and notification senders on both sides. Keep the Hub stopped. `--stopped` is an explicit operator confirmation, not a substitute for stopping services. Backup and migration also take SQLite writer locks and check the Hub instance lock.
+2. Run `hub backup --out NEW --stopped` with the Hub config. Add `--config-out NEW` to write the matching configuration separately as an owner-only file. The database bundle contains only the SQLite image and its redacted private manifest. Keep the Hub master key, credential-bearing configuration and TLS or service keys outside the bundle. The key is never copied into it.
+3. Inspect the reported active claims, uncertain or sending deliveries, pending notifications and retention-due tasks in the backup report. A pending notice is never-started. `sending` or `uncertain` means delivery may have occurred and must be reconciled outside these commands before enabling a sender again.
+
+```sh
+babojubus --config /absolute/private/hub.json hub backup --out /absolute/private/backups/snap-1 \
+  --config-out /absolute/private/backups/snap-1-config.json --stopped
+```
+
+Use database paths without `..` components or symbolic links for both Hub and standalone maintenance. Choose separate destinations for `--out` and `--config-out`. Neither path may be inside the other.
+
+If you see `MAINTENANCE_PARTIAL_OUTPUT`, the protected configuration copy was published but the database bundle could not be confirmed. Keep the copy private and leave the original Hub stopped. Retry with a fresh `--out` directory. Use a new `--config-out` path or omit it if the saved configuration still matches. Verify the new bundle with `hub restore --check-only` before relying on it.
+
+SQLite’s backup API includes committed WAL content in the image. The manifest is MAC-authenticated with the Hub key and binds the Hub ID, canonical origin, capture time, image size and SHA-256 digest, a non-path configuration binding, counts and the redacted inventory. The manifest digest is not independent proof of trust. Verify the Hub ID/origin and protect the separately stored key. Keep the recovery key in distinct custody from the database backup. Losing the key loses encrypted content, and restoring the key without a matching backup cannot reconstruct work. Historical snapshots retain encrypted content that later live retention may have deleted.
+
+Standalone v2 databases, their sidecars, configuration and backups are plaintext and contain task content and claim tokens. Protect them with owner-only permissions and encrypted storage, and delete or securely treat them as retained plaintext after a verified migration. Hub encryption does not protect the original standalone files.
+
+### Test restore and reconciliation
+
+```sh
+babojubus --config /absolute/private/hub.json hub restore --from /absolute/private/backups/snap-1 \
+  --stage /absolute/private/restored/snap-1 --expected-hub-id HUB_ID --expected-origin https://hub.example.com --check-only
+```
+
+`--check-only` validates and inventories without creating the stage. Without it, restore writes a new private directory containing `hub.sqlite3` and a protected receipt (`maintenance.json`), refuses existing unknown or conflicting destinations, and leaves the snapshot, backup, live database and configuration unchanged. A missing or wrong key, tampered manifest or ciphertext, changed configuration binding, corrupt image, incompatible standalone or legacy database, sidecar alias or unexpected snapshot content fails closed without replacing existing data. An identical retry validates the receipt and existing generation without appending. Changed or unknown inputs fail closed.
+
+A restored Hub preserves its Hub ID, node IDs/owners/generations/invitations, ownership mappings, task work, claim verifiers and terminal replay state, changes, tombstones, subscriptions and delivery attempts as of the snapshot. Validation never prunes the original snapshot or backup. Before reopening access, reconcile state using independent records.
+
+- Apply credential revocations or rotations that happened after the snapshot before activating. `--revoke-node NODE_ID` applies a known revocation to the staged copy only. Review `hub nodes` and other audit records for later changes.
+- Reconcile work accepted, instructions/reassignments, deliveries, invites and other side effects that happened after the snapshot. Staging starts no service or sender. Until reconciliation is complete, keep writers and senders stopped.
+- Review `retention_due_tasks` and notification delivery states. `--apply-retention` applies normal completion expiry to the staged copy only. Otherwise the first normal Hub open under its retention clock applies expiry. A restored backup cannot contain later writes and cannot resolve those differences.
+
+Activate only by pointing a stopped, fenced Hub configuration at the staged database after verification. Keep only one sender active. Reconcile every `sending`/`uncertain` notice with its external transport before resuming delivery. Never blindly resend a notice with an unknown outcome.
+
+### Migrate a stopped standalone queue
+
+Create an owners map JSON object whose keys are exactly every standalone batch ID and whose values are active registered destination node IDs. No ownership is inferred from the task worker or a default node, and missing, duplicate, extra, revoked or uncredentialed owners block the whole migration.
+
+```sh
+babojubus --config /absolute/private/hub.json hub migrate-standalone \
+  --source-config /absolute/private/standalone.json \
+  --owners /absolute/private/owners.json \
+  --stage /absolute/private/migrated/legacy-1 --stopped --missing-timestamp-policy block
+```
+
+The target configuration must describe an existing Hub. Migration clones a consistent copy of it and preserves its identity, existing nodes and existing work. Both the standalone database and destination Hub are writer-locked while snapshotted. Missing source paths, aliases/hardlinks, overlapping inputs/outputs, unknown destinations, conflicting local IDs, ownership mappings, change/reminder request keys, duplicate original reservations, unsupported records, active leases or interrupted publication stop safely without changing the original queue, source config, destination Hub or destination config. An active claim lease (`lease_until` in the future) must be drained before migration. An already expired claim follows normal expiry back to queued with its claim token and progress cleared. It is not silently reassigned.
+
+The migration verifies each batch's original ordered task payloads and standalone submission fingerprint, deriving the original Worker and channel only from the unique valid new-work reservation. It preserves tasks, instructions, revisions, assignments, progress, retained results, change history, delivery sequences, transport states and both reassignment notices. New Hub-wide batch/task references and owner-scoped change/ring keys are allocated. The old-to-new mapping and source/target image bindings live in the private receipt. Notification IDs are preserved unless they conflict, in which case every dependent delivery is mapped. Terminal claim tokens are converted to the keyed Hub verifier when supported. Raw tokens and review content are never copied into the staged Hub.
+
+Standalone v2 has no per-task completion timestamp. With finite or disabled Hub retention, terminal tasks without a trustworthy completion time fail under the default `block` policy. `--missing-timestamp-policy expire` explicitly expires those terminal tasks with replay tombstones and removes their retained content, while outstanding queued work and siblings remain. No current time is invented as a completion timestamp. `--completed-at FILE` accepts a protected JSON map of terminal standalone task IDs to trustworthy Unix completion timestamps. Supplied timestamps are preserved, and a timestamp already past finite retention expires under normal expiry semantics. The original standalone record is never modified. Changes and task-specific notices of expired tasks are removed with tombstones. Notices and attempts still sending or marked uncertain retain their receipts.
+
+Store-bound standalone subscriptions are converted with the Hub key, preserving scopes, expiry timestamps and secret rotation overlap, or migration fails on a conflict. Live subscription verification rows are not migrated. Let them expire or re-register after cutover. If a pending standalone notice has an uncertain or unfinished attempt, migration marks it uncertain and keeps its attempt history. A Hub image with that inconsistent pending state fails validation. A pending never-started notice remains pending for the single active sender after reconciliation.
+
+`--check-only` prints the redacted source, destination and planned inventory without staging. A successful stage contains the Hub database and private receipt. Identical retries validate and return the existing generation without appending, while changed inputs fail closed.
+
+### Verify cutover and roll back
+
+Before accepting writes, verify the staged generation on a disposable copy. Block outbound delivery at the network level before starting a test Hub. Startup can drain pending notices even if test submissions use a disabled channel.
+
+1. Compare source and staged inventories, task revisions, assignments, results, instructions, delivery receipts and expiry/tombstone state.
+2. Using the existing remote node binding, confirm the assigned owner sees its migrated local batches and task results through the remote CLI. Confirm a second node is denied for the owner's local IDs and Hub-wide references while overlapping local IDs remain isolated.
+3. Verify Worker routing (claim, read latest instruction and submit) and notification routing without live delivery. Use a recording transport or disabled channel for any deliberate new notice. Old receipts and uncertain deliveries must produce no new sends.
+4. Confirm the destination Hub ID/origin, node states, credential revocations, subscription scope/expiry/rotation and unresolved deliveries are reconciled.
+
+Keep the original Hub and standalone queue untouched until this verification passes. **Before any new production write or external effect**, fence both sides, stop the staged destination, leave or restore the untouched original queue/config and re-enable only the original side and one sender. Do not run both senders or blindly resend unknown deliveries. **After new writes or notifications have occurred**, rolling back to the older snapshot/queue requires fencing both sides and reconciling all new work, deliveries, credential changes and expiry deltas first. Otherwise a stale restore can lose work, restore revoked access or duplicate notice delivery. After cutover succeeds, keep the standalone plaintext original protected or dispose of it according to retention policy. Once the old side has accepted new writes, the snapshot is no longer a complete rollback target.
+
+These commands cover local offline recovery with synthetic fixtures and simulated notifications. They do not perform live multi-host cutover, external DNS/TLS verification, automatic credential/configuration setup or background sender reconciliation. Use the setup and live deployment procedures for those separate concerns. Losing the Hub key has no recovery path, and a valid manifest MAC proves integrity only relative to the separately trusted key and expected Hub identity.
 
 ## Protected Hub storage and retention
 

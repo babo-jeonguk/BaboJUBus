@@ -587,8 +587,9 @@ def _forget_notices(
     # A sender may still need its receipt. The receipt never needs review content.
     rows = db.execute(
         """SELECT id FROM notifications WHERE batch = ? AND (? IS NULL OR task = ?)
-           AND (? IS NULL OR id = ?) AND state != 'sending' AND NOT EXISTS (
-               SELECT 1 FROM deliveries WHERE notification = notifications.id AND state = 'sending'
+           AND (? IS NULL OR id = ?) AND state NOT IN ('sending', 'uncertain') AND NOT EXISTS (
+               SELECT 1 FROM deliveries
+               WHERE notification = notifications.id AND state IN ('sending', 'uncertain')
            )""", (batch, task, task, notification_id, notification_id),
     ).fetchall()
     for row in rows:

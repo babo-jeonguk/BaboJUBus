@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from ._encoding import DuplicateJsonKeyError, load_unique_json
+from ._hub_storage import DEFAULT_COMPLETED_RETENTION
 from .errors import BridgeError, BridgeRejection, PublicBridgeError
 
 
@@ -332,8 +333,20 @@ class Config(BaseModel):
     smtp: Smtp | None = None
     oauth: OAuth | None = None
     lease_seconds: int = Field(default=1800, ge=60, le=86400)
+    completed_retention: int | None = Field(default=DEFAULT_COMPLETED_RETENTION)
     hub: HubSettings | None = None
     remote: RemoteSettings | None = None
+
+    @field_validator("completed_retention", mode="before")
+    @classmethod
+    def validate_completed_retention(cls, value):
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ValueError(
+                "completed_retention must be a positive integer number of seconds or null to disable.",
+            )
+        return value
 
     @model_validator(mode="after")
     def validate_mode_selection(self):
@@ -357,7 +370,7 @@ class Config(BaseModel):
             if self.hub is not None:
                 raise ValueError("Remote mode cannot include hub settings.")
             forbidden = sorted(set(self.model_fields_set) & {
-                "database", "workers", "smtp", "oauth", "lease_seconds",
+                "database", "workers", "smtp", "oauth", "lease_seconds", "completed_retention",
             })
             if forbidden:
                 raise ValueError(
@@ -437,13 +450,10 @@ class Config(BaseModel):
         raise BridgeError("CONFIG_INVALID", f"Could not load config at {path}: {reason} {CONFIG_OVERRIDE_HINT}")
 
     @classmethod
-    def load_verified(cls, path: Path) -> "Config":
-        """Load a bounded regular config file with unique JSON keys before verification."""
+    def parse_verified(cls, raw: bytes, path: Path) -> "Config":
+        """Validate one bounded config buffer using the supplied path as its context."""
         try:
-            raw = _read_bounded_config(path)
             document = load_unique_json(raw.decode("utf-8"), document="Config")
-        except OSError as error:
-            reason = error.strerror or type(error).__name__
         except UnicodeDecodeError:
             reason = "The config file must be UTF-8."
         except DuplicateJsonKeyError:
@@ -472,6 +482,19 @@ class Config(BaseModel):
                 else:
                     return config
 
+        raise BridgeError("CONFIG_INVALID", f"Could not load config at {path}: {reason} {CONFIG_OVERRIDE_HINT}")
+
+    @classmethod
+    def load_verified(cls, path: Path) -> "Config":
+        """Load a bounded regular config file with unique JSON keys before verification."""
+        try:
+            raw = _read_bounded_config(path)
+        except OSError as error:
+            reason = error.strerror or type(error).__name__
+        except ValueError as error:
+            reason = str(error)
+        else:
+            return cls.parse_verified(raw, path)
         raise BridgeError("CONFIG_INVALID", f"Could not load config at {path}: {reason} {CONFIG_OVERRIDE_HINT}")
 
     @classmethod

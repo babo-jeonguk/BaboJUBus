@@ -697,6 +697,90 @@ class RemoteHubIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(restarted_b["tasks"][0]["revision"], 2)
         self.assertEqual(_run_cli(config_b, "remote", "status").returncode, 0)
 
+    async def test_cli_migrate_standalone_cutover_ownership_and_worker_completion(self):
+        self._start_hub()
+        config_a, _ = self._remote_config("node-a")
+        config_b, _ = self._remote_config("node-b")
+        node_a = self._connect(config_a, self._invite("invite-a.txt"))
+        node_b = self._connect(config_b, self._invite("invite-b.txt"))
+        self._stop_hub()
+
+        source_config = self.root / "standalone.json"
+        _write_config(source_config, {
+            "mode": "standalone", "database": "standalone.sqlite3",
+            "workers": {"dot": {"token_env": "HUB_TEST_DOT_TOKEN"}},
+        })
+        dispatched = _run_cli(
+            source_config, "dispatch", "legacy", "--worker", "dot", "--channel", "none",
+            stdin=make_task("MIGRATED-MARK").model_dump_json(), env=self.env,
+        )
+        self.assertEqual(dispatched.returncode, 0, dispatched.stderr)
+        self.assertEqual(json.loads(dispatched.stdout)["notification"]["state"], "disabled")
+
+        owners = self.root / "owners.json"
+        _write_config(owners, {"legacy": node_a["node_id"]})
+        stage = self.root / "migrated-stage"
+        migrated = _run_cli(
+            self.hub_config_path, "hub", "migrate-standalone",
+            "--source-config", str(source_config), "--owners", str(owners),
+            "--stage", str(stage), "--stopped",
+        )
+        self.assertEqual(migrated.returncode, 0, migrated.stderr)
+        report = json.loads(migrated.stdout)
+        self.assertEqual((report["status"], report["pending_notifications"]), ("staged", 0))
+        self.assertEqual(
+            {item["node_id"] for item in report["nodes"]},
+            {node_a["node_id"], node_b["node_id"]},
+        )
+        os.replace(stage / "hub.sqlite3", self.root / "hub.sqlite3")
+        self._start_hub()
+
+        remote_status = _run_cli(config_a, "remote", "status")
+        self.assertEqual(remote_status.returncode, 0, remote_status.stderr)
+        self.assertEqual(json.loads(remote_status.stdout)["node_id"], node_a["node_id"])
+        owner_status = _run_cli_data(config_a, "status", "legacy")
+        self.assertEqual(owner_status["tasks"][0]["state"], "queued")
+        self.assertEqual([item["state"] for item in owner_status["notifications"]], ["disabled"])
+
+        credential_b = remote._read_credential(Config.load(config_b), config_b).credential
+        destination_b = remote.bound_destination(Config.load(config_b), config_b).public()
+        async with httpx2.AsyncClient(
+            verify=ssl.create_default_context(cafile=str(self.root / "ca.crt")),
+            trust_env=False, follow_redirects=False, timeout=15,
+        ) as http:
+            denied = await http.post(
+                self.origin + remote.WORK_PATHS["status"],
+                headers={
+                    "Authorization": f"Bearer {credential_b}",
+                    "Content-Type": "application/json",
+                },
+                json={"destination": destination_b, "batch_id": "legacy"},
+            )
+        self.assertEqual(denied.status_code, 400)
+        self.assertEqual(denied.json()["error"]["code"], "UNKNOWN_BATCH")
+
+        async with self.worker_client() as worker:
+            claimed = await worker.call_tool("bridge_claim_tasks", {"limit": 1})
+            self.assertFalse(claimed.is_error)
+            claim, = claimed.structured_content["tasks"]
+            read = await worker.call_tool("bridge_get_task", {
+                "task_id": claim["task_id"], "claim_token": claim["claim_token"],
+            })
+            self.assertFalse(read.is_error)
+            self.assertIn("MIGRATED-MARK", read.structured_content["instruction"])
+            submitted = await worker.call_tool("bridge_submit_result", {
+                "task_id": claim["task_id"], "claim_token": claim["claim_token"],
+                "revision": claim["revision"],
+                "result": make_result("migrated-done").model_dump(mode="json"),
+            })
+            self.assertFalse(submitted.is_error)
+            self.assertEqual(submitted.structured_content["state"], "completed")
+
+        final_status = _run_cli_data(config_a, "status", "legacy")
+        self.assertEqual(final_status["tasks"][0]["state"], "completed")
+        self.assertEqual(final_status["tasks"][0]["result"]["body"], "Findings: migrated-done.")
+        self.assertEqual([item["state"] for item in final_status["notifications"]], ["disabled"])
+
 
 def _run_cli_data(config: Path, *args: str):
     result = _run_cli(config, *args)
