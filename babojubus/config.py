@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import stat
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -10,11 +11,31 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
+from ._encoding import DuplicateJsonKeyError, load_unique_json
 from .errors import BridgeError, BridgeRejection, PublicBridgeError
 
 
 IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}")
 CONFIG_OVERRIDE_HINT = "Pass --config PATH or set BABOJUBUS_CONFIG."
+MAX_CONFIG_BYTES = 1024 * 1024
+
+
+def _read_bounded_config(path: Path) -> bytes:
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    descriptor = os.open(path, flags)
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("Config must be a regular file.")
+        if info.st_size > MAX_CONFIG_BYTES:
+            raise ValueError("Config exceeds the allowed size.")
+        with os.fdopen(descriptor, "rb", closefd=False) as handle:
+            raw = handle.read(MAX_CONFIG_BYTES + 1)
+        if len(raw) > MAX_CONFIG_BYTES:
+            raise ValueError("Config exceeds the allowed size.")
+        return raw
+    finally:
+        os.close(descriptor)
 
 
 def _resolve_database_path(value: str, directory: PurePath) -> str:
@@ -360,6 +381,34 @@ class Config(BaseModel):
             identifier(worker_id)
         return workers
 
+    def _resolve_paths(self, path: Path) -> None:
+        if self.mode != "remote":
+            self.database = _resolve_database_path(self.database, path.parent)
+        if self.hub is not None:
+            self.hub.key_file = _resolve_config_path_value(
+                self.hub.key_file, path.parent, "hub.key_file",
+            )
+            listen = self.hub.listen
+            if listen.unix_socket is not None:
+                listen.unix_socket = _resolve_config_path_value(
+                    listen.unix_socket, path.parent, "hub.listen.unix_socket",
+                )
+            if listen.tls is not None:
+                listen.tls.cert_file = _resolve_config_path_value(
+                    listen.tls.cert_file, path.parent, "hub.listen.tls.cert_file",
+                )
+                listen.tls.key_file = _resolve_config_path_value(
+                    listen.tls.key_file, path.parent, "hub.listen.tls.key_file",
+                )
+        if self.remote is not None:
+            self.remote.credential_file = _resolve_config_path_value(
+                self.remote.credential_file, path.parent, "remote.credential_file",
+            )
+            if self.remote.ca_file is not None:
+                self.remote.ca_file = _resolve_config_path_value(
+                    self.remote.ca_file, path.parent, "remote.ca_file",
+                )
+
     @classmethod
     def load(cls, path: Path) -> "Config":
         try:
@@ -379,36 +428,49 @@ class Config(BaseModel):
                 reason = f"Invalid config fields: {issues}."
         else:
             try:
-                if config.mode != "remote":
-                    config.database = _resolve_database_path(config.database, path.parent)
-                if config.hub is not None:
-                    config.hub.key_file = _resolve_config_path_value(
-                        config.hub.key_file, path.parent, "hub.key_file",
-                    )
-                    listen = config.hub.listen
-                    if listen.unix_socket is not None:
-                        listen.unix_socket = _resolve_config_path_value(
-                            listen.unix_socket, path.parent, "hub.listen.unix_socket",
-                        )
-                    if listen.tls is not None:
-                        listen.tls.cert_file = _resolve_config_path_value(
-                            listen.tls.cert_file, path.parent, "hub.listen.tls.cert_file",
-                        )
-                        listen.tls.key_file = _resolve_config_path_value(
-                            listen.tls.key_file, path.parent, "hub.listen.tls.key_file",
-                        )
-                if config.remote is not None:
-                    config.remote.credential_file = _resolve_config_path_value(
-                        config.remote.credential_file, path.parent, "remote.credential_file",
-                    )
-                    if config.remote.ca_file is not None:
-                        config.remote.ca_file = _resolve_config_path_value(
-                            config.remote.ca_file, path.parent, "remote.ca_file",
-                        )
+                config._resolve_paths(path)
             except ValueError as error:
                 reason = str(error)
             else:
                 return config
+
+        raise BridgeError("CONFIG_INVALID", f"Could not load config at {path}: {reason} {CONFIG_OVERRIDE_HINT}")
+
+    @classmethod
+    def load_verified(cls, path: Path) -> "Config":
+        """Load a bounded regular config file with unique JSON keys before verification."""
+        try:
+            raw = _read_bounded_config(path)
+            document = load_unique_json(raw.decode("utf-8"), document="Config")
+        except OSError as error:
+            reason = error.strerror or type(error).__name__
+        except UnicodeDecodeError:
+            reason = "The config file must be UTF-8."
+        except DuplicateJsonKeyError:
+            reason = "Invalid JSON: duplicate keys are not allowed."
+        except (json.JSONDecodeError, RecursionError):
+            reason = "Invalid JSON."
+        except ValueError as error:
+            reason = str(error)
+        else:
+            try:
+                config = cls.model_validate(document)
+            except ValidationError as error:
+                details = error.errors(include_input=False, include_context=False, include_url=False)
+                if details[0]["type"] == "json_invalid":
+                    reason = "Invalid JSON."
+                else:
+                    issues = ", ".join(
+                        f"{cls._validation_location(issue['loc'])} ({issue['type']})" for issue in details
+                    )
+                    reason = f"Invalid config fields: {issues}."
+            else:
+                try:
+                    config._resolve_paths(path)
+                except ValueError as error:
+                    reason = str(error)
+                else:
+                    return config
 
         raise BridgeError("CONFIG_INVALID", f"Could not load config at {path}: {reason} {CONFIG_OVERRIDE_HINT}")
 

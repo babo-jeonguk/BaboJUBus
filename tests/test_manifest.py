@@ -8,19 +8,24 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
+from mcp import Client
+
 from babojubus import __main__ as cli
 from babojubus import runtime
+from babojubus.config import MAX_CONFIG_BYTES, Config
 from babojubus.dispatcher import Dispatcher
 from babojubus.manifest import (
     MANIFEST_NAME,
     MAX_MANIFEST_BYTES,
     MAX_TASK_BYTES,
+    Standalone,
     create_manifest,
     load_approved_manifest,
+    standalone_destination,
 )
 from babojubus.queue import Task
 from babojubus.server import dispatcher_server
@@ -155,8 +160,11 @@ class ManifestTests(unittest.TestCase):
         descriptors = []
 
         def different_opened_owner(descriptor):
+            info = real_fstat(descriptor)
+            if not os.path.samestat(info, self.task_paths[0].stat()):
+                return info
             descriptors.append(descriptor)
-            fields = list(real_fstat(descriptor))
+            fields = list(info)
             fields[stat.ST_UID] = os.geteuid() + 1
             return os.stat_result(fields)
 
@@ -295,15 +303,20 @@ class ManifestTests(unittest.TestCase):
             cli.main()
         projection = json.loads(dry_stdout.getvalue())["send_args"]
 
+        expected_destination = standalone_destination(str(self.config), Config.load(self.config))
         send = AsyncMock(return_value={"batch_id": "batch-1"})
         adapter = Mock(spec=Dispatcher, batch_send=send)
         server = dispatcher_server(adapter)
         asyncio.run(server.call_tool("bridge_batch_send", projection))
-        send.assert_awaited_once_with("batch-1", "personal-dot", [_task(1), _task(2)], channel="none")
+        send.assert_awaited_once_with(
+            "batch-1", "personal-dot", [_task(1), _task(2)],
+            channel="none", destination=expected_destination,
+        )
 
-        load_config = cli.Config.load
+        load_config = cli.Config.load_verified
         parse_args = cli.Parser.parse_args
         args = None
+        load_count = 0
 
         def keep_args(parser):
             nonlocal args
@@ -311,21 +324,218 @@ class ManifestTests(unittest.TestCase):
             return args
 
         def load_after_changes(path):
-            self.task_paths[0].write_text("{}", encoding="utf-8")
-            args.config = str(self.tmp / "wrong.json")
-            args.batch_id, args.worker, args.channel = "changed", "other", "events"
+            nonlocal load_count
+            load_count += 1
+            if load_count == 2:
+                self.task_paths[0].write_text("{}", encoding="utf-8")
+                args.config = str(self.tmp / "wrong.json")
+                args.batch_id, args.worker, args.channel = "changed", "other", "events"
             return load_config(path)
 
         with patch.object(sys, "argv", argv), redirect_stdout(io.StringIO()), \
                 patch.object(cli.Parser, "parse_args", keep_args), \
-                patch.object(cli.Config, "load", side_effect=load_after_changes) as load, \
+                patch.object(cli.Config, "load", side_effect=AssertionError("Unverified config read")), \
+                patch.object(cli.Config, "load_verified", side_effect=load_after_changes) as load, \
                 patch.object(runtime.Dispatcher, "batch_send", new_callable=AsyncMock) as dispatch:
             dispatch.return_value = {"batch_id": "batch-1"}
             cli.main()
-        load.assert_called_once_with(self.config)
+        self.assertEqual(load.call_count, 2)
+        self.assertEqual([call.args for call in load.call_args_list], [(self.config,), (self.config,)])
         dispatch.assert_awaited_once_with(
             batch_id="batch-1", worker="personal-dot", tasks=[_task(1), _task(2)], channel="none",
         )
+
+    def test_submit_and_dispatcher_reject_ambiguous_or_nonregular_config_before_work(self):
+        digest = self.create()["sha256"]
+        duplicate = (
+            '{"database": ' + json.dumps(str(self.tmp / "state.sqlite3")) + ', '
+            '"database": ' + json.dumps(str(self.tmp / "state.sqlite3")) + ', '
+            '"workers": {"personal-dot": {"token_env": "BABOJUBUS_TEST_TOKEN"}}}'
+        )
+        argv = [
+            "babojubus", "--config", str(self.config), "submit", "batch-1",
+            "--worker", "personal-dot", "--channel", "none", "--cli", str(self.cli),
+            "--work", str(self.work), "--approved-sha256", digest,
+        ]
+        real_load_approved = cli.load_approved_manifest
+
+        def approve_then_corrupt(*args, **kwargs):
+            approved = real_load_approved(*args, **kwargs)
+            self.config.write_text(duplicate, encoding="utf-8")
+            return approved
+
+        stderr = io.StringIO()
+        with patch.object(sys, "argv", argv), redirect_stdout(io.StringIO()), \
+                redirect_stderr(stderr), \
+                patch.object(cli, "load_approved_manifest", side_effect=approve_then_corrupt), \
+                patch.object(runtime, "select_dispatcher", side_effect=AssertionError("Selected dispatcher")), \
+                patch.object(runtime, "_Store", side_effect=AssertionError("Opened queue")):
+            with self.assertRaises(SystemExit) as exited:
+                cli.main()
+        self.assertEqual(exited.exception.code, 2)
+        self.assertIn("duplicate keys", stderr.getvalue())
+        self.assertFalse((self.tmp / "state.sqlite3").exists())
+
+        stderr = io.StringIO()
+        with patch.object(sys, "argv", ["babojubus", "--config", str(self.config), "dispatcher"]), \
+                redirect_stderr(stderr), \
+                patch.object(runtime, "select_dispatcher", side_effect=AssertionError("Selected dispatcher")), \
+                patch.object(runtime, "_Store", side_effect=AssertionError("Opened queue")):
+            with self.assertRaises(SystemExit) as exited:
+                cli.main()
+        self.assertEqual(exited.exception.code, 2)
+        self.assertIn("duplicate keys", stderr.getvalue())
+
+        self.config.unlink()
+        os.mkfifo(self.config, 0o600)
+        result = subprocess.run(
+            [sys.executable, "-m", "babojubus", "--config", str(self.config), "dispatcher"],
+            cwd=REPO_ROOT, capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("Config must be a regular file.", result.stderr)
+        self.assertFalse((self.tmp / "state.sqlite3").exists())
+
+    def test_standalone_mcp_rejects_mismatched_destination_before_storage(self):
+        digest = self.create()["sha256"]
+        argv = [
+            "babojubus", "--config", str(self.config), "submit", "batch-1",
+            "--worker", "personal-dot", "--channel", "none", "--cli", str(self.cli),
+            "--work", str(self.work), "--approved-sha256", digest,
+        ]
+        dry_stdout = io.StringIO()
+        with patch.object(sys, "argv", [*argv, "--dry-run"]), redirect_stdout(dry_stdout), \
+                patch.object(runtime, "select_dispatcher", side_effect=AssertionError("Dry run selected dispatcher")), \
+                patch.object(cli.Config, "load", side_effect=AssertionError("Dry run loaded config")), \
+                patch.object(runtime, "_Store", side_effect=AssertionError("Dry run opened a queue")):
+            cli.main()
+        projection = json.loads(dry_stdout.getvalue())["send_args"]
+        expected_destination = standalone_destination(str(self.config), Config.load(self.config))
+        self.assertEqual(projection["destination"], expected_destination.public())
+        self.assertNotIn(str(self.config), json.dumps(projection))
+        self.assertNotIn(str(self.tmp / "state.sqlite3"), json.dumps(projection))
+
+        queue = Mock()
+        adapter = Dispatcher(queue, Config.load(self.config), doorbell=Mock(), config_path=self.config)
+        server = dispatcher_server(adapter)
+        mismatched = {
+            **projection,
+            "destination": {
+                "kind": "remote", "origin": "https://hub.example.test",
+                "hub_id": "hub_one", "node_id": "node_one", "protocol_version": 1,
+            },
+        }
+
+        async def exercise():
+            async with Client(server, mode="legacy") as client:
+                return await client.call_tool("bridge_batch_send", mismatched)
+
+        rejected = asyncio.run(exercise())
+        self.assertTrue(rejected.is_error)
+        self.assertIn("does not match the standalone Dispatcher", rejected.content[0].text)
+        queue.enqueue_admitted.assert_not_called()
+        self.assertFalse((self.tmp / "state.sqlite3").exists())
+
+    def test_two_standalone_queues_reject_cross_queue_handoff_before_storage(self):
+        created = self.create()
+        config_b = self.tmp / "queue-b" / "config.json"
+        config_b.parent.mkdir(mode=0o700)
+        os.chmod(config_b.parent, 0o700)
+        database_b = config_b.parent / "state.sqlite3"
+        config_b.write_text(json.dumps({
+            "database": str(database_b),
+            "workers": {"personal-dot": {}},
+        }), encoding="utf-8")
+        argv = [
+            "babojubus", "--config", str(self.config), "submit", "batch-1",
+            "--worker", "personal-dot", "--channel", "none", "--cli", str(self.cli),
+            "--work", str(self.work), "--approved-sha256", created["sha256"], "--dry-run",
+        ]
+        dry_stdout = io.StringIO()
+        with patch.object(sys, "argv", argv), redirect_stdout(dry_stdout):
+            cli.main()
+        projection = json.loads(dry_stdout.getvalue())["send_args"]
+
+        config_b_object = Config.load(config_b)
+        queue = Mock()
+        doorbell = Mock()
+        doorbell.deliver = AsyncMock(return_value={"id": "notice-b", "state": "disabled", "detail": None})
+        adapter = Dispatcher(queue, config_b_object, doorbell=doorbell, config_path=config_b)
+        server = dispatcher_server(adapter)
+
+        async def exercise():
+            async with Client(server, mode="legacy") as client:
+                rejected = await client.call_tool("bridge_batch_send", projection)
+                self.assertTrue(rejected.is_error)
+                self.assertIn("does not match the standalone Dispatcher", rejected.content[0].text)
+                queue.enqueue_admitted.assert_not_called()
+                self.assertFalse(database_b.exists())
+
+                b_destination = standalone_destination(str(config_b), config_b_object)
+                matched = await client.call_tool("bridge_batch_send", {
+                    **projection, "destination": b_destination.public(),
+                })
+                self.assertFalse(matched.is_error)
+                self.assertEqual(queue.enqueue_admitted.call_count, 1)
+                raw = await client.call_tool("bridge_batch_send", {
+                    key: value for key, value in projection.items() if key != "destination"
+                })
+                self.assertFalse(raw.is_error)
+                self.assertEqual(queue.enqueue_admitted.call_count, 2)
+
+        asyncio.run(exercise())
+        self.assertFalse(database_b.exists())
+
+    def test_hub_or_invalid_config_cannot_verify_standalone_handoff(self):
+        created = self.create()
+        self.config.write_text(json.dumps({
+            "mode": "hub", "database": str(self.tmp / "hub.sqlite3"),
+            "workers": {"personal-dot": {}},
+            "hub": {
+                "origin": "https://hub.example.test", "key_file": str(self.tmp / "hub.key"),
+                "listen": {"mode": "ingress", "trusted_upstream": True},
+            },
+        }), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Hub mode configuration"):
+            self.load(created["sha256"])
+
+        argv = [
+            sys.executable, "-m", "babojubus", "--config", str(self.config),
+            "submit", "batch-1", "--worker", "personal-dot", "--channel", "none",
+            "--cli", str(self.cli), "--work", str(self.work),
+            "--approved-sha256", created["sha256"], "--dry-run",
+        ]
+        result = subprocess.run(argv, cwd=REPO_ROOT, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("Hub mode configuration", result.stderr)
+        self.assertNotIn("verified", result.stdout)
+        self.assertFalse((self.tmp / "state.sqlite3").exists())
+        self.assertFalse((self.tmp / "hub.sqlite3").exists())
+
+    def test_verified_config_read_rejects_oversize_and_ambiguous_without_leaking_content(self):
+        created = self.create()
+        with self.config.open("r+b") as handle:
+            handle.seek(0)
+            handle.truncate(0)
+            handle.write(b'{"workers":{"personal-dot":{}}}')
+            handle.truncate(MAX_CONFIG_BYTES + 1)
+        with self.assertRaisesRegex(ValueError, "Config exceeds the allowed size"):
+            self.load(created["sha256"])
+        self.assertFalse((self.tmp / "state.sqlite3").exists())
+
+        self.config.write_text(
+            '{"mode":"standalone","mode":"hub","workers":{"personal-dot":{}},'
+            '"database":"secret-queue.sqlite3"}',
+            encoding="utf-8",
+        )
+        with self.assertRaises(ValueError) as error:
+            self.load(created["sha256"])
+        message = str(error.exception)
+        self.assertIn("duplicate keys", message)
+        for secret in ("secret-queue.sqlite3", "standalone", "hub"):
+            self.assertNotIn(secret, message)
+        self.assertFalse((self.tmp / "state.sqlite3").exists())
 
     def test_failed_member_blocks_manifest_before_any_file_or_dispatch(self):
         self.task_paths[1].write_text(json.dumps({
@@ -420,12 +630,14 @@ class ManifestTests(unittest.TestCase):
             cwd=REPO_ROOT, capture_output=True, text=True,
         )
         self.assertEqual(dry.returncode, 0, dry.stderr)
+        expected_destination = standalone_destination(str(self.config), Config.load(self.config))
         self.assertEqual(json.loads(dry.stdout), {
             "verified": True,
             "tasks": [_task(1).model_dump()],
             "send_args": {
                 "batch_id": "batch-1", "worker": "personal-dot", "channel": "none",
                 "tasks": [_task(1).model_dump()],
+                "destination": expected_destination.public(),
             },
         })
         self.assertFalse((self.tmp / "state.sqlite3").exists())

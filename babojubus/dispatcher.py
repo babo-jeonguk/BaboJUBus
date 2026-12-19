@@ -1,4 +1,5 @@
 import asyncio
+import os
 import time
 from typing import Protocol, TypedDict, get_args
 
@@ -6,7 +7,8 @@ from pydantic import TypeAdapter
 
 from .config import Config
 from .doorbell import Channel, DeliveryReceipt, Doorbell
-from .errors import BridgeRejection
+from .errors import BridgeRejection, PublicBridgeError
+from .manifest import Destination, Standalone, standalone_destination
 from .queue import (
     LEGACY_TASK_ERROR, TERMINAL_STATES, AdmittedBatch, BatchStatus, DispatcherQueue, Instruction, Task, admit_batch,
 )
@@ -21,6 +23,7 @@ _instruction_adapter = TypeAdapter(Instruction)
 class DispatcherOperations(Protocol):
     async def batch_send(
         self, batch_id: str, worker: str, tasks: list[Task], *, channel: Channel,
+        destination: Destination | None = None,
     ) -> BatchSubmission: ...
 
     async def send_admitted(
@@ -41,18 +44,38 @@ class DispatcherOperations(Protocol):
 
 
 class Dispatcher:
-    def __init__(self, queue: DispatcherQueue, config: Config, *, doorbell: Doorbell):
+    def __init__(
+        self, queue: DispatcherQueue, config: Config, *, doorbell: Doorbell,
+        config_path: str | os.PathLike[str] | None = None,
+        destination: Standalone | None = None,
+    ):
         self.queue = queue
         self.config = config
         self.doorbell = doorbell
+        if destination is not None:
+            self._standalone_destination = destination
+        elif config_path is not None:
+            self._standalone_destination = standalone_destination(os.fspath(config_path), config)
+        else:
+            self._standalone_destination = Standalone()
 
-    def _validate_destination(self, worker: str, channel: Channel) -> None:
+    def _validate_destination(
+        self, worker: str, channel: Channel, destination: Destination | None = None,
+    ) -> None:
         if channel not in get_args(Channel):
             raise BridgeRejection("Expected notification channel auto, events, smtp, or none.")
+        if destination is not None and destination != self._standalone_destination:
+            raise PublicBridgeError(
+                "STANDALONE_DESTINATION_MISMATCH",
+                "The supplied destination does not match the standalone Dispatcher; no work was sent.",
+            )
         self.config.worker(worker)
 
-    async def batch_send(self, batch_id: str, worker: str, tasks: list[Task], *, channel: Channel) -> BatchSubmission:
-        self._validate_destination(worker, channel)
+    async def batch_send(
+        self, batch_id: str, worker: str, tasks: list[Task], *, channel: Channel,
+        destination: Destination | None = None,
+    ) -> BatchSubmission:
+        self._validate_destination(worker, channel, destination)
         if any(not isinstance(task, Task) for task in tasks):
             raise BridgeRejection("Expected Task instances.")
         if any(getattr(task, "task_version", None) != 2 for task in tasks):

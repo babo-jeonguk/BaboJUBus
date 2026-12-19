@@ -14,10 +14,16 @@ from typing import Any
 
 import httpx
 
-from ._encoding import load_unique_json
+from ._encoding import (
+    MAX_WORK_ERROR_BYTES,
+    MAX_WORK_REQUEST_BYTES,
+    MAX_WORK_RESPONSE_BYTES,
+    load_unique_json,
+)
 from ._hub_nodes import CREDENTIAL_PATTERN, PROTOCOL_VERSION
 from .config import Config, canonical_https_origin
-from .errors import BridgeError
+from .errors import BridgeError, PublicBridgeError
+from .manifest import Remote as RemoteDestination
 
 try:
     import fcntl
@@ -27,6 +33,32 @@ except ImportError:  # pragma: no cover - non-POSIX
 
 ENROLL_PATH = "/hub/v1/nodes/enroll"
 WHOAMI_PATH = "/hub/v1/nodes/whoami"
+WORK_PATHS = {
+    "submit": "/hub/v1/work/submit",
+    "status": "/hub/v1/work/status",
+    "ring": "/hub/v1/work/ring",
+    "instruction": "/hub/v1/work/instruction",
+    "reassign": "/hub/v1/work/reassign",
+}
+_WORK_BODY_KEYS = {
+    "submit": frozenset({"batch_id", "worker", "channel", "tasks"}),
+    "status": frozenset({"batch_id"}),
+    "ring": frozenset({"batch_id", "worker", "request_id", "channel"}),
+    "instruction": frozenset({"task_id", "request_id", "instruction"}),
+    "reassign": frozenset({"task_id", "request_id", "worker"}),
+}
+_CLIENT_REJECTIONS = {
+    "BATCH_CONFLICT": "This batch ID was already used for a different submission.",
+    "BATCH_EXPIRED": "This batch has expired.",
+    "UNKNOWN_BATCH": "Unknown batch.",
+    "UNKNOWN_WORKER": "Unknown worker.",
+    "REQUEST_CONFLICT": "This request ID was already used for a different request.",
+    "REQUEST_EXPIRED": "This request has expired.",
+    "TASK_UNAVAILABLE": "Expected an active task.",
+    "NO_ACTIVE_TASKS": "No active tasks in this batch for the specified worker.",
+    "REQUEST_REJECTED": "Hub rejected the request.",
+    "INVALID_TASK": "Hub rejected an invalid task payload.",
+}
 _MAX_RESPONSE_BYTES = 16 * 1024
 _MAX_INVITATION_CHARS = 1024
 _REDIRECTED_READ_LIMIT = _MAX_INVITATION_CHARS + 2 + 1
@@ -508,6 +540,232 @@ def _read_credential(config: Config, config_path: str | os.PathLike[str]) -> _Re
     )
 
 
+class RemoteOutcomeUnknown(PublicBridgeError):
+    """The Hub may have committed the operation, but no valid response arrived."""
+
+    def __init__(self, message: str):
+        super().__init__("REMOTE_OUTCOME_UNKNOWN", message)
+
+
+class _RemoteBodyError(Exception):
+    pass
+
+
+def bound_destination(config: Config, config_path: str | os.PathLike[str]) -> RemoteDestination:
+    """Resolve the enrolled destination offline from the path-bound local credential."""
+    remote = _require_remote(config)
+    try:
+        credential = _read_credential(config, config_path)
+    except _LocalCredentialError:
+        credential = None
+    if credential is None:
+        raise PublicBridgeError(
+            "REMOTE_DISPATCH_UNAVAILABLE",
+            "Remote Hub Dispatcher work operations are unavailable; connect this node and keep its credential protected.",
+        )
+    if credential.origin != remote.origin:
+        raise PublicBridgeError(
+            "REMOTE_CREDENTIAL_PROTECTION",
+            "Local credential does not match this remote configuration.",
+        )
+    return RemoteDestination(
+        credential.origin, credential.hub_id, credential.node_id, PROTOCOL_VERSION,
+    )
+
+
+def _bounded_work_body(response: httpx.Response, limit: int) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    for chunk in response.iter_bytes():
+        total += len(chunk)
+        if total > limit:
+            raise _RemoteBodyError()
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _safe_label(value: Any) -> str:
+    if (
+        isinstance(value, str) and 1 <= len(value) <= 128
+        and not any(ord(char) < 32 or ord(char) == 127 for char in value)
+    ):
+        return value
+    return "the original request"
+
+
+def _guidance_for(operation: str, body: dict[str, Any]) -> str:
+    if operation == "submit":
+        return (
+            f"Outcome is unknown for batch {_safe_label(body.get('batch_id'))}: the Hub may have accepted it. "
+            "Check status for this batch or retry the identical submission with the same batch ID; "
+            "do not create a new batch ID."
+        )
+    if operation == "ring":
+        return (
+            f"Outcome is unknown for reminder request {_safe_label(body.get('request_id'))}: "
+            "check batch status or retry the identical ring request with the same request_id."
+        )
+    if operation in ("instruction", "reassign"):
+        return (
+            f"Outcome is unknown for change request {_safe_label(body.get('request_id'))}: "
+            "check batch status or retry the identical request with the same request_id."
+        )
+    return "Status outcome is unknown; retry status, which does not change work."
+
+
+def _raise_work_rejection(code: Any) -> None:
+    if isinstance(code, str) and code in _CLIENT_REJECTIONS:
+        raise PublicBridgeError(code, _CLIENT_REJECTIONS[code])
+    raise PublicBridgeError("REMOTE_REJECTED", "Hub rejected the request.")
+
+
+def work_call(
+    config: Config, config_path: str | os.PathLike[str],
+    expected_destination: RemoteDestination, operation: str, body: dict[str, Any],
+) -> dict[str, Any]:
+    """Send one bounded Dispatcher work request after local binding and live identity checks."""
+    remote = _require_remote(config)
+    if operation not in WORK_PATHS:
+        raise PublicBridgeError("REMOTE_BODY_INVALID", "Remote work operation is invalid.")
+    if not isinstance(body, dict) or set(body) != _WORK_BODY_KEYS[operation]:
+        raise PublicBridgeError("REMOTE_BODY_INVALID", "Remote work request body is invalid.")
+    if not isinstance(expected_destination, RemoteDestination):
+        raise PublicBridgeError("REMOTE_DESTINATION_REQUIRED", "A verified remote destination is required.")
+    try:
+        credential = _read_credential(config, config_path)
+    except _LocalCredentialError:
+        credential = None
+    if credential is None:
+        raise PublicBridgeError(
+            "REMOTE_DISPATCH_UNAVAILABLE",
+            "Remote Hub Dispatcher work operations are unavailable; connect this node and keep its credential protected.",
+        )
+    local_destination = RemoteDestination(
+        credential.origin, credential.hub_id, credential.node_id, PROTOCOL_VERSION,
+    )
+    if local_destination != expected_destination:
+        raise PublicBridgeError(
+            "REMOTE_DESTINATION_MISMATCH",
+            "The current enrolled node identity does not match the approved destination; no work was sent.",
+        )
+    if credential.origin != remote.origin:
+        raise PublicBridgeError(
+            "REMOTE_DESTINATION_MISMATCH",
+            "The local credential binding does not match this remote configuration; no work was sent.",
+        )
+    request_document = {"destination": expected_destination.public(), **body}
+    try:
+        payload_text = json.dumps(
+            request_document, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+        )
+        payload = payload_text.encode("utf-8")
+    except (TypeError, ValueError, UnicodeError):
+        raise PublicBridgeError("REMOTE_BODY_INVALID", "Remote work request body is invalid.") from None
+    if len(payload) > MAX_WORK_REQUEST_BYTES:
+        raise PublicBridgeError("REMOTE_BODY_INVALID", "Remote work request body is too large.")
+    if credential.credential in payload_text:
+        raise PublicBridgeError("REMOTE_BODY_INVALID", "Remote work request body must not contain credentials.")
+    try:
+        context = _tls_context(remote.ca_file)
+    except BridgeError as error:
+        raise PublicBridgeError(error.code, str(error)) from None
+    guidance = _guidance_for(operation, body)
+    try:
+        with httpx.Client(
+            verify=context, follow_redirects=False, trust_env=False,
+            timeout=httpx.Timeout(30.0, connect=5.0),
+        ) as client:
+            # Confirm the destination and current bearer before sending any review content.
+            try:
+                identity = _whoami(client, remote.origin, credential.credential)
+                identity = _verify_whoami(
+                    identity, origin=remote.origin,
+                    hub_id=expected_destination.hub_id, node_id=expected_destination.node_id,
+                )
+            except BridgeError as error:
+                raise PublicBridgeError(error.code, str(error)) from None
+            except Exception:
+                raise PublicBridgeError(
+                    "REMOTE_UNREACHABLE", "Could not confirm the Hub node identity before sending work.",
+                ) from None
+            if (
+                identity["origin"] != expected_destination.origin
+                or identity["hub_id"] != expected_destination.hub_id
+                or identity["node_id"] != expected_destination.node_id
+                or identity["protocol_version"] != expected_destination.protocol_version
+            ):
+                raise PublicBridgeError(
+                    "REMOTE_IDENTITY_MISMATCH",
+                    "Hub identity does not match the expected destination; no work was sent.",
+                )
+            url = remote.origin + WORK_PATHS[operation]
+            headers = {
+                "Authorization": f"Bearer {credential.credential}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "Cache-Control": "no-store",
+            }
+            try:
+                with client.stream("POST", url, content=payload, headers=headers) as response:
+                    status = response.status_code
+                    if 300 <= status < 400:
+                        raise PublicBridgeError(
+                            "REMOTE_REDIRECTED",
+                            "Hub redirects are not accepted; use the canonical HTTPS origin.",
+                        )
+                    if status == 200:
+                        try:
+                            raw = _bounded_work_body(response, MAX_WORK_RESPONSE_BYTES)
+                        except (httpx.HTTPError, _RemoteBodyError, OSError, ValueError, TypeError):
+                            raise RemoteOutcomeUnknown(guidance) from None
+                        try:
+                            document = load_unique_json(
+                                raw.decode("utf-8"), document="Hub response",
+                            )
+                        except (UnicodeError, ValueError, RecursionError):
+                            raise RemoteOutcomeUnknown(guidance) from None
+                        if not isinstance(document, dict):
+                            raise RemoteOutcomeUnknown(guidance)
+                        return document
+                    if 400 <= status < 500:
+                        if status in (401, 403):
+                            raise PublicBridgeError(
+                                "REMOTE_AUTH_REJECTED", "Hub rejected this node credential.",
+                            )
+                        code = None
+                        try:
+                            raw = _bounded_work_body(response, MAX_WORK_ERROR_BYTES)
+                            error_document = load_unique_json(
+                                raw.decode("utf-8"), document="Hub error response",
+                            )
+                            if isinstance(error_document, dict):
+                                error = error_document.get("error")
+                                if isinstance(error, dict):
+                                    code = error.get("code")
+                        except Exception:
+                            code = None
+                        _raise_work_rejection(code)
+                    raise RemoteOutcomeUnknown(guidance)
+            except (BridgeError, PublicBridgeError):
+                raise
+            except (httpx.HTTPError, OSError, UnicodeError, ValueError, TypeError):
+                raise RemoteOutcomeUnknown(guidance) from None
+    except RemoteOutcomeUnknown:
+        raise
+    except PublicBridgeError:
+        raise
+    except BridgeError as error:
+        raise PublicBridgeError(error.code, str(error)) from None
+    except httpx.HTTPError as error:
+        if _is_tls_failure(error):
+            raise PublicBridgeError(
+                "REMOTE_TLS_UNVERIFIED", "Hub HTTPS certificate or hostname could not be verified.",
+            ) from None
+        raise PublicBridgeError("REMOTE_UNREACHABLE", "Could not reach the Hub over verified HTTPS.") from None
+    except (OSError, UnicodeError, ValueError, TypeError):
+        raise PublicBridgeError("REMOTE_UNREACHABLE", "Could not complete the request to the Hub.") from None
+
+
 def _same_path(first: str | os.PathLike[str], second: str | os.PathLike[str]) -> bool:
     return _bound_config_path(first) == _bound_config_path(second)
 
@@ -516,12 +774,12 @@ def _credential_target(config: Config, config_path: str | os.PathLike[str]) -> P
     remote = _require_remote(config)
     target = Path(remote.credential_file)
     if _same_path(target, config_path):
-        raise BridgeError(
+        raise PublicBridgeError(
             "REMOTE_CREDENTIAL_CONFLICT",
             "Remote credential_file must not be the configuration file; no invitation was redeemed.",
         )
     if remote.ca_file is not None and _same_path(target, remote.ca_file):
-        raise BridgeError(
+        raise PublicBridgeError(
             "REMOTE_CREDENTIAL_CONFLICT",
             "Remote credential_file must not be the configured CA file; no invitation was redeemed.",
         )
@@ -535,7 +793,7 @@ def _preflight_connect(config: Config, config_path: str | os.PathLike[str], targ
         except _LocalCredentialError:
             existing = None
         if existing is None:
-            raise BridgeError(
+            raise PublicBridgeError(
                 "REMOTE_CREDENTIAL_CONFLICT",
                 "Existing remote credential path is not a valid credential bound to this configuration; "
                 "refusing to overwrite it and no invitation was redeemed.",
@@ -548,12 +806,12 @@ def connect(config: Config, config_path: str | os.PathLike[str], invitation: str
     remote = _require_remote(config)
     origin = remote.origin
     if not isinstance(invitation, str) or not invitation.strip() or len(invitation) > 1024:
-        raise BridgeError("INVITATION_REQUIRED", "A Hub invitation is required on hidden input.")
+        raise PublicBridgeError("INVITATION_REQUIRED", "A Hub invitation is required on hidden input.")
     target = _credential_target(config, config_path)
     try:
         _private_parent(target)
     except _LocalCredentialError:
-        raise BridgeError(
+        raise PublicBridgeError(
             "REMOTE_CREDENTIAL_PROTECTION",
             "Local credential protection cannot be assured; no invitation was redeemed.",
         ) from None
@@ -569,7 +827,7 @@ def connect(config: Config, config_path: str | os.PathLike[str], invitation: str
                     try:
                         status, document = _http_call(client, "POST", origin, ENROLL_PATH, invitation, enroll=True)
                         if status in (401, 403):
-                            raise BridgeError(
+                            raise PublicBridgeError(
                                 "REMOTE_INVITE_REJECTED",
                                 "Hub rejected the invitation; it may be expired or already used. No credential was saved.",
                             )
@@ -586,11 +844,11 @@ def connect(config: Config, config_path: str | os.PathLike[str], invitation: str
                         except (BridgeError, _LocalCredentialError):
                             raise _IncompleteEnrollment() from None
                     except _IncompleteEnrollment as error:
-                        raise BridgeError("ENROLLMENT_INCOMPLETE", _incomplete_message(error.node_id)) from None
+                        raise PublicBridgeError("ENROLLMENT_INCOMPLETE", _incomplete_message(error.node_id)) from None
             except BridgeError:
                 raise
             except _LocalCredentialError:
-                raise BridgeError("ENROLLMENT_INCOMPLETE", _incomplete_message(None)) from None
+                raise PublicBridgeError("ENROLLMENT_INCOMPLETE", _incomplete_message(None)) from None
             try:
                 _persist_credential(
                     config, config_path, origin=origin, hub_id=enrollment.hub_id,
@@ -598,9 +856,9 @@ def connect(config: Config, config_path: str | os.PathLike[str], invitation: str
                     replacing=replacing,
                 )
             except _LocalCredentialError:
-                raise BridgeError("ENROLLMENT_INCOMPLETE", _incomplete_message(enrollment.node_id)) from None
+                raise PublicBridgeError("ENROLLMENT_INCOMPLETE", _incomplete_message(enrollment.node_id)) from None
     except _LocalCredentialError:
-        raise BridgeError(
+        raise PublicBridgeError(
             "REMOTE_CREDENTIAL_PROTECTION",
             "Local credential protection or lock could not be established; no invitation was redeemed.",
         ) from None
@@ -676,12 +934,12 @@ def disconnect(config: Config, config_path: str | os.PathLike[str]) -> dict[str,
     remote = _require_remote(config)
     target = Path(remote.credential_file)
     if _same_path(target, config_path):
-        raise BridgeError(
+        raise PublicBridgeError(
             "REMOTE_DISCONNECT_REFUSED",
             "Remote credential_file must not be the configuration file; refusing to remove it.",
         )
     if remote.ca_file is not None and _same_path(target, remote.ca_file):
-        raise BridgeError(
+        raise PublicBridgeError(
             "REMOTE_DISCONNECT_REFUSED",
             "Remote credential_file must not be the configured CA file; refusing to remove it.",
         )
@@ -696,7 +954,7 @@ def disconnect(config: Config, config_path: str | os.PathLike[str]) -> dict[str,
             return {
                 "disconnected": True, "credential_removed": False, "origin": remote.origin,
             }
-        raise BridgeError(
+        raise PublicBridgeError(
             "REMOTE_DISCONNECT_REFUSED",
             "Local credential path protection cannot be verified; refusing to remove it.",
         ) from None
@@ -709,13 +967,13 @@ def disconnect(config: Config, config_path: str | os.PathLike[str]) -> dict[str,
                     "disconnected": True, "credential_removed": False, "origin": remote.origin,
                 }
             except OSError:
-                raise BridgeError("REMOTE_DISCONNECT_FAILED", "Could not inspect the local remote credential file.") from None
+                raise PublicBridgeError("REMOTE_DISCONNECT_FAILED", "Could not inspect the local remote credential file.") from None
             try:
                 existing = _read_credential(config, config_path)
             except _LocalCredentialError:
                 existing = None
             if existing is None:
-                raise BridgeError(
+                raise PublicBridgeError(
                     "REMOTE_DISCONNECT_REFUSED",
                     "Local credential path is not a valid credential bound to this configuration; refusing to remove it.",
                 )
@@ -726,9 +984,9 @@ def disconnect(config: Config, config_path: str | os.PathLike[str]) -> dict[str,
                     "disconnected": True, "credential_removed": False, "origin": remote.origin,
                 }
             except OSError:
-                raise BridgeError("REMOTE_DISCONNECT_FAILED", "Could not remove the local remote credential file.") from None
+                raise PublicBridgeError("REMOTE_DISCONNECT_FAILED", "Could not remove the local remote credential file.") from None
             return {"disconnected": True, "credential_removed": True, "origin": remote.origin}
     except _LocalCredentialError:
-        raise BridgeError(
+        raise PublicBridgeError(
             "REMOTE_DISCONNECT_FAILED", "Local credential lock could not be established.",
         ) from None

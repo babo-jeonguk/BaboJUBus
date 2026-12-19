@@ -15,7 +15,7 @@ from .dispatcher import DispatcherOperations
 from .doctor import diagnose, render_text
 from .errors import BridgeError
 from .doorbell import Channel
-from .manifest import create_manifest, load_approved_manifest
+from .manifest import Remote, Standalone, create_manifest, load_approved_manifest
 from .model_catalog import load_bundled_catalog, visible_models
 from .prepare import prepare_tasks, require_private_workspace, save_workspace
 from .prepare_inputs import git_source, load_task_specs, selector_fields, single_spec
@@ -363,30 +363,53 @@ def main():
             send_args = approved.send_args()
             if args.dry_run:
                 payloads = [task.model_dump(mode="json") for task in send_args["tasks"]]
+                mcp_args = {
+                    **send_args, "tasks": payloads,
+                    "destination": approved.bindings.destination.public(),
+                }
                 print(json.dumps(
-                    {"verified": True, "tasks": payloads, "send_args": {**send_args, "tasks": payloads}},
+                    {"verified": True, "tasks": payloads, "send_args": mcp_args},
                     ensure_ascii=False, indent=2,
                 ))
                 return
             config_path = Path(approved.bindings.config)
         else:
             config_path = Path(resolve_config_path(args.config))
-        config = Config.load(config_path)
-        if config.mode != "standalone":
-            if config.mode == "remote":
-                raise BridgeError(
-                    "REMOTE_DISPATCH_UNAVAILABLE",
-                    "Remote Hub Dispatcher work operations are unavailable; no local queue was opened.",
-                )
-            raise BridgeError(
-                "HUB_LOCAL_UNAVAILABLE",
-                "Hub configurations do not open a local Dispatcher or Worker queue; use hub start.",
-            )
+        if args.command != "worker":
+            config = Config.load_verified(config_path)
+        else:
+            config = Config.load(config_path)
         if args.command == "worker":
             runtime.build_worker_server(config, args.port, oauth=args.oauth, host=args.host).run(transport="streamable-http")
             return
+        if config.mode == "hub":
+            raise BridgeError(
+                "HUB_LOCAL_UNAVAILABLE",
+                "Hub configurations do not open a local Dispatcher queue; use hub start.",
+            )
+        manifest_destination = approved.bindings.destination if args.command == "submit" else None
+        expected_destination = None
+        if config.mode == "remote":
+            if args.command == "submit":
+                if not isinstance(manifest_destination, Remote):
+                    raise BridgeError(
+                        "REMOTE_DESTINATION_REQUIRED",
+                        "Remote submission requires a fresh destination-bound approval; no work was sent.",
+                    )
+                expected_destination = manifest_destination
+            else:
+                expected_destination = remote_client.bound_destination(config, config_path)
+        elif args.command == "submit" and not isinstance(manifest_destination, Standalone):
+            raise BridgeError(
+                "REMOTE_DESTINATION_MISMATCH",
+                "Approved destination requires a remote configuration; no work was sent.",
+            )
+        elif args.command == "submit":
+            expected_destination = manifest_destination
         dispatch_batch = _load_dispatch_batch(args) if args.command == "dispatch" else None
-        dispatcher = runtime.select_dispatcher(config)
+        dispatcher = runtime.select_dispatcher(
+            config, config_path=config_path, expected_destination=expected_destination,
+        )
         if args.command == "dispatcher":
             dispatcher_server(dispatcher).run(transport="stdio")
         elif dispatch_batch is not None:

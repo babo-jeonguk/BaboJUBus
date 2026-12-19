@@ -1,0 +1,1676 @@
+import asyncio
+import hashlib
+import json
+import os
+import socket
+import sqlite3
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from contextlib import asynccontextmanager, closing
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+import httpx2
+from mcp import Client, StdioServerParameters
+from mcp.client.streamable_http import streamable_http_client
+
+from babojubus import _notifications, remote, runtime
+from babojubus._encoding import MAX_WORK_RESPONSE_BYTES, load_unique_json
+from babojubus._hub_nodes import PROTOCOL_VERSION, HubNodes
+from babojubus._hub_storage import generate_hub_key
+from babojubus._remote_dispatcher import RemoteDispatcher
+from babojubus._storage import open_hub
+from babojubus.config import Config
+from babojubus.dispatcher import Dispatcher
+from babojubus.doorbell import Doorbell
+from babojubus.errors import BridgeError, BridgeRejection, PublicBridgeError
+from babojubus.manifest import (
+    MANIFEST_NAME,
+    Remote,
+    Standalone,
+    create_manifest,
+    load_approved_manifest,
+)
+from babojubus.mcp_events import EventSubscriptions
+from babojubus.queue import HubQueue, Result, Task, admit_batch
+
+from test_hub_nodes import (
+    ROOT, WORKER_TOKEN, _certificates, _credential, _free_port, _run_cli,
+    _write_config, _write_private,
+)
+from test_mcp_events import URL, ScriptedCallback, signing_secret
+
+
+def make_task(marker: str) -> Task:
+    return Task(
+        task_version=2, project="Hub remote",
+        instruction=f"Review the supplied file for {marker}.",
+        model="gpt-6.3-astra", effort="high", allowed_paths=["main.py"],
+        artifacts={"main.py": f"value = {marker!r}\n"},
+    )
+
+
+def make_result(marker: str) -> Result:
+    return Result(
+        outcome="completed", body=f"Findings: {marker}.",
+        model="gpt-6.3-astra", effort="high", run_reference=f"run-{marker}",
+    )
+
+
+def make_work(root: Path, name: str, task: Task):
+    work = root / name
+    work.mkdir(mode=0o700)
+    os.chmod(work, 0o700)
+    path = work / "task-1.json"
+    _write_private(path, task.model_dump_json())
+    return work, path
+
+
+@unittest.skipUnless(os.name == "posix", "POSIX private workspace verification")
+class RemoteManifestTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        os.chmod(self.root, 0o700)
+        self.config_path = self.root / "remote.json"
+        _write_config(self.config_path, {
+            "mode": "remote",
+            "remote": {
+                "origin": "https://hub.example.test",
+                "credential_file": "credential.json",
+            },
+        })
+        self.config = Config.load(self.config_path)
+        remote._persist_credential(
+            self.config, self.config_path, origin="https://hub.example.test",
+            hub_id="hub_one", node_id="node_one", credential=_credential("A"),
+            replacing=False,
+        )
+        self.work, self.task_path = make_work(self.root, "work", make_task("one"))
+
+    def test_manifest_binds_enrolled_destination_offline_and_rejects_changes(self):
+        created = create_manifest(
+            self.work, cli=sys.executable, config=str(self.config_path),
+            batch_id="batch", worker="dot", channel="none", tasks=[self.task_path],
+        )
+        manifest = json.loads((self.work / MANIFEST_NAME).read_text(encoding="utf-8"))
+        self.assertEqual(manifest["version"], 3)
+        self.assertEqual(manifest["destination"], {
+            "kind": "remote", "origin": "https://hub.example.test",
+            "hub_id": "hub_one", "node_id": "node_one",
+            "protocol_version": PROTOCOL_VERSION,
+        })
+        self.assertNotIn(_credential("A"), (self.work / MANIFEST_NAME).read_text(encoding="utf-8"))
+
+        # Dry-run verification is offline: no network work calls and no source reopen after load.
+        with patch.object(remote, "work_call", side_effect=AssertionError("network during verification")):
+            approved = load_approved_manifest(
+                self.work, created["sha256"], cli=sys.executable, config=str(self.config_path),
+                batch_id="batch", worker="dot", channel="none",
+            )
+        self.assertEqual(approved.bindings.destination, Remote(
+            "https://hub.example.test", "hub_one", "node_one", PROTOCOL_VERSION,
+        ))
+        self.assertEqual(approved.tasks, (make_task("one"),))
+        self.assertEqual(len(approved.tasks), 1)
+
+        # Rotation for the same Hub/node changes only the bearer, not the destination.
+        remote._persist_credential(
+            self.config, self.config_path, origin="https://hub.example.test",
+            hub_id="hub_one", node_id="node_one", credential=_credential("B"),
+            replacing=True,
+        )
+        self.assertEqual(load_approved_manifest(
+            self.work, created["sha256"], cli=sys.executable, config=str(self.config_path),
+            batch_id="batch", worker="dot", channel="none",
+        ).bindings.destination, approved.bindings.destination)
+
+        # Reenrollment under another node ID at the same path changes the destination.
+        remote._persist_credential(
+            self.config, self.config_path, origin="https://hub.example.test",
+            hub_id="hub_one", node_id="node_two", credential=_credential("C"),
+            replacing=True,
+        )
+        with self.assertRaisesRegex(ValueError, "does not match the currently enrolled"):
+            load_approved_manifest(
+                self.work, created["sha256"], cli=sys.executable, config=str(self.config_path),
+                batch_id="batch", worker="dot", channel="none",
+            )
+        with self.assertRaisesRegex(BridgeError, "does not match the expected destination"):
+            runtime.select_dispatcher(
+                self.config, config_path=self.config_path,
+                expected_destination=approved.bindings.destination,
+            )
+
+        # Legacy v2 manifests stay valid only for standalone configurations.
+        legacy = manifest.copy()
+        legacy["version"] = 2
+        legacy.pop("destination")
+        raw = (json.dumps(legacy, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode()
+        (self.work / MANIFEST_NAME).write_bytes(raw)
+        digest = hashlib.sha256(raw).hexdigest()
+        with self.assertRaisesRegex(ValueError, "fresh destination-bound manifest"):
+            load_approved_manifest(
+                self.work, digest, cli=sys.executable, config=str(self.config_path),
+                batch_id="batch", worker="dot", channel="none",
+            )
+
+    def test_cli_remote_dry_run_is_offline_and_stops_on_changed_destination(self):
+        created = create_manifest(
+            self.work, cli=sys.executable, config=str(self.config_path),
+            batch_id="batch", worker="dot", channel="none", tasks=[self.task_path],
+        )
+        argv = (
+            "submit", "batch", "--worker", "dot", "--channel", "none",
+            "--cli", sys.executable, "--work", str(self.work),
+            "--approved-sha256", created["sha256"], "--dry-run",
+        )
+        dry = _run_cli(self.config_path, *argv)
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        dry_output = json.loads(dry.stdout)
+        self.assertEqual(dry_output["tasks"], [make_task("one").model_dump()])
+        self.assertEqual(dry_output["send_args"]["destination"], {
+            "kind": "remote", "origin": "https://hub.example.test",
+            "hub_id": "hub_one", "node_id": "node_one",
+            "protocol_version": PROTOCOL_VERSION,
+        })
+        self.assertFalse((self.root / "state.sqlite3").exists())
+        bad = _run_cli(
+            self.config_path, "submit", "batch", "--worker", "dot", "--channel", "none",
+            "--cli", sys.executable, "--work", str(self.work),
+            "--approved-sha256", "0" * 64, "--dry-run",
+        )
+        self.assertEqual(bad.returncode, 2)
+        self.assertIn("Approved manifest SHA-256 does not match", bad.stderr)
+
+        remote._persist_credential(
+            self.config, self.config_path, origin="https://hub.example.test",
+            hub_id="hub_one", node_id="node_two", credential=_credential("D"),
+            replacing=True,
+        )
+        changed = _run_cli(self.config_path, *argv)
+        self.assertEqual(changed.returncode, 2)
+        self.assertIn("does not match the currently enrolled", changed.stderr)
+        self.assertFalse((self.root / "state.sqlite3").exists())
+
+
+class HubWorkRequestTests(unittest.TestCase):
+    origin = "https://hub.example.test"
+    destination = {
+        "kind": "remote", "origin": origin, "hub_id": "hub_one",
+        "node_id": "node_one", "protocol_version": PROTOCOL_VERSION,
+    }
+
+    class Nodes:
+        def __init__(self):
+            self.origin = HubWorkRequestTests.origin
+            self.hub_id = "hub_one"
+            self.writes = []
+
+        def authenticate(self, token):
+            from types import SimpleNamespace
+            if token != "node-token":
+                raise ValueError("invalid")
+            return SimpleNamespace(node_id="node_one", protocol_version=PROTOCOL_VERSION)
+
+        def queue_for(self, principal, lease, *, clock):
+            writes = self.writes
+
+            class Queue:
+                def enqueue_admitted(self, *args, **kwargs):
+                    writes.append(("enqueue_admitted", args, kwargs))
+                    return "notification"
+
+                def ring(self, *args, **kwargs):
+                    writes.append(("ring", args, kwargs))
+                    return "notification"
+
+                def change(self, *args, **kwargs):
+                    writes.append(("change", args, kwargs))
+                    return ["notification"]
+
+                def status(self, *args, **kwargs):
+                    writes.append(("status", args, kwargs))
+                    return {}
+
+            return Queue()
+
+    @staticmethod
+    def _request(operation, document):
+        from starlette.requests import Request
+        path = remote.WORK_PATHS[operation]
+        body = json.dumps(document, ensure_ascii=True).encode("ascii")
+        delivered = False
+
+        async def receive():
+            nonlocal delivered
+            if delivered:
+                return {"type": "http.disconnect"}
+            delivered = True
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        return Request({
+            "type": "http", "http_version": "1.1", "method": "POST", "scheme": "https",
+            "path": path, "raw_path": path.encode(), "query_string": b"", "root_path": "",
+            "headers": [
+                (b"host", b"hub.example.test"),
+                (b"authorization", b"Bearer node-token"),
+            ],
+            "client": ("127.0.0.1", 1234), "server": ("127.0.0.1", 8743),
+        }, receive)
+
+    def _routes(self, nodes):
+        from types import SimpleNamespace
+        from babojubus.server import hub_work_routes
+        return {
+            route.path: route.endpoint for route in hub_work_routes(
+                SimpleNamespace(nodes=nodes, clock=time.time),
+                Config(workers={"dot": {}}),
+            )
+        }
+
+    def test_deeply_nested_malformed_work_request_is_rejected_before_queue(self):
+        nodes = self.Nodes()
+        route = self._routes(nodes)[remote.WORK_PATHS["submit"]]
+        body = b'{"batch_id":"b","nested":' + b"[" * 20000 + b"]" * 20000 + b"}"
+        delivered = False
+
+        async def receive():
+            nonlocal delivered
+            if delivered:
+                return {"type": "http.disconnect"}
+            delivered = True
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        from starlette.requests import Request
+        request = Request({
+            "type": "http", "http_version": "1.1", "method": "POST", "scheme": "https",
+            "path": remote.WORK_PATHS["submit"], "raw_path": remote.WORK_PATHS["submit"].encode(),
+            "query_string": b"", "root_path": "",
+            "headers": [
+                (b"host", b"hub.example.test"),
+                (b"authorization", b"Bearer node-token"),
+            ],
+            "client": ("127.0.0.1", 1234), "server": ("127.0.0.1", 8743),
+        }, receive)
+        response = asyncio.run(route(request))
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(json.loads(response.body)["error"]["code"], "INVALID_REQUEST")
+        self.assertEqual(nodes.writes, [])
+
+    def test_malformed_task_strings_are_rejected_as_invalid_tasks(self):
+        task_document = json.loads(make_task("one").model_dump_json())
+        task_document["project"] = "\ud800"
+        malformed_tasks = (
+            json.dumps(task_document, ensure_ascii=False),
+            "[" * 20000 + "]" * 20000,
+        )
+        nodes = self.Nodes()
+        endpoint = self._routes(nodes)[remote.WORK_PATHS["submit"]]
+
+        async def exercise():
+            for raw_task in malformed_tasks:
+                response = await endpoint(self._request("submit", {
+                    "destination": self.destination, "batch_id": "b",
+                    "worker": "dot", "channel": "none", "tasks": [raw_task],
+                }))
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(json.loads(response.body)["error"]["code"], "INVALID_TASK")
+
+        asyncio.run(exercise())
+        self.assertEqual(nodes.writes, [])
+
+    def test_malformed_request_field_strings_are_rejected_before_writes(self):
+        valid_task = make_task("one").model_dump_json()
+        malformed = "bad\ud800"
+        base = {
+            "submit": {
+                "batch_id": "b", "worker": "dot", "channel": "none", "tasks": [valid_task],
+            },
+            "status": {"batch_id": "b"},
+            "ring": {
+                "batch_id": "b", "worker": "dot", "request_id": "r", "channel": "none",
+            },
+            "instruction": {"task_id": "t", "request_id": "r", "instruction": "hi"},
+            "reassign": {"task_id": "t", "request_id": "r", "worker": "dot"},
+        }
+        text_fields = {
+            "submit": ("batch_id", "worker", "channel"),
+            "status": ("batch_id",),
+            "ring": ("batch_id", "worker", "request_id", "channel"),
+            "instruction": ("task_id", "request_id", "instruction"),
+            "reassign": ("task_id", "request_id", "worker"),
+        }
+        cases = [
+            (operation, {**base[operation], field: malformed})
+            for operation, fields in text_fields.items()
+            for field in fields
+        ]
+        cases.extend(
+            ("status", {"batch_id": "b", "destination": {
+                **self.destination, field: malformed,
+            }})
+            for field in ("kind", "origin", "hub_id", "node_id")
+        )
+        nodes = self.Nodes()
+        routes = self._routes(nodes)
+
+        async def exercise():
+            for operation, document in cases:
+                with self.subTest(operation=operation, document_keys=tuple(document)):
+                    body = {"destination": self.destination, **document}
+                    response = await routes[remote.WORK_PATHS[operation]](
+                        self._request(operation, body),
+                    )
+                    self.assertEqual(response.status_code, 400)
+                    self.assertEqual(
+                        json.loads(response.body)["error"]["code"], "INVALID_REQUEST",
+                    )
+
+        asyncio.run(exercise())
+        self.assertEqual(nodes.writes, [])
+
+
+class RemoteHubIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        os.chmod(self.root, 0o700)
+        generate_hub_key(self.root / "hub.key")
+        self.ca_cert, self.cert_pem, self.key_pem = _certificates(self.root)
+        self.port = _free_port()
+        self.origin = f"https://127.0.0.1:{self.port}"
+        self.hub_config_path = self.root / "hub.json"
+        _write_config(self.hub_config_path, {
+            "mode": "hub", "database": "hub.sqlite3",
+            "workers": {"dot": {"token_env": "HUB_TEST_DOT_TOKEN"}},
+            "hub": {
+                "origin": self.origin, "key_file": "hub.key",
+                "listen": {
+                    "mode": "direct-tls", "host": "127.0.0.1", "port": self.port,
+                    "tls": {"cert_file": "tls.crt", "key_file": "tls.key"},
+                },
+            },
+        })
+        self.env = os.environ.copy()
+        self.env["HUB_TEST_DOT_TOKEN"] = WORKER_TOKEN
+        self.process = None
+
+    def tearDown(self):
+        self._stop_hub()
+
+    def _start_hub(self):
+        self.process = subprocess.Popen(
+            [sys.executable, "-m", "babojubus", "--config", str(self.hub_config_path), "hub", "start"],
+            cwd=ROOT, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            if self.process.poll() is not None:
+                out, err = self.process.communicate()
+                self.fail(f"Hub exited early: {out}\n{err}")
+            try:
+                with __import__("socket").create_connection(("127.0.0.1", self.port), timeout=0.2):
+                    break
+            except OSError:
+                time.sleep(0.05)
+        else:
+            self.fail("Hub did not start listening")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            result = _run_cli(self.hub_config_path, "hub", "status")
+            if result.returncode == 0 and json.loads(result.stdout)["ready"]:
+                return
+            time.sleep(0.05)
+        self.fail("Hub did not publish ready status")
+
+    def _stop_hub(self):
+        if self.process is None:
+            return
+        process, self.process = self.process, None
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.communicate(timeout=8)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate()
+        else:
+            process.communicate()
+
+    def _remote_config(self, name: str):
+        directory = self.root / name
+        directory.mkdir(mode=0o700)
+        os.chmod(directory, 0o700)
+        config = directory / "config.json"
+        _write_config(config, {"mode": "remote", "remote": {
+            "origin": self.origin, "ca_file": "../ca.crt", "credential_file": "credential.json",
+        }})
+        return config, directory / "credential.json"
+
+    def _invite(self, name: str) -> str:
+        output = self.root / name
+        result = _run_cli(self.hub_config_path, "hub", "invite", "--ttl", "120", "--output", str(output))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return output.read_text(encoding="utf-8").strip()
+
+    def _connect(self, config: Path, invitation: str):
+        result = _run_cli(config, "remote", "connect", stdin=invitation + "\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    @asynccontextmanager
+    async def worker_client(self):
+        ssl_context = ssl.create_default_context(cafile=str(self.root / "ca.crt"))
+
+        @asynccontextmanager
+        async def transport():
+            async with httpx2.AsyncClient(
+                base_url=self.origin, verify=ssl_context, trust_env=False, follow_redirects=False,
+                headers={"Authorization": f"Bearer {WORKER_TOKEN}"}, timeout=15,
+            ) as http:
+                async with streamable_http_client(self.origin + "/mcp", http_client=http) as streams:
+                    yield streams
+
+        async with Client(transport(), mode="legacy") as worker:
+            yield worker
+
+    def _stdio_params(self, config: Path):
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(ROOT) + os.pathsep + env.get("PYTHONPATH", "")
+        return StdioServerParameters(
+            command=sys.executable,
+            args=["-m", "babojubus", "--config", str(config), "dispatcher"],
+            cwd=str(ROOT), env=env,
+        )
+
+    async def test_two_clients_same_batch_worker_offline_and_owner_results(self):
+        self._start_hub()
+        connected_a = self._connect(self._remote_config("node-a")[0], self._invite("invite-a.txt"))
+        config_b, _ = self._remote_config("node-b")
+        connected_b = self._connect(config_b, self._invite("invite-b.txt"))
+        config_a = self.root / "node-a" / "config.json"
+
+        task_a, task_b = make_task("A-mark"), make_task("B-mark")
+        work_a, path_a = make_work(self.root, "work-a", task_a)
+        work_b, path_b = make_work(self.root, "work-b", task_b)
+
+        # Client A approves a destination-bound manifest and submits via CLI.
+        manifest_a = json.loads(_run_cli(
+            config_a, "manifest", "--work", str(work_a), "--cli", sys.executable,
+            "--batch-id", "shared", "--worker", "dot", "--channel", "none",
+            "--task", str(path_a),
+        ).stdout)
+        submitted_a = _run_cli(
+            config_a, "submit", "shared", "--worker", "dot", "--channel", "none",
+            "--cli", sys.executable, "--work", str(work_a),
+            "--approved-sha256", manifest_a["sha256"],
+        )
+        self.assertEqual(submitted_a.returncode, 0, submitted_a.stderr)
+        sent_a = json.loads(submitted_a.stdout)
+        self.assertEqual(sent_a["batch_id"], "shared")
+        self.assertIn(sent_a["notification"]["state"], {"pending", "disabled", "sending"})
+
+        # Client B submits with the same local batch ID over stdio MCP, then goes offline.
+        async with Client(self._stdio_params(config_b), mode="legacy") as client_b:
+            sent_b = await client_b.call_tool("bridge_batch_send", {
+                "batch_id": "shared", "worker": "dot",
+                "tasks": [task_b.model_dump(mode="json")], "channel": "none",
+            })
+            self.assertFalse(sent_b.is_error)
+            self.assertEqual(sent_b.structured_content["batch_id"], "shared")
+            self.assertNotEqual(
+                sent_b.structured_content["notification"]["id"], sent_a["notification"]["id"],
+            )
+
+        # Distinct Hub-owned task IDs remain hidden behind each client's local ID.
+        status_a = json.loads(_run_cli(config_a, "status", "shared").stdout)
+        task_id_a = status_a["tasks"][0]["task_id"]
+        status_b = json.loads(_run_cli(config_b, "status", "shared").stdout)
+        task_id_b = status_b["tasks"][0]["task_id"]
+        self.assertNotEqual(task_id_a, task_id_b)
+        self.assertEqual(status_a["batch_id"], "shared")
+        self.assertEqual(status_b["batch_id"], "shared")
+        self.assertNotEqual(status_a["notifications"][0]["id"], status_b["notifications"][0]["id"])
+
+        # Cross-node and unknown identifiers are indistinguishable for reads.
+        foreign = _run_cli_error(config_b, "status", task_id_a.rsplit(":", 1)[0])
+        unknown = _run_cli_error(config_b, "status", "missing-batch")
+        self.assertEqual(foreign, unknown)
+        self.assertEqual(foreign["error"]["code"], "UNKNOWN_BATCH")
+        self.assertEqual(
+            _run_cli_error(config_a, "status", task_id_b.rsplit(":", 1)[0]),
+            _run_cli_error(config_a, "status", "missing-batch"),
+        )
+
+        # Forged owner fields and destination mismatches have no effects.
+        ssl_context = ssl.create_default_context(cafile=str(self.root / "ca.crt"))
+        credential_a = remote._read_credential(Config.load(config_a), config_a).credential
+        destination_a = remote.bound_destination(Config.load(config_a), config_a)
+        forged_task = make_task("forged")
+        forged_body = {
+            "destination": destination_a.public(), "batch_id": "forged",
+            "worker": "dot", "channel": "none",
+            "tasks": list(admit_batch("forged", [forged_task]).payloads),
+        }
+        async with httpx2.AsyncClient(
+            verify=ssl_context, trust_env=False, follow_redirects=False, timeout=15,
+        ) as http:
+            headers = {"Authorization": f"Bearer {credential_a}", "Content-Type": "application/json"}
+            rejected = await http.post(
+                self.origin + remote.WORK_PATHS["submit"], headers=headers,
+                json={**forged_body, "owner": connected_b["node_id"]},
+            )
+            self.assertEqual(rejected.status_code, 400)
+            mismatch = await http.post(
+                self.origin + remote.WORK_PATHS["submit"], headers=headers,
+                json={**forged_body, "destination": {
+                    **destination_a.public(), "node_id": connected_b["node_id"],
+                }},
+            )
+            self.assertEqual(mismatch.status_code, 409)
+            wrong_hub = await http.post(
+                self.origin + remote.WORK_PATHS["submit"], headers=headers,
+                json={**forged_body, "destination": {
+                    **destination_a.public(), "hub_id": "hub_other",
+                }},
+            )
+            self.assertEqual(wrong_hub.status_code, 409)
+        self.assertEqual(
+            _run_cli_error(config_a, "status", "forged")["error"]["code"], "UNKNOWN_BATCH",
+        )
+
+        # Worker completes both while clients retain only local projections.
+        async with self.worker_client() as worker:
+            claimed = await worker.call_tool("bridge_claim_tasks", {"limit": 2})
+            self.assertFalse(claimed.is_error)
+            claims = claimed.structured_content["tasks"]
+            self.assertEqual(len(claims), 2)
+            by_instruction = {}
+            for claim in claims:
+                read = await worker.call_tool("bridge_get_task", {
+                    "task_id": claim["task_id"], "claim_token": claim["claim_token"],
+                })
+                self.assertFalse(read.is_error)
+                by_instruction[read.structured_content["instruction"]] = claim
+            claim_a = next(value for key, value in by_instruction.items() if "A-mark" in key)
+            claim_b = next(value for key, value in by_instruction.items() if "B-mark" in key)
+            for claim, marker in ((claim_a, "res-a"), (claim_b, "res-b")):
+                progress = await worker.call_tool("bridge_report_progress", {
+                    "task_id": claim["task_id"], "claim_token": claim["claim_token"],
+                    "progress": f"working {marker}",
+                })
+                self.assertFalse(progress.is_error)
+                submitted = await worker.call_tool("bridge_submit_result", {
+                    "task_id": claim["task_id"], "claim_token": claim["claim_token"],
+                    "revision": claim["revision"],
+                    "result": make_result(marker).model_dump(mode="json"),
+                })
+                self.assertFalse(submitted.is_error)
+                self.assertEqual(submitted.structured_content["state"], "completed")
+
+        final_a = json.loads(_run_cli(config_a, "status", "shared").stdout)
+        final_b = json.loads(_run_cli(config_b, "status", "shared").stdout)
+        self.assertEqual(final_a["tasks"][0]["result"]["body"], "Findings: res-a.")
+        self.assertEqual(final_b["tasks"][0]["result"]["body"], "Findings: res-b.")
+        self.assertEqual((final_a["tasks"][0]["state"], final_b["tasks"][0]["state"]),
+                         ("completed", "completed"))
+
+        # Follow-ups remain owner-scoped with reused request IDs and replay after offline retry.
+        second_a, second_b = make_task("A-two"), make_task("B-two")
+        self.assertEqual(_run_cli(
+            config_a, "dispatch", "follow", "--worker", "dot", "--channel", "none",
+            stdin=second_a.model_dump_json(),
+        ).returncode, 0)
+        self.assertEqual(_run_cli(
+            config_b, "dispatch", "follow", "--worker", "dot", "--channel", "none",
+            stdin=second_b.model_dump_json(),
+        ).returncode, 0)
+        follow_a = json.loads(_run_cli(config_a, "status", "follow").stdout)
+        follow_b = json.loads(_run_cli(config_b, "status", "follow").stdout)
+        id_a, id_b = follow_a["tasks"][0]["task_id"], follow_b["tasks"][0]["task_id"]
+        self.assertNotEqual(id_a, id_b)
+        # Both clients use the same request_id for their own tasks; foreign targeting is rejected.
+        ring_a = json.loads(_run_cli(
+            config_a, "dispatch", "follow", "--worker", "dot", "--channel", "none",
+            stdin=second_a.model_dump_json(),
+        ).stdout)
+        self.assertEqual(ring_a["batch_id"], "follow")
+        # Instruction and reassignment through stdio MCP stay owner-scoped.
+        async with Client(self._stdio_params(config_a), mode="legacy") as client_a:
+            reminder_a = await client_a.call_tool("bridge_ring_doorbell", {
+                "batch_id": "follow", "worker": "dot", "request_id": "remind-a", "channel": "none",
+            })
+            self.assertFalse(reminder_a.is_error)
+            reminder_replay = await client_a.call_tool("bridge_ring_doorbell", {
+                "batch_id": "follow", "worker": "dot", "request_id": "remind-a", "channel": "none",
+            })
+            self.assertFalse(reminder_replay.is_error)
+            self.assertEqual(
+                reminder_replay.structured_content["id"], reminder_a.structured_content["id"],
+            )
+            updated_a = await client_a.call_tool("bridge_add_instruction", {
+                "task_id": id_a, "request_id": "same-change", "instruction": "A guidance.",
+            })
+            self.assertFalse(updated_a.is_error)
+            replay_a = await client_a.call_tool("bridge_add_instruction", {
+                "task_id": id_a, "request_id": "same-change", "instruction": "A guidance.",
+            })
+            self.assertFalse(replay_a.is_error)
+            self.assertEqual(
+                replay_a.structured_content["notifications"][0]["id"],
+                updated_a.structured_content["notifications"][0]["id"],
+            )
+            foreign_change = await client_a.call_tool("bridge_add_instruction", {
+                "task_id": id_b, "request_id": "same-change", "instruction": "A guidance.",
+            })
+            self.assertTrue(foreign_change.is_error)
+            moved_a = await client_a.call_tool("bridge_reassign_task", {
+                "task_id": id_a, "request_id": "move-one", "worker": "dot",
+            })
+            self.assertTrue(moved_a.is_error)  # same worker rejected
+        updated_b = _run_cli_data(config_b, "status", "follow")
+        self.assertEqual(updated_b["tasks"][0]["revision"], 1)
+        # The same change request ID remains available in the other owner's namespace.
+        async with Client(self._stdio_params(config_b), mode="legacy") as client_b:
+            updated_b_call = await client_b.call_tool("bridge_add_instruction", {
+                "task_id": id_b, "request_id": "same-change", "instruction": "B guidance.",
+            })
+            self.assertFalse(updated_b_call.is_error)
+        self.assertNotEqual(
+            updated_b_call.structured_content["notifications"][0]["id"],
+            updated_a.structured_content["notifications"][0]["id"],
+        )
+        updated_b = _run_cli_data(config_b, "status", "follow")
+        self.assertEqual(updated_b["tasks"][0]["revision"], 2)
+
+        # Restart preserves identity, work ownership and results.
+        self._stop_hub()
+        self._start_hub()
+        restarted_a = _run_cli_data(config_a, "status", "follow")
+        restarted_b = _run_cli_data(config_b, "status", "follow")
+        self.assertEqual(restarted_a["tasks"][0]["revision"], 2)
+        self.assertEqual(restarted_b["tasks"][0]["revision"], 2)
+        self.assertEqual(_run_cli(config_b, "remote", "status").returncode, 0)
+
+
+def _run_cli_data(config: Path, *args: str):
+    result = _run_cli(config, *args)
+    if result.returncode != 0:
+        raise AssertionError(result.stderr)
+    return json.loads(result.stdout)
+
+
+def _run_cli_error(config: Path, *args: str):
+    result = subprocess.run(
+        [sys.executable, "-m", "babojubus", "--json-errors", "--config", str(config), *args],
+        cwd=ROOT, capture_output=True, text=True, timeout=30,
+    )
+    if result.returncode != 2:
+        raise AssertionError(result.stdout + result.stderr)
+    return json.loads(result.stderr)
+
+
+class _WorkFakeHandler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        return
+
+    def _respond(self, status, payload=None, *, content_type="application/json"):
+        body = json.dumps(payload).encode() if payload is not None else b""
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except OSError:
+            pass
+
+    def do_GET(self):
+        self.server.requests.append(("GET", self.path, dict(self.headers), b""))
+        mode = self.server.mode
+        if mode == "auth_reject":
+            self._respond(401, {"error": {"code": "NODE_AUTH_REQUIRED", "message": "no"}})
+            return
+        self._respond(200, {
+            "hub_id": "hub_one", "origin": self.server.origin,
+            "node_id": "node_one", "protocol_version": PROTOCOL_VERSION,
+        })
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(length)
+        self.server.requests.append(("POST", self.path, dict(self.headers), body))
+        mode = self.server.mode
+        if mode == "redirect":
+            self.send_response(302)
+            self.send_header("Location", self.server.origin + "/hub/v1/work/submit")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if mode == "reject":
+            self._respond(409, {"error": {
+                "code": "BATCH_CONFLICT", "message": "response-secret-marker",
+            }})
+            return
+        if mode == "server_error":
+            self._respond(500, {"error": {
+                "code": "HUB_ERROR", "message": "response-secret-marker",
+            }})
+            return
+        if mode == "invalid_json":
+            raw = b'{"batch_id": "b",'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+        if mode == "deep_json":
+            raw = b'{"batch_id": "b", "nested": ' + b"[" * 20000 + b"]" * 20000 + b"}"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+        if mode == "invalid_schema":
+            self._respond(200, {"batch_id": "b"})
+            return
+        if mode == "empty_status":
+            self._respond(200, {"batch_id": "b", "tasks": [], "notifications": []})
+            return
+        if mode == "drop":
+            self.close_connection = True
+            return
+        self._respond(200, {
+            "batch_id": "b",
+            "notification": {"id": "notice-1", "state": "pending", "detail": None},
+        })
+
+
+class RemoteWorkClientTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        os.chmod(self.root, 0o700)
+        _certificates(self.root)
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), _WorkFakeHandler)
+        self.server.origin = f"https://127.0.0.1:{self.server.server_address[1]}"
+        self.server.mode = "ok"
+        self.server.requests = []
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.load_cert_chain(str(self.root / "tls.crt"), str(self.root / "tls.key"))
+        self.server.socket = context.wrap_socket(self.server.socket, server_side=True)
+        thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        thread.start()
+
+        def stop():
+            self.server.shutdown()
+            self.server.server_close()
+            thread.join(timeout=5)
+
+        self.addCleanup(stop)
+        self.config_path = self.root / "remote.json"
+        self._write_remote_config("ca.crt")
+        self.config = Config.load(self.config_path)
+        remote._persist_credential(
+            self.config, self.config_path, origin=self.server.origin,
+            hub_id="hub_one", node_id="node_one", credential=_credential("W"),
+            replacing=False,
+        )
+        self.destination = remote.bound_destination(self.config, self.config_path)
+        self.batch = admit_batch("b", [make_task("client")])
+        self.body = {
+            "batch_id": "b", "worker": "dot", "channel": "none",
+            "tasks": list(self.batch.payloads),
+        }
+
+    def _write_remote_config(self, ca: str, credential_file: str = "credential.json"):
+        _write_config(self.config_path, {"mode": "remote", "remote": {
+            "origin": self.server.origin, "ca_file": ca, "credential_file": credential_file,
+        }})
+
+    def test_work_call_confirms_live_identity_encodes_bounded_fields_and_classifies_outcomes(self):
+        payload = remote.work_call(
+            self.config, self.config_path, self.destination, "submit", self.body,
+        )
+        self.assertEqual(payload["batch_id"], "b")
+        self.assertEqual([request[0] for request in self.server.requests], ["GET", "POST"])
+        _, path, headers, raw = self.server.requests[-1]
+        self.assertEqual(path, remote.WORK_PATHS["submit"])
+        self.assertEqual(headers["Authorization"], f"Bearer {_credential('W')}")
+        document = load_unique_json(raw.decode("utf-8"), document="body")
+        self.assertEqual(set(document), {"destination", "batch_id", "worker", "channel", "tasks"})
+        self.assertNotIn(_credential("W"), raw.decode("utf-8"))
+        self.assertNotIn(str(self.root / "work"), raw.decode("utf-8"))
+
+        # The local binding and body bounds are checked before any network request.
+        self.server.requests.clear()
+        with self.assertRaises(PublicBridgeError) as caught:
+            remote.work_call(
+                self.config, self.config_path,
+                Remote(self.server.origin, "hub_one", "node_two", PROTOCOL_VERSION),
+                "submit", self.body,
+            )
+        self.assertEqual(caught.exception.code, "REMOTE_DESTINATION_MISMATCH")
+        self.assertEqual(self.server.requests, [])
+
+        with self.assertRaises(PublicBridgeError) as caught:
+            remote.work_call(
+                self.config, self.config_path, self.destination, "submit",
+                {**self.body, "artifact_marker": "secret"},
+            )
+        self.assertEqual(caught.exception.code, "REMOTE_BODY_INVALID")
+        with self.assertRaises(PublicBridgeError) as caught:
+            remote.work_call(
+                self.config, self.config_path, self.destination, "submit",
+                {**self.body, "tasks": ["contains " + _credential("W")]},
+            )
+        self.assertEqual(caught.exception.code, "REMOTE_BODY_INVALID")
+        self.assertEqual(self.server.requests, [])
+
+        # Invalid/missing/truncated committed responses are outcome unknown, not rejection.
+        for mode in ("invalid_json", "deep_json", "server_error", "drop"):
+            with self.subTest(mode=mode):
+                self.server.requests.clear()
+                self.server.mode = mode
+                with self.assertRaises(remote.RemoteOutcomeUnknown) as caught:
+                    remote.work_call(
+                        self.config, self.config_path, self.destination, "submit", self.body,
+                    )
+                self.assertEqual(caught.exception.code, "REMOTE_OUTCOME_UNKNOWN")
+                self.assertIn("batch b", str(caught.exception))
+                self.assertIn("same batch ID", str(caught.exception))
+                self.assertNotIn("response-secret-marker", str(caught.exception))
+                self.assertEqual([request[0] for request in self.server.requests], ["GET", "POST"])
+
+        self.server.mode = "invalid_schema"
+        dispatcher = RemoteDispatcher(self.config, self.config_path, self.destination)
+        with self.assertRaises(remote.RemoteOutcomeUnknown) as caught:
+            asyncio.run(dispatcher.batch_send("b", "dot", [make_task("client")], channel="none"))
+        self.assertEqual(caught.exception.code, "REMOTE_OUTCOME_UNKNOWN")
+
+        # Authoritative rejection is distinct and never echoes response text.
+        self.server.mode = "reject"
+        with self.assertRaises(PublicBridgeError) as caught:
+            remote.work_call(
+                self.config, self.config_path, self.destination, "submit", self.body,
+            )
+        self.assertEqual(caught.exception.code, "BATCH_CONFLICT")
+        self.assertNotIn("response-secret-marker", str(caught.exception))
+        self.assertNotIsInstance(caught.exception, remote.RemoteOutcomeUnknown)
+
+        # Redirects are refused without following or resending.
+        self.server.requests.clear()
+        self.server.mode = "redirect"
+        with self.assertRaises(PublicBridgeError) as caught:
+            remote.work_call(
+                self.config, self.config_path, self.destination, "submit", self.body,
+            )
+        self.assertEqual(caught.exception.code, "REMOTE_REDIRECTED")
+        self.assertEqual(len(self.server.requests), 2)
+
+    def test_empty_status_projection_is_rejected(self):
+        dispatcher = RemoteDispatcher(self.config, self.config_path, self.destination)
+        self.server.mode = "empty_status"
+        with self.assertRaises(PublicBridgeError) as caught:
+            dispatcher.batch_status("b", wait=1)
+        self.assertEqual(caught.exception.code, "REMOTE_HUB_ERROR")
+        self.assertIn("invalid status response", str(caught.exception))
+        self.assertEqual([request[0] for request in self.server.requests], ["GET", "POST"])
+
+    def test_remote_mcp_batch_send_schema_and_destination_check(self):
+        from babojubus.server import dispatcher_server
+
+        dispatcher = RemoteDispatcher(self.config, self.config_path, self.destination)
+        task = make_task("client")
+
+        async def exercise():
+            async with Client(dispatcher_server(dispatcher), mode="legacy") as client:
+                tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+                schema = tools["bridge_batch_send"].input_schema
+                self.assertIn("destination", schema["properties"])
+                self.assertNotIn("destination", schema.get("required", []))
+                self.server.requests.clear()
+                mismatched = await client.call_tool("bridge_batch_send", {
+                    "batch_id": "b", "worker": "dot", "tasks": [task.model_dump(mode="json")],
+                    "channel": "none",
+                    "destination": {**self.destination.public(), "node_id": "node_two"},
+                })
+                self.assertTrue(mismatched.is_error)
+                self.assertIn("pinned remote destination", mismatched.content[0].text)
+                self.assertEqual(self.server.requests, [])
+                matched = await client.call_tool("bridge_batch_send", {
+                    "batch_id": "b", "worker": "dot", "tasks": [task.model_dump(mode="json")],
+                    "channel": "none", "destination": self.destination.public(),
+                })
+                self.assertFalse(matched.is_error)
+                self.assertEqual(matched.structured_content["batch_id"], "b")
+                self.assertEqual([request[0] for request in self.server.requests], ["GET", "POST"])
+
+        asyncio.run(exercise())
+
+    def test_standalone_approved_handoff_is_rejected_by_remote_tool_before_transport(self):
+        from babojubus.server import dispatcher_server
+
+        standalone_dir = self.root / "handoff"
+        standalone_dir.mkdir(mode=0o700)
+        os.chmod(standalone_dir, 0o700)
+        config_path = standalone_dir / "config.json"
+        _write_config(config_path, {"workers": {"dot": {}}})
+        work, task_path = make_work(standalone_dir, "work", make_task("handoff"))
+        created = create_manifest(
+            work, cli=sys.executable, config=str(config_path),
+            batch_id="b", worker="dot", channel="none", tasks=[task_path],
+        )
+        dry = _run_cli(
+            config_path, "submit", "b", "--worker", "dot", "--channel", "none",
+            "--cli", sys.executable, "--work", str(work),
+            "--approved-sha256", created["sha256"], "--dry-run",
+        )
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        handoff = json.loads(dry.stdout)["send_args"]
+        self.assertEqual(handoff["destination"]["kind"], "standalone")
+        self.assertRegex(handoff["destination"]["identity"], r"^[0-9a-f]{64}$")
+        self.assertNotIn(str(standalone_dir), json.dumps(handoff))
+
+        _write_config(config_path, {
+            "mode": "remote", "remote": {
+                "origin": self.server.origin, "ca_file": str(self.root / "ca.crt"),
+                "credential_file": "credential.json",
+            },
+        })
+        remote_config = Config.load(config_path)
+        remote._persist_credential(
+            remote_config, config_path, origin=self.server.origin,
+            hub_id="hub_one", node_id="node_one", credential=_credential("W"),
+            replacing=False,
+        )
+        destination = remote.bound_destination(remote_config, config_path)
+        dispatcher = RemoteDispatcher(remote_config, config_path, destination)
+        self.server.requests.clear()
+
+        async def exercise():
+            async with Client(dispatcher_server(dispatcher), mode="legacy") as client:
+                rejected = await client.call_tool("bridge_batch_send", handoff)
+                self.assertTrue(rejected.is_error)
+                self.assertIn("pinned remote destination", rejected.content[0].text)
+
+        asyncio.run(exercise())
+        self.assertEqual(self.server.requests, [])
+
+    def test_follow_up_acknowledgments_require_operation_receipt_counts(self):
+        dispatcher = RemoteDispatcher(self.config, self.config_path, self.destination)
+
+        def receipts(count):
+            return [
+                {"id": f"notice-{index + 1}", "state": "pending", "detail": None}
+                for index in range(count)
+            ]
+
+        cases = (
+            ("instruction", (1,), (0, 2), "update-1"),
+            ("reassign", (1, 2), (0, 3), "move-1"),
+        )
+
+        async def exercise():
+            for operation, valid_counts, invalid_counts, request_id in cases:
+                for count in valid_counts:
+                    with self.subTest(operation=operation, count=count):
+                        document = {"notifications": receipts(count)}
+                        with patch.object(dispatcher, "_call", return_value=document):
+                            if operation == "instruction":
+                                result = await dispatcher.add_instruction(
+                                    "b:1", request_id, "Check the change.",
+                                )
+                            else:
+                                result = await dispatcher.reassign_task("b:1", request_id, "other")
+                        self.assertEqual(result["notifications"], receipts(count))
+                for count in invalid_counts:
+                    with self.subTest(operation=operation, invalid=count):
+                        document = {"notifications": receipts(count)}
+                        with patch.object(dispatcher, "_call", return_value=document):
+                            with self.assertRaises(remote.RemoteOutcomeUnknown) as caught:
+                                if operation == "instruction":
+                                    await dispatcher.add_instruction(
+                                        "b:1", request_id, "Check the change.",
+                                    )
+                                else:
+                                    await dispatcher.reassign_task("b:1", request_id, "other")
+                        self.assertEqual(caught.exception.code, "REMOTE_OUTCOME_UNKNOWN")
+                        self.assertIn(request_id, str(caught.exception))
+
+        asyncio.run(exercise())
+
+    def test_reassign_receipts_must_have_distinct_notice_ids(self):
+        dispatcher = RemoteDispatcher(self.config, self.config_path, self.destination)
+        receipt = {"id": "notice-1", "state": "pending", "detail": None}
+        document = {"notifications": [receipt, receipt]}
+
+        async def exercise():
+            with patch.object(dispatcher, "_call", return_value=document):
+                with self.assertRaises(remote.RemoteOutcomeUnknown) as caught:
+                    await dispatcher.reassign_task("b:1", "move-dup", "other")
+            self.assertEqual(caught.exception.code, "REMOTE_OUTCOME_UNKNOWN")
+            self.assertIn("move-dup", str(caught.exception))
+
+        asyncio.run(exercise())
+
+    def test_unencodable_mutation_acknowledgments_keep_outcome_unknown_id(self):
+        dispatcher = RemoteDispatcher(self.config, self.config_path, self.destination)
+        bad_receipts = (
+            {"id": "\ud800", "state": "pending", "detail": None},
+            {"id": "notice-1", "state": "pending", "detail": "bad\ud800"},
+        )
+
+        async def exercise():
+            for receipt in bad_receipts:
+                cases = (
+                    (
+                        {"batch_id": "b", "notification": receipt},
+                        lambda: dispatcher.batch_send("b", "dot", [make_task("client")], channel="none"),
+                        "batch b",
+                    ),
+                    (
+                        receipt,
+                        lambda: dispatcher.ring_doorbell("b", "dot", "remind-1", channel="none"),
+                        "remind-1",
+                    ),
+                    (
+                        {"notifications": [receipt]},
+                        lambda: dispatcher.add_instruction("b:1", "change-1", "Check."),
+                        "change-1",
+                    ),
+                    (
+                        {"notifications": [receipt]},
+                        lambda: dispatcher.reassign_task("b:1", "move-1", "other"),
+                        "move-1",
+                    ),
+                )
+                for document, call, expected in cases:
+                    with self.subTest(expected=expected):
+                        with patch.object(dispatcher, "_call", return_value=document):
+                            with self.assertRaises(remote.RemoteOutcomeUnknown) as caught:
+                                await call()
+                        self.assertEqual(caught.exception.code, "REMOTE_OUTCOME_UNKNOWN")
+                        self.assertIn(expected, str(caught.exception))
+
+        asyncio.run(exercise())
+
+    def test_status_projection_validates_projected_text_and_progress_contract(self):
+        dispatcher = RemoteDispatcher(self.config, self.config_path, self.destination)
+        result = make_result("text").model_dump(mode="json")
+
+        def status_document(
+            *, task_id="b:1", state="queued", progress=None, task_result=None, notification=None,
+        ):
+            return {
+                "batch_id": "b",
+                "tasks": [{
+                    "task_id": task_id, "worker": "dot", "state": state, "revision": 1,
+                    "claimed_at": None, "lease_until": None, "progress": progress,
+                    "result": task_result,
+                }],
+                "notifications": [] if notification is None else [notification],
+            }
+
+        def notification(ident="notice-1", detail=None, attempt_detail=None):
+            return {
+                "id": ident, "worker": "dot", "kind": "new", "task": "b:1", "state": "failed",
+                "detail": detail, "updated_at": 1,
+                "attempts": [{
+                    "transport": "mcp-events", "state": "failed",
+                    "detail": attempt_detail, "updated_at": 1,
+                }],
+            }
+
+        multiline = status_document(progress="line one\nline two")
+        with patch.object(dispatcher, "_call", return_value=multiline):
+            self.assertEqual(dispatcher.batch_status("b"), multiline)
+
+        invalid = (
+            status_document(progress="bad\ud800"),
+            status_document(progress="x" * 16001),
+            status_document(task_id="b:1\ud800"),
+            status_document(state="completed", task_result={**result, "body": "bad\ud800"}),
+            status_document(state="completed", task_result={**result, "run_reference": "run\ud800"}),
+            status_document(notification=notification(ident="notice\ud800")),
+            status_document(notification=notification(detail="detail\ud800")),
+            status_document(notification=notification(attempt_detail="attempt\ud800")),
+        )
+        for index, document in enumerate(invalid):
+            with self.subTest(index=index):
+                with patch.object(dispatcher, "_call", return_value=document), \
+                        patch.object(__import__("babojubus._remote_dispatcher", fromlist=["time"]).time, "sleep") as sleep:
+                    with self.assertRaises(PublicBridgeError) as caught:
+                        dispatcher.batch_status("b", wait=1)
+                self.assertEqual(caught.exception.code, "REMOTE_HUB_ERROR")
+                sleep.assert_not_called()
+
+    def test_status_projection_enforces_hub_cardinality_limits(self):
+        from babojubus.queue import HUB_STATUS_ATTEMPT_LIMIT, HUB_STATUS_NOTIFICATION_LIMIT
+
+        dispatcher = RemoteDispatcher(self.config, self.config_path, self.destination)
+
+        def notification(attempts, ident="notice-1"):
+            return {
+                "id": ident, "worker": "dot", "kind": "new", "task": "b:1",
+                "state": "failed", "detail": None, "updated_at": 1,
+                "attempts": [{
+                    "transport": "mcp-events", "state": "failed", "detail": None, "updated_at": 1,
+                }] * attempts,
+            }
+
+        def status_document(notifications):
+            return {
+                "batch_id": "b",
+                "tasks": [{
+                    "task_id": "b:1", "worker": "dot", "state": "queued", "revision": 1,
+                    "claimed_at": None, "lease_until": None, "progress": None, "result": None,
+                }],
+                "notifications": notifications,
+            }
+
+        valid = (
+            status_document([
+                notification(0, f"notice-{index}")
+                for index in range(HUB_STATUS_NOTIFICATION_LIMIT)
+            ]),
+            status_document([notification(HUB_STATUS_ATTEMPT_LIMIT)]),
+        )
+        for document in valid:
+            with self.subTest(valid=True):
+                with patch.object(dispatcher, "_call", return_value=document):
+                    self.assertEqual(dispatcher.batch_status("b"), document)
+        invalid = (
+            status_document([
+                notification(0, f"notice-{index}")
+                for index in range(HUB_STATUS_NOTIFICATION_LIMIT + 1)
+            ]),
+            status_document([notification(HUB_STATUS_ATTEMPT_LIMIT + 1)]),
+        )
+        for document in invalid:
+            with self.subTest(valid=False):
+                with patch.object(dispatcher, "_call", return_value=document), \
+                        patch.object(__import__("babojubus._remote_dispatcher", fromlist=["time"]).time, "sleep") as sleep:
+                    with self.assertRaises(PublicBridgeError) as caught:
+                        dispatcher.batch_status("b", wait=1)
+                self.assertEqual(caught.exception.code, "REMOTE_HUB_ERROR")
+                sleep.assert_not_called()
+
+    def test_status_projection_rejects_duplicate_task_ids_before_terminal_state(self):
+        dispatcher = RemoteDispatcher(self.config, self.config_path, self.destination)
+        task = {
+            "task_id": "b:1", "worker": "dot", "state": "completed", "revision": 1,
+            "claimed_at": None, "lease_until": None, "progress": None,
+            "result": make_result("duplicate").model_dump(mode="json"),
+        }
+        document = {"batch_id": "b", "tasks": [task, task], "notifications": []}
+        with patch.object(dispatcher, "_call", return_value=document), \
+                patch.object(__import__("babojubus._remote_dispatcher", fromlist=["time"]).time, "sleep") as sleep:
+            with self.assertRaises(PublicBridgeError) as caught:
+                dispatcher.batch_status("b", wait=1)
+        self.assertEqual(caught.exception.code, "REMOTE_HUB_ERROR")
+        sleep.assert_not_called()
+
+    def test_status_projection_requires_distinct_notice_ids_and_listed_task_references(self):
+        dispatcher = RemoteDispatcher(self.config, self.config_path, self.destination)
+
+        def status_document(notifications):
+            return {
+                "batch_id": "b",
+                "tasks": [{
+                    "task_id": "b:1", "worker": "dot", "state": "queued", "revision": 1,
+                    "claimed_at": None, "lease_until": None, "progress": None, "result": None,
+                }],
+                "notifications": notifications,
+            }
+
+        def notification(ident, task):
+            return {
+                "id": ident, "worker": "dot", "kind": "new", "task": task,
+                "state": "failed", "detail": None, "updated_at": 1, "attempts": [],
+            }
+
+        valid = status_document([notification("notice-1", None), notification("notice-2", "b:1")])
+        with patch.object(dispatcher, "_call", return_value=valid):
+            self.assertEqual(dispatcher.batch_status("b"), valid)
+        invalid = (
+            status_document([notification("notice-1", "b:1"), notification("notice-1", None)]),
+            status_document([notification("notice-1", "b:2")]),
+        )
+        for document in invalid:
+            with self.subTest(document=document):
+                with patch.object(dispatcher, "_call", return_value=document), \
+                        patch.object(__import__("babojubus._remote_dispatcher", fromlist=["time"]).time, "sleep") as sleep:
+                    with self.assertRaises(PublicBridgeError) as caught:
+                        dispatcher.batch_status("b", wait=1)
+                self.assertEqual(caught.exception.code, "REMOTE_HUB_ERROR")
+                sleep.assert_not_called()
+
+    def test_status_projection_validates_terminal_result_and_outcome(self):
+        dispatcher = RemoteDispatcher(self.config, self.config_path, self.destination)
+        results = {
+            "completed": make_result("status").model_dump(mode="json"),
+            "unverified": {"outcome": "unverified", "body": "Answer without evidence."},
+            "blocked": {"outcome": "blocked", "body": "No answer available."},
+        }
+
+        def status_document(state: str, result):
+            return {
+                "batch_id": "b",
+                "tasks": [{
+                    "task_id": "b:1", "worker": "dot", "state": state, "revision": 1,
+                    "claimed_at": None, "lease_until": None, "progress": None, "result": result,
+                }],
+                "notifications": [],
+            }
+
+        for state in ("completed", "unverified", "blocked"):
+            with self.subTest(valid=state):
+                document = status_document(state, results[state])
+                with patch.object(dispatcher, "_call", return_value=document):
+                    self.assertEqual(dispatcher.batch_status("b"), document)
+        for state in ("queued", "claimed", "expired"):
+            with self.subTest(nonterminal_null=state):
+                document = status_document(state, None)
+                with patch.object(dispatcher, "_call", return_value=document):
+                    self.assertEqual(dispatcher.batch_status("b"), document)
+            with self.subTest(nonterminal_result=state):
+                document = status_document(state, results["completed"])
+                with patch.object(dispatcher, "_call", return_value=document):
+                    with self.assertRaises(PublicBridgeError) as caught:
+                        dispatcher.batch_status("b", wait=1)
+                self.assertEqual(caught.exception.code, "REMOTE_HUB_ERROR")
+
+        invalid_results = (
+            ("completed", None),
+            ("completed", {**results["completed"], "outcome": "unverified"}),
+            ("unverified", results["completed"]),
+            ("blocked", {**results["blocked"], "body": ""}),
+            ("completed", {**results["completed"], "unexpected": True}),
+            ("completed", {**results["completed"], "body": " " + results["completed"]["body"] + " "}),
+            ("completed", {
+                **results["completed"],
+                "run_reference": " " + results["completed"]["run_reference"] + " ",
+            }),
+        )
+        for state, result in invalid_results:
+            with self.subTest(invalid=(state, result)):
+                document = status_document(state, result)
+                with patch.object(dispatcher, "_call", return_value=document), \
+                        patch.object(__import__("babojubus._remote_dispatcher", fromlist=["time"]).time, "sleep") as sleep:
+                    with self.assertRaises(PublicBridgeError) as caught:
+                        dispatcher.batch_status("b", wait=1)
+                self.assertEqual(caught.exception.code, "REMOTE_HUB_ERROR")
+                sleep.assert_not_called()
+
+    def test_completed_status_projection_requires_execution_evidence(self):
+        dispatcher = RemoteDispatcher(self.config, self.config_path, self.destination)
+        completed = make_result("evidence").model_dump(mode="json")
+        for field in ("model", "effort", "run_reference"):
+            with self.subTest(missing=field):
+                result = {key: value for key, value in completed.items() if key != field}
+                self.assertTrue(result["body"])
+                document = {
+                    "batch_id": "b",
+                    "tasks": [{
+                        "task_id": "b:1", "worker": "dot", "state": "completed", "revision": 1,
+                        "claimed_at": None, "lease_until": None, "progress": None, "result": result,
+                    }],
+                    "notifications": [],
+                }
+                with patch.object(dispatcher, "_call", return_value=document), \
+                        patch.object(__import__("babojubus._remote_dispatcher", fromlist=["time"]).time, "sleep") as sleep:
+                    with self.assertRaises(PublicBridgeError) as caught:
+                        dispatcher.batch_status("b", wait=1)
+                self.assertEqual(caught.exception.code, "REMOTE_HUB_ERROR")
+                sleep.assert_not_called()
+
+    def test_bounded_status_fits_worst_case_valid_projection(self):
+        from babojubus.queue import HUB_STATUS_ATTEMPT_LIMIT, HUB_STATUS_NOTIFICATION_LIMIT
+
+        text = "\U0001f600" * 256
+        detail = "\U0001f600" * 1024
+        result = {
+            "outcome": "completed", "body": "\x00" * 100000,
+            "model": "m" * 128, "effort": "e" * 32, "run_reference": "\U0001f600" * 500,
+        }
+        tasks = [{
+            "task_id": text[:-2] + f"{index:02d}", "worker": text, "state": "completed", "revision": 1,
+            "claimed_at": 1, "lease_until": 1, "progress": "\x00" * 16000, "result": result,
+        } for index in range(6)]
+        attempts = [{
+            "transport": "mcp-events", "state": "failed", "detail": detail, "updated_at": 1,
+        } for _ in range(HUB_STATUS_ATTEMPT_LIMIT)]
+        notifications = [{
+            "id": text[:-2] + f"{index:02d}", "worker": text, "kind": text,
+            "task": tasks[index % len(tasks)]["task_id"], "state": "disabled",
+            "detail": detail, "updated_at": 1, "attempts": attempts,
+        } for index in range(HUB_STATUS_NOTIFICATION_LIMIT)]
+        batch_id = "b" * 80
+        document = {"batch_id": batch_id, "tasks": tasks, "notifications": notifications}
+        dispatcher = RemoteDispatcher(self.config, self.config_path, self.destination)
+        with patch.object(dispatcher, "_call", return_value=document):
+            self.assertEqual(dispatcher.batch_status(batch_id), document)
+        self.assertLess(
+            len(json.dumps(document, ensure_ascii=False, separators=(",", ":")).encode("utf-8")),
+            MAX_WORK_RESPONSE_BYTES,
+        )
+
+    def test_reloaded_config_rejects_ambiguous_keys_before_sending(self):
+        dispatcher = runtime.select_dispatcher(
+            self.config, config_path=self.config_path, expected_destination=self.destination,
+        )
+        _write_private(self.config_path, (
+            '{"mode":"remote","mode":"remote","remote":' + json.dumps({
+                "origin": self.server.origin, "ca_file": "ca.crt",
+                "credential_file": "credential.json",
+            }) + "}"
+        ))
+        self.server.requests.clear()
+        with self.assertRaises(BridgeError) as caught:
+            asyncio.run(dispatcher.batch_send("b", "dot", [make_task("client")], channel="none"))
+        self.assertEqual(caught.exception.code, "CONFIG_INVALID")
+        self.assertIn("duplicate keys", str(caught.exception))
+        self.assertEqual(self.server.requests, [])
+
+    def test_reloaded_config_reference_pins_destination_and_mode(self):
+        dispatcher = runtime.select_dispatcher(
+            self.config, config_path=self.config_path, expected_destination=self.destination,
+        )
+        self._write_remote_config("ca.crt", "alternate.json")
+        alternate = Config.load(self.config_path)
+        remote._persist_credential(
+            alternate, self.config_path, origin=self.server.origin,
+            hub_id="hub_one", node_id="node_two", credential=_credential("X"),
+            replacing=False,
+        )
+        self.server.requests.clear()
+        with self.assertRaises(PublicBridgeError) as caught:
+            asyncio.run(dispatcher.batch_send("b", "dot", [make_task("client")], channel="none"))
+        self.assertEqual(caught.exception.code, "REMOTE_DESTINATION_MISMATCH")
+        self.assertEqual(self.server.requests, [])
+
+        remote._persist_credential(
+            alternate, self.config_path, origin=self.server.origin,
+            hub_id="hub_one", node_id="node_one", credential=_credential("R"),
+            replacing=True,
+        )
+        sent = asyncio.run(dispatcher.batch_send("b", "dot", [make_task("client")], channel="none"))
+        self.assertEqual(sent["batch_id"], "b")
+        self.assertEqual([request[0] for request in self.server.requests], ["GET", "POST"])
+        self.assertEqual(
+            self.server.requests[-1][2]["Authorization"], f"Bearer {_credential('R')}",
+        )
+
+        self.server.requests.clear()
+        _write_config(self.config_path, {"workers": {"dot": {}}})
+        with self.assertRaises(BridgeError) as caught:
+            asyncio.run(dispatcher.batch_send("b", "dot", [make_task("client")], channel="none"))
+        self.assertEqual(caught.exception.code, "REMOTE_MODE_REQUIRED")
+        self.assertEqual(self.server.requests, [])
+
+    def test_auth_tls_and_changed_same_path_destination_send_no_work(self):
+        self.server.mode = "auth_reject"
+        with self.assertRaises(PublicBridgeError) as caught:
+            remote.work_call(
+                self.config, self.config_path, self.destination, "submit", self.body,
+            )
+        self.assertEqual(caught.exception.code, "REMOTE_AUTH_REJECTED")
+        self.assertEqual([request[0] for request in self.server.requests], ["GET"])
+
+        self.server.mode = "ok"
+        self.server.requests.clear()
+        self._write_remote_config("other-ca.crt")
+        wrong_ca = Config.load(self.config_path)
+        with self.assertRaises(PublicBridgeError) as caught:
+            remote.work_call(
+                wrong_ca, self.config_path, self.destination, "submit", self.body,
+            )
+        self.assertEqual(caught.exception.code, "REMOTE_TLS_UNVERIFIED")
+        self.assertEqual(self.server.requests, [])
+
+        self._write_remote_config("ca.crt")
+        good = Config.load(self.config_path)
+        remote._persist_credential(
+            good, self.config_path, origin=self.server.origin,
+            hub_id="hub_one", node_id="node_one", credential=_credential("W"),
+            replacing=True,
+        )
+        dispatcher = runtime.select_dispatcher(
+            good, config_path=self.config_path, expected_destination=self.destination,
+        )
+        # Changing the enrolled identity at the same credential path never redirects work.
+        remote._persist_credential(
+            good, self.config_path, origin=self.server.origin,
+            hub_id="hub_one", node_id="node_two", credential=_credential("X"),
+            replacing=True,
+        )
+        with self.assertRaises(PublicBridgeError) as caught:
+            asyncio.run(dispatcher.batch_send("b", "dot", [make_task("client")], channel="none"))
+        self.assertEqual(caught.exception.code, "REMOTE_DESTINATION_MISMATCH")
+        self.assertEqual(self.server.requests, [])
+
+
+class HubDeliveryLifecycleTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        os.chmod(self.root, 0o700)
+        self.database = str(self.root / "hub.sqlite3")
+        self.key = generate_hub_key(self.root / "hub.key")
+        self.now = 10_000
+        self.clock = lambda: self.now
+        self.store = open_hub(self.database, key_source=self.root / "hub.key", clock=self.clock)
+        self.config = Config(database=self.database, workers={"dot": {}, "other": {}})
+        self.callback = ScriptedCallback()
+        self.events = EventSubscriptions(self.store, clock=self.clock, callback=self.callback)
+        self.doorbell = self.make_doorbell(self.store, self.events, self.callback)
+        self.queue = HubQueue(self.store, 1800, "node-a", clock=self.clock)
+
+    def make_doorbell(self, store, events, callback):
+        return Doorbell(store, self.config, clock=self.clock, events=events)
+
+    async def subscribe(self):
+        await self.events.subscribe("dot", url=URL, secret=signing_secret())
+        self.callback.calls.clear()
+
+    def open_reopened(self):
+        store = open_hub(self.database, key_source=self.root / "hub.key", clock=self.clock)
+        callback = ScriptedCallback()
+        events = EventSubscriptions(store, clock=self.clock, callback=callback)
+        return store, HubQueue(store, 1800, "node-a", clock=self.clock), self.make_doorbell(
+            store, events, callback,
+        ), callback
+
+    async def test_removed_worker_cannot_starve_later_notifications(self):
+        await self.subscribe()
+        self.callback.delivery = lambda *_: (202, b"")
+        missing = [self.queue.enqueue(f"missing-{i}", "removed", [make_task("a")], "events")
+                   for i in range(3)]
+        valid = self.queue.enqueue("valid", "dot", [make_task("b")], "events")
+        receipts = await self.doorbell.drain_pending(2) + await self.doorbell.drain_pending(2)
+        self.assertEqual([(r["id"], r["state"]) for r in receipts],
+                         [(item, "failed") for item in missing] + [(valid, "accepted")])
+        self.assertEqual(len(self.callback.calls), 1)
+        self.assertEqual(await self.doorbell.drain_pending(2), [])
+
+    async def test_drain_pending_delivers_once_and_failed_notice_retries_only_on_fresh_ring(self):
+        await self.subscribe()
+        admitted = admit_batch("batch", [make_task("delivery")])
+        notice = self.queue.enqueue_admitted(admitted, "dot", "events")
+        self.assertEqual(self.doorbell.notification_receipt(notice)["state"], "pending")
+        receipts = await self.doorbell.drain_pending(5)
+        self.assertEqual([item["state"] for item in receipts], ["accepted"])
+        self.assertEqual(len(self.callback.calls), 1)
+        self.assertEqual(await self.doorbell.drain_pending(5), [])
+        self.assertEqual(len(self.callback.calls), 1)
+        accepted = self.doorbell.notification_receipt(notice)
+
+        # Failed delivery leaves the accepted batch available; replay does not resend.
+        calls = 0
+
+        def first_fails(*_):
+            nonlocal calls
+            calls += 1
+            return (400, b"") if calls == 1 else (202, b"")
+
+        self.callback.delivery = first_fails
+        failed_id = self.queue.enqueue_admitted(admit_batch("failed", [make_task("retry")]), "dot", "events")
+        failed_receipts = await self.doorbell.drain_pending(5)
+        self.assertTrue(failed_receipts)
+        failed_receipt = self.doorbell.notification_receipt(failed_id)
+        self.assertIn(failed_receipt["state"], {"failed", "uncertain"})
+        self.assertEqual(self.queue.status("failed")["tasks"][0]["state"], "queued")
+        calls_after_failure = len(self.callback.calls)
+        self.assertEqual(
+            self.queue.enqueue_admitted(
+                admit_batch("failed", [make_task("retry")]), "dot", "events",
+            ),
+            failed_id,
+        )
+        await self.doorbell.drain_pending(5)
+        self.assertEqual(len(self.callback.calls), calls_after_failure)
+        self.assertEqual(self.doorbell.notification_receipt(failed_id), failed_receipt)
+
+        ring_id = self.queue.ring("failed", "dot", "ring-fresh", "events")
+        self.assertNotEqual(ring_id, failed_id)
+        await self.doorbell.drain_pending(5)
+        self.assertEqual(self.doorbell.notification_receipt(ring_id)["state"], "accepted")
+        self.assertEqual(len(self.callback.calls), calls_after_failure + 1)
+        # Exact ring replay returns the existing notice and never sends it again.
+        self.assertEqual(self.queue.ring("failed", "dot", "ring-fresh", "events"), ring_id)
+        await self.doorbell.drain_pending(5)
+        self.assertEqual(len(self.callback.calls), calls_after_failure + 1)
+        self.assertEqual(len(self.queue.status("failed")["notifications"]), 2)
+
+    async def test_interrupted_started_attempt_is_never_resent_after_restart(self):
+        await self.subscribe()
+        admitted = admit_batch("interrupted", [make_task("interrupt")])
+        notice = self.queue.enqueue_admitted(admitted, "dot", "events")
+        real_finalize = _notifications.Delivery._finalize
+
+        def fail_finalize(_self, *args, **kwargs):
+            raise RuntimeError("simulated crash after send")
+
+        with patch.object(_notifications.Delivery, "_finalize", fail_finalize):
+            with self.assertRaises(RuntimeError):
+                await self.doorbell.deliver(notice)
+        self.assertEqual(len(self.callback.calls), 1)
+        self.assertEqual(self.doorbell.notification_receipt(notice)["state"], "sending")
+        self.assertEqual(await self.doorbell.drain_pending(5), [])
+        self.assertEqual(len(self.callback.calls), 1)
+
+        reopened_store, reopened_queue, reopened_doorbell, reopened_callback = self.open_reopened()
+        await reopened_doorbell.drain_pending(5)
+        self.assertEqual(reopened_callback.calls, [])
+        self.assertEqual(reopened_doorbell.notification_receipt(notice)["state"], "sending")
+        self.assertEqual(reopened_queue.status("interrupted")["tasks"][0]["state"], "queued")
+
+
+class HubLifespanDrainTests(unittest.IsolatedAsyncioTestCase):
+    async def test_hub_lifespan_start_drains_never_started_pending_reservation(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        os.chmod(root, 0o700)
+        generate_hub_key(root / "hub.key")
+        database = str(root / "hub.sqlite3")
+        now = 10_000
+        clock = lambda: now
+        config_path = root / "hub.json"
+        _write_config(config_path, {
+            "mode": "hub", "database": "hub.sqlite3",
+            "workers": {"dot": {"token_env": "HUB_TEST_DOT_TOKEN"}},
+            "hub": {
+                "origin": "https://hub.example.test", "key_file": "hub.key",
+                "listen": {
+                    "mode": "ingress", "trusted_upstream": True,
+                    "host": "127.0.0.1", "port": 8743,
+                },
+            },
+        })
+        config = Config.load(config_path)
+        from babojubus._storage import open_hub as open_hub_store
+        store = open_hub_store(database, key_source=root / "hub.key", clock=clock)
+        queue = HubQueue(store, 1800, "node-a", clock=clock)
+        notice = queue.enqueue_admitted(admit_batch("pending", [make_task("startup")]), "dot", "none")
+        parts = runtime.hub_parts(config, clock=clock)
+        self.assertEqual(parts.doorbell.notification_receipt(notice)["state"], "pending")
+        with patch.dict(os.environ, {"HUB_TEST_DOT_TOKEN": WORKER_TOKEN}):
+            app = runtime.build_hub_app(config, parts=parts, clock=clock)
+        inner = app.app
+        async with inner.router.lifespan_context(inner):
+            deadline = time.monotonic() + 2
+            while (
+                time.monotonic() < deadline
+                and parts.doorbell.notification_receipt(notice)["state"] != "disabled"
+            ):
+                await asyncio.sleep(0.01)
+            self.assertEqual(parts.doorbell.notification_receipt(notice)["state"], "disabled")
+
+    async def test_hub_lifespan_yields_while_pending_delivery_is_blocked(self):
+        from babojubus._storage import open_hub as open_hub_store
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        os.chmod(root, 0o700)
+        generate_hub_key(root / "hub.key")
+        database = str(root / "hub.sqlite3")
+        now = 10_000
+        clock = lambda: now
+        config_path = root / "hub.json"
+        _write_config(config_path, {
+            "mode": "hub", "database": "hub.sqlite3",
+            "workers": {"dot": {"token_env": "HUB_TEST_DOT_TOKEN"}},
+            "hub": {
+                "origin": "https://hub.example.test", "key_file": "hub.key",
+                "listen": {
+                    "mode": "ingress", "trusted_upstream": True,
+                    "host": "127.0.0.1", "port": 8743,
+                },
+            },
+        })
+        config = Config.load(config_path)
+        store = open_hub_store(database, key_source=root / "hub.key", clock=clock)
+        callback = ScriptedCallback()
+        events = EventSubscriptions(store, clock=clock, callback=callback)
+        doorbell = Doorbell(store, config, clock=clock, events=events)
+        queue = HubQueue(store, 1800, "node-a", clock=clock)
+        nodes = HubNodes(store, origin=config.hub.origin, clock=clock)
+        parts = runtime.HubParts(store, queue, events, doorbell, nodes, clock)
+        await events.subscribe("dot", url=URL, secret=signing_secret())
+        notice = queue.enqueue_admitted(admit_batch("pending", [make_task("startup")]), "dot", "events")
+        self.assertEqual(doorbell.notification_receipt(notice)["state"], "pending")
+        started = threading.Event()
+        release = threading.Event()
+
+        def blocked(*_args, **_kwargs):
+            started.set()
+            release.wait(5)
+            return 202, b""
+
+        callback.delivery = blocked
+        with patch.dict(os.environ, {"HUB_TEST_DOT_TOKEN": WORKER_TOKEN}):
+            app = runtime.build_hub_app(config, parts=parts, clock=clock)
+        inner = app.app
+        try:
+            async with inner.router.lifespan_context(inner):
+                self.assertTrue(await asyncio.wait_for(asyncio.to_thread(started.wait), 2))
+                self.assertEqual(doorbell.notification_receipt(notice)["state"], "sending")
+                release.set()
+                deadline = time.monotonic() + 2
+                while (
+                    time.monotonic() < deadline
+                    and doorbell.notification_receipt(notice)["state"] != "accepted"
+                ):
+                    await asyncio.sleep(0.01)
+                self.assertEqual(doorbell.notification_receipt(notice)["state"], "accepted")
+        finally:
+            release.set()
+
+
+if __name__ == "__main__":
+    unittest.main()

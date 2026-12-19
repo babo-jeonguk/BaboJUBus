@@ -663,7 +663,7 @@ class SkillBundleTests(unittest.TestCase):
             work_root = tmp_path / "tmp"
             work_root.mkdir()
             cfg = tmp_path / "config.json"
-            cfg.write_text("{}\n", encoding="utf-8")
+            cfg.write_text('{"workers":{"personal-dot":{}}}\n', encoding="utf-8")
             specs = json.loads(workflow_text.split("```json\n", 1)[1].split("```", 1)[0])
             for spec_item in specs:
                 spec_item["include"] = [first_file]
@@ -804,7 +804,7 @@ class SkillBundleTests(unittest.TestCase):
                 work_root = tmp_path / "tmp"
                 work_root.mkdir()
                 cfg = tmp_path / "config.json"
-                cfg.write_text("{}\n", encoding="utf-8")
+                cfg.write_text('{"workers":{"personal-dot":{}}}\n', encoding="utf-8")
 
                 prefix = ""
                 if doc_name == "README.md":
