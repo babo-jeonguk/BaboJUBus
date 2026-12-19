@@ -12,8 +12,8 @@ Keep your configuration private (POSIX owner-only directory `0700` and file `060
 
 | Platform | Default path | Notes |
 | --- | --- | --- |
-| Linux / WSL / POSIX | `$XDG_CONFIG_HOME/babojubus/config.json` or `~/.config/babojubus/config.json` | Empty or relative `XDG_CONFIG_HOME` falls back to `~/.config`. |
-| macOS | `~/Library/Application Support/babojubus/config.json` | Always under the user's `Library/Application Support`. |
+| Linux / WSL / POSIX | `$XDG_CONFIG_HOME/babojubus/config.json` or `$HOME/.config/babojubus/config.json` | Empty or relative `XDG_CONFIG_HOME` falls back to `$HOME/.config`. |
+| macOS | `$HOME/Library/Application Support/babojubus/config.json` | Always under the user's `Library/Application Support`. |
 | Windows | `%APPDATA%\babojubus\config.json` | Falls back to `<home>\AppData\Roaming\babojubus\config.json` if `APPDATA` is unset/empty; a malformed `APPDATA` errors. |
 
 Relative database paths start beside the selected config. Commands do not search the checkout or fall back when a selected file is invalid. For older databases see [cutover](#rolling-upgrade-and-v2-cutover).
@@ -106,43 +106,7 @@ Keep SMTP secrets out of the worker environment. Run `doctor --json` in the subm
 
 ### Hub and remote node modes
 
-Standalone remains the default when `mode` is omitted. Hub mode keeps the existing Worker MCP tools, OAuth audience/scopes/subject mapping and central notification settings, and adds protected node identity routes on the same HTTPS service. Generate a separate 32-byte Hub key with `babojubus._hub_storage.generate_hub_key` and keep it owner-only (`0600`). HTTP/Hub state is stored in the protected `database`; its root key is never in config, database or logs.
-
-```json
-{
-  "mode": "hub",
-  "database": "hub.sqlite3",
-  "workers": {"personal-dot": {"oauth_subject": "user-subject-id"}},
-  "oauth": {
-    "issuer": "https://login.example.com",
-    "jwks_url": "https://login.example.com/jwks",
-    "resource_url": "https://hub.example.com/mcp"
-  },
-  "hub": {
-    "origin": "https://hub.example.com",
-    "key_file": "hub.key",
-    "listen": {
-      "mode": "direct-tls",
-      "host": "0.0.0.0",
-      "port": 8743,
-      "tls": {"cert_file": "tls.crt", "key_file": "tls.key"}
-    }
-  }
-}
-```
-
-Use `listen.mode: "ingress"` with `trusted_upstream: true` only behind an HTTPS ingress that forwards the canonical Host header to an isolated loopback port or Unix socket; do not expose a plaintext credential-bearing listener on a non-loopback address. The canonical origin always comes from config, never forwarded headers.
-
-```json
-{
-  "mode": "remote",
-  "remote": {
-    "origin": "https://hub.example.com",
-    "ca_file": "hub-ca.crt",
-    "credential_file": "hub-node-credential.json"
-  }
-}
-```
+Omitting `mode` selects standalone. For complete configuration examples follow [fresh Hub deployment](../skills/setup-babojubus-hub/references/deploy.md) or [remote enrollment](../skills/setup-babojubus/references/remote.md).
 
 Remote mode stores no Hub database or key and no Worker/SMTP secrets. `remote connect` verifies system or explicit CA trust, reads the invitation from hidden input or protected stdin redirection, checks `whoami` identity, and saves an owner-only credential file bound to the config path, origin, Hub ID and node ID. One fixed owner-only lock file per verified physical credential directory serializes connect and disconnect across preflight, enrollment and install; first creation uses no-clobber creation and replacement requires revalidating the existing bound credential before atomic replacement. POSIX `0700` directory/`0600` files are verified; if protection cannot be assured, no credential is persisted. Existing config, CA or unrelated files and other configs' credentials are never overwritten or removed. Recovery guidance is generic until authenticated `whoami` confirms the node; only a verified node ID is named after local persistence failure, and unvalidated response text is never reflected. If terminal echo cannot be disabled, connect refuses before reading the invitation and requires protected stdin redirection. `remote status` separates local credential state from fresh server confirmation and never reads work batches. `remote disconnect` removes only local credentials, keeps remote mode and Hub data, and reports failure. Remote mode runs Dispatcher work only through the Hub's authenticated HTTPS work API: `dispatch`, `submit`, `status` and stdio `dispatcher` pin the enrolled node identity without opening local SQLite, events, SMTP, a listener or a Worker. Each remote operation reloads the current configuration through the bounded regular-file, unique-key verified loader, requires remote mode, compares its resolved destination to the pinned tuple and uses that verified snapshot for transport. Approved remote manifests (version 3) digest-bind the destination tuple `(origin, hub_id, node_id, protocol_version)` resolved offline from the protected path-bound credential; rotation for the same Hub/node keeps the destination valid, while reenrollment under another ID, same-path destination changes or legacy v2 remote manifests fail before sending content. Dry runs and preparation stay local and offline; approved dry-run `send_args` include the explicit `destination` (remote tuple or SHA-256 identity derived from the canonical config path and resolved standalone database path, never the raw paths); standalone and remote `bridge_batch_send` accept that optional `destination` and reject a mismatch before opening or storing work, while raw CLI/stdio submissions without a destination remain valid selected-Dispatcher operations without claiming manifest approval. Verification resolves the selected config with a bounded 1 MiB regular-file read and unique-key JSON validation, rejecting Hub, invalid, indeterminate or ambiguous configurations without exposing their contents; legacy standalone v2 approvals remain valid. Hub work responses commit accepted work and reserve notices before acknowledgement, report delivery state separately, and never treat accepted as delivered. Definite pre-send failures, authoritative rejections, accepted work with pending delivery, and unknown outcomes (where a committed response may be lost, truncated or invalid) are reported distinctly; unknown outcomes preserve the original batch or request ID and direct status reconciliation or identical replay rather than a fresh ID. Delivery drains never-started pending reservations in a background loop started on Hub startup and on periodic scans without delaying readiness for pending delivery, and never resends sending, completed, failed or uncertain attempts; a fresh explicit reminder can retry delivery. Missing-worker reservations settle as failed with a safe detail so they cannot starve later pending notices, while transient storage failures leave reservations pending for retry. Hub exact retries and owner-scoped replay, conflict and expiry outcomes are resolved inside the authenticated transaction before current worker-registration policy is applied to new effects, and malformed terminal status projections, unencodable mutation acknowledgments, unencodable or oversized status projections or invalid follow-up receipt counts cannot be reported as accepted success.
 
@@ -197,6 +161,7 @@ The check opens no database and makes no network requests. Service health, HTTPS
 
 All `hub` commands require `mode: "hub"`. `hub status` reads config, checks the stable owner-only POSIX `flock` lock state and instance marker, and probes listener reachability without opening or creating the store or probing PIDs; it reports `configured`, `reachable`, `ready` and `origin` and does not claim external TLS verification. Only one Hub instance can own a database at a time; readiness is published after listener startup and cleaned up only by the owning instance. Local operator key protection is verified on POSIX and fails closed when it cannot be verified.
 
+- `hub init-key` creates a random 32-byte key at `hub.key_file` for a fresh database. Use a dedicated owner-only directory. The command creates a new `0600` file exclusively and reports only creation status. Existing databases require their original key.
 - `hub start` opens the protected Hub store, reuses the existing Worker MCP/OAuth and notification wiring, and serves the versioned node identity routes (`/hub/v1/nodes/enroll`, `/hub/v1/nodes/whoami`) beside `/mcp`. Direct TLS requires certificate and key; ingress mode requires explicit `trusted_upstream` and a loopback or Unix-socket upstream. Access logging is disabled and unexpected errors return fixed messages.
 - `hub invite --output FILE [--ttl SECONDS]` issues one expiring single-use invitation. `--output` is required and creates a new owner-only protected file (`0600` in a `0700` directory) containing only the raw invitation line plus newline for protected stdin redirection. The secret is never printed; stdout carries metadata (`invite_ref`, `node_id`, `expires_at`, `mode`, `invitation_file`). Protected output publication happens before the issuance transaction commits, so output failure leaves no invitation or pending rotation. `hub rotate NODE_ID --output FILE [--ttl SECONDS]` issues a replacement tied to the node's current generation, adds `status: "rotation_pending"` and completes only when redeemed.
 
@@ -368,9 +333,11 @@ A restored Hub preserves its Hub ID, node IDs/owners/generations/invitations, ow
 - Reconcile work accepted, instructions/reassignments, deliveries, invites and other side effects that happened after the snapshot. Staging starts no service or sender. Until reconciliation is complete, keep writers and senders stopped.
 - Review `retention_due_tasks` and notification delivery states. `--apply-retention` applies normal completion expiry to the staged copy only. Otherwise the first normal Hub open under its retention clock applies expiry. A restored backup cannot contain later writes and cannot resolve those differences.
 
-Activate only by pointing a stopped, fenced Hub configuration at the staged database after verification. Keep only one sender active. Reconcile every `sending`/`uncertain` notice with its external transport before resuming delivery. Never blindly resend a notice with an unknown outcome.
+Obtain explicit operator approval after [cutover verification](#verify-cutover-and-roll-back). Activate only by pointing a stopped, fenced Hub configuration at the staged database after verification. Keep only one sender active. Reconcile every `sending`/`uncertain` notice with its external transport before resuming delivery. Never blindly resend a notice with an unknown outcome.
 
 ### Migrate a stopped standalone queue
+
+[Prepare and back up](#prepare-and-back-up) both sides first. Preserve the stopped standalone config, database and sidecars together.
 
 Create an owners map JSON object whose keys are exactly every standalone batch ID and whose values are active registered destination node IDs. No ownership is inferred from the task worker or a default node, and missing, duplicate, extra, revoked or uncredentialed owners block the whole migration.
 
@@ -478,7 +445,7 @@ Keep both `babojubus worker` and your HTTPS reverse proxy or tunnel running when
 
 ### Linux (`systemd --user`)
 
-Create `~/.config/systemd/user/babojubus-worker.service` with literal absolute paths for both the `babojubus` launcher (tool install or checkout `.venv/bin/babojubus`) and `--config` (quote any path containing spaces using systemd quoting rules):
+Create `$HOME/.config/systemd/user/babojubus-worker.service` with literal absolute paths for both the `babojubus` launcher (tool install or checkout `.venv/bin/babojubus`) and `--config` (quote any path containing spaces using systemd quoting rules):
 
 ```ini
 [Unit]
@@ -516,7 +483,7 @@ systemctl --user disable --now babojubus-worker.service
 
 ### macOS and Windows
 
-- **macOS:** Register `babojubus worker --oauth` (using literal absolute launcher and `--config` paths) and your tunnel/proxy client as `launchd` user agents in `~/Library/LaunchAgents/` with `RunAtLoad` and `KeepAlive`.
+- **macOS:** Register `babojubus worker --oauth` (using literal absolute launcher and `--config` paths) and your tunnel/proxy client as `launchd` user agents in `$HOME/Library/LaunchAgents/` with `RunAtLoad` and `KeepAlive`.
 - **Windows:** Register both commands with literal absolute paths in Task Scheduler ("At log on" or "At startup") or run them through a local service manager.
 
 ## Troubleshooting

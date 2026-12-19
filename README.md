@@ -2,11 +2,22 @@
 
 Send selected files from a Git repository to ChatGPT Dot for a read-only review or design check. Read the answer from your terminal or a local coding agent.
 
-For your first run, [install the CLI](#install), [connect Dot](#connect-chatgpt-dot) and [send one test](#quick-test). You can add automatic notifications after Dot answers.
+## Choose a setup
+
+| Goal | Start here | Skill |
+| --- | --- | --- |
+| Keep the Dispatcher and Worker on one machine | [Install](#install), [connect Dot](#connect-chatgpt-dot) and [send a test](#quick-test) | `/setup-babojubus` |
+| Submit from another machine | [Install the CLI](#install) and [join an existing Hub](skills/setup-babojubus/references/remote.md) | `/setup-babojubus` |
+| Host one Worker for multiple nodes | [Deploy a fresh Hub](skills/setup-babojubus-hub/references/deploy.md) and [manage access](skills/setup-babojubus-hub/references/operations.md) | `/setup-babojubus-hub` |
+| Move existing work | [Migrate a stopped standalone queue](docs/reference.md#migrate-a-stopped-standalone-queue) | `/setup-babojubus-hub` |
+
+Each node prepares snapshots locally and submits over HTTPS to a trusted Hub that can read them. Only the Hub opens its database. Nodes can disconnect after acceptance and retrieve their own results later.
 
 ## Requirements
 
-- Python 3.11+, Git and a Bash shell on Linux, macOS or WSL for this walkthrough. Use the same environment throughout. The private workspace and manifest commands require POSIX permissions.
+The standalone walkthrough requires the following tools and services.
+
+- Python 3.11+, Git and a Bash shell on Linux, macOS or WSL. Use the same environment throughout. The private workspace and manifest commands require POSIX permissions.
 - A ChatGPT Dot with access to a [custom MCP server](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt).
 - A public HTTPS reverse proxy or tunnel and an OAuth 2.1 provider supporting authorization code with PKCE and RS256 access tokens.
 
@@ -197,10 +208,11 @@ Install the workflows you want. You can also copy each [skill directory](skills/
 ```sh
 npx skills add babo-jeonguk/BaboJUBus --skill babojubus
 npx skills add babo-jeonguk/BaboJUBus --skill setup-babojubus
+npx skills add babo-jeonguk/BaboJUBus --skill setup-babojubus-hub
 npx skills add babo-jeonguk/BaboJUBus --skill ask-babo
 ```
 
-Ask your agent to “Use babojubus to have Dot review the changes to src/app.py from main to HEAD and report the findings.” Invoke `setup-babojubus` for setup or `ask-babo` for read-only help.
+Ask your agent to “Use babojubus to have Dot review the changes to src/app.py from main to HEAD and report the findings.” Use `ask-babo` for read-only help.
 
 ## Run in the background
 

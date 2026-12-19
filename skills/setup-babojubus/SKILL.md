@@ -1,21 +1,17 @@
 ---
 name: setup-babojubus
-description: Install, connect, repair, upgrade, or remove BaboJUBus.
+description: Set up a standalone BaboJUBus installation or connect a Dispatcher to an existing Hub.
 disable-model-invocation: true
 ---
 
 # Set up BaboJUBus
 
-## Principles
+Inspect the OS, launcher, active services, MCP registrations and selected config before changes. Compare absolute paths and mode with the request. Resolve conflicts with the owner and preserve existing state and identities.
 
-- Preserve private state and worker identities. Keep secrets out of reports.
-- Obtain explicit approval for authentication or access changes, public exposure, saved Dot instructions, restarts, live tests and deletion. Repository access is independent of worker authentication.
+Obtain explicit approval for authentication or access changes, public exposure, saved Dot instructions, restarts, live tests and deletion. Repository access is independent of Worker authentication. Keep secrets private.
 
-## Workflow
+- **Deploy or administer a Hub** — hand off to `/setup-babojubus-hub`. If absent, offer `npx skills add babo-jeonguk/BaboJUBus --skill setup-babojubus-hub` and resume there.
+- **Join an existing Hub** (`remote`) — follow [node enrollment](references/remote.md) for setup, disconnect or reconnect.
+- **Run locally** (`standalone`, the default) — start existing installs with [static verification](references/verification.md). [Install](references/installation.md), [connect](references/connection.md) or [maintain](references/maintenance.md) the Dispatcher and Worker. Merge the [Dot template](references/dot-instructions.md) only on owner request. Verify through the approved level.
 
-1. Identify the OS, target configuration and running services. For existing installs, start with [static verification](references/verification.md).
-2. Follow the requested branch.
-   - [Install](references/installation.md) a pinned revision and verify the launcher.
-   - [Connect](references/connection.md) the worker, dispatcher and requested integrations. Merge the [Dot template](references/dot-instructions.md) only on owner request.
-   - [Maintain](references/maintenance.md) services, upgrade, move state or remove the installation.
-3. [Verify](references/verification.md) through the authorized level. Report changed paths, worker IDs, authentication and notification modes, passed checks and unverified steps. Leave ordinary reviews to a separate request.
+Report mode, changed paths, identities, passed checks and unverified steps. Leave ordinary reviews to a separate request.

@@ -5,7 +5,7 @@
 | Submission response interrupted or explicitly uncertain | Retry once using the identical [submission](dispatch.md), original interface, queue, batch ID, worker, channel, ordered files and digest. A status lookup alone cannot confirm payload agreement. |
 | Conflict, unknown batch, missing originals, validation or unclear error | Stop and preserve originals. Check [bindings](bindings.md) and report the error. |
 | Legacy task, manifest or database | Preserve the old work for the operator. Resume on a verified v2 queue with fresh preparation, approval and batch ID. |
-| `Unknown worker.` after an update or reassignment committed | Have the operator restore the original worker binding and reload the dispatcher. Replay the same request ID and arguments. |
+| `Unknown worker.` after an update or reassignment committed | Have the operator restore the original worker binding and reload the standalone Dispatcher or Hub. Replay the same request ID and arguments. |
 
 ## Registered batch
 
@@ -17,7 +17,7 @@ A notice failure never requires resubmission. Check [task status](status.md) bef
 | `sending` | Check delivery records first to avoid duplicate notices. |
 | `accepted` | Transport acknowledged the notice. Check task progress. |
 | `uncertain` | Check whether the task was claimed before reminding. |
-| `failed` | Resolve the transport error, then remind only if still queued. Check missing SMTP variables in the dispatcher process. |
+| `failed` | Resolve the transport error, then remind only if still queued. Check missing SMTP variables in the standalone Dispatcher or Hub process. |
 | `disabled` | For `none`, ask Dot directly to claim. Otherwise check SMTP configuration or the MCP Events subscription. |
 
 If work stays queued, check worker and tunnel availability and the limit of 6 active leases per worker. Terminal tasks are ineligible for follow-ups. A fresh review requires a new authorized batch.

@@ -3,16 +3,14 @@
 ## 1. Prerequisites
 
 - **Local host:** Python 3.11+ and Git.
-- **ChatGPT Dot connection:** Public HTTPS endpoint (TLS reverse proxy or supported Secure MCP Tunnel) and an OAuth 2.1 provider supporting authorization code + PKCE with `RS256` access tokens.
+- **Standalone ChatGPT Dot connection:** Public HTTPS endpoint (TLS reverse proxy or supported Secure MCP Tunnel) and an OAuth 2.1 provider supporting authorization code + PKCE with `RS256` access tokens.
 - Verify available tools before installing: `python3 --version`, `git --version`, and `command -v uv pipx babojubus` (on Windows PowerShell: `py -3 --version`, `git --version`, `where.exe babojubus`).
 
-## 2. Installation lanes
-
-Choose one lane; do not mix tool-installed launchers with editable checkout environments unintentionally.
+## 2. Choose one installation method
 
 ### Option A: Tool install without cloning (recommended)
 
-BaboJUBus is installed from Git (not PyPI). Pin a reviewed Git tag or full commit SHA (`@<commit-or-tag>`) for reproducible installs:
+Pin a reviewed Git tag or full commit SHA.
 
 ```sh
 # uv tool (replace <commit-or-tag> with the reviewed ref)
@@ -49,16 +47,16 @@ python3 -m venv .venv
 ## 3. Windows and WSL separation
 
 - Treat Windows native (`%APPDATA%`, PowerShell `PATH`, Windows `.exe` launchers) and WSL (`$HOME`, `$XDG_CONFIG_HOME`, POSIX `PATH`, Linux launchers) as separate environments.
-- Do not cross-register a WSL binary in a Windows MCP client/Task Scheduler (or vice versa) without explicit path bridging, and keep `config.json` and SQLite state on the same OS filesystem as the processes that open them.
+- Use launchers, services, config and SQLite files from the same environment.
 
 ## 4. Config precedence and private permissions
 
-Pin absolute launcher and config paths in services and MCP registrations. Resolution uses `--config` before the subcommand, then absolute `BABOJUBUS_CONFIG`, then the platform default. Check the selected path with `"$cli" doctor --json`. An invalid selection stops resolution. `./.babojubus/config.json` is never probed implicitly.
+Pin absolute launcher and config paths in services and MCP registrations. Resolution uses `--config` before the subcommand, then absolute `BABOJUBUS_CONFIG`, then the platform default. Check the selected path with `"$cli" doctor --json`. Select checkout-local `./.babojubus/config.json` explicitly.
 
-For a new config use the platform default or a dedicated private directory.
+Set `$config` to the absolute path. Platform defaults follow.
 
 - Linux/WSL — `${XDG_CONFIG_HOME:-$HOME/.config}/babojubus/config.json` (use the home default for relative XDG paths)
-- macOS — `~/Library/Application Support/babojubus/config.json`
+- macOS — `$HOME/Library/Application Support/babojubus/config.json`
 - Windows — `%APPDATA%\babojubus\config.json`
 
 - Relative `database` paths resolve against `config.json`'s lexical parent directory; absolute `database` paths are used as-is.
