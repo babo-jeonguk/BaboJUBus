@@ -17,4 +17,10 @@ For CLI discovery, omit the config option to check the environment or platform d
 "$cli" --json-errors --config "$config" doctor --json
 ```
 
-Require passing static checks. Choose the requested or sole registered worker. For OAuth, verify membership in `oauth_workers`. Ask if the destination remains ambiguous.
+Require passing static checks. Resolve the worker for submissions by config mode.
+
+- **Standalone** (default) — choose the requested or sole registered worker. For OAuth verify membership in `oauth_workers`.
+- **Remote** — use the Worker ID confirmed by the operator. The local worker list is empty. Match the approved origin, Hub and node to the manifest destination. For live identity checks use `remote status` and require `server_confirmed`.
+- **Hub** — select the submitting node's remote config.
+
+Ask if the destination remains ambiguous.

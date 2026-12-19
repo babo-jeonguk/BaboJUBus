@@ -19,6 +19,8 @@ SKILL_SOURCE = SKILLS_ROOT / "babojubus"
 LINK_PATTERN = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
 BASH_BLOCK_PATTERN = re.compile(r"```bash\n(.*?)\n```", re.DOTALL)
 BUNDLES = (
+    ("setup-babojubus-hub", tuple(f"references/{name}.md" for name in
+                                 ("deploy", "operations", "recovery", "dot-instructions"))),
     ("babojubus", tuple(f"references/{name}.md" for name in
                         ("prepare", "workflow", "bindings", "dispatch", "status", "follow-up", "recovery"))),
     ("ask-babo", ("references/concepts.md", "references/troubleshooting.md")),
@@ -26,6 +28,7 @@ BUNDLES = (
         "setup-babojubus",
         (
             "references/installation.md",
+            "references/remote.md",
             "references/connection.md",
             "references/verification.md",
             "references/maintenance.md",

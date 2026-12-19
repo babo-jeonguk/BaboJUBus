@@ -2,11 +2,11 @@
 
 ## 1. Background services (worker + HTTPS proxy/tunnel)
 
-Both `babojubus worker` and your HTTPS reverse proxy or tunnel must stay running whenever Dot claims tasks or submits results. Always use literal absolute paths for launchers and `--config`, keep permissions and logs user-private, and avoid restarting services mid-run when active leases are in progress (or expect lease recovery after restart).
+Keep the Worker and HTTPS proxy running while Dot works. Use absolute paths and private logs. Drain claims before restarting.
 
 ### Linux (`systemd --user`)
 
-Create `~/.config/systemd/user/babojubus-worker.service` (no `WorkingDirectory` needed when both paths are absolute; quote paths containing spaces per systemd rules):
+Create `$HOME/.config/systemd/user/babojubus-worker.service` (no `WorkingDirectory` needed when both paths are absolute; quote paths containing spaces per systemd rules):
 
 ```ini
 [Unit]
@@ -25,7 +25,7 @@ RestartSec=5
 WantedBy=default.target
 ```
 
-- Never put SMTP credentials on the worker service (they belong only on `dispatch` / `dispatcher`). For local bearer mode without `--oauth`, load tokens via a mode-`0600` `EnvironmentFile`.
+- For local bearer mode load tokens via a mode-`0600` `EnvironmentFile`.
 - Configure a companion user unit (for example `babojubus-tunnel.service` with `After=babojubus-worker.service`) for your HTTPS reverse proxy or tunnel. The unit above binds the default loopback backend; a same-host proxy can forward to `http://127.0.0.1:8731`. For a separate host, choose an appropriate `--host`/`--port` bind, terminate TLS at the proxy, and restrict access to the worker port; see [Connection](connection.md).
 - Enable and inspect logs:
 
@@ -38,7 +38,7 @@ journalctl --user -u babojubus-worker.service -f
 
 ### macOS (`launchd`)
 
-Register both `babojubus --config /absolute/private/path/to/config.json worker --oauth` and the HTTPS proxy/tunnel client as user agents in `~/Library/LaunchAgents/` with `RunAtLoad`, `KeepAlive`, `Umask` `0077`, and user-private log paths.
+Register both `babojubus --config /absolute/private/path/to/config.json worker --oauth` and the HTTPS proxy/tunnel client as user agents in `$HOME/Library/LaunchAgents/` with `RunAtLoad`, `KeepAlive`, `Umask` `0077`, and user-private log paths.
 
 ### Windows (Task Scheduler)
 
@@ -65,7 +65,7 @@ Bare commands use the platform per-user default instead of `./.babojubus/config.
 
 - **Option 1 (pin in place):** Keep existing files where they are and pin literal absolute `--config` (or `BABOJUBUS_CONFIG`) in scripts, `dot-bridge-dispatcher` MCP config, and service units.
 - **Option 2 (relocate safely):**
-  1. Inspect `config.json`, resolved `database` path, and worker IDs first (never reassign an existing worker ID to a different principal).
+  1. Inspect `config.json`, resolved `database` path, and worker IDs first.
   2. Stop **all** writers (`babojubus worker`, `dot-bridge-dispatcher`, active CLI `dispatch`/`status` runs).
   3. Back up `config.json`, the SQLite database file, and any existing `-wal` and `-shm` sidecar files together into a private directory (`0700`) outside the checkout and verify the backup.
   4. Move them together to the new private user directory (`0700`/`0600` or Windows user-only ACL) or keep an explicit absolute `database` path, update all pinned `--config` references, and verify before deleting backups.

@@ -1,6 +1,6 @@
 # Read a batch
 
-Use the [original queue](bindings.md). Status expires stale claims globally and clears their progress. With `none`, ask Dot directly to claim before waiting.
+Use the [original queue](bindings.md). Status expires stale claims globally and clears their progress. With `none`, ask Dot directly to claim before waiting. In remote mode, first fetch status with the node-local batch ID. Give Dot the Hub batch reference from `tasks[0].task_id` (strip the final `:number`). Keep using the local ID for Dispatcher calls.
 
 - CLI — `"$cli" --json-errors --config "$config" status "$batch_id" --wait 180`
 - MCP — `bridge_batch_status(batch_id)` with backoff

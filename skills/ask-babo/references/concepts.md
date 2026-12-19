@@ -4,7 +4,7 @@ Local preparation saves a snapshot. Submission shares the instructions, selected
 
 - Use `--at HEAD` for one revision or `--base main --head HEAD` for changes. Equal pins show one revision regardless of profile.
 - A v2 task's instruction defines the objective. A profile selects the requested model and effort. Check available direct selections with `babojubus models --json`.
-- With `auto`, the dispatcher uses configured Dot Mail via SMTP or otherwise MCP Events. A failed attempt stays on that channel. With `none`, Dot must claim the queued batch manually.
+- With `auto`, the standalone Dispatcher or Hub uses configured Dot Mail via SMTP or otherwise MCP Events. A failed attempt stays on that channel. With `none`, Dot must claim the queued batch manually.
 - An accepted notice confirms transport only. Read the task answer separately. `completed` means the worker reports matching execution evidence, `unverified` includes an answer with incomplete or mismatched evidence, and `blocked` explains why the worker could not answer.
 
 ## Repository access

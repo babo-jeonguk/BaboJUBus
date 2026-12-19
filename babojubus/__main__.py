@@ -132,6 +132,7 @@ def main():
     worker.add_argument("--oauth", action="store_true", help="Use the configured OAuth issuer instead of static tokens")
     hub = commands.add_parser("hub", help="Run or administer a self-hosted Hub (requires a Hub mode config)")
     hub_commands = hub.add_subparsers(dest="hub_command", required=True)
+    hub_commands.add_parser("init-key", help="Create the private storage key for a new Hub")
     hub_commands.add_parser("start", help="Start the Hub HTTPS service and protected Worker endpoint")
     hub_commands.add_parser("status", help="Inspect local Hub configured/reachable/ready status without opening storage")
     hub_backup = hub_commands.add_parser("backup", help="Create a consistent authenticated Hub backup bundle")
@@ -286,6 +287,10 @@ def main():
             config = Config.load(config_path)
             if config.mode != "hub":
                 raise BridgeError("HUB_MODE_REQUIRED", "Hub mode configuration is required for hub commands.")
+            if args.hub_command == "init-key":
+                runtime.initialize_hub_key(config)
+                print(json.dumps({"status": "created"}))
+                return
             if args.hub_command == "status":
                 print(json.dumps(runtime.hub_status(config), ensure_ascii=False, indent=2))
                 return

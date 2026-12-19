@@ -8,7 +8,7 @@ ChatGPT custom MCP servers use OAuth 2.1 (authorization code + PKCE, `RS256` acc
 - `oauth.issuer`, `oauth.jwks_url`, and `oauth.resource_url` must all use HTTPS without credentials, queries, or fragments.
 - `oauth.resource_url` must have exact path `/mcp`.
 - `oauth.scope` defaults to `"bridge:worker"`.
-- Each `workers.<worker_id>.oauth_subject` must be unique and match that ChatGPT account's stable `sub` claim. Never reuse an existing `worker_id` for a different principal.
+- Each `workers.<worker_id>.oauth_subject` must be unique and match that ChatGPT account's stable `sub` claim. Keep each Worker ID bound to its original principal.
 
 For a new installation choose a fresh database path. Replace example values with verified settings.
 
@@ -36,13 +36,11 @@ When no worker service is already running for `$config`, start the OAuth worker.
 "$cli" --config "$config" worker --oauth
 ```
 
-### HTTPS reverse proxy or tunnel (explicit user approval required)
-
-Obtain explicit user approval before exposing endpoints publicly:
+### HTTPS reverse proxy or tunnel
 - Forward both `/mcp` and `/.well-known/oauth-protected-resource/mcp` on your public HTTPS reverse proxy or tunnel. The `http://127.0.0.1:8731` backend is the same-host/default-bind example; for a separate host, terminate TLS at the proxy and restrict access to the worker port.
 - Ensure the proxy forwards an allowed `Host` authority. Allowed HTTP `Host` authorities are `127.0.0.1:<port>`, `localhost:<port>`, a concrete bind's canonical authority (`host:<port>` for IPv4/DNS, `[address]:<port>` for IPv6), and, in OAuth mode, the `oauth.resource_url` authority including any explicit port. Wildcard binds add no authority. A remote proxy should forward the configured resource authority.
 - Install the custom MCP plugin in ChatGPT with OAuth selected.
-- For Dot custom instructions, preserve any existing instructions and apply or merge [dot-instructions.md](dot-instructions.md) only with explicit user approval. Do not broaden repository access or saved access scope unless the owner separately requests and approves it.
+- Preserve the owner’s existing Dot instructions when merging the template.
 
 ### Optional connected GitHub access (separate from worker OAuth)
 
@@ -50,7 +48,7 @@ Worker OAuth authenticates the bridge. GitHub permissions are independent. Leave
 
 ## 2. Local bearer-token mode (offline / local testing only)
 
-Do not confuse local bearer mode with ChatGPT Dot OAuth. Bearer mode uses `token_env` (no `oauth` block and no `--oauth` flag) for offline or local MCP client testing:
+For local MCP tests, use `token_env` and omit the OAuth settings.
 
 ```json
 {
@@ -64,7 +62,7 @@ Do not confuse local bearer mode with ChatGPT Dot OAuth. Bearer mode uses `token
 }
 ```
 
-Supply a unique random bearer token (`>= 32` characters) via the named environment variable only to the worker process (never print it in chat, logs, or manifests), then run `"$cli" --config "$config" worker`.
+Supply a unique random bearer token (`>= 32` characters) via the named environment variable only to the worker process, then run `"$cli" --config "$config" worker`.
 
 ## 3. Notification channels
 
@@ -103,11 +101,11 @@ Add `smtp`, `dot_email`, and `owner_email` to the existing `config.json` while k
 ```
 
 - For STARTTLS, set `"implicit_tls": false` and the matching port (such as `587`).
-- Provide `BABOJUBUS_SMTP_PASSWORD` **only** to the dispatcher or submitting CLI process. Never place SMTP credentials on the `worker` service.
+- Provide `BABOJUBUS_SMTP_PASSWORD` **only** to the dispatcher or submitting CLI process.
 
 ### MCP Events (`bridge.work_available`)
 
-When Dot Mail is not configured for a worker:
+For Workers using Events,
 1. Refresh the `dot-bridge` custom MCP plugin in ChatGPT so event capabilities are loaded.
 2. Separately ask Dot to subscribe to `bridge.work_available` and confirm the subscription succeeded.
 
@@ -119,7 +117,7 @@ When Dot Mail is not configured for a worker:
 
 ### Register stdio `dot-bridge-dispatcher` MCP server
 
-Use literal absolute paths for both `command` and `--config` (no `~`, relative paths, or shell interpolation). Add SMTP credential env vars in `env` only if using Dot Mail over MCP:
+Use literal absolute paths. For standalone Dot Mail, supply the sender variable through the Dispatcher environment.
 
 ```json
 {
@@ -134,7 +132,7 @@ Use literal absolute paths for both `command` and `--config` (no `~`, relative p
 
 ### Install the operational Agent Skill (optional)
 
-Installing the operational `babojubus` skill is separate from registering MCP and provides workflow guidance only (it does not install the CLI, edit configs, or grant permissions):
+Install the review workflow separately.
 
 ```sh
 npx skills add babo-jeonguk/BaboJUBus --skill babojubus
