@@ -17,9 +17,43 @@ from babojubus._storage import _Store
 from babojubus.config import Config
 from babojubus.dispatcher import BatchSubmission, ChangeDelivery
 from babojubus.doorbell import Channel, DeliveryReceipt
-from babojubus.errors import BridgeRejection
+from babojubus.errors import BridgeError, BridgeRejection
 from babojubus.manifest import create_manifest, standalone_destination
 from babojubus.queue import AdmittedBatch, BatchStatus, Instruction, Task, admit_batch
+
+
+@unittest.skipUnless(os.name == "posix", "Protected outputs require POSIX permissions")
+class ProtectedOutputTests(unittest.TestCase):
+    def test_directory_replaced_before_creation(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        parent = root / "private"
+        parent.mkdir(mode=0o700)
+        moved = root / "moved"
+        original_open = os.open
+
+        def swap(path, flags, *args, **kwargs):
+            if flags & os.O_CREAT:
+                parent.rename(moved)
+                parent.mkdir(mode=0o700)
+            return original_open(path, flags, *args, **kwargs)
+
+        with patch.object(os, "open", swap), self.assertRaises(BridgeError):
+            runtime.write_protected_output(parent / "invite", b"fixture")
+        self.assertEqual(list(parent.iterdir()), [])
+        self.assertEqual(list(moved.iterdir()), [])
+
+    def test_failure_preserves_replacement_file(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        target = root / "invite"
+
+        def replace(_):
+            target.unlink()
+            target.write_bytes(b"unrelated")
+            raise OSError("simulated sync failure")
+
+        with patch.object(os, "fsync", replace), self.assertRaises(BridgeError):
+            runtime.write_protected_output(target, b"fixture")
+        self.assertEqual(target.read_bytes(), b"unrelated")
 
 
 TASK_ONE = Task(

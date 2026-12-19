@@ -24,9 +24,9 @@ class SetupModes(unittest.TestCase):
     def install(self, name):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         command = f"npx skills add babo-jeonguk/BaboJUBus --skill {name}"
-        self.assertIn(command, (REPO_ROOT / "README.md").read_text().splitlines())
+        self.assertIn(command, (REPO_ROOT / "README.md").read_text(encoding="utf-8").splitlines())
         bundle = _copy_skill(root, shlex.split(command)[-1])
-        entry = (bundle / "SKILL.md").read_text()
+        entry = (bundle / "SKILL.md").read_text(encoding="utf-8")
         for action in ("authentication or access changes", "public exposure", "saved Dot instructions",
                        "restarts", "live tests", "deletion", "unverified"):
             self.assertIn(action, entry)
@@ -35,28 +35,28 @@ class SetupModes(unittest.TestCase):
     def test_routing_and_approval(self):
         setup = self.install("setup-babojubus")
         hub = self.install("setup-babojubus-hub")
-        entry = (setup / "SKILL.md").read_text()
+        entry = (setup / "SKILL.md").read_text(encoding="utf-8")
         self.assertIn("npx skills add babo-jeonguk/BaboJUBus --skill " + hub.name + "`", entry)
         self.assertIn("explicit operator approval before activating restored or migrated state",
-                      (hub / "SKILL.md").read_text())
+                      (hub / "SKILL.md").read_text(encoding="utf-8"))
         self.assertEqual((hub / "references/dot-instructions.md").read_bytes(),
                          (REPO_ROOT / "dot-instructions.md").read_bytes())
         for name, path in (("babojubus", "bindings"), ("ask-babo", "troubleshooting")):
             bundle = _copy_skill(Path(self.enterContext(tempfile.TemporaryDirectory())), name)
-            guide = (bundle / f"references/{path}.md").read_text()
+            guide = (bundle / f"references/{path}.md").read_text(encoding="utf-8")
             self.assertIn("remote status", guide)
             self.assertIn("server_confirmed", guide)
 
     def test_examples(self):
         remote = self.install("setup-babojubus") / "references/remote.md"
         deploy = self.install("setup-babojubus-hub") / "references/deploy.md"
-        node = Config.model_validate_json(JSON_BLOCK_PATTERN.findall(remote.read_text())[0])
-        hub, mail = map(json.loads, JSON_BLOCK_PATTERN.findall(deploy.read_text()))
+        node = Config.model_validate_json(JSON_BLOCK_PATTERN.findall(remote.read_text(encoding="utf-8"))[0])
+        hub, mail = map(json.loads, JSON_BLOCK_PATTERN.findall(deploy.read_text(encoding="utf-8")))
         service = Config.model_validate(hub)
         self.assertEqual(node.remote.origin, service.hub.origin)
         self.assertEqual(service.oauth.resource_url, node.remote.origin + "/mcp")
         self.assertFalse(node.workers)
-        hub["hub"]["listen"] = json.loads(re.search(r"replace `hub.listen` with `(.+?)`", deploy.read_text())[1])
+        hub["hub"]["listen"] = json.loads(re.search(r"replace `hub.listen` with `(.+?)`", deploy.read_text(encoding="utf-8"))[1])
         hub["workers"]["personal-dot"].update(owner_email="owner@example.com", dot_email="test@dotmail.com")
         self.assertTrue(Config.model_validate(hub | mail).smtp)
 
@@ -65,7 +65,7 @@ class SetupModes(unittest.TestCase):
                              ("setup-babojubus-hub", ["deploy", "operations", "recovery"])):
             bundle = self.install(name)
             for guide in guides:
-                text = (bundle / f"references/{guide}.md").read_text()
+                text = (bundle / f"references/{guide}.md").read_text(encoding="utf-8")
                 commands = [shlex.split(line) for block in SH_BLOCK_PATTERN.findall(text)
                             for line in block.splitlines() if line.startswith('"$cli" --config')]
                 self.assertTrue(commands)
@@ -106,33 +106,33 @@ class SetupModes(unittest.TestCase):
         rejected("HUB_KEY_OUTPUT_FAILED")
         self.assertEqual(key.read_bytes(), original)
         config = Path(values["$config"])
-        settings = json.loads(config.read_text())
+        settings = json.loads(config.read_text(encoding="utf-8"))
         for conflict in ("hub.sqlite3", "hub.sqlite3-wal", "hub.sqlite3.hub.lock", "tls.key"):
             settings["hub"]["key_file"] = conflict
-            config.write_text(json.dumps(settings))
+            config.write_text(json.dumps(settings), encoding="utf-8")
             rejected("HUB_KEY_PATH_CONFLICT")
             self.assertFalse((root / conflict).exists())
         unsafe = root / "shared"
         unsafe.mkdir()
         unsafe.chmod(0o755)
         settings["hub"]["key_file"] = "shared/hub.key"
-        config.write_text(json.dumps(settings))
+        config.write_text(json.dumps(settings), encoding="utf-8")
         rejected("HUB_KEY_OUTPUT_FAILED")
         self.assertFalse((unsafe / "hub.key").exists())
         settings["hub"]["key_file"] = "new.key"
-        config.write_text(json.dumps(settings))
+        config.write_text(json.dumps(settings), encoding="utf-8")
         (root / "hub.sqlite3").touch()
         rejected("HUB_DATABASE_EXISTS")
         self.assertFalse((root / "new.key").exists())
 
     def hub_fixture(self):
         bundle = self.install("setup-babojubus-hub")
-        deploy = (bundle / "references/deploy.md").read_text()
-        recovery = (bundle / "references/recovery.md").read_text()
+        deploy = (bundle / "references/deploy.md").read_text(encoding="utf-8")
+        recovery = (bundle / "references/recovery.md").read_text(encoding="utf-8")
         root = bundle.parent
         root.chmod(0o700)
         config = root / "hub.json"
-        config.write_text(JSON_BLOCK_PATTERN.findall(deploy)[0])
+        config.write_text(JSON_BLOCK_PATTERN.findall(deploy)[0], encoding="utf-8")
         config.chmod(0o600)
         values = {"$config": str(config), **{f"${name}": str(root / name)
                                             for name in ("snapshot", "stage", "saved_config")}}
@@ -162,7 +162,7 @@ class SetupModes(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "linux", "Offline publication requires renameat2")
     def test_upgrade_preserves_enrolled_node(self):
         bundle, deploy, recovery, values, run = self.hub_fixture()
-        operations = (bundle / "references/operations.md").read_text()
+        operations = (bundle / "references/operations.md").read_text(encoding="utf-8")
         upgrade = operations.split("## Upgrade an existing Hub", 1)[1].split("\n## ", 1)[0]
         anchor, = re.findall(r"deploy.md#([a-z-]+)", upgrade)
         checks = deploy.split("## " + anchor.replace("-", " ").capitalize() + "\n", 1)[1]
@@ -175,7 +175,7 @@ class SetupModes(unittest.TestCase):
         nodes = open_hub_nodes(Config.load(production))
         values["$invite"] = str(bundle.parent / "invite")
         run(operations, "hub invite")
-        enrollment = nodes.redeem(Path(values["$invite"]).read_text().strip())
+        enrollment = nodes.redeem(Path(values["$invite"]).read_text(encoding="utf-8").strip())
         before = run(operations, "hub nodes")
         self.assertEqual([row["node_id"] for row in before], [enrollment.node_id])
 
@@ -185,9 +185,9 @@ class SetupModes(unittest.TestCase):
         staged = run(recovery.replace(" --check-only", ""), "hub restore")
         self.assertEqual(staged["hub_id"], backup["hub_id"])
         test_config = bundle.parent / "test.json"
-        settings = json.loads(production.read_text())
+        settings = json.loads(production.read_text(encoding="utf-8"))
         settings["database"] = str(Path(values["$stage"]) / "hub.sqlite3")
-        test_config.write_text(json.dumps(settings))
+        test_config.write_text(json.dumps(settings), encoding="utf-8")
         test_config.chmod(0o600)
         for path in (test_config, production):
             values["$config"] = str(path)

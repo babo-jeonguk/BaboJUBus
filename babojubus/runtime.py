@@ -543,62 +543,56 @@ def initialize_hub_key(config: Config) -> None:
         raise BridgeError("HUB_KEY_PATH_CONFLICT", "Cannot resolve Hub storage paths.") from None
     if any(target.is_relative_to(path) or path.is_relative_to(target) for path in paths):
         raise BridgeError("HUB_KEY_PATH_CONFLICT", "Choose a separate Hub key path.")
-    _write_secret(key, generate_hub_key(), "HUB_KEY_OUTPUT_FAILED", "Hub key")
+    _write_secret(key, generate_hub_key(), "HUB_KEY_OUTPUT_FAILED", "Hub key", expected=target)
 
 
-def _write_secret(path: str | os.PathLike[str], payload: bytes, code: str, label: str) -> str:
+def _write_secret(
+    path: str | os.PathLike[str], payload: bytes, code: str, label: str, *, expected: Path | None = None,
+) -> str:
     if os.name != "posix":
-        raise BridgeError(
-            code, f"Protected {label} requires owner-only POSIX file permissions.",
-        )
+        raise BridgeError(code, f"Protected {label} requires owner-only POSIX file permissions.")
     target = Path(path)
-    parent = target.parent
+    directory = descriptor = None
     try:
-        parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        info = parent.lstat()
-    except OSError:
-        raise BridgeError(code, f"Protected {label} directory is unavailable.") from None
-    if (
-        not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
-        or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700
-    ):
-        raise BridgeError(
-            code, f"Protected {label} directory must be owner-only private (0700).",
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        directory = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        parent = os.fstat(directory)
+        if parent.st_uid != os.geteuid() or stat.S_IMODE(parent.st_mode) != 0o700:
+            raise BridgeError(code, f"Protected {label} directory must be owner-only (0700).")
+        if expected is not None and not os.path.samestat(parent, expected.parent.stat()):
+            raise BridgeError(code, "Hub key directory changed.")
+
+        descriptor = os.open(
+            target.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory,
         )
-    if os.path.lexists(target):
-        raise BridgeError(
-            code, f"Protected {label} path already exists. Choose a new path.",
-        )
-    descriptor = -1
-    created = False
-    succeeded = False
-    try:
-        descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        created = True
         os.fchmod(descriptor, 0o600)
-        file_info = os.fstat(descriptor)
-        if file_info.st_uid != os.geteuid() or stat.S_IMODE(file_info.st_mode) != 0o600:
-            raise BridgeError(
-                code, f"Protected {label} protection could not be established.",
-            )
-        with os.fdopen(descriptor, "wb") as handle:
-            descriptor = -1
+        info = os.fstat(descriptor)
+        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600:
+            raise BridgeError(code, f"Protected {label} requires owner-only access (0600).")
+        with os.fdopen(descriptor, "wb", closefd=False) as handle:
             handle.write(payload)
             handle.flush()
-            os.fsync(handle.fileno())
-        succeeded = True
-    except BridgeError:
-        raise
-    except OSError:
-        raise BridgeError(code, f"Protected {label} could not be written.") from None
-    finally:
-        if descriptor >= 0:
-            os.close(descriptor)
-        if created and not succeeded:
+            os.fsync(descriptor)
+        if not os.path.samestat(parent, target.parent.lstat()) or not os.path.samestat(info, target.lstat()):
+            raise BridgeError(code, f"Protected {label} path changed.")
+    except (OSError, BridgeError) as error:
+        if descriptor is not None:
             try:
-                target.unlink()
+                current = os.stat(target.name, dir_fd=directory, follow_symlinks=False)
+                if os.path.samestat(os.fstat(descriptor), current):
+                    os.unlink(target.name, dir_fd=directory)
             except OSError:
                 pass
+        if isinstance(error, BridgeError):
+            raise
+        if isinstance(error, FileExistsError):
+            raise BridgeError(code, f"Protected {label} path already exists.") from None
+        raise BridgeError(code, f"Protected {label} could not be written.") from None
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+        if directory is not None:
+            os.close(directory)
     return str(target)
 
 
