@@ -30,6 +30,7 @@ class ProfileTests(unittest.TestCase):
             os.chmod(self.directory, 0o700)
         self.path = self.directory / "profiles.json"
         self.config = self.directory / "config.json"
+        self.config.write_text(json.dumps({"workers": {"dot": {}}}))
         self.write_catalog({
             "version": 2,
             "profiles": {
@@ -49,16 +50,36 @@ class ProfileTests(unittest.TestCase):
     def resolve(self, *names):
         return resolve_profiles(names, config=str(self.config))
 
-    def test_builtin_profiles_never_read_a_catalog(self):
-        with patch.object(profiles, "resolve_profiles_path", side_effect=AssertionError("resolved catalog path")), \
-                patch.object(profiles, "load_catalog", side_effect=AssertionError("loaded catalog")):
-            resolved = self.resolve("reviewer", "design-checker", "analyst")
-        self.assertEqual(resolved, {
-            name: ResolvedProfile(profile_id=name, model="gpt-6.3-astra", effort="high")
-            for name in ("reviewer", "design-checker", "analyst")
-        })
-        with patch.object(profiles, "resolve_profiles_path", side_effect=AssertionError("resolved catalog path")):
-            self.assertEqual(resolve_profile("reviewer"), resolved["reviewer"])
+    def test_builtin_names_are_overridable_and_default_catalog_is_optional(self):
+        self.write_catalog({"version": 2, "profiles": {"reviewer": {"model": "private-model"}}})
+        self.assertEqual(resolve_profile("reviewer", config=self.config),
+                         ResolvedProfile("reviewer", "private-model", "high"))
+        self.path.unlink()
+        self.assertEqual(self.resolve("reviewer")["reviewer"].source, "builtin")
+        with self.assertRaisesRegex(ValueError, "not found"):
+            resolve_profile("reviewer", config=self.config, profiles_file=self.path)
+
+    def test_remote_lookup_is_lazy_once_per_batch_and_validates_response(self):
+        self.config.write_text(json.dumps({"mode": "remote", "remote": {
+            "origin": "https://hub.example.test", "credential_file": "credential.json",
+        }}))
+        shared = {"model": "shared-model", "effort": "medium"}
+        with patch("babojubus.remote.bound_destination"), patch("babojubus.remote.work_call") as call:
+            self.resolve("fast-review")
+            call.assert_not_called()
+            call.return_value = {"version": 2, "profiles": {"reviewer": shared, "fast-review": shared}}
+            result = self.resolve("reviewer", "analyst", "fast-review", "reviewer")
+            call.assert_called_once()
+            self.assertEqual([p.source for p in result.values()], ["shared", "builtin", "local"])
+            for document in (
+                {"version": 2, "profiles": {"reviewer": {"model": "missing-effort"}}},
+                {"version": 2, "profiles": {}, "extra": "hidden"},
+                {"version": 2.0, "profiles": {}},
+                {"version": 2, "profiles": {"a": {**shared, "source": "builtin"}}},
+            ):
+                call.return_value = document
+                with self.assertRaisesRegex(ValueError, "^Invalid Hub profiles response"):
+                    self.resolve("reviewer")
 
     def test_custom_profiles_resolve_with_catalog_defaults_once(self):
         original = profiles.load_catalog
@@ -199,7 +220,6 @@ class ProfileTests(unittest.TestCase):
         }
         for value, private_value in (
             ({"version": 3, "profiles": {}}, "private-version-marker"),
-            ({"version": 2, "profiles": {"reviewer": {"model": "m"}}}, "reviewer"),
             ({"version": 2, "profiles": {"bad id": {"model": "m"}}}, "bad id"),
             ({"version": 2, "profiles": hidden_entries}, "private-profile-id"),
             ({"version": 2, "profiles": {}, "extra": "private-top-level-marker"}, "private-top-level-marker"),

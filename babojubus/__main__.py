@@ -19,6 +19,7 @@ from .manifest import Remote, Standalone, create_manifest, load_approved_manifes
 from .model_catalog import load_bundled_catalog, visible_models
 from .prepare import prepare_tasks, require_private_workspace, save_workspace
 from .prepare_inputs import git_source, load_task_specs, selector_fields, single_spec
+from .profiles import resolve_profiles
 from .queue import AdmittedBatch, Task, admit_batch, parse_task_json, validate_batch_identity
 from .server import dispatcher_server
 
@@ -119,6 +120,9 @@ def main():
     doctor = commands.add_parser("doctor", help="Inspect local configuration without opening the queue")
     doctor.add_argument("--json", action="store_true", help="Print machine-readable checks")
     doctor.add_argument("--profiles", action="store_true", help="Also validate the profiles catalog without exposing values")
+    profiles = commands.add_parser("profiles", help="Inspect effective request profiles")
+    listing = profiles.add_subparsers(dest="profiles_command", required=True).add_parser("list")
+    listing.add_argument("--json", action="store_true", help="Print machine-readable profiles")
     models = commands.add_parser("models", help="List bundled Codex model/effort catalog without opening the queue")
     models.add_argument("--json", action="store_true", help="Print machine-readable catalog")
     models.add_argument("--include-hidden", action="store_true", help="Include hidden Codex models")
@@ -228,7 +232,7 @@ def main():
     prepare.add_argument("--repo", type=Path, required=True)
     prepare.add_argument("--tasks-file", type=Path, help="Ordered JSON task specs; requires --output-workspace")
     prepare.add_argument("--project")
-    prepare.add_argument("--profile", help="Named profile from profiles.json or a built-in profile")
+    prepare.add_argument("--profile", help="Named profile from local, Hub shared or built-in presets")
     prepare.add_argument("--model", help="Listed Codex model ID; uses that model's catalog default effort unless --effort is given")
     prepare.add_argument("--effort", help="Reasoning effort ID validated against the selected model's Codex catalog entry; requires --model")
     prepare.add_argument("--instruction-file", type=Path)
@@ -355,6 +359,18 @@ def main():
                 print(render_text(report))
             if not report["ok"]:
                 parser.exit(1)
+            return
+        if args.command == "profiles":
+            effective = resolve_profiles(None, config=args.config, profiles_file=args.profiles_file)
+            if args.json:
+                print(json.dumps({"profiles": [
+                    {"id": p.profile_id, "model": p.model, "effort": p.effort, "source": p.source}
+                    for p in effective.values()
+                ]}, indent=2))
+            else:
+                print("ID\tMODEL\tEFFORT\tSOURCE")
+                for p in effective.values():
+                    print(p.profile_id, p.model, p.effort, p.source, sep="\t")
             return
         if args.command == "models":
             catalog = load_bundled_catalog()

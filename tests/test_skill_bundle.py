@@ -241,7 +241,8 @@ def _write_fake_cli(root: Path) -> Path:
                 with log_file.open("a", encoding="utf-8") as handle:
                     handle.write(json.dumps(entry) + "\\n")
 
-            if args and args[0] == "prepare":
+            command = args[2:] if args[:1] == ["--config"] else args
+            if command[:1] == ["prepare"]:
                 record({"cmd": "prepare", "args": args})
                 from babojubus.__main__ import main
                 main()
@@ -852,6 +853,7 @@ class SkillBundleTests(unittest.TestCase):
                 approved_payloads = [(preserved / task).read_text(encoding="utf-8") for task in tasks]
                 calls_after_prepare = read_calls()
                 self.assertEqual([c["cmd"] for c in calls_after_prepare], ["prepare"])
+                self.assertEqual(calls_after_prepare[0]["args"][:3], ["--config", str(cfg), "prepare"])
                 base = "HEAD" if doc_name == "README.md" else "HEAD~1"
                 for label, ref in (("Base", base), ("Head", "HEAD")):
                     sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", ref],

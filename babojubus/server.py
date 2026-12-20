@@ -36,6 +36,7 @@ from .doorbell import Channel
 from .errors import BridgeRejection, PublicBridgeError
 from .manifest import Destination
 from .mcp_events import EventsMCPServer
+from .profiles import shared_document
 from .queue import Instruction, Queue, Result, Task, admit_batch, parse_task_json
 
 
@@ -269,6 +270,7 @@ def hub_node_routes(nodes: HubNodes) -> list[Route]:
 
 
 _WORK_PATHS = {
+    "profiles": "/hub/v1/work/profiles",
     "submit": "/hub/v1/work/submit",
     "status": "/hub/v1/work/status",
     "ring": "/hub/v1/work/ring",
@@ -438,6 +440,7 @@ def hub_work_routes(parts, config: Config, *, wake=None) -> list[Route]:
         try:
             document = await _read_work_body(request)
             expected_fields = {
+                "profiles": set(),
                 "submit": {"batch_id", "worker", "channel", "tasks"},
                 "status": {"batch_id"},
                 "ring": {"batch_id", "worker", "request_id", "channel"},
@@ -447,6 +450,12 @@ def hub_work_routes(parts, config: Config, *, wake=None) -> list[Route]:
             if set(document) != expected_fields | {"destination"}:
                 raise _WorkRequestError(400, "INVALID_REQUEST", "Invalid request fields.")
             _check_work_destination(document, principal, nodes)
+            if operation == "profiles":
+                try:
+                    catalog = await asyncio.to_thread(shared_document, config.hub.shared_profiles_file)
+                except (OSError, ValueError):
+                    return _work_json_error(503, "PROFILES_UNAVAILABLE", "Shared profiles unavailable.")
+                return JSONResponse(catalog, headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
             queue = nodes.queue_for(principal, config.lease_seconds, clock=parts.clock)
             if operation == "submit":
                 batch_id = _work_identifier(document["batch_id"])
@@ -537,7 +546,7 @@ def hub_work_routes(parts, config: Config, *, wake=None) -> list[Route]:
 
     return [
         Route(_WORK_PATHS[name], endpoint(name), methods=["POST"])
-        for name in ("submit", "status", "ring", "instruction", "reassign")
+        for name in _WORK_PATHS
     ]
 
 

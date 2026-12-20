@@ -14,7 +14,8 @@ from typing import Annotated, Final, Literal
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, field_validator
 
 from ._encoding import DuplicateJsonKeyError, load_unique_json
-from .config import IDENTIFIER, resolve_config_path
+from .config import Config, IDENTIFIER, resolve_config_path
+from .errors import PublicBridgeError
 from .model_catalog import DEFAULT_EFFORT, DEFAULT_MODEL, EffortId, ModelId
 
 
@@ -32,10 +33,11 @@ class ResolvedProfile:
     profile_id: str
     model: ModelId
     effort: Effort
+    source: Literal["local", "shared", "builtin"] = "local"
 
 
 BUILTIN_PROFILES: Final[Mapping[str, ResolvedProfile]] = MappingProxyType({
-    name: ResolvedProfile(profile_id=name, model=DEFAULT_MODEL, effort=DEFAULT_EFFORT)
+    name: ResolvedProfile(profile_id=name, model=DEFAULT_MODEL, effort=DEFAULT_EFFORT, source="builtin")
     for name in _BUILTIN_NAMES
 })
 
@@ -57,6 +59,13 @@ class Catalog(BaseModel):
     version: Literal[2]
     profiles: dict[str, Profile]
 
+    @field_validator("version", mode="before")
+    @classmethod
+    def validate_version(cls, value):
+        if type(value) is not int:
+            raise ValueError("Expected an integer version.")
+        return value
+
     @field_validator("profiles")
     @classmethod
     def validate_profiles(cls, value: dict[str, Profile]):
@@ -65,8 +74,6 @@ class Catalog(BaseModel):
         for profile_id in value:
             if not IDENTIFIER.fullmatch(profile_id):
                 raise ValueError("Use 1–80 ASCII letters, digits, dots, underscores or hyphens for profile IDs.")
-            if profile_id in _BUILTIN_NAMES:
-                raise ValueError("Built-in profile IDs are reserved.")
         return value
 
 
@@ -265,8 +272,51 @@ def load_catalog(path: str | os.PathLike[str]) -> dict[str, ResolvedProfile]:
     }
 
 
+def shared_document(path: str | None) -> dict:
+    """Publish only the explicitly configured catalog to authenticated nodes."""
+    profiles = load_catalog(path) if path is not None else {}
+    return {"version": 2, "profiles": {
+        name: {"model": p.model, "effort": p.effort} for name, p in profiles.items()
+    }}
+
+
+def _present(path: Path) -> bool:
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        raise ValueError("Cannot inspect profile or configuration path.") from None
+    return True
+
+
+def _shared_profiles(path: Path, *, optional: bool) -> dict[str, ResolvedProfile]:
+    if optional and not _present(path):
+        return {}
+    config = Config.load_verified(path)
+    if config.mode == "standalone":
+        return {}
+    if config.mode == "hub":
+        document = shared_document(config.hub.shared_profiles_file)
+    else:
+        from . import remote
+
+        destination = remote.bound_destination(config, path)
+        document = remote.work_call(config, path, destination, "profiles", {})
+    try:
+        catalog = Catalog.model_validate(document, strict=True)
+        if any("effort" not in p.model_fields_set for p in catalog.profiles.values()):
+            raise ValueError
+    except ValueError:
+        raise PublicBridgeError("REMOTE_HUB_ERROR", "Invalid Hub profiles response.") from None
+    return {
+        name: ResolvedProfile(name, p.model, p.effort, "shared")
+        for name, p in catalog.profiles.items()
+    }
+
+
 def resolve_profiles(
-    names: Iterable[str],
+    names: Iterable[str] | None,
     *,
     profiles_file: str | os.PathLike[str] | None = None,
     config: str | os.PathLike[str] | None = None,
@@ -275,26 +325,30 @@ def resolve_profiles(
     cwd: PurePath | None = None,
     home: PurePath | None = None,
 ) -> dict[str, ResolvedProfile]:
-    """Resolve all profile names together, reading the catalog at most once."""
+    """Resolve requested names or list all winners (None), reading each layer at most once."""
     ordered: list[str] = []
-    for name in names:
+    for name in (() if names is None else names):
         if not isinstance(name, str) or not IDENTIFIER.fullmatch(name):
             raise ValueError("Use 1–80 ASCII letters, digits, dots, underscores or hyphens for profile IDs.")
         if name not in ordered:
             ordered.append(name)
-    custom = [name for name in ordered if name not in BUILTIN_PROFILES]
-    catalog: dict[str, ResolvedProfile] = {}
-    if custom:
-        path = resolve_profiles_path(profiles_file, config=config, env=env, platform=platform, cwd=cwd, home=home)
-        catalog = load_catalog(path)
-        unknown = [name for name in custom if name not in catalog]
-        if unknown:
-            label = "profile" if len(unknown) == 1 else "profiles"
-            raise ValueError(f"Unknown {label}: {', '.join(unknown)}.")
-    return {
-        name: BUILTIN_PROFILES[name] if name in BUILTIN_PROFILES else catalog[name]
-        for name in ordered
-    }
+    if names is not None and not ordered:
+        return {}
+    path = Path(resolve_config_path(config, env=env, platform=platform, cwd=cwd, home=home))
+    local_path = Path(resolve_profiles_path(profiles_file, config=path))
+    local = load_catalog(local_path) if profiles_file is not None or _present(local_path) else {}
+    shared = {}
+    if names is None or any(name not in local for name in ordered):
+        implicit = config is None and "BABOJUBUS_CONFIG" not in (os.environ if env is None else env)
+        shared = _shared_profiles(path, optional=implicit)
+    effective = {**BUILTIN_PROFILES, **shared, **local}
+    if names is None:
+        return dict(sorted(effective.items()))
+    unknown = [name for name in ordered if name not in effective]
+    if unknown:
+        label = "profile" if len(unknown) == 1 else "profiles"
+        raise ValueError(f"Unknown {label}: {', '.join(unknown)}.")
+    return {name: effective[name] for name in ordered}
 
 
 def resolve_profile(

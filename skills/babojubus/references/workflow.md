@@ -21,7 +21,7 @@ Apply the [input and scope rules](prepare.md) per task. Put 1–6 specs in submi
 ]
 ```
 
-The example uses the built-in `design-checker`. For custom profiles, [pin the catalog](prepare.md) for the batch. For a single revision replace both comparison flags with `--at "$commit"`.
+The example uses `design-checker`. [Check the effective profile](prepare.md) for the batch. For a single revision replace both comparison flags with `--at "$commit"`.
 
 ```bash
 "$cli" --json-errors prepare --repo "$repo_root" --base "$base_ref" --head "$head_ref" \

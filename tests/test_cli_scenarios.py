@@ -72,8 +72,9 @@ class CliScenarios(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    def cli(self, *args, exit_code=0, json_errors=True, global_options=()):
-        argv = ["babojubus", *global_options, "--config", str(self.config), *map(str, args)]
+    def cli(self, *args, exit_code=0, json_errors=True, global_options=(), implicit=False):
+        config = [] if implicit else ["--config", str(self.config)]
+        argv = ["babojubus", *global_options, *config, *map(str, args)]
         if json_errors:
             argv.insert(1, "--json-errors")
         out, err = io.StringIO(), io.StringIO()
@@ -362,6 +363,7 @@ class CliScenarios(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "posix", "POSIX permissions")
     def test_prepare_at_pins_one_commit_without_base_head_and_batch_support(self):
+        self.write_config(workers={"dot": {}})
         repo = _init_tiny_repo(self.root, commits=2)
         head = subprocess.check_output(
             ["git", "-C", str(repo), "rev-parse", "HEAD"], env=_isolated_git_env(), text=True,
@@ -706,8 +708,25 @@ class CliScenarios(unittest.TestCase):
         self.assertEqual((work / "task-2.json").read_text(encoding="utf-8"), "Unrelated content")
         self.assertNotIn("Unrelated content", str(error.exception))
 
+    def test_missing_explicit_profile_config_stops_only_when_needed(self):
+        repo = _init_tiny_repo(self.root)
+        request = self.root / "request.md"
+        request.write_text("Review.")
+        common = ("prepare", "--repo", repo, "--project", "example", "--instruction-file", request,
+                  "--at", "HEAD", "--include", "app.py")
+        with patch("babojubus.remote.work_call", side_effect=AssertionError):
+            self.assertEqual(self.cli(*common, "--profile", "reviewer", exit_code=2)["error"]["code"],
+                             "CONFIG_INVALID")
+            with patch.dict(os.environ, BABOJUBUS_CONFIG=str(self.config)):
+                self.assertEqual(self.cli("profiles", "list", "--json", implicit=True, exit_code=2)
+                                 ["error"]["code"], "CONFIG_INVALID")
+            self.assertEqual(self.cli(*common, "--model", "gpt-6.2-astra")["model"], "gpt-6.2-astra")
+            self.write_profiles({"reviewer": {"model": "local-custom"}})
+            self.assertEqual(self.cli(*common, "--profile", "reviewer")["model"], "local-custom")
+
     @unittest.skipUnless(os.name == "posix", "POSIX profile permissions")
     def test_prepare_selector_matrix_and_profiles(self):
+        self.write_config(workers={"dot": {}})
         repo = _init_tiny_repo(self.root)
         request = self.root / "review.md"
         request.write_text("Review.", encoding="utf-8")
@@ -732,10 +751,11 @@ class CliScenarios(unittest.TestCase):
                 self.assertEqual((task["model"], task["effort"], task.get("profile_id")), expected)
                 self.assertNotIn("role", task)
         self.assertFalse(self.database.exists())
-        self.assertFalse(self.config.exists())
+        self.assertEqual(json.loads(self.config.read_text()), {"workers": {"dot": {}}})
 
     @unittest.skipUnless(os.name == "posix", "POSIX profile permissions")
     def test_prepare_selector_conflicts_missing_and_malformed(self):
+        self.write_config(workers={"dot": {}})
         repo = _init_tiny_repo(self.root)
         request = self.root / "review.md"
         request.write_text("Review.", encoding="utf-8")
@@ -817,6 +837,7 @@ class CliScenarios(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "posix", "POSIX profile and workspace permissions")
     def test_prepare_batch_resolves_profiles_once_and_freezes_tuple(self):
+        self.write_config(workers={"dot": {}})
         repo = _init_tiny_repo(self.root)
         request = self.root / "review.md"
         request.write_text("Review.", encoding="utf-8")
@@ -855,7 +876,41 @@ class CliScenarios(unittest.TestCase):
         profiles_path.chmod(0o600)
         self.assertEqual(json.loads(Path(workspace["tasks"][0]).read_text(encoding="utf-8"))["model"], "custom-model-v2")
 
+    @unittest.skipUnless(os.name == "posix", "POSIX private workspace")
+    def test_remote_profile_batch_freezes_winners_and_fails_before_workspace(self):
+        repo = _init_tiny_repo(self.root)
+        self.write_config(mode="remote", remote={
+            "origin": "https://hub.example.test", "credential_file": "node.json",
+        })
+        self.write_profiles({"reviewer": {"model": "local-custom"}})
+        (self.root / "review.md").write_text("Review.")
+        spec = self.root / "tasks.json"
+        common = {"project": "example", "instruction_file": "review.md", "include": ["app.py"]}
+        spec.write_text(json.dumps([
+            {**common, "profile": name} for name in ("reviewer", "analyst", "design-checker", "analyst", "extra")
+        ] + [{**common, "model": "gpt-6.2-astra"}]))
+        args = ("prepare", "--repo", repo, "--at", "HEAD", "--tasks-file", spec, "--output-workspace")
+        shared = {"model": "shared-custom", "effort": "medium"}
+        with patch("babojubus.remote.bound_destination"), patch("babojubus.remote.work_call") as call, \
+                patch.object(tempfile, "tempdir", str(self.root)):
+            call.return_value = {"version": 2, "profiles": {
+                "reviewer": shared, "analyst": shared, "extra": shared,
+            }}
+            workspace = self.cli(*args)
+            call.assert_called_once()
+            call.side_effect = ValueError("Hub unavailable")
+            with patch("babojubus.__main__.save_workspace", side_effect=AssertionError):
+                self.assertEqual(self.cli(*args, exit_code=2)["error"]["code"], "INVALID_INPUT")
+            tasks = [json.loads(Path(path).read_text()) for path in workspace["tasks"]]
+            self.assertEqual([(t["model"], t["effort"]) for t in tasks], [
+                ("local-custom", "high"), ("shared-custom", "medium"), ("gpt-6.3-astra", "high"),
+                ("shared-custom", "medium"), ("shared-custom", "medium"), ("gpt-6.2-astra", "low"),
+            ])
+            self.assertEqual(tasks[1]["profile_id"], "analyst")
+            self.assertTrue(all("source" not in t for t in tasks))
+
     def test_prepare_batch_unknown_profile_fails_before_reading_sources(self):
+        self.write_config(workers={"dot": {}})
         self.write_profiles({"known": {"model": "custom-model-v2"}})
         spec = self.root / "tasks.json"
         spec.write_text(json.dumps([
@@ -967,7 +1022,9 @@ class CliScenarios(unittest.TestCase):
             (("--profile", "reviewer"), ("gpt-6.3-astra", "high", "reviewer")),
         ):
             with self.subTest(selector=selector):
-                task = self.cli(*common, *selector)
+                with patch.dict(os.environ, XDG_CONFIG_HOME=str(self.root)):
+                    os.environ.pop("BABOJUBUS_CONFIG", None)
+                    task = self.cli(*common, *selector, implicit=True)
                 self.assertEqual(
                     (task["model"], task["effort"], task.get("profile_id")), expected,
                 )
@@ -1036,6 +1093,7 @@ class CliScenarios(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "posix", "POSIX profile permissions")
     def test_prepare_builtin_packaging_errors_and_no_medium_bypass(self):
+        self.write_config(workers={"dot": {}})
         repo = _init_tiny_repo(self.root)
         request = self.root / "review.md"
         request.write_text("Review.", encoding="utf-8")

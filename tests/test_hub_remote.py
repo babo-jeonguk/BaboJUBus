@@ -274,6 +274,19 @@ class HubWorkRequestTests(unittest.TestCase):
             )
         }
 
+    def test_profiles_require_auth_destination_and_no_path_input(self):
+        nodes = self.Nodes()
+        route = self._routes(nodes)[remote.WORK_PATHS["profiles"]]
+        request = self._request("profiles", {"destination": self.destination})
+        request.scope["headers"].pop()
+        self.assertEqual(asyncio.run(route(request)).status_code, 401)
+        for body, status in (
+            ({"destination": dict(self.destination, node_id="other")}, 409),
+            ({"destination": self.destination, "path": "profiles.json"}, 400),
+        ):
+            self.assertEqual(asyncio.run(route(self._request("profiles", body))).status_code, status)
+        self.assertFalse(nodes.writes)
+
     def test_deeply_nested_malformed_work_request_is_rejected_before_queue(self):
         nodes = self.Nodes()
         route = self._routes(nodes)[remote.WORK_PATHS["submit"]]
@@ -487,6 +500,51 @@ class RemoteHubIntegrationTests(unittest.IsolatedAsyncioTestCase):
             args=["-m", "babojubus", "--config", str(config), "dispatcher"],
             cwd=str(ROOT), env=env,
         )
+
+    def test_shared_profiles_and_node_overrides_over_tls(self):
+        from babojubus.profiles import resolve_profile
+
+        hub = json.loads(self.hub_config_path.read_text())
+        hub["hub"]["shared_profiles_file"] = "shared.json"
+        _write_config(self.hub_config_path, hub)
+        shared = self.root / "shared.json"
+        _write_config(shared, {"version": 2, "profiles": {
+            "reviewer": {"model": "gpt-6.2-astra", "effort": "medium"},
+        }})
+        _write_config(self.root / "profiles.json", {"version": 2, "profiles": {
+            "private": {"model": "private-model"},
+        }})
+        self._start_hub()
+        a, _ = self._remote_config("a")
+        b, _ = self._remote_config("b")
+        self._connect(a, self._invite("invite-a"))
+        self._connect(b, self._invite("invite-b"))
+        _write_config(a.with_name("profiles.json"), {"version": 2, "profiles": {
+            "reviewer": {"model": "custom-local"},
+        }})
+        for node, source, model, effort in (
+            (a, "local", "custom-local", "high"), (b, "shared", "gpt-6.2-astra", "medium"),
+        ):
+            listing = _run_cli(node, "profiles", "list", "--json")
+            self.assertEqual(listing.returncode, 0, listing.stderr)
+            entries = json.loads(listing.stdout)["profiles"]
+            self.assertEqual([e["id"] for e in entries], ["analyst", "design-checker", "reviewer"])
+            self.assertEqual(entries[-1], dict(id="reviewer", source=source, model=model, effort=effort))
+            self.assertEqual(resolve_profile("reviewer", config=node).model, model)
+        _write_config(shared, {"version": 2, "profiles": {}})
+        self.assertEqual(resolve_profile("reviewer", config=b).source, "builtin")
+        _write_private(shared, "private-invalid-data")
+        listing = _run_cli(b, "profiles", "list", "--json")
+        self.assertNotEqual(listing.returncode, 0)
+        self.assertFalse(listing.stdout)
+        self.assertNotIn("private-invalid-data", listing.stderr)
+        self.assertNotIn(str(shared), listing.stderr)
+        with self.assertRaisesRegex(BridgeError, "shared profiles"):
+            resolve_profile("reviewer", config=b)
+        self._stop_hub()
+        self.assertEqual(resolve_profile("reviewer", config=a).source, "local")
+        with self.assertRaises(BridgeError):
+            resolve_profile("reviewer", config=b)
 
     async def test_two_clients_same_batch_worker_offline_and_owner_results(self):
         self._start_hub()
@@ -841,13 +899,24 @@ class _WorkFakeHandler(BaseHTTPRequestHandler):
                 "code": "BATCH_CONFLICT", "message": "response-secret-marker",
             }})
             return
+        if mode == "misplaced_catalog_error":
+            self._respond(400, {"error": {"code": "PROFILES_UNAVAILABLE"}})
+            return
+        if mode == "proxy_maintenance":
+            self._respond(503, {"error": {"code": "SERVICE_UNAVAILABLE"}})
+            return
         if mode == "server_error":
             self._respond(500, {"error": {
                 "code": "HUB_ERROR", "message": "response-secret-marker",
             }})
             return
-        if mode == "invalid_json":
-            raw = b'{"batch_id": "b",'
+        if mode in ("invalid_json", "oversized_profiles", "array", "null"):
+            raw = {
+                "invalid_json": b'{"batch_id": "b",',
+                "oversized_profiles": b'{"version":2,"profiles":{}}' + b" " * 65536,
+                "array": b"[]",
+                "null": b"null",
+            }[mode]
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(raw)))
@@ -919,6 +988,38 @@ class RemoteWorkClientTests(unittest.TestCase):
             "origin": self.server.origin, "ca_file": ca, "credential_file": credential_file,
         }})
 
+    def test_profile_lookup_failures_never_report_an_uncertain_write(self):
+        from babojubus.profiles import resolve_profile
+
+        for mode in ("drop", "invalid_json", "oversized_profiles", "server_error"):
+            with self.subTest(mode=mode):
+                self.server.mode = mode
+                with self.assertRaises(PublicBridgeError) as caught:
+                    resolve_profile("reviewer", config=self.config_path)
+                self.assertEqual(caught.exception.code, "REMOTE_UNAVAILABLE")
+                self.assertNotIn("response-secret-marker", str(caught.exception))
+
+    def test_profile_errors_are_scoped_to_lookup_and_expected_status(self):
+        for mode in ("invalid_schema", "array", "null"):
+            with self.subTest(mode=mode):
+                self.server.mode = mode
+                result = _run_cli_error(self.config_path, "profiles", "list", "--json")
+                self.assertEqual(result["error"]["code"], "REMOTE_HUB_ERROR")
+
+        self.server.mode = "misplaced_catalog_error"
+        for operation, body in (("submit", self.body), ("profiles", {})):
+            with self.subTest(operation=operation), self.assertRaises(PublicBridgeError) as caught:
+                remote.work_call(self.config, self.config_path, self.destination, operation, body)
+            self.assertEqual(caught.exception.code, "REMOTE_REJECTED")
+            self.assertNotIn("catalog", str(caught.exception))
+
+    def test_profile_lookup_distinguishes_proxy_maintenance_from_catalog_failure(self):
+        self.server.mode = "proxy_maintenance"
+        with self.assertRaises(PublicBridgeError) as caught:
+            remote.work_call(self.config, self.config_path, self.destination, "profiles", {})
+        self.assertEqual(caught.exception.code, "REMOTE_UNAVAILABLE")
+        self.assertNotIn("catalog", str(caught.exception))
+
     def test_work_call_confirms_live_identity_encodes_bounded_fields_and_classifies_outcomes(self):
         payload = remote.work_call(
             self.config, self.config_path, self.destination, "submit", self.body,
@@ -959,7 +1060,7 @@ class RemoteWorkClientTests(unittest.TestCase):
         self.assertEqual(self.server.requests, [])
 
         # Invalid/missing/truncated committed responses are outcome unknown, not rejection.
-        for mode in ("invalid_json", "deep_json", "server_error", "drop"):
+        for mode in ("invalid_json", "deep_json", "server_error", "drop", "array", "null"):
             with self.subTest(mode=mode):
                 self.server.requests.clear()
                 self.server.mode = mode

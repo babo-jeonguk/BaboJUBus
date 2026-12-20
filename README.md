@@ -125,7 +125,7 @@ channel="none"
 repo="/path/to/your-repo"
 request="/path/to/review-request.md"
 
-"$cli" prepare --repo "$repo" --project quick-test \
+"$cli" --config "$config" prepare --repo "$repo" --project quick-test \
   --profile reviewer --instruction-file "$request" \
   --at HEAD --include README.md --output-workspace
 ```
@@ -220,7 +220,7 @@ Keep the worker and HTTPS proxy or tunnel running while Dot works. Once the test
 
 ## Profiles (`profiles.json`)
 
-`reviewer`, `design-checker` and `analyst` are built-in model and effort presets. Put the objective in the request file. For [custom profiles](docs/reference.md#profiles-profilesjson), save `profiles.json` beside your config and validate it with `"$cli" --config "$config" doctor --profiles`. Pass `--config "$config"` before `prepare` to use that catalog.
+`reviewer`, `design-checker` and `analyst` are built-in model and effort presets. Put the objective in the request file. Run `"$cli" --config "$config" profiles list` to see each effective model, effort and source. A node's `profiles.json` overrides the [Hub shared catalog](docs/reference.md#profiles-profilesjson), which overrides built-ins. Use the same config for `prepare`. Explicit model requests skip both catalogs.
 
 ## Update and remove
 
