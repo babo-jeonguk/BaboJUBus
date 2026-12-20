@@ -24,6 +24,7 @@ from ._hub_nodes import CREDENTIAL_PATTERN, PROTOCOL_VERSION
 from .config import Config, canonical_https_origin
 from .errors import BridgeError, PublicBridgeError
 from .manifest import Remote as RemoteDestination
+from .profiles import MAX_PROFILES_BYTES
 
 try:
     import fcntl
@@ -34,6 +35,7 @@ except ImportError:  # pragma: no cover - non-POSIX
 ENROLL_PATH = "/hub/v1/nodes/enroll"
 WHOAMI_PATH = "/hub/v1/nodes/whoami"
 WORK_PATHS = {
+    "profiles": "/hub/v1/work/profiles",
     "submit": "/hub/v1/work/submit",
     "status": "/hub/v1/work/status",
     "ring": "/hub/v1/work/ring",
@@ -41,6 +43,7 @@ WORK_PATHS = {
     "reassign": "/hub/v1/work/reassign",
 }
 _WORK_BODY_KEYS = {
+    "profiles": frozenset(),
     "submit": frozenset({"batch_id", "worker", "channel", "tasks"}),
     "status": frozenset({"batch_id"}),
     "ring": frozenset({"batch_id", "worker", "request_id", "channel"}),
@@ -594,6 +597,8 @@ def _safe_label(value: Any) -> str:
 
 
 def _guidance_for(operation: str, body: dict[str, Any]) -> str:
+    if operation == "profiles":
+        return "Could not read Hub profiles. Retry the profile lookup."
     if operation == "submit":
         return (
             f"Outcome is unknown for batch {_safe_label(body.get('batch_id'))}: the Hub may have accepted it. "
@@ -715,7 +720,8 @@ def work_call(
                         )
                     if status == 200:
                         try:
-                            raw = _bounded_work_body(response, MAX_WORK_RESPONSE_BYTES)
+                            limit = MAX_PROFILES_BYTES if operation == "profiles" else MAX_WORK_RESPONSE_BYTES
+                            raw = _bounded_work_body(response, limit)
                         except (httpx.HTTPError, _RemoteBodyError, OSError, ValueError, TypeError):
                             raise RemoteOutcomeUnknown(guidance) from None
                         try:
@@ -725,9 +731,11 @@ def work_call(
                         except (UnicodeError, ValueError, RecursionError):
                             raise RemoteOutcomeUnknown(guidance) from None
                         if not isinstance(document, dict):
+                            if operation == "profiles":
+                                raise PublicBridgeError("REMOTE_HUB_ERROR", "Invalid Hub profiles response.")
                             raise RemoteOutcomeUnknown(guidance)
                         return document
-                    if 400 <= status < 500:
+                    if 400 <= status < 500 or (operation == "profiles" and status == 503):
                         if status in (401, 403):
                             raise PublicBridgeError(
                                 "REMOTE_AUTH_REJECTED", "Hub rejected this node credential.",
@@ -744,6 +752,12 @@ def work_call(
                                     code = error.get("code")
                         except Exception:
                             code = None
+                        if status == 503:
+                            if code == "PROFILES_UNAVAILABLE":
+                                raise PublicBridgeError(
+                                    code, "Hub shared profiles are unavailable. Check the Hub catalog.",
+                                )
+                            raise PublicBridgeError("REMOTE_UNAVAILABLE", guidance)
                         _raise_work_rejection(code)
                     raise RemoteOutcomeUnknown(guidance)
             except (BridgeError, PublicBridgeError):
@@ -751,6 +765,9 @@ def work_call(
             except (httpx.HTTPError, OSError, UnicodeError, ValueError, TypeError):
                 raise RemoteOutcomeUnknown(guidance) from None
     except RemoteOutcomeUnknown:
+        if operation == "profiles":
+            # A read-only catalog lookup can never leave a pending write.
+            raise PublicBridgeError("REMOTE_UNAVAILABLE", guidance) from None
         raise
     except PublicBridgeError:
         raise

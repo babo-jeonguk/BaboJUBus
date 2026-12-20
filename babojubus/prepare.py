@@ -28,7 +28,7 @@ from .prepare_inputs import (
     single_spec,
 )
 from .private_workspace import create_task_files
-from .profiles import BUILTIN_PROFILES, resolve_profiles
+from .profiles import resolve_profiles
 from .queue import (
     DIFF_ARTIFACT,
     MAX_ARTIFACT_BYTES,
@@ -79,7 +79,7 @@ def _resolve_spec_selection(
         profile = resolved_profiles[spec.profile]
         validate_profile_selection(
             catalog, profile.model, profile.effort,
-            builtin_profile=spec.profile if spec.profile in BUILTIN_PROFILES else None,
+            builtin_profile=spec.profile if profile.source == "builtin" else None,
         )
         return _ResolvedSelection(
             model=profile.model, effort=profile.effort, profile_id=profile.profile_id,

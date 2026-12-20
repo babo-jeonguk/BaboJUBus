@@ -284,6 +284,7 @@ class HubSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
     origin: str
     key_file: str
+    shared_profiles_file: str | None = None
     listen: HubListen = Field(default_factory=HubListen)
 
     @field_validator("origin")
@@ -401,6 +402,10 @@ class Config(BaseModel):
             self.hub.key_file = _resolve_config_path_value(
                 self.hub.key_file, path.parent, "hub.key_file",
             )
+            if self.hub.shared_profiles_file is not None:
+                self.hub.shared_profiles_file = _resolve_config_path_value(
+                    self.hub.shared_profiles_file, path.parent, "hub.shared_profiles_file",
+                )
             listen = self.hub.listen
             if listen.unix_socket is not None:
                 listen.unix_socket = _resolve_config_path_value(

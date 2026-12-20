@@ -3,7 +3,7 @@
 Resolve the [launcher](bindings.md). Use POSIX or WSL for submission. Native Windows preparation alone can save UTF-8 stdout to a user-only file without `--output-workspace`.
 
 1. Write the objective and expected report to a private UTF-8 instruction file (1–16,000 characters). Screen inputs including deleted diff lines and attachments for secrets.
-2. Choose one selector. Check `"$cli" models --json` for listed models, defaults and supported efforts. Use `--model ID` with optional `--effort LEVEL`, or `--profile NAME` alone. For custom profiles, pin the intended private v2 catalog with `--profiles-file /absolute/path/profiles.json` before `prepare`. This applies to single tasks and batches.
+2. Choose one selector. Check `"$cli" models --json` for listed models, defaults and supported efforts. Use `--model ID` with optional `--effort LEVEL`, or `--profile NAME` alone. For named profiles, select the intended Dispatcher config via `BABOJUBUS_CONFIG`. Use `profiles list` to check which local, shared or built-in preset wins. A remote lookup requires Hub access on local misses and for listing. For a specific local v2 catalog, pass `--profiles-file /absolute/path/profiles.json` before `prepare`. Explicit models skip lookup.
 3. Select the authorized worktree and sources. Use `--at REF` for one revision or `--base A [--head B]` for changes (head defaults to HEAD). Equal pins provide single-revision context. Split different source pairs into separate batches.
 4. Repeat `--include="$path"` for committed regular files relative to the root. Include at least one. Deleted files appear in the patch. For uncommitted UTF-8 files add `--artifact "draft/notes.md=$local_file"` with a distinct destination.
 
