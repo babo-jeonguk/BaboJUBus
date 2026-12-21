@@ -20,6 +20,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
+from ._dispatch_target import Destination
 from ._encoding import (
     MAX_TASK_BYTES,
     MAX_WORK_ERROR_BYTES,
@@ -28,13 +29,13 @@ from ._encoding import (
     load_unique_json,
 )
 from ._hub_nodes import PROTOCOL_VERSION, HubNodes, NodeAuthenticationError
+from ._hub_status import MAX_BATCH_TASKS, validate_status
 from ._identity import authenticated_worker
 from ._subscriptions import EventSubscriptions
 from .config import Config, identifier, oauth_workers, worker_tokens
 from .dispatcher import DispatcherOperations
 from .doorbell import Channel
 from .errors import BridgeRejection, PublicBridgeError
-from .manifest import Destination
 from .mcp_events import EventsMCPServer
 from .profiles import shared_document
 from .queue import Instruction, Queue, Result, Task, admit_batch, parse_task_json
@@ -462,7 +463,7 @@ def hub_work_routes(parts, config: Config, *, wake=None) -> list[Route]:
                 worker = _work_worker_id(document["worker"])
                 channel = _work_channel(document["channel"])
                 raw_tasks = document["tasks"]
-                if not isinstance(raw_tasks, list) or not 1 <= len(raw_tasks) <= 6:
+                if not isinstance(raw_tasks, list) or not 1 <= len(raw_tasks) <= MAX_BATCH_TASKS:
                     raise _WorkRequestError(400, "INVALID_TASK", "A batch must contain 1–6 tasks.")
                 tasks: list[Task] = []
                 for raw_task in raw_tasks:
@@ -491,7 +492,7 @@ def hub_work_routes(parts, config: Config, *, wake=None) -> list[Route]:
                 batch_id = _work_identifier(document["batch_id"])
                 result = await asyncio.to_thread(queue.status, batch_id)
                 return JSONResponse(
-                    result, headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+                    validate_status(result, batch_id), headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
                 )
             if operation == "ring":
                 batch_id = _work_identifier(document["batch_id"])

@@ -436,6 +436,40 @@ class ManifestTests(unittest.TestCase):
         queue.enqueue_admitted.assert_not_called()
         self.assertFalse((self.tmp / "state.sqlite3").exists())
 
+    def test_submit_rebinds_standalone_database_alias_before_opening_queue(self):
+        first = self.tmp / "first.sqlite3"
+        second = self.tmp / "second.sqlite3"
+        alias = self.tmp / "queue-alias.sqlite3"
+        alias.symlink_to(first)
+        fields = json.loads(self.config.read_text())
+        fields["database"] = str(alias)
+        self.config.write_text(json.dumps(fields))
+        digest = self.create()["sha256"]
+        argv = [
+            "babojubus", "--json-errors", "--config", str(self.config), "submit", "batch-1",
+            "--worker", "personal-dot", "--channel", "none", "--cli", str(self.cli),
+            "--work", str(self.work), "--approved-sha256", digest,
+        ]
+        load = cli.load_approved_manifest
+
+        def load_then_retarget(*args, **kwargs):
+            approved = load(*args, **kwargs)
+            alias.unlink()
+            alias.symlink_to(second)
+            return approved
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.object(sys, "argv", argv), redirect_stdout(stdout), redirect_stderr(stderr), \
+                patch.object(cli, "load_approved_manifest", side_effect=load_then_retarget), \
+                patch.object(runtime, "_Store", side_effect=AssertionError("Opened an unapproved queue")):
+            with self.assertRaises(SystemExit) as caught:
+                cli.main()
+        self.assertEqual(caught.exception.code, 2)
+        self.assertEqual(json.loads(stderr.getvalue())["error"]["code"], "STANDALONE_DESTINATION_MISMATCH")
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertFalse(first.exists())
+        self.assertFalse(second.exists())
+
     def test_two_standalone_queues_reject_cross_queue_handoff_before_storage(self):
         created = self.create()
         config_b = self.tmp / "queue-b" / "config.json"

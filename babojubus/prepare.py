@@ -1,7 +1,6 @@
 import os
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass
 from pathlib import Path
 
 from pydantic import TypeAdapter
@@ -9,14 +8,8 @@ from pydantic import TypeAdapter
 from . import bounded_capture, bounded_file
 from ._encoding import MAX_TASK_BYTES
 from .bounded_capture import MAX_GIT_STDERR_BYTES as MAX_GIT_STDERR_BYTES
-from .model_catalog import (
-    EffortId,
-    ModelCatalog,
-    ModelId,
-    load_bundled_catalog,
-    validate_model_selection,
-    validate_profile_selection,
-)
+from ._task_selection import resolve_batch_selections
+from .model_catalog import ModelCatalog
 from .prepare_inputs import (
     Attachment as Attachment,
     GitSource as GitSource,
@@ -28,15 +21,12 @@ from .prepare_inputs import (
     single_spec,
 )
 from .private_workspace import create_task_files
-from .profiles import resolve_profiles
 from .queue import (
     DIFF_ARTIFACT,
     MAX_ARTIFACT_BYTES,
-    MAX_TASK_PATHS,
     Instruction,
     Parallelism,
     Task,
-    validate_path,
 )
 
 
@@ -63,30 +53,6 @@ class _ArtifactBudget:
         text = data.decode("utf-8")
         self.remaining -= len(data)
         return text
-
-
-@dataclass(frozen=True)
-class _ResolvedSelection:
-    model: ModelId
-    effort: EffortId
-    profile_id: str | None = None
-
-
-def _resolve_spec_selection(
-    spec: TaskSpec, catalog: ModelCatalog, resolved_profiles: dict,
-) -> _ResolvedSelection:
-    if spec.profile is not None:
-        profile = resolved_profiles[spec.profile]
-        validate_profile_selection(
-            catalog, profile.model, profile.effort,
-            builtin_profile=spec.profile if profile.source == "builtin" else None,
-        )
-        return _ResolvedSelection(
-            model=profile.model, effort=profile.effort, profile_id=profile.profile_id,
-        )
-    assert spec.model is not None
-    model, effort = validate_model_selection(catalog, spec.model, effort=spec.effort)
-    return _ResolvedSelection(model=model, effort=effort)
 
 
 def _regular_entry(output: bytes, path: str, oid_length: int) -> tuple[bytes, bytes] | None:
@@ -218,28 +184,12 @@ def prepare_tasks(
     """Prepare ordered tasks from a common commit pair, each with its own allowlist."""
     if not 1 <= len(specs) <= Parallelism:
         raise ValueError("Prepare 1–6 tasks at a time.")
-    profile_names = [spec.profile for spec in specs if spec.profile is not None]
-    resolved_profiles = resolve_profiles(profile_names, profiles_file=profiles_file, config=config) if profile_names else {}
-    scopes = []
-    for spec in specs:
-        if not spec.include:
-            raise ValueError("Include at least one Git file.")
-        paths = [*spec.include, DIFF_ARTIFACT, *(artifact.path for artifact in spec.artifacts)]
-        if len(paths) != len(set(paths)):
-            raise ValueError("Provide distinct file paths and leave the bridge's generated diff path free.")
-        if len(paths) > MAX_TASK_PATHS:
-            raise ValueError(f"Use at most {MAX_TASK_PATHS} allowed paths per task, including the diff and attachments.")
-        for path in paths:
-            validate_path(path)
-        scopes.append((spec, paths))
-    selected_catalog = load_bundled_catalog() if catalog is None else catalog
-    selections = [
-        _resolve_spec_selection(spec, selected_catalog, resolved_profiles)
-        for spec in specs
-    ]
+    selections = resolve_batch_selections(
+        specs, profiles_file=profiles_file, config=config, catalog=catalog,
+    )
     inputs = [
         (
-            spec, selection, paths,
+            spec, selection,
             _instruction_adapter.validate_python(
                 bounded_file.read_text(
                     spec.instruction_file, MAX_INSTRUCTION_BYTES,
@@ -247,18 +197,18 @@ def prepare_tasks(
                 ),
             ),
         )
-        for (spec, paths), selection in zip(scopes, selections)
+        for spec, selection in zip(specs, selections)
     ]
     pinned = _PinnedSource(source)
     tasks = []
-    for spec, selection, paths, instruction in inputs:
+    for spec, selection, instruction in inputs:
         budget = _ArtifactBudget()
         artifacts = pinned.artifacts(spec.include, budget)
         for attachment in spec.artifacts:
             artifacts[attachment.path] = budget.read_text(attachment.file)
         kwargs = {
             "task_version": 2, "model": selection.model, "effort": selection.effort,
-            "project": spec.project, "instruction": instruction, "allowed_paths": paths,
+            "project": spec.project, "instruction": instruction, "allowed_paths": list(selection.paths),
             "artifacts": artifacts, "committed_paths": list(spec.include),
         }
         if selection.profile_id is not None:

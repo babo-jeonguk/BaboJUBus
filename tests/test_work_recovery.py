@@ -1,19 +1,24 @@
+import asyncio
 import base64
+import io
 import json
 import os
+import sqlite3
+import sys
 import tempfile
 import unittest
 import urllib.parse
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
 import httpx
 from starlette.testclient import TestClient
 
-from babojubus import remote, runtime
+from babojubus import __main__ as cli
+from babojubus import _notifications, remote, runtime
 from babojubus._encoding import MAX_WORK_RESPONSE_BYTES
-from babojubus._hub_nodes import HubNodes
+from babojubus._hub_nodes import HubNodes, NodeAuthenticationError
 from babojubus._hub_storage import generate_hub_key
 from babojubus._remote_dispatcher import RemoteDispatcher
 from babojubus._storage import open_hub
@@ -21,12 +26,14 @@ from babojubus._subscriptions import EventSubscriptions
 from babojubus.config import Config, Worker
 from babojubus.doorbell import Doorbell
 from babojubus.errors import PublicBridgeError
+from babojubus.manifest import create_manifest
 from babojubus.queue import (
     HUB_STATUS_ATTEMPT_LIMIT,
     HUB_STATUS_NOTIFICATION_LIMIT,
     Queue,
     Result,
     Task,
+    admit_batch,
 )
 from babojubus.remote import RemoteOutcomeUnknown
 
@@ -227,6 +234,8 @@ class WorkRecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(after_ring["notifications"]), 3)
             ring_notice_id = after_ring["notifications"][-1]["id"]
 
+            claim, = self.parts.queue.claim("dot", 1)
+            self.assertEqual(claim["task_id"], task_id)
             self.loss.lose_next(remote.WORK_PATHS["reassign"])
             await self._expect_unknown(
                 self.dispatcher.reassign_task(task_id, "move-1", "other"),
@@ -236,16 +245,22 @@ class WorkRecoveryTests(unittest.IsolatedAsyncioTestCase):
             task_state = committed["tasks"][0]
             self.assertEqual((task_state["task_id"], task_state["worker"], task_state["revision"]),
                              (task_id, "other", 3))
-            self.assertEqual(len(committed["notifications"]), 4)
-            reassign_notice_id = committed["notifications"][-1]["id"]
+            self.assertEqual(len(committed["notifications"]), 5)
+            reassignment = committed["notifications"][3:]
+            self.assertEqual(
+                [(notice["kind"], notice["worker"]) for notice in reassignment],
+                [("new_assignment", "other"), ("revoked", "dot")],
+            )
+            reassign_notice_ids = [notice["id"] for notice in reassignment]
         self.assertEqual([
-            committed["notifications"][0]["id"], instruction_notice_id, ring_notice_id,
-            reassign_notice_id,
-        ], [submit_notice_id, instruction_notice_id, ring_notice_id, reassign_notice_id])
+            notice["id"] for notice in committed["notifications"]
+        ], [submit_notice_id, instruction_notice_id, ring_notice_id, *reassign_notice_ids])
 
         self._restart_hub()
 
-        with self._remote_client():
+        with self._remote_client(), patch.object(
+            _notifications, "reserve", side_effect=AssertionError("Identical replay reserved a new notice"),
+        ) as reserve:
             # Identical replays after restart return the same committed receipts without new effects.
             replayed_submit = await self.dispatcher.batch_send("recover", "dot", [task], channel="none")
             self.assertEqual(replayed_submit["batch_id"], "recover")
@@ -264,9 +279,10 @@ class WorkRecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(replayed_ring["id"], ring_notice_id)
             self.assertEqual(
                 [item["id"] for item in replayed_reassign["notifications"]],
-                [reassign_notice_id],
+                reassign_notice_ids,
             )
             self.assertEqual(self.dispatcher.batch_status("recover"), committed)
+            reserve.assert_not_called()
 
             # Changed arguments with the same IDs are explicit rejections, not outcome-unknown.
             await self._expect_rejection(
@@ -503,6 +519,170 @@ class WorkRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(
             len(json.dumps(status, ensure_ascii=False, separators=(",", ":")).encode("utf-8")),
             MAX_WORK_RESPONSE_BYTES,
+        )
+
+    async def test_standalone_status_keeps_history_beyond_both_hub_limits(self):
+        config_path = self.root / "standalone.json"
+        database = self.root / "standalone.sqlite3"
+        write_private(config_path, json.dumps({"database": str(database), "workers": {"dot": {}}}))
+        dispatcher = runtime.select_dispatcher(Config.load_verified(config_path), config_path=config_path)
+        batch = "standalone-history"
+        sent = await dispatcher.batch_send(batch, "dot", [make_task("standalone")], channel="none")
+        notice_id = sent["notification"]["id"]
+        ring_ids = [f"ring-{i}" for i in range(100)]
+        with dispatcher.queue._store.transaction() as db:
+            db.executemany(
+                """INSERT INTO notifications(id, event, batch, worker, kind, channel, updated_at)
+                   VALUES (?, ?, ?, 'dot', 'manual', 'none', ?)""",
+                [(ring_id, ring_id, batch, self.now) for ring_id in ring_ids],
+            )
+            db.executemany(
+                """INSERT INTO deliveries(notification, sequence, transport, state, updated_at)
+                   VALUES (?, ?, 'smtp', 'failed', ?)""",
+                [(notice_id, i, self.now + i) for i in range(1, 22)],
+            )
+        notices = dispatcher.batch_status(batch)["notifications"]
+        self.assertEqual([notice["id"] for notice in notices], [notice_id, *ring_ids])
+        self.assertEqual(len(notices[0]["attempts"]), 21)
+        self.assertEqual(
+            [attempt["updated_at"] for attempt in notices[0]["attempts"]],
+            list(range(self.now + 1, self.now + 22)),
+        )
+
+    async def test_cli_approved_handoff_reaches_the_selected_queue(self):
+        local_path = self.root / "local.json"
+        local_db = self.root / "local.sqlite3"
+        write_private(local_path, json.dumps({"database": str(local_db), "workers": {"dot": {}}}))
+
+        def run_cli(argv):
+            stdout = io.StringIO()
+            with patch.object(sys, "argv", argv), redirect_stdout(stdout):
+                cli.main()
+            return json.loads(stdout.getvalue())
+
+        for kind, config_path in (("standalone", local_path), ("remote", self.config_path)):
+            with self.subTest(kind=kind):
+                task = make_task(kind)
+                work = self.root / kind
+                path = work / "task.json"
+                write_private(path, task.model_dump_json())
+                created = create_manifest(
+                    work, cli=sys.executable, config=str(config_path),
+                    worker="dot", batch_id=kind, channel="none", tasks=[path],
+                )
+                argv = [
+                    "babojubus", "--config", str(config_path), "submit", kind, "--worker", "dot",
+                    "--channel", "none", "--work", str(work), "--cli", sys.executable,
+                    "--approved-sha256", created["sha256"],
+                ]
+                with patch.object(runtime, "_Store", side_effect=AssertionError("Opened local queue")), \
+                        patch.object(remote, "work_call", side_effect=AssertionError("Contacted Hub")):
+                    dry = await asyncio.to_thread(run_cli, [*argv, "--dry-run"])
+                self.assertEqual(dry["send_args"]["destination"]["kind"], kind)
+                self.assertEqual(dry["send_args"]["tasks"], [task.model_dump(mode="json")])
+                with self._remote_client():
+                    submitted = await asyncio.to_thread(run_cli, argv)
+                    dispatcher = (
+                        self.dispatcher if kind == "remote"
+                        else runtime.select_dispatcher(Config.load_verified(local_path), config_path=local_path)
+                    )
+                    status = dispatcher.batch_status(kind)
+                self.assertEqual(status["tasks"][0]["state"], "queued")
+                self.assertEqual(status["notifications"][0]["id"], submitted["notification"]["id"])
+
+    def test_bound_owner_rechecks_live_generation_before_replaying_any_mutation(self):
+        nodes = self.parts.nodes
+        enrollment = nodes.redeem(nodes.issue_invite(ttl=3600).invitation)
+        old_queue = nodes.queue_for(nodes.authenticate(enrollment.credential), 1800, clock=self.clock)
+        task = make_task("rotated")
+        old_queue.enqueue("rotated", "dot", [task], "none")
+        task_id = old_queue.status("rotated")["tasks"][0]["task_id"]
+        calls = (
+            lambda queue: queue.enqueue("rotated", "dot", [task], "none"),
+            lambda queue: queue.ring("rotated", "dot", "ring", "none"),
+            lambda queue: queue.change(task_id, "edit", "instruction", "More detail."),
+            lambda queue: queue.change(task_id, "move", "reassign", "other"),
+        )
+        receipts = [call(old_queue) for call in calls]
+        committed = old_queue.status("rotated")
+        rotated = nodes.redeem(nodes.rotate(enrollment.node_id).invitation)
+        current = nodes.queue_for(nodes.authenticate(rotated.credential), 1800, clock=self.clock)
+        for call, receipt in zip(calls, receipts):
+            with self.assertRaises(NodeAuthenticationError):
+                call(old_queue)
+            self.assertEqual(call(current), receipt)
+        self.assertEqual(current.status("rotated"), committed)
+
+    def test_submit_replay_repairs_missing_receipt_without_revalidating_worker(self):
+        nodes = self.parts.nodes
+        enrollment = nodes.redeem(nodes.issue_invite(ttl=3600).invitation)
+        queue = nodes.queue_for(nodes.authenticate(enrollment.credential), 1800, clock=self.clock)
+        task = make_task("missing-receipt")
+        batch_id = "missing-receipt"
+        original = queue.enqueue(batch_id, "dot", [task], "none")
+        original_tasks = queue.status(batch_id)["tasks"]
+        # Imported work can exist without a preserved notification.
+        with self.parts.store.transaction() as db:
+            db.execute("DELETE FROM notifications WHERE id = ?", (original,))
+        self.assertEqual(queue.status(batch_id)["notifications"], [])
+
+        def reject_validation(worker):
+            self.fail(f"Revalidated worker {worker} for a committed batch")
+
+        batch = admit_batch(batch_id, [task])
+        repaired = queue.enqueue_admitted(batch, "dot", "none", validate_worker=reject_validation)
+        self.assertNotEqual(repaired, original)
+        self.assertEqual(queue.enqueue_admitted(batch, "dot", "none", validate_worker=reject_validation), repaired)
+        status = queue.status(batch_id)
+        self.assertEqual(status["tasks"], original_tasks)
+        self.assertEqual([notice["id"] for notice in status["notifications"]], [repaired])
+
+    def test_notice_write_failure_rolls_back_each_owned_mutation_and_allows_retry(self):
+        nodes = self.parts.nodes
+        enrollment = nodes.redeem(nodes.issue_invite(ttl=3600).invitation)
+        queue = nodes.queue_for(nodes.authenticate(enrollment.credential), 1800, clock=self.clock)
+        worker_queue = self.parts.queue
+        task = make_task("rollback")
+        queue.enqueue("existing", "dot", [task], "none")
+        claim = worker_queue.claim("dot", 1)[0]
+        task_id = claim["task_id"]
+        real_reserve = _notifications.reserve
+
+        def reserve_then_fail(*args, **kwargs):
+            notification_id = real_reserve(*args, **kwargs)
+            if kwargs["kind"] != "new_assignment":
+                raise sqlite3.OperationalError("fixture write failure")
+            return notification_id
+
+        operations = (
+            ("new-batch", lambda: queue.enqueue("new-batch", "dot", [task], "none")),
+            ("existing", lambda: queue.ring("existing", "dot", "retry-ring", "none")),
+            ("existing", lambda: queue.change(task_id, "retry-edit", "instruction", "More detail.")),
+            ("existing", lambda: queue.change(task_id, "retry-move", "reassign", "other")),
+        )
+        for batch_id, operation in operations:
+            before = queue.status(batch_id) if batch_id == "existing" else None
+            with patch.object(_notifications, "reserve", side_effect=reserve_then_fail):
+                with self.assertRaises(sqlite3.OperationalError):
+                    operation()
+            if before is None:
+                with self.assertRaises(PublicBridgeError) as caught:
+                    queue.status(batch_id)
+                self.assertEqual(caught.exception.code, "UNKNOWN_BATCH")
+            else:
+                self.assertEqual(queue.status(batch_id), before)
+            receipt = operation()
+            self.assertEqual(operation(), receipt)
+            if before is None:
+                submitted = queue.status(batch_id)
+                self.assertEqual(len(submitted["tasks"]), 1)
+                self.assertEqual([notice["id"] for notice in submitted["notifications"]], [receipt])
+        moved = queue.status("existing")
+        self.assertEqual(moved["tasks"][0]["worker"], "other")
+        self.assertEqual(moved["tasks"][0]["revision"], claim["revision"] + 2)
+        self.assertEqual(
+            [notice["kind"] for notice in moved["notifications"]],
+            ["new", "manual", "update", "new_assignment", "revoked"],
         )
 
 

@@ -67,7 +67,7 @@ class CliScenarios(unittest.TestCase):
         self.config = self.root / "config.json"
         self.database = self.root / "state.sqlite3"
         self.test_catalog = TEST_CATALOG
-        for target in ("babojubus.prepare.load_bundled_catalog", "babojubus.__main__.load_bundled_catalog"):
+        for target in ("babojubus._task_selection.load_bundled_catalog", "babojubus.__main__.load_bundled_catalog"):
             patcher = patch(target, return_value=self.test_catalog)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -902,12 +902,33 @@ class CliScenarios(unittest.TestCase):
             with patch("babojubus.__main__.save_workspace", side_effect=AssertionError):
                 self.assertEqual(self.cli(*args, exit_code=2)["error"]["code"], "INVALID_INPUT")
             tasks = [json.loads(Path(path).read_text()) for path in workspace["tasks"]]
-            self.assertEqual([(t["model"], t["effort"]) for t in tasks], [
-                ("local-custom", "high"), ("shared-custom", "medium"), ("gpt-6.3-astra", "high"),
-                ("shared-custom", "medium"), ("shared-custom", "medium"), ("gpt-6.2-astra", "low"),
+            self.assertEqual([(t["model"], t["effort"], t.get("profile_id")) for t in tasks], [
+                ("local-custom", "high", "reviewer"),
+                ("shared-custom", "medium", "analyst"),
+                ("gpt-6.3-astra", "high", "design-checker"),
+                ("shared-custom", "medium", "analyst"),
+                ("shared-custom", "medium", "extra"),
+                ("gpt-6.2-astra", "low", None),
             ])
-            self.assertEqual(tasks[1]["profile_id"], "analyst")
             self.assertTrue(all("source" not in t for t in tasks))
+
+    def test_prepare_mixed_batch_preserves_preflight_error_order(self):
+        self.write_config(workers={"dot": {}})
+        spec = self.root / "tasks.json"
+        common = {"project": "example", "instruction_file": "absent.md", "include": ["app.py"]}
+        args = ("prepare", "--repo", self.root, "--at", "HEAD", "--tasks-file", spec, "--output-workspace")
+        for profile, paths, error in (
+            ("missing", [], "Unknown profile: missing."),
+            ("reviewer", [], "Include at least one Git file."),
+            ("reviewer", ["app.py"], "Unsupported effort 'unknown'"),
+        ):
+            with self.subTest(profile=profile, paths=paths):
+                spec.write_text(json.dumps([
+                    {**common, "profile": profile, "include": paths},
+                    {**common, "model": "gpt-6.2-astra", "effort": "unknown"},
+                ]))
+                with patch("babojubus.bounded_capture.run", side_effect=AssertionError("Ran Git")):
+                    self.assertIn(error, self.cli(*args, exit_code=2, json_errors=False))
 
     def test_prepare_batch_unknown_profile_fails_before_reading_sources(self):
         self.write_config(workers={"dot": {}})
@@ -1109,7 +1130,7 @@ class CliScenarios(unittest.TestCase):
             ],
         }
         limited = parse_model_catalog(json.dumps(limited_payload).encode("utf-8"))
-        with patch("babojubus.prepare.load_bundled_catalog", return_value=limited), \
+        with patch("babojubus._task_selection.load_bundled_catalog", return_value=limited), \
                 patch("babojubus.prepare._PinnedSource", side_effect=AssertionError("Read Git source")), \
                 patch.object(Path, "read_bytes", side_effect=AssertionError("Read instruction")):
             diagnostic = self.cli(*common, "--profile", "reviewer", exit_code=2, json_errors=False)
@@ -1120,7 +1141,7 @@ class CliScenarios(unittest.TestCase):
             "models": [model for model in TEST_CATALOG_PAYLOAD["models"] if model["id"] != "gpt-6.3-astra"],
         }
         missing = parse_model_catalog(json.dumps(missing_payload).encode("utf-8"))
-        with patch("babojubus.prepare.load_bundled_catalog", return_value=missing), \
+        with patch("babojubus._task_selection.load_bundled_catalog", return_value=missing), \
                 patch("babojubus.prepare._PinnedSource", side_effect=AssertionError("Read Git source")), \
                 patch.object(Path, "read_bytes", side_effect=AssertionError("Read instruction")):
             diagnostic = self.cli(*common, "--profile", "design-checker", exit_code=2, json_errors=False)
@@ -1159,7 +1180,7 @@ class CliScenarios(unittest.TestCase):
              "instruction_file": "review.md", "include": ["app.py"]},
         ]), encoding="utf-8")
         catalog = self.test_catalog
-        with patch("babojubus.prepare.load_bundled_catalog", return_value=catalog), \
+        with patch("babojubus._task_selection.load_bundled_catalog", return_value=catalog), \
                 patch("babojubus.prepare._PinnedSource", side_effect=AssertionError("Read Git source")), \
                 patch.object(Path, "read_text", side_effect=AssertionError("Read instruction or attachment")), \
                 patch("babojubus.bounded_capture.run", side_effect=AssertionError("Ran Git")):
@@ -1175,7 +1196,7 @@ class CliScenarios(unittest.TestCase):
         repo = _init_tiny_repo(self.root)
         request = self.root / "review.md"
         request.write_text("Review.", encoding="utf-8")
-        with patch("babojubus.prepare.load_bundled_catalog",
+        with patch("babojubus._task_selection.load_bundled_catalog",
                    side_effect=ValueError("The bundled Codex model catalog is invalid: Model catalog is empty.")):
             self.assertEqual(
                 self.cli("prepare", "--repo", repo, "--project", "example", "--model", "gpt-6.2-astra",
@@ -1328,10 +1349,11 @@ class CliScenarios(unittest.TestCase):
                                  payloads)
                 self.assertEqual(transactions, [str(self.database)] * count)
                 self.assertEqual(len(deliveries), count)
-                self.assertEqual(reserve.call_count, count)
+                # Raw and approved retries reuse the persisted notification.
+                reserve.assert_called_once()
             self.assertEqual(self.cli(*raw, "--task", paths[1], "--task", paths[0], exit_code=2)["error"]["code"],
                              "BATCH_CONFLICT")
-            self.assertEqual(reserve.call_count, len(receipts))
+            reserve.assert_called_once()
         first = receipts[0]
         self.assertEqual(receipts, [first] * 3)
         notification = first["notification"]["id"]

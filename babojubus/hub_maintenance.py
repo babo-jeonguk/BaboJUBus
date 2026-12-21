@@ -23,6 +23,7 @@ import stat
 import tempfile
 import time
 import uuid
+from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any, Iterator
@@ -864,9 +865,74 @@ def _bundle_layout(out: str | os.PathLike[str]) -> tuple[Path, Path]:
     return target / "hub.sqlite3", target / "manifest.json"
 
 
-def _stage_layout(stage: str | os.PathLike[str]) -> tuple[Path, Path, Path]:
-    target = _lexical(stage)
-    return target / "hub.sqlite3", target / "maintenance.json", target
+class _Stage:
+    """Validate an existing generation or publish a private stage atomically."""
+
+    def __init__(self, stage: str | os.PathLike[str]):
+        self.root = _lexical(stage)
+        _reject_symlink_components(self.root, "Stage")
+        self.database = self.root / "hub.sqlite3"
+        self.receipt = self.root / "maintenance.json"
+
+    def verify_existing(
+        self, input_binding: str, read_receipt: Callable[[Path], dict[str, Any]],
+    ) -> dict[str, Any]:
+        _reject_symlink_components(self.root, "Stage")
+        if not self.root.is_dir() or sorted(entry.name for entry in self.root.iterdir()) != [
+            "hub.sqlite3", "maintenance.json",
+        ]:
+            raise _fail("MAINTENANCE_CONFLICT", "Stage destination exists with unknown contents.")
+        database = _require_regular(self.database, "Staged database")
+        receipt_path = _require_regular(self.receipt, "Staged receipt")
+        receipt = read_receipt(receipt_path)
+        if receipt.get("input_binding_sha256") != input_binding:
+            raise _fail(
+                "MAINTENANCE_CONFLICT",
+                "Stage destination belongs to different or unknown inputs; refusing to overwrite it.",
+            )
+        if receipt.get("output_image_sha256") != _sha256_file(database):
+            raise _fail("MAINTENANCE_CONFLICT", "Existing stage database does not match its receipt.")
+        return receipt
+
+    def run(
+        self, *,
+        reuse: Callable[[], dict[str, Any]],
+        build: Callable[[Path], tuple[dict[str, Any], dict[str, Any] | None]],
+        check_only: bool = False,
+        key_path: Path,
+    ) -> dict[str, Any]:
+        if not check_only:
+            if os.path.lexists(self.root):
+                return reuse()
+            _reject_output(self.root, "Stage output")
+            if any(os.path.lexists(path) for path in _sidecar_paths(self.database)):
+                raise _fail("MAINTENANCE_CONFLICT", "Stage destination has a conflicting SQLite sidecar path.")
+        parent = _ensure_parent(self.root, create=not check_only)
+        work_parent = parent if parent.is_dir() else Path(tempfile.gettempdir())
+        work = Path(tempfile.mkdtemp(prefix=f".{self.root.name}.tmp-", dir=str(work_parent)))
+        original = work.lstat()
+        try:
+            os.chmod(work, 0o700)
+            temp_db = work / self.database.name
+            report, receipt = build(temp_db)
+            if not check_only:
+                assert receipt is not None
+                temp_receipt = work / self.receipt.name
+                _write_private_file(
+                    temp_receipt,
+                    _bounded_json_bytes(_sign_receipt(receipt, key_path), "Maintenance receipt"),
+                )
+                os.chmod(temp_db, 0o600)
+                _fsync_path(temp_db)
+                _fsync_path(temp_receipt)
+                _publish_no_clobber(work, self.root)
+            return report
+        finally:
+            try:
+                if os.path.samestat(original, work.lstat()):
+                    _remove_tree(work)
+            except OSError:
+                pass
 
 
 def _inventory_summary(inventory: dict[str, Any]) -> dict[str, Any]:
@@ -1053,44 +1119,6 @@ def backup(
         _remove_tree(work)
 
 
-def _check_stage_retry_restore(
-    stage_path: Path, *, key_path: Path, config: Config, hub_id: str,
-    input_binding: str, clock: Any,
-) -> dict[str, Any] | None:
-    if not os.path.lexists(stage_path):
-        return None
-    _reject_symlink_components(stage_path, "Stage")
-    database, receipt_path, _root = _stage_layout(stage_path)
-    if not stage_path.is_dir():
-        raise _fail("MAINTENANCE_CONFLICT", "Stage destination exists with unknown contents.")
-    entries = sorted(entry.name for entry in stage_path.iterdir())
-    if entries != ["hub.sqlite3", "maintenance.json"]:
-        raise _fail("MAINTENANCE_CONFLICT", "Stage destination exists with unknown contents.")
-    database = _require_regular(database, "Staged database")
-    receipt_path = _require_regular(receipt_path, "Staged receipt")
-    receipt = _read_existing_receipt(
-        receipt_path, key_path=key_path, expected_kind=_RECEIPT_KIND_RESTORE,
-        expected_keys=_RESTORE_RECEIPT_KEYS, hub_id=hub_id,
-    )
-    if receipt.get("input_binding_sha256") != input_binding:
-        raise _fail(
-            "MAINTENANCE_CONFLICT",
-            "Stage destination belongs to different or unknown inputs; refusing to overwrite it.",
-        )
-    if receipt.get("output_image_sha256") != _sha256_file(database):
-        raise _fail("MAINTENANCE_CONFLICT", "Existing stage database does not match its receipt.")
-    inventory = _validate_hub_snapshot_image(
-        database, config=config, key_path=key_path, expected_store_id=hub_id, clock=clock,
-    )
-    return {
-        "receipt": receipt,
-        "inventory": inventory,
-        "database": database,
-        "receipt_path": receipt_path,
-        "root": stage_path,
-    }
-
-
 def stage_restore(
     config_path: str | os.PathLike[str], snapshot: str | os.PathLike[str],
     stage: str | os.PathLike[str], *, check_only: bool = False,
@@ -1119,9 +1147,8 @@ def stage_restore(
     ):
         raise _fail("MAINTENANCE_INVALID", "Revoke-node arguments must be bounded node IDs.")
     revoke_list = sorted(set(revoke_nodes))
-    stage_path = _lexical(stage)
-    _reject_symlink_components(stage_path, "Stage")
-    database_path, receipt_path, root_path = _stage_layout(stage_path)
+    output = _Stage(stage)
+    stage_path, database_path, receipt_path = output.root, output.database, output.receipt
     inputs = [
         ("Hub config", config_path_abs), ("Hub encryption key", key_path),
         ("Snapshot database", snapshot_db), ("Snapshot manifest", manifest_path),
@@ -1130,7 +1157,7 @@ def stage_restore(
     input_dirs = [("Snapshot directory", snapshot_dir)] if snapshot_dir is not None else []
     _ensure_no_overlap(stage_path, inputs, input_dirs=input_dirs)
     _ensure_outputs_outside_reserved([
-        ("Stage output", root_path),
+        ("Stage output", stage_path),
         ("Staged database", database_path),
         ("Staged receipt", receipt_path),
     ], config)
@@ -1148,21 +1175,24 @@ def stage_restore(
             raise _fail("MAINTENANCE_SNAPSHOT_INVALID", "Snapshot Hub identity does not match its manifest.")
         return verified_inventory
 
-    if check_only or os.path.lexists(stage_path):
+    def validate_input() -> dict[str, Any]:
         scratch = Path(tempfile.mkdtemp(prefix=".babojubus-restore-input-"))
         os.chmod(scratch, 0o700)
         try:
             inventory = validate_verified_copy(scratch / "hub.sqlite3")
         finally:
             _remove_tree(scratch)
-        if check_only:
-            return _restore_report(
-                stage_path, database_path, receipt_path, None, inventory, config,
-                snapshot_manifest=manifest, replayed=False, check_only=True,
-                expected_origin=expected_origin,
-            )
-        # Existing stage is only accepted as an authenticated idempotent retry.
-        input_binding = _sha256_bytes(encoded({
+        return inventory
+
+    if check_only:
+        return _restore_report(
+            stage_path, database_path, receipt_path, None, validate_input(), config,
+            snapshot_manifest=manifest, replayed=False, check_only=True,
+            expected_origin=expected_origin,
+        )
+
+    def restore_binding() -> str:
+        return _sha256_bytes(encoded({
             "kind": "restore", "source_image_sha256": manifest["image_sha256"],
             "manifest_sha256": _sha256_bytes(manifest_raw),
             "config_binding_sha256": _config_binding_sha256(config),
@@ -1170,28 +1200,25 @@ def stage_restore(
             "expected_hub_id": expected_hub_id, "expected_origin": expected_origin,
             "revoke_nodes": revoke_list, "apply_retention": bool(apply_retention),
         }).encode("utf-8"))
-        existing = _check_stage_retry_restore(
-            stage_path, key_path=key_path, config=config, hub_id=manifest["hub_id"],
-            input_binding=input_binding, clock=clock,
+
+    def reuse() -> dict[str, Any]:
+        validate_input()
+        receipt = output.verify_existing(
+            restore_binding(),
+            lambda path: _read_existing_receipt(
+                path, key_path=key_path, expected_kind=_RECEIPT_KIND_RESTORE,
+                expected_keys=_RESTORE_RECEIPT_KEYS, hub_id=manifest["hub_id"],
+            ),
         )
-        assert existing is not None
+        inventory = _validate_hub_snapshot_image(
+            database_path, config=config, key_path=key_path, expected_store_id=manifest["hub_id"], clock=clock,
+        )
         return _restore_report(
-            existing["root"], existing["database"], existing["receipt_path"],
-            existing["receipt"], existing["inventory"], config, snapshot_manifest=manifest,
+            stage_path, database_path, receipt_path, receipt, inventory, config, snapshot_manifest=manifest,
             replayed=True, check_only=False, expected_origin=expected_origin,
         )
 
-    _reject_output(stage_path, "Stage output")
-    for sidecar in _sidecar_paths(database_path):
-        if os.path.lexists(sidecar):
-            raise _fail("MAINTENANCE_CONFLICT", "Stage destination has a conflicting SQLite sidecar path.")
-
-    parent = _ensure_parent(stage_path, create=True)
-    work = Path(tempfile.mkdtemp(prefix=f".{stage_path.name}.tmp-", dir=str(parent)))
-    os.chmod(work, 0o700)
-    temp_db = work / "hub.sqlite3"
-    temp_receipt = work / "maintenance.json"
-    try:
+    def build(temp_db: Path) -> tuple[dict[str, Any], dict[str, Any]]:
         inventory = validate_verified_copy(temp_db)
         if revoke_list or apply_retention:
             view = _maintenance_hub_view(
@@ -1216,14 +1243,7 @@ def stage_restore(
             )
         else:
             restored_inventory = inventory
-        input_binding = _sha256_bytes(encoded({
-            "kind": "restore", "source_image_sha256": manifest["image_sha256"],
-            "manifest_sha256": _sha256_bytes(manifest_raw),
-            "config_binding_sha256": _config_binding_sha256(config),
-            "config_sha256": _sha256_bytes(raw_config),
-            "expected_hub_id": expected_hub_id, "expected_origin": expected_origin,
-            "revoke_nodes": revoke_list, "apply_retention": bool(apply_retention),
-        }).encode("utf-8"))
+        input_binding = restore_binding()
         published_at = int(clock())
         receipt = {
             "version": _RECEIPT_VERSION,
@@ -1243,22 +1263,14 @@ def stage_restore(
             "inventory": _inventory_summary(restored_inventory),
             "mac": "",
         }
-        receipt = _sign_receipt(receipt, key_path)
-        _write_private_file(
-            temp_receipt,
-            _bounded_json_bytes(receipt, "Maintenance receipt"),
-        )
-        os.chmod(temp_db, 0o600)
-        _fsync_path(temp_db)
-        _fsync_path(temp_receipt)
-        _publish_no_clobber(work, stage_path)
-        return _restore_report(
+        report = _restore_report(
             stage_path, database_path, receipt_path, receipt, restored_inventory, config,
             snapshot_manifest=manifest, replayed=False, check_only=False,
             expected_origin=expected_origin,
         )
-    finally:
-        _remove_tree(work)
+        return report, receipt
+
+    return output.run(reuse=reuse, build=build, key_path=key_path)
 
 
 def _restore_report(
@@ -2295,14 +2307,13 @@ def stage_migration(
         input_entries.append(("Completion timestamp map", completed_at_path))
     _ensure_distinct_inputs(input_entries)
     _check_hub_not_running(config)
-    stage_path = _lexical(stage)
-    _reject_symlink_components(stage_path, "Stage")
+    output = _Stage(stage)
+    stage_path, database_path, receipt_path = output.root, output.database, output.receipt
     _ensure_no_overlap(stage_path, input_entries)
     if any(_paths_overlap(stage_path, sidecar) for sidecar in _sidecar_paths(source_database)):
         raise _fail("MAINTENANCE_CONFLICT", "Stage overlaps a standalone SQLite sidecar.")
-    database_path, receipt_path, root_path = _stage_layout(stage_path)
     _ensure_outputs_outside_reserved([
-        ("Stage output", root_path),
+        ("Stage output", stage_path),
         ("Staged database", database_path),
         ("Staged receipt", receipt_path),
     ], config)
@@ -2324,36 +2335,25 @@ def stage_migration(
         }).encode("utf-8"))
         return source_image_sha, target_image_sha, binding, source_config_sha
 
-    if not check_only and os.path.lexists(stage_path):
-        with _writer_locks([
-            ("Standalone database", source_database),
-            ("Destination Hub database", target_database),
-        ]):
-            source_image_sha, target_image_sha, input_binding, source_config_sha = migration_binding()
-            if not stage_path.is_dir():
-                raise _fail("MAINTENANCE_CONFLICT", "Stage destination exists with unknown contents.")
-            entries = sorted(entry.name for entry in stage_path.iterdir())
-            if entries != ["hub.sqlite3", "maintenance.json"]:
-                raise _fail("MAINTENANCE_CONFLICT", "Stage destination exists with unknown contents.")
-            database_path = _require_regular(database_path, "Staged database")
-            receipt_path = _require_regular(receipt_path, "Staged receipt")
-            # We need the receipt's hub_id to authenticate; read it from the receipt database identity after
-            # checking a bounded receipt whose hub_id is authenticated by the current key.
-            raw_receipt = _read_bounded(receipt_path, "Staged receipt", MAX_MANIFEST_BYTES)
-            provisional = _parse_json_unique(raw_receipt, "Staged receipt")
-            if not isinstance(provisional, dict) or not isinstance(provisional.get("hub_id"), str):
-                raise _fail("MAINTENANCE_CONFLICT", "Stage destination has an unknown receipt.")
-            receipt = _read_existing_receipt(
-                receipt_path, key_path=key_path, expected_kind=_RECEIPT_KIND_MIGRATION,
-                expected_keys=_MIGRATION_RECEIPT_KEYS, hub_id=provisional["hub_id"],
-            )
-            if receipt.get("input_binding_sha256") != input_binding:
-                raise _fail(
-                    "MAINTENANCE_CONFLICT",
-                    "Stage destination belongs to different or unknown inputs; refusing to overwrite it.",
-                )
-            if receipt.get("output_image_sha256") != _sha256_file(database_path):
-                raise _fail("MAINTENANCE_CONFLICT", "Existing stage database does not match its receipt.")
+    writers = [
+        ("Standalone database", source_database),
+        ("Destination Hub database", target_database),
+    ]
+
+    def read_migration_receipt(path: Path) -> dict[str, Any]:
+        raw = _read_bounded(path, "Staged receipt", MAX_MANIFEST_BYTES)
+        provisional = _parse_json_unique(raw, "Staged receipt")
+        if not isinstance(provisional, dict) or not isinstance(provisional.get("hub_id"), str):
+            raise _fail("MAINTENANCE_CONFLICT", "Stage destination has an unknown receipt.")
+        return _read_existing_receipt(
+            path, key_path=key_path, expected_kind=_RECEIPT_KIND_MIGRATION,
+            expected_keys=_MIGRATION_RECEIPT_KEYS, hub_id=provisional["hub_id"],
+        )
+
+    def reuse() -> dict[str, Any]:
+        with _writer_locks(writers):
+            _, _, input_binding, _ = migration_binding()
+            receipt = output.verify_existing(input_binding, read_migration_receipt)
             staged_inventory = _validate_hub_snapshot_image(
                 database_path, config=config, key_path=key_path,
                 expected_store_id=receipt["hub_id"], clock=clock,
@@ -2364,25 +2364,9 @@ def stage_migration(
                 replayed=True, check_only=False, policy=policy,
             )
 
-    if not check_only:
-        if os.path.lexists(stage_path):
-            raise _fail("MAINTENANCE_CONFLICT", "Stage destination already exists; refusing to overwrite it.")
-        _reject_output(stage_path, "Stage output")
-        for sidecar in _sidecar_paths(database_path):
-            if os.path.lexists(sidecar):
-                raise _fail("MAINTENANCE_CONFLICT", "Stage destination has a conflicting SQLite sidecar path.")
-    parent = _ensure_parent(stage_path, create=not check_only)
-    work_parent = parent if parent.is_dir() else Path(tempfile.gettempdir())
-    work = Path(tempfile.mkdtemp(prefix=f".{stage_path.name}.tmp-", dir=str(work_parent)))
-    os.chmod(work, 0o700)
-    stage_db = work / "hub.sqlite3"
-    temp_receipt = work / "maintenance.json"
-    now = int(clock())
-    try:
-        with _writer_locks([
-            ("Standalone database", source_database),
-            ("Destination Hub database", target_database),
-        ]):
+    def build(stage_db: Path) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        now = int(clock())
+        with _writer_locks(writers):
             source_image_sha, target_image_sha, input_binding, source_config_sha = migration_binding()
             source_inventory = _validate_standalone_image(source_database, clock=clock)
             _backup_sqlite(target_database, stage_db)
@@ -2433,7 +2417,7 @@ def stage_migration(
                     "pending_notifications": target_inventory["pending_notifications"],
                     "planned": planned,
                     "senders_enabled": False,
-                }
+                }, None
             applied = _apply_migration_plan(
                 stage_db, plan=plan, config=config, key_path=key_path,
                 hub_id=target_inventory["hub_id"], clock=clock,
@@ -2476,22 +2460,14 @@ def stage_migration(
             "summary": summary,
             "mac": "",
         }
-        receipt = _sign_receipt(receipt, key_path)
-        _write_private_file(
-            temp_receipt,
-            _bounded_json_bytes(receipt, "Maintenance receipt"),
-        )
-        os.chmod(stage_db, 0o600)
-        _fsync_path(stage_db)
-        _fsync_path(temp_receipt)
-        _publish_no_clobber(work, stage_path)
-        return _migration_report(
+        report = _migration_report(
             stage_path, database_path, receipt_path, receipt, staged_inventory, config,
             source_inventory=source_inventory, target_inventory=target_inventory,
             plan_summary=summary, replayed=False, check_only=False, policy=policy,
         )
-    finally:
-        _remove_tree(work)
+        return report, receipt
+
+    return output.run(reuse=reuse, build=build, check_only=check_only, key_path=key_path)
 
 
 def _migration_report(
