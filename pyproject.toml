@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "babojubus"
-version = "0.1.0"
+version = "0.2.0"
 description = "Read-only MCP task bridge and doorbell for dispatching code and design reviews to ChatGPT Dot"
 readme = "README.md"
 license = { file = "LICENSE" }
