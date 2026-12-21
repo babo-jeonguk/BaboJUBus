@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from json import JSONDecodeError
 from pathlib import Path
 
-from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, StrictBool, TypeAdapter, ValidationError, model_validator
 
 from ._encoding import load_unique_json
 from .bounded_file import read_text
@@ -39,6 +39,7 @@ class TaskSpec(BaseModel):
     instruction_file: Path
     include: tuple[str, ...]
     artifacts: tuple[Attachment, ...] = ()
+    indexed: StrictBool = False
 
     @model_validator(mode="after")
     def validate_selector(self):
@@ -88,7 +89,7 @@ def git_source(repo: Path, *, at: str | None, base: str | None, head: str | None
 
 def single_spec(
     project: str, instruction: Path, includes: Sequence[str], attachments: list[str] | None,
-    selectors: dict[str, str],
+    selectors: dict[str, str], *, indexed: bool = False,
 ) -> TaskSpec:
     artifacts = []
     for attachment in attachments or ():
@@ -97,8 +98,10 @@ def single_spec(
             raise ValueError("Pass attachments as --artifact ARTIFACT_PATH=LOCAL_FILE.")
         artifacts.append(Attachment(path=destination, file=Path(source_file)))
     try:
+        fields = {"indexed": True} if indexed else {}
         return TaskSpec(
-            **selectors, project=project, instruction_file=instruction, include=includes, artifacts=artifacts,
+            **selectors, project=project, instruction_file=instruction, include=includes,
+            artifacts=artifacts, **fields,
         )
     except ValidationError as error:
         raise ValueError(_spec_validation_reason(error)) from None

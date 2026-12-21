@@ -42,7 +42,7 @@ class SetupSkillBundleTests(unittest.TestCase):
         identifiers = set(re.findall(r"`([^`\n]+)`", quoted))
         required = {
             "[dot-bridge]", "bridge.work_available", "dot-bridge",
-            "bridge_claim_tasks", "bridge_get_task", "bridge_report_progress", "bridge_submit_result",
+            "bridge_claim_tasks", "bridge_get_task", "bridge_read_artifact", "bridge_report_progress", "bridge_submit_result",
             "batch_id", "claim_token", "revision", "instruction", "updates", "model", "effort",
             "allowed_paths", "committed_paths", "artifacts", ".dot-bridge/diff.patch",
             "body", "run_reference", "completed", "unverified", "blocked",

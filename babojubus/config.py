@@ -300,6 +300,18 @@ class HubSettings(BaseModel):
         return value
 
 
+class ResidualReminderSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool = False
+
+    @field_validator("enabled", mode="before")
+    @classmethod
+    def validate_enabled(cls, value):
+        if not isinstance(value, bool):
+            raise ValueError("residual_reminder.enabled must be true or false.")
+        return value
+
+
 class RemoteSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
     origin: str
@@ -335,8 +347,16 @@ class Config(BaseModel):
     oauth: OAuth | None = None
     lease_seconds: int = Field(default=1800, ge=60, le=86400)
     completed_retention: int | None = Field(default=DEFAULT_COMPLETED_RETENTION)
+    residual_reminder: ResidualReminderSettings = Field(default_factory=ResidualReminderSettings)
     hub: HubSettings | None = None
     remote: RemoteSettings | None = None
+
+    @field_validator("residual_reminder", mode="before")
+    @classmethod
+    def validate_residual_reminder(cls, value):
+        if isinstance(value, bool):
+            return {"enabled": value}
+        return value
 
     @field_validator("completed_retention", mode="before")
     @classmethod
@@ -372,6 +392,7 @@ class Config(BaseModel):
                 raise ValueError("Remote mode cannot include hub settings.")
             forbidden = sorted(set(self.model_fields_set) & {
                 "database", "workers", "smtp", "oauth", "lease_seconds", "completed_retention",
+                "residual_reminder",
             })
             if forbidden:
                 raise ValueError(
@@ -513,6 +534,7 @@ class Config(BaseModel):
             nested = nested[1:]
         model = {
             "workers.<worker>": Worker, "smtp": Smtp, "oauth": OAuth,
+            "residual_reminder": ResidualReminderSettings,
             "hub": HubSettings, "remote": RemoteSettings,
         }.get(field)
         if model is not None and nested and nested[0] in model.model_fields:

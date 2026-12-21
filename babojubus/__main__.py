@@ -230,6 +230,7 @@ def main():
     status.add_argument("--wait", type=int, default=0, metavar="SECONDS", help="Wait up to this long for task results")
     prepare = commands.add_parser("prepare", help="Prepare one or more local review tasks from selected committed Git files")
     prepare.add_argument("--output-workspace", action="store_true", help="Save private POSIX task files and print their paths as JSON")
+    prepare.add_argument("--indexed", action="store_true", help="Opt in to indexed artifact reads with UTF-8 byte-range retrieval; allows artifacts above 512 KiB within the 2 MiB serialized task limit")
     prepare.add_argument("--repo", type=Path, required=True)
     prepare.add_argument("--tasks-file", type=Path, help="Ordered JSON task specs; requires --output-workspace")
     prepare.add_argument("--project")
@@ -406,6 +407,8 @@ def main():
         if args.command == "prepare":
             required = ("project", "instruction_file", "include")
             if args.tasks_file is not None:
+                if args.indexed:
+                    prepare.error("--tasks-file cannot be combined with single-task options.")
                 if any(getattr(args, name) is not None for name in (*required, "model", "effort", "profile", "artifact")):
                     prepare.error("--tasks-file cannot be combined with single-task options.")
                 if not args.output_workspace:
@@ -429,6 +432,7 @@ def main():
             else:
                 specs = (single_spec(
                     args.project, args.instruction_file, args.include, args.artifact, selectors,
+                    indexed=args.indexed,
                 ),)
             tasks = prepare_tasks(source, specs, profiles_file=args.profiles_file, config=args.config)
             if args.output_workspace:

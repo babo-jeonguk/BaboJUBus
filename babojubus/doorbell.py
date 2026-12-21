@@ -7,7 +7,7 @@ import sys
 from email.message import EmailMessage
 from typing import Literal, Protocol
 
-from . import _notifications
+from . import _notifications, residual_reminder
 from ._delivery import EventOutcome, Notice, Outcome
 from ._notifications import DeliveryReceipt as DeliveryReceipt
 from ._storage import _Store
@@ -66,10 +66,25 @@ class Doorbell:
         self._config = config
         self._events = events
         self._smtp_factory = smtp_factory
+        self._delivery_guard = (
+            residual_reminder.delivery_guard(store, enabled=config.residual_reminder.enabled)
+            if store.is_hub else None
+        )
+        self._drain_cursor = _notifications.DrainCursor()
+        self._automatic_cursor = _notifications.DrainCursor()
 
-    async def deliver(self, notification_id: str) -> DeliveryReceipt:
+    async def deliver(self, notification_id: str) -> DeliveryReceipt | None:
+        """Deliver an ordinary notice; automatic reminders are skipped unchanged."""
         return await self._delivery.deliver_once(
             notification_id, worker_for=self._config.worker, send_channels=self._send_channels,
+            automatic=False,
+        )
+
+    async def deliver_automatic(self, notification_id: str) -> DeliveryReceipt | None:
+        """Deliver an automatic reminder; ordinary notices are skipped unchanged."""
+        return await self._delivery.deliver_once(
+            notification_id, worker_for=self._config.worker, send_channels=self._send_channels,
+            guard=self._delivery_guard, automatic=True,
         )
 
     def notification_receipt(self, notification_id: str) -> DeliveryReceipt:
@@ -84,15 +99,41 @@ class Doorbell:
             return receipt
 
     async def drain_pending(self, limit: int = 20) -> list[DeliveryReceipt]:
-        """Deliver bounded never-started pending reservations without replaying sent ones."""
+        """Deliver ordinary pending reservations without touching automatic reminders."""
         if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
             raise ValueError("Drain limit must be a positive integer.")
-        bounded = min(limit, 100)
-        notification_ids = await asyncio.to_thread(self._pending_ids, bounded)
+        if not self._store.is_hub:
+            bounded = min(limit, 100)
+            notification_ids = await asyncio.to_thread(self._pending_ids, bounded)
+            receipts: list[DeliveryReceipt] = []
+            for notification_id in notification_ids:
+                try:
+                    receipt = await self.deliver(notification_id)
+                    if receipt is not None:
+                        receipts.append(receipt)
+                except ValueError:
+                    continue
+            return receipts
+        return await self._drain(False, limit)
+
+    async def drain_automatic(self, limit: int = 20) -> list[DeliveryReceipt]:
+        """Recover Hub automatic reminders without touching ordinary notices."""
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+            raise ValueError("Drain limit must be a positive integer.")
+        if not self._store.is_hub:
+            return []
+        return await self._drain(True, limit)
+
+    async def _drain(self, automatic: bool, limit: int) -> list[DeliveryReceipt]:
+        bounded = min(limit, _notifications.DRAIN_MAX_SENDS)
+        notification_ids = await asyncio.to_thread(self._drain_ids, automatic, bounded)
+        deliveries = self.deliver_automatic if automatic else self.deliver
         receipts: list[DeliveryReceipt] = []
         for notification_id in notification_ids:
             try:
-                receipts.append(await self.deliver(notification_id))
+                receipt = await deliveries(notification_id)
+                if receipt is not None:
+                    receipts.append(receipt)
             except ValueError:
                 # Expiry or a concurrent delivery removed/settled the reservation.
                 continue
@@ -101,6 +142,16 @@ class Doorbell:
     def _pending_ids(self, limit: int) -> list[str]:
         with self._store.transaction(read_only=True) as db:
             return _notifications.pending_ids(db, limit)
+
+    def _drain_ids(self, automatic: bool, limit: int) -> list[str]:
+        with self._store.transaction(read_only=True) as db:
+            if automatic:
+                wants = lambda row: residual_reminder.is_automatic_reminder(self._store, row)
+                cursor = self._automatic_cursor
+            else:
+                wants = lambda row: not residual_reminder.is_automatic_reminder(self._store, row)
+                cursor = self._drain_cursor
+            return _notifications.next_drain_ids(db, cursor, wants=wants, limit=limit)
 
     async def _send_channels(
         self, notice: Notice, channel: str, worker: Worker, attempt: _notifications.Attempt,

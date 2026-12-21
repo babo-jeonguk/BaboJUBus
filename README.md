@@ -229,7 +229,7 @@ Keep the worker and HTTPS proxy or tunnel running while Dot works. Once the test
 
 ## Known limits
 
-- A batch holds up to six tasks with up to 512 KiB of artifacts each.
+- A batch holds up to six tasks with up to 512 KiB of artifacts each. `prepare --indexed` opts a task into larger snapshots within the 2 MiB serialized task limit and returns an artifact index for bounded parent-mediated reads.
 - Read-only review is a policy. The bridge cannot restrict Dot's independent access or scan your files for secrets.
 - Model availability depends on Dot. Check runtime records for independent confirmation of execution.
 

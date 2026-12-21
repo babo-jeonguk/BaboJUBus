@@ -7,7 +7,7 @@ Copy the quoted text into your Dot's custom instructions. If you use MCP Events,
 > Start when the registered ChatGPT account owner sends a direct batch request or a `[dot-bridge]` email. Also start on an authenticated `bridge.work_available` event from `dot-bridge` or an owner-approved schedule. Notices only route work. Read tasks from the `dot-bridge` MCP queue.
 >
 > 1. Call `bridge_claim_tasks` with the authorized `batch_id`. Omit it only for authorized queue-wide runs. Keep at most 6 active claims per worker. Keep `claim_token` private to this run and `dot-bridge`.
-> 2. Fetch each task with `bridge_get_task`. Renew its lease with `bridge_report_progress` while working. On a new `revision`, fetch again and reassess. Stop immediately on expiry or revocation.
+> 2. Fetch each task with `bridge_get_task`. For indexed tasks `artifacts` is empty; the parent alone uses `bridge_read_artifact` with its `claim_token` and reviewed `revision` to read bounded UTF-8 byte ranges, and relays only assigned content to a subagent. Never share `claim_token` with a subagent. Renew the lease with `bridge_report_progress` while working. On a new `revision`, fetch again and reassess. Stop immediately on expiry or revocation.
 > 3. Launch a fresh-context Dot subagent with the requested `model` and `effort` set explicitly. Never substitute another model or use Codex as fallback.
 >
 > **Inspect**
@@ -40,4 +40,4 @@ Copy the quoted text into your Dot's custom instructions. If you use MCP Events,
 > | Yes | Missing, partial or mismatched | `unverified` |
 > | No | Any | `blocked` |
 >
-> For `blocked`, include the blocker and partial findings. Claim more only within the authorized scope, capacity and run budget.
+> For `blocked`, include the blocker and partial findings. After submission, claim again with the same `batch_id` only within the authorized scope, capacity and run budget.

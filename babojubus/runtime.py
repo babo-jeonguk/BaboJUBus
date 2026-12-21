@@ -31,6 +31,10 @@ from .dispatcher import Dispatcher, DispatcherOperations
 from .doorbell import Doorbell
 from .errors import BridgeError, BridgeRejection
 from .queue import Queue
+from .residual_reminder import (
+    RESIDUAL_REMINDER_SCAN_LIMIT as _RESIDUAL_SCAN_LIMIT,
+    ResidualReminderScanner,
+)
 from .server import HubASGIErrorShield, hub_node_routes, hub_work_routes, worker_server
 
 try:
@@ -401,23 +405,90 @@ def hub_status(config: Config) -> dict[str, Any]:
 
 _HUB_DRAIN_LIMIT = 20
 _HUB_DRAIN_INTERVAL = 0.25
+_HUB_RESIDUAL_SCAN_INTERVAL = 60.0
 
 
-async def _hub_delivery_loop(parts: HubParts, wake_event: asyncio.Event) -> None:
+def _consume_scan_result(task: asyncio.Task) -> None:
+    if task.cancelled():
+        return
+    try:
+        task.exception()
+    except BaseException:
+        pass
+
+
+async def _stop_task(task: asyncio.Task | None) -> None:
+    if task is None:
+        return
+    if not task.done():
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            pass
+    else:
+        _consume_scan_result(task)
+
+
+async def _hub_automatic_recovery_loop(parts: HubParts) -> None:
     while True:
         try:
-            await parts.doorbell.drain_pending(_HUB_DRAIN_LIMIT)
+            await parts.doorbell.drain_automatic(_HUB_DRAIN_LIMIT)
         except asyncio.CancelledError:
             raise
         except Exception:
             pass
         try:
-            await asyncio.wait_for(wake_event.wait(), timeout=_HUB_DRAIN_INTERVAL)
-        except asyncio.TimeoutError:
-            pass
+            await asyncio.sleep(_HUB_DRAIN_INTERVAL)
         except asyncio.CancelledError:
             raise
-        wake_event.clear()
+
+
+async def _hub_delivery_loop(
+    parts: HubParts, wake_event: asyncio.Event, *, config: Config | None = None,
+    scanner: ResidualReminderScanner | None = None,
+) -> None:
+    if scanner is None and config is not None and config.residual_reminder.enabled:
+        scanner = ResidualReminderScanner(
+            parts.store, parts.doorbell, clock=parts.clock,
+            worker_registered=lambda worker: worker in config.workers,
+        )
+    last_scan: float | None = None
+    scan_task: asyncio.Task | None = None
+    automatic_task = asyncio.create_task(_hub_automatic_recovery_loop(parts))
+    try:
+        while True:
+            try:
+                await parts.doorbell.drain_pending(_HUB_DRAIN_LIMIT)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+            if scanner is not None:
+                if scan_task is not None and scan_task.done():
+                    _consume_scan_result(scan_task)
+                    scan_task = None
+                moment = parts.clock()
+                if scan_task is None and (
+                    last_scan is None or moment - last_scan >= _HUB_RESIDUAL_SCAN_INTERVAL
+                ):
+                    last_scan = moment
+                    scan_task = asyncio.create_task(
+                        scanner.scan_once(limit=_RESIDUAL_SCAN_LIMIT),
+                    )
+                    scan_task.add_done_callback(_consume_scan_result)
+            try:
+                await asyncio.wait_for(wake_event.wait(), timeout=_HUB_DRAIN_INTERVAL)
+            except asyncio.TimeoutError:
+                pass
+            except asyncio.CancelledError:
+                raise
+            wake_event.clear()
+    finally:
+        await _stop_task(scan_task)
+        await _stop_task(automatic_task)
 
 
 def build_hub_app(config: Config, *, parts: HubParts | None = None, clock=time.time):
@@ -436,7 +507,7 @@ def build_hub_app(config: Config, *, parts: HubParts | None = None, clock=time.t
     @asynccontextmanager
     async def lifespan(app):
         async with worker_app.router.lifespan_context(worker_app):
-            delivery_task = asyncio.create_task(_hub_delivery_loop(parts, wake_event))
+            delivery_task = asyncio.create_task(_hub_delivery_loop(parts, wake_event, config=config))
             try:
                 yield
             finally:
