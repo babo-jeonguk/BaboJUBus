@@ -1,3 +1,4 @@
+import errno
 import json
 import os
 import subprocess
@@ -144,6 +145,88 @@ class MaintenancePublicationTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "MAINTENANCE_INVALID")
         self.assertFalse(stage.exists())
         self.assert_no_hidden_publications()
+
+    def test_restore_and_migration_share_stage_publication_contract(self):
+        config, hub_db, _store, node = self.make_hub("shared-hub")
+        snapshot = self.root / "shared-backup"
+        hub_maintenance.backup(config, snapshot, stopped=True, clock=self.clock)
+        source_config, source_db = standalone_config(self.root, "shared-source")
+        Queue(str(source_db), 1800, clock=self.clock).enqueue("legacy", "dot", [task()], "none")
+        owners = json.dumps({"legacy": node.node_id})
+        inputs = [hub_db, source_db, self.key, snapshot / "hub.sqlite3", snapshot / "manifest.json"]
+        originals = [item.read_bytes() for item in inputs]
+
+        def restore(stage):
+            return hub_maintenance.stage_restore(config, snapshot, stage, clock=self.clock)
+
+        def migrate(stage):
+            return hub_maintenance.stage_migration(
+                config, source_config, owners, stage, stopped=True, clock=self.clock,
+            )
+
+        real_rename = hub_maintenance._rename_no_replace
+        real_fsync = hub_maintenance._fsync_path
+        for publish in (restore, migrate):
+            with self.subTest(operation=publish.__name__):
+                stage = self.root / publish.__name__
+                self.assertEqual(publish(stage)["status"], "staged")
+                files = [stage / "hub.sqlite3", stage / "maintenance.json"]
+                original = [item.read_bytes() for item in files]
+                self.assertEqual(publish(stage)["status"], "replayed")
+                self.assertEqual([item.read_bytes() for item in files], original)
+                files[0].write_bytes(original[0] + b"changed")
+                with self.assertRaises(BridgeError) as caught:
+                    publish(stage)
+                self.assertEqual(caught.exception.code, "MAINTENANCE_CONFLICT")
+                self.assertEqual(files[0].read_bytes(), original[0] + b"changed")
+                self.assertEqual(files[1].read_bytes(), original[1])
+
+                race = self.root / f"{publish.__name__}-race"
+
+                def competing_rename(source, target):
+                    self.assertEqual(target, race)
+                    target.mkdir()
+                    (target / "other").write_text("competing stage")
+                    return real_rename(source, target)
+
+                with patch.object(hub_maintenance, "_rename_no_replace", side_effect=competing_rename):
+                    with self.assertRaises(BridgeError) as caught:
+                        publish(race)
+                self.assertEqual(caught.exception.code, "MAINTENANCE_CONFLICT")
+                self.assertEqual((race / "other").read_text(), "competing stage")
+                self.assert_no_hidden_publications()
+
+                failed = self.root / f"{publish.__name__}-failed"
+                with patch.object(hub_maintenance, "_rename_no_replace", side_effect=OSError(errno.EIO, "rename")):
+                    with self.assertRaises(BridgeError) as caught:
+                        publish(failed)
+                self.assertEqual(caught.exception.code, "MAINTENANCE_IO")
+                self.assertFalse(failed.exists())
+                self.assert_no_hidden_publications()
+
+                def failed_parent_sync(path, *, directory=False):
+                    if failed.exists() and path == self.root and directory:
+                        raise hub_maintenance.MaintenanceError("MAINTENANCE_IO", "parent sync failed")
+                    return real_fsync(path, directory=directory)
+
+                with patch.object(hub_maintenance, "_fsync_path", side_effect=failed_parent_sync):
+                    with self.assertRaises(BridgeError) as caught:
+                        publish(failed)
+                self.assertEqual(caught.exception.code, "MAINTENANCE_IO")
+                self.assertFalse(failed.exists())
+                self.assert_no_hidden_publications()
+                self.assertEqual([item.read_bytes() for item in inputs], originals)
+
+                # Cleanup errors preserve the publication error and leave the competitor alone.
+                with patch.object(hub_maintenance, "_rename_no_replace", side_effect=FileExistsError), \
+                        patch.object(hub_maintenance.shutil, "rmtree", side_effect=OSError("cleanup failed")):
+                    with self.assertRaises(BridgeError) as caught:
+                        publish(failed)
+                self.assertEqual(caught.exception.code, "MAINTENANCE_CONFLICT")
+                self.assertFalse(failed.exists())
+                unfinished, = self.root.glob(f".{failed.name}.tmp-*")
+                hub_maintenance.shutil.rmtree(unfinished)
+                self.assert_no_hidden_publications()
 
     def test_cli_removed_aliases_and_restore_stopped_option(self):
         def run_cli(*args):

@@ -5,10 +5,10 @@ from typing import Protocol, TypedDict, get_args
 
 from pydantic import TypeAdapter
 
+from ._dispatch_target import Destination, Standalone, standalone_destination, require_supplied_destination
 from .config import Config
 from .doorbell import Channel, DeliveryReceipt, Doorbell
-from .errors import BridgeRejection, PublicBridgeError
-from .manifest import Destination, Standalone, standalone_destination
+from .errors import BridgeRejection
 from .queue import (
     LEGACY_TASK_ERROR, TERMINAL_STATES, AdmittedBatch, BatchStatus, DispatcherQueue, Instruction, Task, admit_batch,
 )
@@ -64,11 +64,7 @@ class Dispatcher:
     ) -> None:
         if channel not in get_args(Channel):
             raise BridgeRejection("Expected notification channel auto, events, smtp, or none.")
-        if destination is not None and destination != self._standalone_destination:
-            raise PublicBridgeError(
-                "STANDALONE_DESTINATION_MISMATCH",
-                "The supplied destination does not match the standalone Dispatcher; no work was sent.",
-            )
+        require_supplied_destination(self._standalone_destination, destination)
         self.config.worker(worker)
 
     async def batch_send(

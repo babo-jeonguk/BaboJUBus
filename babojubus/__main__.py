@@ -9,13 +9,14 @@ from typing import get_args
 
 from . import remote as remote_client
 from . import runtime
+from ._dispatch_target import cli_expected_destination
 from ._encoding import MAX_TASK_BYTES
 from .config import Config, resolve_config_path
 from .dispatcher import DispatcherOperations
 from .doctor import diagnose, render_text
 from .errors import BridgeError
 from .doorbell import Channel
-from .manifest import Remote, Standalone, create_manifest, load_approved_manifest
+from .manifest import create_manifest, load_approved_manifest
 from .model_catalog import load_bundled_catalog, visible_models
 from .prepare import prepare_tasks, require_private_workspace, save_workspace
 from .prepare_inputs import git_source, load_task_specs, selector_fields, single_spec
@@ -476,30 +477,9 @@ def main():
         if args.command == "worker":
             runtime.build_worker_server(config, args.port, oauth=args.oauth, host=args.host).run(transport="streamable-http")
             return
-        if config.mode == "hub":
-            raise BridgeError(
-                "HUB_LOCAL_UNAVAILABLE",
-                "Hub configurations do not open a local Dispatcher queue; use hub start.",
-            )
-        manifest_destination = approved.bindings.destination if args.command == "submit" else None
-        expected_destination = None
-        if config.mode == "remote":
-            if args.command == "submit":
-                if not isinstance(manifest_destination, Remote):
-                    raise BridgeError(
-                        "REMOTE_DESTINATION_REQUIRED",
-                        "Remote submission requires a fresh destination-bound approval; no work was sent.",
-                    )
-                expected_destination = manifest_destination
-            else:
-                expected_destination = remote_client.bound_destination(config, config_path)
-        elif args.command == "submit" and not isinstance(manifest_destination, Standalone):
-            raise BridgeError(
-                "REMOTE_DESTINATION_MISMATCH",
-                "Approved destination requires a remote configuration; no work was sent.",
-            )
-        elif args.command == "submit":
-            expected_destination = manifest_destination
+        expected_destination = cli_expected_destination(
+            config, config_path, approved.bindings.destination if args.command == "submit" else None,
+        )
         dispatch_batch = _load_dispatch_batch(args) if args.command == "dispatch" else None
         dispatcher = runtime.select_dispatcher(
             config, config_path=config_path, expected_destination=expected_destination,

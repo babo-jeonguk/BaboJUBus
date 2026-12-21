@@ -14,6 +14,7 @@ from typing import Any
 
 import httpx
 
+from ._dispatch_target import Remote as RemoteDestination
 from ._encoding import (
     MAX_WORK_ERROR_BYTES,
     MAX_WORK_REQUEST_BYTES,
@@ -23,7 +24,6 @@ from ._encoding import (
 from ._hub_nodes import CREDENTIAL_PATTERN, PROTOCOL_VERSION
 from .config import Config, canonical_https_origin
 from .errors import BridgeError, PublicBridgeError
-from .manifest import Remote as RemoteDestination
 from .profiles import MAX_PROFILES_BYTES
 
 try:
@@ -148,9 +148,10 @@ def read_invitation(stdin, *, prompt_input=None) -> str:
     return value
 
 
-def _require_remote(config: Config):
+def _require_remote(config: Config, *, public: bool = False):
     if config.mode != "remote" or config.remote is None:
-        raise BridgeError("REMOTE_MODE_REQUIRED", "Remote mode configuration is required.")
+        error_type = PublicBridgeError if public else BridgeError
+        raise error_type("REMOTE_MODE_REQUIRED", "Remote mode configuration is required.")
     return config.remote
 
 
@@ -554,8 +555,10 @@ class _RemoteBodyError(Exception):
     pass
 
 
-def bound_destination(config: Config, config_path: str | os.PathLike[str]) -> RemoteDestination:
-    """Resolve the enrolled destination offline from the path-bound local credential."""
+def _bound_credential(
+    config: Config, config_path: str | os.PathLike[str], *,
+    expected: RemoteDestination | None = None, pinned: bool = False,
+) -> tuple[RemoteDestination, _RemoteCredential]:
     remote = _require_remote(config)
     try:
         credential = _read_credential(config, config_path)
@@ -566,14 +569,30 @@ def bound_destination(config: Config, config_path: str | os.PathLike[str]) -> Re
             "REMOTE_DISPATCH_UNAVAILABLE",
             "Remote Hub Dispatcher work operations are unavailable; connect this node and keep its credential protected.",
         )
-    if credential.origin != remote.origin:
+    if (expected is None or pinned) and credential.origin != remote.origin:
         raise PublicBridgeError(
             "REMOTE_CREDENTIAL_PROTECTION",
             "Local credential does not match this remote configuration.",
         )
-    return RemoteDestination(
-        credential.origin, credential.hub_id, credential.node_id, PROTOCOL_VERSION,
-    )
+    destination = RemoteDestination(credential.origin, credential.hub_id, credential.node_id, PROTOCOL_VERSION)
+    if expected is not None and destination != expected:
+        label = "pinned" if pinned else "approved"
+        raise PublicBridgeError(
+            "REMOTE_DESTINATION_MISMATCH",
+            f"The current enrolled node identity does not match the {label} destination; no work was sent.",
+        )
+    if credential.origin != remote.origin:
+        raise PublicBridgeError(
+            "REMOTE_DESTINATION_MISMATCH",
+            "The local credential binding does not match this remote configuration; no work was sent.",
+        )
+    return destination, credential
+
+
+def bound_destination(config: Config, config_path: str | os.PathLike[str]) -> RemoteDestination:
+    """Resolve the enrolled destination offline from the path-bound local credential."""
+    destination, _ = _bound_credential(config, config_path)
+    return destination
 
 
 def _bounded_work_body(response: httpx.Response, limit: int) -> bytes:
@@ -626,38 +645,19 @@ def _raise_work_rejection(code: Any) -> None:
 
 def work_call(
     config: Config, config_path: str | os.PathLike[str],
-    expected_destination: RemoteDestination, operation: str, body: dict[str, Any],
+    expected_destination: RemoteDestination, operation: str, body: dict[str, Any], *, pinned: bool = False,
 ) -> dict[str, Any]:
     """Send one bounded Dispatcher work request after local binding and live identity checks."""
-    remote = _require_remote(config)
+    remote = _require_remote(config, public=pinned)
     if operation not in WORK_PATHS:
         raise PublicBridgeError("REMOTE_BODY_INVALID", "Remote work operation is invalid.")
     if not isinstance(body, dict) or set(body) != _WORK_BODY_KEYS[operation]:
         raise PublicBridgeError("REMOTE_BODY_INVALID", "Remote work request body is invalid.")
     if not isinstance(expected_destination, RemoteDestination):
         raise PublicBridgeError("REMOTE_DESTINATION_REQUIRED", "A verified remote destination is required.")
-    try:
-        credential = _read_credential(config, config_path)
-    except _LocalCredentialError:
-        credential = None
-    if credential is None:
-        raise PublicBridgeError(
-            "REMOTE_DISPATCH_UNAVAILABLE",
-            "Remote Hub Dispatcher work operations are unavailable; connect this node and keep its credential protected.",
-        )
-    local_destination = RemoteDestination(
-        credential.origin, credential.hub_id, credential.node_id, PROTOCOL_VERSION,
+    _, credential = _bound_credential(
+        config, config_path, expected=expected_destination, pinned=pinned,
     )
-    if local_destination != expected_destination:
-        raise PublicBridgeError(
-            "REMOTE_DESTINATION_MISMATCH",
-            "The current enrolled node identity does not match the approved destination; no work was sent.",
-        )
-    if credential.origin != remote.origin:
-        raise PublicBridgeError(
-            "REMOTE_DESTINATION_MISMATCH",
-            "The local credential binding does not match this remote configuration; no work was sent.",
-        )
     request_document = {"destination": expected_destination.public(), **body}
     try:
         payload_text = json.dumps(

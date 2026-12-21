@@ -8,7 +8,7 @@ from typing import Literal, Protocol, TypedDict, TypeVar
 from ._delivery import Notice, Outcome
 from ._storage import _Store
 from .config import Worker
-from .errors import BridgeRejection, PublicBridgeError
+from .errors import PublicBridgeError
 
 
 Transport = Literal["mcp-events", "smtp"]
@@ -113,6 +113,25 @@ def pending_ids(db: sqlite3.Connection, limit: int) -> list[str]:
     ]
 
 
+def event_worker_id(db: sqlite3.Connection, event: str, worker: str) -> str | None:
+    row = db.execute(
+        "SELECT id FROM notifications WHERE event = ? AND worker = ?", (event, worker),
+    ).fetchone()
+    return None if row is None else row["id"]
+
+
+def ring_binding(db: sqlite3.Connection, event: str) -> tuple[str, str, str, str] | None:
+    """Read the receipt ID and original batch, worker, and channel for a ring."""
+    row = db.execute(
+        "SELECT id, batch, worker, channel FROM notifications WHERE event = ?", (event,),
+    ).fetchone()
+    return None if row is None else (row["id"], row["batch"], row["worker"], row["channel"])
+
+
+def ids_for_event(db: sqlite3.Connection, event: str) -> list[str]:
+    return [row["id"] for row in db.execute("SELECT id FROM notifications WHERE event = ? ORDER BY rowid", (event,))]
+
+
 def reserve(
     db: sqlite3.Connection, *, now: int, event: str, batch: str, worker: str,
     kind: str, channel: str, task: str | None = None,
@@ -125,21 +144,6 @@ def reserve(
     return db.execute(
         "SELECT id FROM notifications WHERE event = ? AND worker = ?", (event, worker),
     ).fetchone()["id"]
-
-
-def replay_ring(db: sqlite3.Connection, *, event: str, batch: str, worker: str, channel: str) -> str | None:
-    row = db.execute(
-        "SELECT id, batch, worker, channel FROM notifications WHERE event = ?", (event,),
-    ).fetchone()
-    if row is None:
-        return None
-    if (row["batch"], row["worker"], row["channel"]) != (batch, worker, channel):
-        raise BridgeRejection("This ring request ID was already used.")
-    return row["id"]
-
-
-def ids_for_event(db: sqlite3.Connection, event: str) -> list[str]:
-    return [row["id"] for row in db.execute("SELECT id FROM notifications WHERE event = ? ORDER BY rowid", (event,))]
 
 
 def project(

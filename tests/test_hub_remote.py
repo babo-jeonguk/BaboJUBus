@@ -1287,6 +1287,54 @@ class RemoteWorkClientTests(unittest.TestCase):
 
         asyncio.run(exercise())
 
+    def test_notice_detail_contract_matches_receipt_status_and_attempt(self):
+        dispatcher = RemoteDispatcher(self.config, self.config_path, self.destination)
+        missing = object()
+        cases = (
+            ("null", None, True),
+            ("empty", "", True),
+            ("1024 characters", "가" * 1024, True),
+            ("1025 characters", "가" * 1025, False),
+            ("missing key", missing, False),
+        )
+        for label, detail, valid in cases:
+            fields = {} if detail is missing else {"detail": detail}
+            receipt = {"id": "notice-1", "state": "failed", **fields}
+            with self.subTest(source="receipt", detail=label), patch.object(dispatcher, "_call", return_value=receipt):
+                call = dispatcher.ring_doorbell("b", "dot", "ring-1", channel="none")
+                if valid:
+                    self.assertEqual(asyncio.run(call), receipt)
+                else:
+                    with self.assertRaises(remote.RemoteOutcomeUnknown):
+                        asyncio.run(call)
+
+            for source in ("notification", "attempt"):
+                with self.subTest(source=source, detail=label):
+                    notification = {
+                        "id": "notice-1", "worker": "dot", "kind": "new", "task": "b:1",
+                        "state": "failed", "updated_at": 1, "detail": None,
+                        "attempts": [{
+                            "transport": "smtp", "state": "failed", "updated_at": 1, "detail": None,
+                        }],
+                    }
+                    record = notification if source == "notification" else notification["attempts"][0]
+                    del record["detail"]
+                    record.update(fields)
+                    document = {
+                        "batch_id": "b", "notifications": [notification],
+                        "tasks": [{
+                            "task_id": "b:1", "worker": "dot", "state": "queued", "revision": 1,
+                            "claimed_at": None, "lease_until": None, "progress": None, "result": None,
+                        }],
+                    }
+                    with patch.object(dispatcher, "_call", return_value=document):
+                        if valid:
+                            self.assertEqual(dispatcher.batch_status("b"), document)
+                        else:
+                            with self.assertRaises(PublicBridgeError) as caught:
+                                dispatcher.batch_status("b")
+                            self.assertEqual(caught.exception.code, "REMOTE_HUB_ERROR")
+
     def test_status_projection_validates_projected_text_and_progress_contract(self):
         dispatcher = RemoteDispatcher(self.config, self.config_path, self.destination)
         result = make_result("text").model_dump(mode="json")

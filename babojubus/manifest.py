@@ -10,8 +10,17 @@ import re
 import stat
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, TypedDict
+from typing import Any, TypedDict
 
+from ._dispatch_target import (
+    Destination as Destination,
+    Remote as Remote,
+    Standalone as Standalone,
+    bind_approval,
+    destination_for_manifest,
+    resolve_standalone_database as resolve_standalone_database,
+    standalone_destination as standalone_destination,
+)
 from ._encoding import MAX_TASK_BYTES as MAX_TASK_BYTES, load_unique_json
 from ._hub_nodes import PROTOCOL_VERSION
 from .config import Config, canonical_https_origin, identifier
@@ -30,43 +39,6 @@ CHANNELS = ("auto", "smtp", "events", "none")
 MAX_MANIFEST_BYTES = 256 * 1024
 POSIX = os.name == "posix"
 _DESTINATION_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
-
-
-@dataclass(frozen=True)
-class Standalone:
-    """Approval destination for one local standalone Dispatcher queue/config identity."""
-
-    identity: str | None = None
-    kind: Literal["standalone"] = field(init=False, default="standalone")
-
-    def public(self) -> dict[str, Any]:
-        document: dict[str, Any] = {"kind": "standalone"}
-        if self.identity is not None:
-            document["identity"] = self.identity
-        return document
-
-
-@dataclass(frozen=True)
-class Remote:
-    """Approval destination bound to one enrolled Hub node identity."""
-
-    origin: str
-    hub_id: str
-    node_id: str
-    protocol_version: int = PROTOCOL_VERSION
-    kind: Literal["remote"] = field(init=False, default="remote")
-
-    def public(self) -> dict[str, Any]:
-        return {
-            "kind": "remote",
-            "origin": self.origin,
-            "hub_id": self.hub_id,
-            "node_id": self.node_id,
-            "protocol_version": self.protocol_version,
-        }
-
-
-Destination = Standalone | Remote
 
 
 @dataclass(frozen=True)
@@ -101,25 +73,6 @@ class ApprovedSubmission:
             "batch_id": self.bindings.batch_id, "worker": self.bindings.worker,
             "tasks": list(self.tasks), "channel": self.bindings.channel,
         }
-
-
-def resolve_standalone_database(config: Config) -> str:
-    """Resolve a standalone database path once for queue identity and store binding."""
-    return str(Path(config.database).resolve(strict=False))
-
-
-def standalone_destination(
-    config_path: str, config: Config, *, resolved_database: str | None = None,
-) -> Standalone:
-    """Derive a stable local queue/config identity without exposing either path."""
-    canonical_config = str(Path(config_path).resolve(strict=False))
-    if resolved_database is None:
-        resolved_database = resolve_standalone_database(config)
-    payload = json.dumps(
-        [canonical_config, resolved_database], ensure_ascii=False, separators=(",", ":"),
-    ).encode("utf-8")
-    identity = _sha256(b"babojubus-standalone-destination-v1\x00" + payload)
-    return Standalone(identity)
 
 
 def _parse_destination(value: Any) -> Destination:
@@ -215,14 +168,8 @@ def create_manifest(
         cli=cli, config=config, batch_id=batch_id, worker=worker, channel=channel,
     )
     config_object = Config.load_verified(Path(config_value))
-    destination: Destination = Standalone()
-    version = MANIFEST_VERSION
-    if config_object.mode == "remote":
-        from . import remote as remote_client
-        destination = remote_client.bound_destination(config_object, config_value)
-        version = DESTINATION_MANIFEST_VERSION
-    elif config_object.mode != "standalone":
-        raise ValueError("Hub mode configuration cannot approve a local Dispatcher manifest.")
+    destination = destination_for_manifest(config_object, config_value)
+    version = DESTINATION_MANIFEST_VERSION if isinstance(destination, Remote) else MANIFEST_VERSION
     if not 1 <= len(tasks) <= 6:
         raise ValueError("A manifest requires 1–6 task files.")
     checked = inspect_work(work)
@@ -322,33 +269,8 @@ def load_approved_manifest(
     if _validate_absolute(manifest["work"], "work") != str(work_real):
         raise ValueError("Approved work directory does not match the manifest.")
     config_object = Config.load_verified(Path(config_value))
-    destination: Destination
-    if manifest["version"] == MANIFEST_VERSION:
-        if config_object.mode == "remote":
-            raise ValueError(
-                "Remote submission requires a fresh destination-bound manifest; recreate and approve it offline.",
-            )
-        if config_object.mode != "standalone":
-            raise ValueError("Hub mode configuration cannot dispatch a local submission.")
-        destination = standalone_destination(config_value, config_object)
-    else:
-        destination = _parse_destination(manifest["destination"])
-        if isinstance(destination, Remote):
-            from . import remote as remote_client
-            if config_object.mode != "remote":
-                raise ValueError("Approved remote destination does not match this configuration.")
-            current = remote_client.bound_destination(config_object, config_value)
-            if current != destination:
-                raise ValueError("Approved destination does not match the currently enrolled remote identity.")
-        else:
-            if config_object.mode == "remote":
-                raise ValueError("Approved standalone destination does not match a remote configuration.")
-            if config_object.mode != "standalone":
-                raise ValueError("Hub mode configuration cannot dispatch a local submission.")
-            current_standalone = standalone_destination(config_value, config_object)
-            if destination.identity is not None and destination.identity != current_standalone.identity:
-                raise ValueError("Approved standalone destination does not match this configuration.")
-            destination = current_standalone
+    expected = _parse_destination(manifest["destination"]) if "destination" in manifest else None
+    destination = bind_approval(config_object, config_value, expected)
     bindings = VerifiedBindings(
         cli_value, config_value, batch_value, worker_value, channel_value, work_real, destination,
     )

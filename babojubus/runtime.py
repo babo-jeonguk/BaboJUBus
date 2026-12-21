@@ -21,6 +21,7 @@ import uvicorn
 from starlette.applications import Starlette
 from starlette.routing import Mount
 
+from ._dispatch_target import Remote, Standalone, bind_dispatch_target, require_standalone
 from ._hub_nodes import HubNodes
 from ._hub_storage import generate_hub_key
 from ._storage import _Store, open_hub
@@ -29,7 +30,6 @@ from .config import Config
 from .dispatcher import Dispatcher, DispatcherOperations
 from .doorbell import Doorbell
 from .errors import BridgeError, BridgeRejection
-from .manifest import Remote, Standalone, resolve_standalone_database, standalone_destination
 from .queue import Queue
 from .server import HubASGIErrorShield, hub_node_routes, hub_work_routes, worker_server
 
@@ -40,19 +40,6 @@ except ImportError:  # pragma: no cover - non-POSIX
 
 _HUB_LOCK_RETRY_SECONDS = 0.25
 _HUB_LOCK_RETRY_INTERVAL = 0.02
-
-
-def _require_standalone(config: Config, operation: str) -> None:
-    if config.mode == "remote":
-        raise BridgeError(
-            "REMOTE_DISPATCH_UNAVAILABLE",
-            "Remote Hub Dispatcher work operations are unavailable; no local queue was opened.",
-        )
-    if config.mode == "hub":
-        raise BridgeError(
-            "HUB_LOCAL_UNAVAILABLE",
-            f"{operation} is not a local {config.mode} operation; no standalone queue was opened.",
-        )
 
 
 def _local_parts(config: Config, *, database: str | None = None):
@@ -68,54 +55,18 @@ def select_dispatcher(
     expected_destination: Standalone | Remote | None = None,
 ) -> DispatcherOperations:
     """Select once: pinned remote HTTPS client or the local standalone adapter."""
-    if config.mode == "remote":
-        from . import remote as remote_client
+    target = bind_dispatch_target(config, config_path, expected_destination)
+    if isinstance(target, Remote):
         from ._remote_dispatcher import RemoteDispatcher
-        if not isinstance(expected_destination, Remote):
-            raise BridgeError(
-                "REMOTE_DESTINATION_REQUIRED",
-                "A verified remote destination is required; no local queue was opened.",
-            )
-        if config_path is None:
-            raise BridgeError(
-                "REMOTE_CONFIG_REQUIRED",
-                "Select a remote Dispatcher with its configuration path; no local queue was opened.",
-            )
-        current = remote_client.bound_destination(config, config_path)
-        if current != expected_destination:
-            raise BridgeError(
-                "REMOTE_DESTINATION_MISMATCH",
-                "The enrolled node identity does not match the expected destination; no work was sent.",
-            )
-        return RemoteDispatcher(config, config_path, expected_destination)
-    if isinstance(expected_destination, Remote):
-        raise BridgeError(
-            "REMOTE_DESTINATION_MISMATCH",
-            "A remote destination cannot be used with a non-remote configuration.",
-        )
-    _require_standalone(config, "Dispatcher work")
-    if config_path is None:
-        raise BridgeError(
-            "CONFIG_REQUIRED",
-            "Select a standalone Dispatcher with its configuration path; no local queue was opened.",
-        )
-    resolved_database = resolve_standalone_database(config)
-    current_standalone = standalone_destination(
-        os.fspath(config_path), config, resolved_database=resolved_database,
-    )
-    if isinstance(expected_destination, Standalone) and expected_destination != current_standalone:
-        raise BridgeError(
-            "STANDALONE_DESTINATION_MISMATCH",
-            "The selected standalone queue does not match the approved destination; no local queue was opened.",
-        )
-    store, queue, events, clock = _local_parts(config, database=resolved_database)
+        return RemoteDispatcher(config, config_path, target)
+    store, queue, events, clock = _local_parts(config, database=target.database)
     doorbell = Doorbell(store, config, clock=clock, events=events)
-    return Dispatcher(queue, config, doorbell=doorbell, destination=current_standalone)
+    return Dispatcher(queue, config, doorbell=doorbell, destination=target.destination)
 
 
 def build_worker_server(config: Config, port: int, *, oauth: bool = False, host: str = "127.0.0.1"):
     """Build the Worker server using only local storage; never select a Dispatcher."""
-    _require_standalone(config, "Worker service")
+    require_standalone(config, "Worker service")
     _, queue, events, _ = _local_parts(config)
     if not 1 <= port <= 65535:
         raise ValueError("Port must be between 1 and 65535.")
