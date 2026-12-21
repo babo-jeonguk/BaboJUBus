@@ -20,14 +20,16 @@ from mcp.server.auth.provider import AccessToken
 from mcp.types import ToolAnnotations
 from mcp.types.version import LATEST_MODERN_VERSION
 
-from babojubus import server as server_module
+from babojubus import bounded_capture, server as server_module
+from babojubus._encoding import encoded
 from babojubus._storage import _Store
 from babojubus.config import Config
 from babojubus.dispatcher import Dispatcher
 from babojubus.doorbell import Doorbell
 from babojubus.mcp_events import EVENT, EventSubscriptions
-from babojubus.prepare import DIFF_ARTIFACT, prepare_task
-from babojubus.queue import Queue, Result, Task
+from babojubus.prepare import DIFF_ARTIFACT, prepare_task, prepare_tasks
+from babojubus.prepare_inputs import TaskSpec, git_source
+from babojubus.queue import Queue, Result, Task, task_wire_payload
 from babojubus.server import OAuthVerifier, _classify_bind_host, worker_server
 from test_mcp_events import KEY, ScriptedCallback, during_reserved_write, params
 
@@ -259,10 +261,10 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
             "model": "Requested model, not execution evidence.",
             "effort": "Requested reasoning effort, not execution evidence.",
             "allowed_paths": "1–100 unique normalized project-relative POSIX paths limiting artifact keys; not a permission boundary or sandbox and does not restrict independent access.",
-            "artifacts": "1–100 supplied untrusted primary review inputs keyed by allowed_paths; subset allowed, at most 512 KiB combined UTF-8, or within the 2 MiB serialized task limit when indexed is true.",
+            "artifacts": "1–100 supplied untrusted primary review inputs keyed by allowed_paths; subset allowed, at most 512 KiB combined UTF-8 unless indexed is true, when it must fit the 2 MiB serialized task limit.",
             "committed_paths": "Subset of allowed_paths recorded by prepare from committed includes; scope metadata, not proof of repository identity or path provenance.",
             "profile_id": "Optional informational request-profile provenance resolved before approval; not a permission grant or execution evidence.",
-            "indexed": "Opt-in to indexed artifact reads: get_task returns path/byte sizes and artifacts={} instead of raw content. Only explicit true is accepted.",
+            "indexed": "Indexed artifact mode: get_task returns an artifact index and artifacts={} instead of raw content. Prepared tasks set it above 512 KiB or when forced; only true enables indexed mode, and prepared inline payloads omit the field.",
         })
         task_schema = send["$defs"]["Task"]["properties"]
         self.assertNotIn("role", task_schema)
@@ -816,7 +818,7 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
                     rejected = await worker.call_tool("bridge_read_artifact", {**keys, **invalid})
                     self.assertTrue(rejected.is_error)
 
-    def test_prepare_indexed_opts_into_large_artifact_within_serialized_cap(self):
+    def test_prepare_auto_indexes_large_artifact_and_roundtrips_reads(self):
         self.init_repo()
         (self.root / "main.py").write_text("pass\n")
         self.git("add", "main.py")
@@ -828,14 +830,9 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         arguments = (
             self.root, "Example", request, ["main.py"],
         )
-        with self.assertRaisesRegex(ValueError, "within 512 KiB"):
-            prepare_task(
-                *arguments, model="gpt-6.3-astra", base="HEAD", head="HEAD",
-                attachments=[f"notes.txt={attachment}"],
-            )
         indexed = prepare_task(
             *arguments, model="gpt-6.3-astra", base="HEAD", head="HEAD",
-            attachments=[f"notes.txt={attachment}"], indexed=True,
+            attachments=[f"notes.txt={attachment}"],
         )
         self.assertIs(indexed.indexed, True)
         self.assertEqual(len(indexed.artifacts["notes.txt"].encode("utf-8")), 1_700_000)
@@ -844,10 +841,165 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         prepared = subprocess.run(
             [*cli, "prepare", "--repo", str(self.root), "--project", "Example",
              "--model", "gpt-6.3-astra", "--instruction-file", str(request),
-             "--at", "HEAD", "--include", "main.py", "--artifact", f"notes.txt={attachment}", "--indexed"],
+             "--at", "HEAD", "--include", "main.py", "--artifact", f"notes.txt={attachment}"],
             capture_output=True, text=True, check=True, timeout=20,
         )
         self.assertIs(json.loads(prepared.stdout)["indexed"], True)
+        self.queue.enqueue("auto-indexed", "dot", [indexed], "none")
+        claim, = self.queue.claim("dot", 1, "auto-indexed")
+        task_id, token = claim["task_id"], claim["claim_token"]
+        view = self.queue.get_task("dot", task_id, token)
+        self.assertEqual(view["artifacts"], {})
+        index = {entry["path"]: entry["bytes"] for entry in view["artifact_index"]}
+        self.assertEqual(index["notes.txt"], 1_700_000)
+        chunk = self.queue.read_artifact("dot", task_id, token, 1, "notes.txt", 0, 16)
+        self.assertEqual(chunk["content"], "x" * 16)
+        self.assertFalse(chunk["eof"])
+
+    def test_prepare_threshold_counts_actual_diff(self):
+        self.init_repo()
+        (self.root / "main.py").write_text("old\n", encoding="utf-8")
+        self.git("add", "main.py")
+        self.git("commit", "-qm", "base")
+        (self.root / "main.py").write_text("new\n", encoding="utf-8")
+        self.git("add", "main.py")
+        self.git("commit", "-qm", "head")
+        request = self.root / "request.md"
+        request.write_text("Review.", encoding="utf-8")
+        task = prepare_task(
+            self.root, "Example", request, ["main.py"], model="gpt-6.3-astra",
+            base="HEAD~1", head="HEAD",
+        )
+        total = sum(len(value.encode("utf-8")) for value in task.artifacts.values())
+        self.assertGreater(len(task.artifacts[DIFF_ARTIFACT].encode("utf-8")), 80)
+        with patch("babojubus.prepare.MAX_ARTIFACT_BYTES", total):
+            exact = prepare_task(
+                self.root, "Example", request, ["main.py"], model="gpt-6.3-astra",
+                base="HEAD~1", head="HEAD",
+            )
+        self.assertIsNone(exact.indexed)
+        with patch("babojubus.prepare.MAX_ARTIFACT_BYTES", total - 1):
+            over = prepare_task(
+                self.root, "Example", request, ["main.py"], model="gpt-6.3-astra",
+                base="HEAD~1", head="HEAD",
+            )
+        self.assertIs(over.indexed, True)
+
+    def test_prepare_counts_cached_duplicate_blobs_per_path_without_rereading(self):
+        self.init_repo()
+        for name in ("a.txt", "b.txt"):
+            (self.root / name).write_text("same content\n", encoding="utf-8")
+        self.git("add", "a.txt", "b.txt")
+        self.git("commit", "-qm", "snapshot")
+        request = self.root / "request.md"
+        request.write_text("Review.", encoding="utf-8")
+        calls = []
+        real_run = bounded_capture.run
+
+        def record_run(command, **kwargs):
+            calls.append(list(command))
+            return real_run(command, **kwargs)
+
+        with patch("babojubus.prepare.bounded_capture.run", side_effect=record_run):
+            task = prepare_task(
+                self.root, "Example", request, ["a.txt", "b.txt"],
+                model="gpt-6.3-astra", base="HEAD", head="HEAD",
+            )
+        total = sum(len(value.encode("utf-8")) for value in task.artifacts.values())
+        blob_calls = [call for call in calls if "cat-file" in call]
+        self.assertEqual(len(blob_calls), 1)
+        self.assertEqual(set(task.artifacts), {"a.txt", "b.txt", DIFF_ARTIFACT})
+        with patch("babojubus.prepare.MAX_ARTIFACT_BYTES", total - 1):
+            prepared = prepare_task(
+                self.root, "Example", request, ["a.txt", "b.txt"],
+                model="gpt-6.3-astra", base="HEAD", head="HEAD",
+            )
+        self.assertIs(prepared.indexed, True)
+
+    def test_prepare_mixed_batch_omitted_false_true_and_forced_modes(self):
+        self.init_repo()
+        (self.root / "main.py").write_text("pass\n", encoding="utf-8")
+        self.git("add", "main.py")
+        self.git("commit", "-qm", "snapshot")
+        request = self.root / "request.md"
+        request.write_text("Review.", encoding="utf-8")
+        base = {
+            "project": "Example", "model": "gpt-6.3-astra",
+            "instruction_file": request, "include": ["main.py"],
+        }
+        attachment = self.root / "extra.txt"
+        attachment.write_bytes(b"xx")
+        baseline = prepare_tasks(
+            git_source(self.root, at="HEAD", base=None, head=None),
+            (TaskSpec.model_validate(base),),
+        )[0]
+        baseline_bytes = sum(len(value.encode("utf-8")) for value in baseline.artifacts.values())
+        specs = (
+            TaskSpec.model_validate(base),
+            TaskSpec.model_validate({**base, "indexed": False}),
+            TaskSpec.model_validate({**base, "indexed": True}),
+            TaskSpec.model_validate({
+                **base, "artifacts": [{"path": "extra.txt", "file": attachment}],
+            }),
+            TaskSpec.model_validate({
+                **base, "indexed": False,
+                "artifacts": [{"path": "extra.txt", "file": attachment}],
+            }),
+        )
+        with patch("babojubus.prepare.MAX_ARTIFACT_BYTES", baseline_bytes + 1):
+            tasks = prepare_tasks(
+                git_source(self.root, at="HEAD", base=None, head=None), specs,
+            )
+        self.assertIsNone(tasks[0].indexed)
+        self.assertNotIn("indexed", task_wire_payload(tasks[0]))
+        self.assertIsNone(tasks[1].indexed)
+        self.assertNotIn("indexed", task_wire_payload(tasks[1]))
+        self.assertIs(tasks[2].indexed, True)
+        self.assertIs(task_wire_payload(tasks[2])["indexed"], True)
+        self.assertIs(tasks[3].indexed, True)
+        self.assertIs(task_wire_payload(tasks[3])["indexed"], True)
+        self.assertIs(tasks[4].indexed, True)
+        self.assertIs(task_wire_payload(tasks[4])["indexed"], True)
+
+    def test_prepare_canonical_cap_exact_and_plus_one_with_escaping(self):
+        self.init_repo()
+        (self.root / "main.py").write_text("pass\n", encoding="utf-8")
+        self.git("add", "main.py")
+        self.git("commit", "-qm", "snapshot")
+        request = self.root / "request.md"
+        request.write_text("Review.", encoding="utf-8")
+        attachment = self.root / "note.txt"
+        attachment.write_bytes(b"a" * 200)
+        cap = 8000
+        arguments = (self.root, "Example", request, ["main.py"])
+        options = {
+            "model": "gpt-6.3-astra", "base": "HEAD", "head": "HEAD",
+            "attachments": [f"notes.txt={attachment}"],
+        }
+        with patch("babojubus.prepare.MAX_TASK_BYTES", cap), \
+                patch("babojubus.prepare.MAX_ARTIFACT_BYTES", 100):
+            baseline = prepare_task(*arguments, **options)
+            baseline_size = len(encoded(task_wire_payload(baseline)).encode("utf-8"))
+            room = cap - baseline_size
+            attachment.write_bytes(b"a" * (200 + room))
+            exact = prepare_task(*arguments, **options)
+            self.assertEqual(len(encoded(task_wire_payload(exact)).encode("utf-8")), cap)
+            self.assertIs(exact.indexed, True)
+            attachment.write_bytes(b"a" * (201 + room))
+            with self.assertRaisesRegex(ValueError, "2 MiB serialized"):
+                prepare_task(*arguments, **options)
+            attachment.write_bytes(b"a" * 200)
+            baseline = prepare_task(*arguments, **options)
+            baseline_size = len(encoded(task_wire_payload(baseline)).encode("utf-8"))
+            room = cap - baseline_size
+            escaped, remainder = divmod(room, 6)
+            attachment.write_bytes(b"a" * 200 + b"\0" * escaped + b"a" * remainder)
+            escaped_exact = prepare_task(*arguments, **options)
+            self.assertEqual(len(encoded(task_wire_payload(escaped_exact)).encode("utf-8")), cap)
+            self.assertIs(escaped_exact.indexed, True)
+            attachment.write_bytes(b"a" * 200 + b"\0" * escaped + b"a" * (remainder + 1))
+            with self.assertRaisesRegex(ValueError, "2 MiB serialized"):
+                prepare_task(*arguments, **options)
 
     def git(self, *args):
         return subprocess.check_output(["git", "-C", str(self.root), *args], text=True).strip()
@@ -1045,11 +1197,13 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(task.artifacts[DIFF_ARTIFACT], f"Base commit {sha}\nHead commit {sha}\n")
         attachment = self.root / "large"
         available = 512 * 1024 - sum(len(value.encode()) for value in task.artifacts.values())
-        attachment.write_bytes(b"x" * available)
-        prepare_task(*arguments, model="gpt-6.3-astra", base="HEAD", head="HEAD", attachments=[f"large={attachment}"])
-        attachment.write_bytes(b"x" * (available + 1))
-        with self.assertRaisesRegex(ValueError, "within 512 KiB"):
-            prepare_task(*arguments, model="gpt-6.3-astra", base="HEAD", head="HEAD", attachments=[f"large={attachment}"])
+        attachment.write_bytes(b"x" * (available - 2) + "é".encode("utf-8"))
+        exact = prepare_task(*arguments, model="gpt-6.3-astra", base="HEAD", head="HEAD", attachments=[f"large={attachment}"])
+        self.assertIsNone(exact.indexed)
+        self.assertNotIn("indexed", json.loads(exact.model_dump_json()))
+        attachment.write_bytes(b"x" * (available - 1) + "é".encode("utf-8"))
+        over = prepare_task(*arguments, model="gpt-6.3-astra", base="HEAD", head="HEAD", attachments=[f"large={attachment}"])
+        self.assertIs(over.indexed, True)
 
     def test_prepare_rejects_raw_records_that_disagree_with_selected_files(self):
         self.init_repo()

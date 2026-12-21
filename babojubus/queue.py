@@ -84,7 +84,7 @@ class Task(BaseModel):
     )
     artifacts: dict[str, str] = Field(
         min_length=1, max_length=MAX_TASK_PATHS,
-        description="1–100 supplied untrusted primary review inputs keyed by allowed_paths; subset allowed, at most 512 KiB combined UTF-8, or within the 2 MiB serialized task limit when indexed is true.",
+        description="1–100 supplied untrusted primary review inputs keyed by allowed_paths; subset allowed, at most 512 KiB combined UTF-8 unless indexed is true, when it must fit the 2 MiB serialized task limit.",
     )
     committed_paths: list[str] = Field(
         default_factory=list, max_length=MAX_TASK_PATHS,
@@ -96,7 +96,7 @@ class Task(BaseModel):
     )
     indexed: Literal[True] | None = Field(
         default=None,
-        description="Opt-in to indexed artifact reads: get_task returns path/byte sizes and artifacts={} instead of raw content. Only explicit true is accepted.",
+        description="Indexed artifact mode: get_task returns an artifact index and artifacts={} instead of raw content. Prepared tasks set it above 512 KiB or when forced; only true enables indexed mode, and prepared inline payloads omit the field.",
     )
 
     @field_validator("indexed", mode="before")

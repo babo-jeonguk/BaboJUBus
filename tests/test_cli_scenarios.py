@@ -667,6 +667,35 @@ class CliScenarios(unittest.TestCase):
         self.assertEqual(single["artifacts"]["note.txt"].encode("utf-8"), note.read_bytes())
         self.assertFalse(self.database.exists())
 
+    @unittest.skipUnless(os.name == "posix", "POSIX workspace preparation and manifest verification")
+    def test_prepare_indexed_workspace_exact_size_includes_indexed_flag(self):
+        repo = _init_tiny_repo(self.root)
+        spec_path = self.root / "tasks.json"
+        note = self.root / "note.txt"
+        (self.root / "review.md").write_text("Review.", encoding="utf-8")
+        note.write_bytes(b"")
+        spec = {
+            "project": "example", "model": "gpt-6.2-astra",
+            "instruction_file": "review.md", "include": ["app.py"],
+        }
+        second = {**spec, "indexed": True, "artifacts": [{"path": "note.txt", "file": note.name}]}
+        spec_path.write_text(json.dumps([spec, second]), encoding="utf-8")
+        prepare = ("prepare", "--repo", repo, "--base", "HEAD")
+        batch = (*prepare, "--tasks-file", spec_path, "--output-workspace")
+        with patch.object(tempfile, "tempdir", str(self.root)):
+            _, initial = self.cli(*batch)["tasks"]
+            needed = MAX_TASK_BYTES - Path(initial).stat().st_size
+            note.write_bytes(b"a" * needed)
+            workspace = self.cli(*batch)
+        second_file = Path(workspace["tasks"][1])
+        self.assertEqual(second_file.stat().st_size, MAX_TASK_BYTES)
+        self.assertIs(json.loads(second_file.read_bytes())["indexed"], True)
+        with note.open("ab") as file:
+            file.write(b"a")
+        with patch("babojubus.private_workspace.tempfile.mkdtemp", side_effect=AssertionError("Created workspace")):
+            diagnostic = self.cli(*batch, exit_code=2, json_errors=False)
+        self.assertIn("Task 2 exceeds the 2 MiB limit", diagnostic)
+
     @unittest.skipUnless(os.name == "posix", "POSIX workspace writing")
     def test_partial_workspace_write_cleans_created_files(self):
         task = Task(task_version=2, project="example", instruction="Review.", model="m", effort="high",
@@ -1425,14 +1454,14 @@ class CliScenarios(unittest.TestCase):
             return handle
 
         with patch.object(Path, "open", tracking_open), \
-                patch("babojubus.prepare.MAX_ARTIFACT_BYTES", 200):
+                patch("babojubus.prepare.MAX_TASK_BYTES", 200):
             diagnostic = self.cli(
                 "prepare", "--repo", repo, "--project", "example", "--model", "gpt-6.2-astra",
                 "--instruction-file", request, "--base", "HEAD", "--head", "HEAD",
                 "--include", "app.py", "--artifact", f"notes.txt={attachment}",
                 exit_code=2, json_errors=False,
             )
-        self.assertIn("within 512 KiB", diagnostic)
+        self.assertIn("Task exceeds the 2 MiB serialized limit.", diagnostic)
         self.assertTrue(read_sizes)
         self.assertTrue(all(0 <= size <= 201 for size in read_sizes), read_sizes)
 
@@ -1460,8 +1489,7 @@ class CliScenarios(unittest.TestCase):
             self.assertEqual(from_cwd["instruction"], "From CWD.")
             self.assertEqual(from_cwd["artifacts"]["notes.txt"], "CWD note.")
 
-            remaining = 512 * 1024 - git_bytes - len(prefix.encode("utf-8"))
-            content = "x" * remaining
+            content = "x" * (512 * 1024)
             attachment.write_text(content, encoding="utf-8")
             spec = {
                 "project": "example", "model": "gpt-6.2-astra", "instruction_file": "review.md",
@@ -1478,11 +1506,16 @@ class CliScenarios(unittest.TestCase):
             for path in workspace["tasks"]:
                 task = json.loads(Path(path).read_bytes())
                 self.assertEqual(task["instruction"], "From spec parent.")
+                self.assertIs(task["indexed"], True)
                 self.assertEqual(task["artifacts"], {**artifacts, "notes.txt": prefix, "extra.txt": content})
 
-            attachment.write_text(content + "x", encoding="utf-8")
-            self.assertIn("Keep the task's text artifacts within 512 KiB.",
-                          self.cli(*batch, exit_code=2, json_errors=False))
+            remaining = 2 * 1024 * 1024 - git_bytes - len(prefix.encode("utf-8"))
+            attachment.write_text("x" * (remaining + 1), encoding="utf-8")
+            with chdir(spec_root):
+                self.assertIn("Task exceeds the 2 MiB serialized limit.", self.cli(
+                    *single, "--artifact", "notes.txt=note.txt",
+                    "--artifact", "extra.txt=remaining.txt", exit_code=2, json_errors=False,
+                ))
 
     @unittest.skipUnless(os.name == "posix", "POSIX Git and workspace preparation")
     def test_prepare_bounds_git_blob_and_diff_outputs(self):
@@ -1502,14 +1535,14 @@ class CliScenarios(unittest.TestCase):
             calls.append((list(command), kwargs.get("max_stdout")))
             return original_run(command, **kwargs)
 
-        with patch("babojubus.prepare.MAX_ARTIFACT_BYTES", 256), \
+        with patch("babojubus.prepare.MAX_TASK_BYTES", 256), \
                 patch.object(bounded_capture, "run", side_effect=record_run):
             diagnostic = self.cli(
                 "prepare", "--repo", repo, "--project", "example", "--model", "gpt-6.2-astra",
                 "--instruction-file", request, "--base", "HEAD", "--head", "HEAD",
                 "--include", "large.py", exit_code=2, json_errors=False,
             )
-        self.assertIn("within 512 KiB", diagnostic)
+        self.assertIn("Task exceeds the 2 MiB serialized limit.", diagnostic)
         blob_limits = [limit for command, limit in calls if "cat-file" in command]
         self.assertTrue(blob_limits)
         self.assertTrue(all(limit is not None and limit <= 256 for limit in blob_limits), blob_limits)
@@ -1517,14 +1550,14 @@ class CliScenarios(unittest.TestCase):
         subprocess.run(["git", "-C", str(repo), "rm", "-q", "large.py"], env=git_env, check=True)
         subprocess.run(["git", "-C", str(repo), "commit", "-qm", "delete"], env=git_env, check=True)
         calls.clear()
-        with patch("babojubus.prepare.MAX_ARTIFACT_BYTES", 256), \
+        with patch("babojubus.prepare.MAX_TASK_BYTES", 256), \
                 patch.object(bounded_capture, "run", side_effect=record_run):
             diagnostic = self.cli(
                 "prepare", "--repo", repo, "--project", "example", "--model", "gpt-6.2-astra",
                 "--instruction-file", request, "--base", "HEAD~1", "--head", "HEAD",
                 "--include", "large.py", exit_code=2, json_errors=False,
             )
-        self.assertIn("within 512 KiB", diagnostic)
+        self.assertIn("Task exceeds the 2 MiB serialized limit.", diagnostic)
         diff_limits = [limit for command, limit in calls if "--patch-with-raw" in command]
         self.assertTrue(diff_limits)
         self.assertTrue(all(limit is not None and limit < 4096 for limit in diff_limits), diff_limits)

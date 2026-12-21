@@ -230,7 +230,7 @@ def main():
     status.add_argument("--wait", type=int, default=0, metavar="SECONDS", help="Wait up to this long for task results")
     prepare = commands.add_parser("prepare", help="Prepare one or more local review tasks from selected committed Git files")
     prepare.add_argument("--output-workspace", action="store_true", help="Save private POSIX task files and print their paths as JSON")
-    prepare.add_argument("--indexed", action="store_true", help="Opt in to indexed artifact reads with UTF-8 byte-range retrieval; allows artifacts above 512 KiB within the 2 MiB serialized task limit")
+    prepare.add_argument("--indexed", action="store_true", help="Force indexed artifact reads even when artifacts fit 512 KiB; larger prepared snapshots index automatically within the 2 MiB serialized task limit")
     prepare.add_argument("--repo", type=Path, required=True)
     prepare.add_argument("--tasks-file", type=Path, help="Ordered JSON task specs; requires --output-workspace")
     prepare.add_argument("--project")

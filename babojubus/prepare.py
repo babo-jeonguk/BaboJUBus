@@ -8,7 +8,7 @@ from pydantic import TypeAdapter
 from . import bounded_capture, bounded_file
 from ._encoding import MAX_TASK_BYTES, encoded
 from .bounded_capture import MAX_GIT_STDERR_BYTES as MAX_GIT_STDERR_BYTES
-from ._task_selection import resolve_batch_selections
+from ._task_selection import PreparedSelection, resolve_batch_selections
 from .model_catalog import ModelCatalog
 from .prepare_inputs import (
     Attachment as Attachment,
@@ -33,8 +33,7 @@ from .queue import (
 
 POSIX = os.name == "posix"
 _DIFF_MISMATCH = "Git diff did not match the selected regular files."
-_ARTIFACT_BUDGET_ERROR = "Keep the task's text artifacts within 512 KiB."
-_INDEXED_BUDGET_ERROR = "Task exceeds the 2 MiB serialized limit."
+_BUDGET_ERROR = "Task exceeds the 2 MiB serialized limit."
 MAX_INSTRUCTION_CHARS = 16000
 MAX_INSTRUCTION_BYTES = MAX_INSTRUCTION_CHARS * 4
 MAX_GIT_METADATA_BYTES = 2 * 1024 * 1024
@@ -42,9 +41,14 @@ _instruction_adapter = TypeAdapter(Instruction)
 
 
 class _ArtifactBudget:
-    def __init__(self, limit: int | None = None, error: str = _ARTIFACT_BUDGET_ERROR):
-        self.remaining = MAX_ARTIFACT_BYTES if limit is None else limit
-        self.error = error
+    def __init__(self):
+        self.initial = MAX_TASK_BYTES
+        self.remaining = self.initial
+        self.error = _BUDGET_ERROR
+
+    @property
+    def used_bytes(self) -> int:
+        return self.initial - self.remaining
 
     def consume(self, size: int) -> None:
         if size > self.remaining:
@@ -54,7 +58,7 @@ class _ArtifactBudget:
     def read_text(self, path: Path) -> str:
         data = bounded_file.read_bytes(path, self.remaining, self.error)
         text = data.decode("utf-8")
-        self.remaining -= len(data)
+        self.consume(len(data))
         return text
 
 
@@ -203,29 +207,33 @@ def prepare_tasks(
         for spec, selection in zip(specs, selections)
     ]
     pinned = _PinnedSource(source)
-    tasks = []
-    for spec, selection, instruction in inputs:
-        budget = (
-            _ArtifactBudget(MAX_TASK_BYTES, _INDEXED_BUDGET_ERROR)
-            if spec.indexed else _ArtifactBudget()
-        )
-        artifacts = pinned.artifacts(spec.include, budget)
-        for attachment in spec.artifacts:
-            artifacts[attachment.path] = budget.read_text(attachment.file)
-        kwargs = {
-            "task_version": 2, "model": selection.model, "effort": selection.effort,
-            "project": spec.project, "instruction": instruction, "allowed_paths": list(selection.paths),
-            "artifacts": artifacts, "committed_paths": list(spec.include),
-        }
-        if selection.profile_id is not None:
-            kwargs["profile_id"] = selection.profile_id
-        if spec.indexed:
-            kwargs["indexed"] = True
-        task = Task(**kwargs)
-        if spec.indexed and len(encoded(task_wire_payload(task)).encode("utf-8")) > MAX_TASK_BYTES:
-            raise ValueError(_INDEXED_BUDGET_ERROR)
-        tasks.append(task)
-    return tuple(tasks)
+    return tuple(
+        _prepare_one(pinned, spec, selection, instruction)
+        for spec, selection, instruction in inputs
+    )
+
+
+def _prepare_one(
+    pinned: _PinnedSource, spec: TaskSpec, selection: PreparedSelection, instruction: str,
+) -> Task:
+    budget = _ArtifactBudget()
+    artifacts = pinned.artifacts(spec.include, budget)
+    for attachment in spec.artifacts:
+        artifacts[attachment.path] = budget.read_text(attachment.file)
+    indexed = spec.indexed or budget.used_bytes > MAX_ARTIFACT_BYTES
+    kwargs = {
+        "task_version": 2, "model": selection.model, "effort": selection.effort,
+        "project": spec.project, "instruction": instruction, "allowed_paths": list(selection.paths),
+        "artifacts": artifacts, "committed_paths": list(spec.include),
+    }
+    if selection.profile_id is not None:
+        kwargs["profile_id"] = selection.profile_id
+    if indexed:
+        kwargs["indexed"] = True
+    task = Task(**kwargs)
+    if indexed and len(encoded(task_wire_payload(task)).encode("utf-8")) > MAX_TASK_BYTES:
+        raise ValueError(_BUDGET_ERROR)
+    return task
 
 
 def prepare_task(
