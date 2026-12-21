@@ -25,7 +25,7 @@ from ._encoding import MAX_TASK_BYTES as MAX_TASK_BYTES, load_unique_json
 from ._hub_nodes import PROTOCOL_VERSION
 from .config import Config, canonical_https_origin, identifier
 from .private_workspace import MANIFEST_NAME as MANIFEST_NAME, inspect_work
-from .queue import Task, parse_task_json
+from .task_snapshot import Task, parse_task_json
 
 
 MANIFEST_VERSION = 2

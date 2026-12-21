@@ -872,13 +872,13 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         )
         total = sum(len(value.encode("utf-8")) for value in task.artifacts.values())
         self.assertGreater(len(task.artifacts[DIFF_ARTIFACT].encode("utf-8")), 80)
-        with patch("babojubus.prepare.MAX_ARTIFACT_BYTES", total):
+        with patch("babojubus.task_snapshot.MAX_ARTIFACT_BYTES", total):
             exact = prepare_task(
                 self.root, "Example", request, ["main.py"], model="gpt-6.3-astra",
                 base="HEAD~1", head="HEAD",
             )
         self.assertIsNone(exact.indexed)
-        with patch("babojubus.prepare.MAX_ARTIFACT_BYTES", total - 1):
+        with patch("babojubus.task_snapshot.MAX_ARTIFACT_BYTES", total - 1):
             over = prepare_task(
                 self.root, "Example", request, ["main.py"], model="gpt-6.3-astra",
                 base="HEAD~1", head="HEAD",
@@ -909,7 +909,7 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         blob_calls = [call for call in calls if "cat-file" in call]
         self.assertEqual(len(blob_calls), 1)
         self.assertEqual(set(task.artifacts), {"a.txt", "b.txt", DIFF_ARTIFACT})
-        with patch("babojubus.prepare.MAX_ARTIFACT_BYTES", total - 1):
+        with patch("babojubus.task_snapshot.MAX_ARTIFACT_BYTES", total - 1):
             prepared = prepare_task(
                 self.root, "Example", request, ["a.txt", "b.txt"],
                 model="gpt-6.3-astra", base="HEAD", head="HEAD",
@@ -946,7 +946,7 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
                 "artifacts": [{"path": "extra.txt", "file": attachment}],
             }),
         )
-        with patch("babojubus.prepare.MAX_ARTIFACT_BYTES", baseline_bytes + 1):
+        with patch("babojubus.task_snapshot.MAX_ARTIFACT_BYTES", baseline_bytes + 1):
             tasks = prepare_tasks(
                 git_source(self.root, at="HEAD", base=None, head=None), specs,
             )
@@ -976,8 +976,8 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
             "model": "gpt-6.3-astra", "base": "HEAD", "head": "HEAD",
             "attachments": [f"notes.txt={attachment}"],
         }
-        with patch("babojubus.prepare.MAX_TASK_BYTES", cap), \
-                patch("babojubus.prepare.MAX_ARTIFACT_BYTES", 100):
+        with patch("babojubus.task_snapshot.MAX_TASK_BYTES", cap), \
+                patch("babojubus.task_snapshot.MAX_ARTIFACT_BYTES", 100):
             baseline = prepare_task(*arguments, **options)
             baseline_size = len(encoded(task_wire_payload(baseline)).encode("utf-8"))
             room = cap - baseline_size

@@ -357,7 +357,7 @@ class ManifestTests(unittest.TestCase):
             "--worker", "personal-dot", "--channel", "none", "--cli", str(self.cli),
             "--work", str(self.work), "--approved-sha256", digest,
         ]
-        real_load_approved = cli.load_approved_manifest
+        real_load_approved = load_approved_manifest
 
         def approve_then_corrupt(*args, **kwargs):
             approved = real_load_approved(*args, **kwargs)
@@ -367,7 +367,7 @@ class ManifestTests(unittest.TestCase):
         stderr = io.StringIO()
         with patch.object(sys, "argv", argv), redirect_stdout(io.StringIO()), \
                 redirect_stderr(stderr), \
-                patch.object(cli, "load_approved_manifest", side_effect=approve_then_corrupt), \
+                patch("babojubus.manifest.load_approved_manifest", side_effect=approve_then_corrupt), \
                 patch.object(runtime, "select_dispatcher", side_effect=AssertionError("Selected dispatcher")), \
                 patch.object(runtime, "_Store", side_effect=AssertionError("Opened queue")):
             with self.assertRaises(SystemExit) as exited:
@@ -450,7 +450,7 @@ class ManifestTests(unittest.TestCase):
             "--worker", "personal-dot", "--channel", "none", "--cli", str(self.cli),
             "--work", str(self.work), "--approved-sha256", digest,
         ]
-        load = cli.load_approved_manifest
+        load = load_approved_manifest
 
         def load_then_retarget(*args, **kwargs):
             approved = load(*args, **kwargs)
@@ -460,7 +460,7 @@ class ManifestTests(unittest.TestCase):
 
         stdout, stderr = io.StringIO(), io.StringIO()
         with patch.object(sys, "argv", argv), redirect_stdout(stdout), redirect_stderr(stderr), \
-                patch.object(cli, "load_approved_manifest", side_effect=load_then_retarget), \
+                patch("babojubus.manifest.load_approved_manifest", side_effect=load_then_retarget), \
                 patch.object(runtime, "_Store", side_effect=AssertionError("Opened an unapproved queue")):
             with self.assertRaises(SystemExit) as caught:
                 cli.main()

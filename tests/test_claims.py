@@ -14,7 +14,8 @@ from pydantic import ValidationError
 from babojubus._encoding import encoded
 from babojubus._storage import _Store
 from babojubus.prepare_inputs import TaskSpec
-from babojubus.queue import Queue, Result, Task, _stored_task, parse_task_json, task_wire_payload
+from babojubus.queue import Queue, Result, _stored_task
+from babojubus.task_snapshot import DIFF_ARTIFACT, Task, build_task, parse_task_json, task_wire_payload
 from test_doorbell import TASK
 
 
@@ -160,7 +161,7 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(after["progress"])
 
     def test_task_artifact_budget_checks_incremental_utf8_bytes(self):
-        with patch("babojubus.queue.MAX_ARTIFACT_BYTES", 10):
+        with patch("babojubus.task_snapshot.MAX_ARTIFACT_BYTES", 10):
             with self.assertRaisesRegex(ValueError, "within 512 KiB"):
                 Task(task_version=2, project="Example", instruction="Review.", model="m",
                      effort="high", allowed_paths=["a"], artifacts={"a": "é" * 6})
@@ -218,6 +219,117 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
             self.queue.submit("dot", task_id, token, 1, COMPLETED)
             self.assertEqual(stored.call_count, 1)
 
+    def test_indexed_admission_serializes_once_and_stored_reads_never_serialize(self):
+        task = Task(
+            task_version=2, project="Example", instruction="Review.", model="m", effort="high",
+            allowed_paths=["a.txt"], artifacts={"a.txt": "hé😀"}, indexed=True,
+        )
+        with patch("babojubus.task_snapshot.task_wire_payload", wraps=task_wire_payload) as serialize, \
+                patch("babojubus.task_snapshot.encoded", wraps=encoded) as encode:
+            self.queue.enqueue("indexed-count", "dot", [task], "none")
+            self.assertEqual((serialize.call_count, encode.call_count), (1, 1))
+            serialize.reset_mock()
+            encode.reset_mock()
+            claim, = self.queue.claim("dot", 1, "indexed-count")
+            self.assertEqual((serialize.call_count, encode.call_count), (0, 0))
+            task_id, token = claim["task_id"], claim["claim_token"]
+            self.queue.get_task("dot", task_id, token)
+            self.assertEqual((serialize.call_count, encode.call_count), (0, 0))
+            self.queue.read_artifact("dot", task_id, token, 1, "a.txt", 0, 1)
+            self.assertEqual((serialize.call_count, encode.call_count), (0, 0))
+            self.queue.read_artifact("dot", task_id, token, 1, "a.txt", 3, 4)
+            self.assertEqual((serialize.call_count, encode.call_count), (0, 0))
+            self.queue.progress("dot", task_id, token, "Reviewing")
+            self.assertEqual((serialize.call_count, encode.call_count), (0, 0))
+
+    def test_external_indexed_task_validation_serializes_once(self):
+        fields = {
+            "task_version": 2, "project": "Example", "instruction": "Review.", "model": "m",
+            "effort": "high", "allowed_paths": ["a.txt"], "artifacts": {"a.txt": "hé😀"},
+            "indexed": True,
+        }
+        with patch("babojubus.task_snapshot.task_wire_payload", wraps=task_wire_payload) as serialize, \
+                patch("babojubus.task_snapshot.encoded", wraps=encoded) as encode:
+            task = Task(**fields)
+            self.assertEqual((serialize.call_count, encode.call_count), (1, 1))
+            serialize.reset_mock()
+            encode.reset_mock()
+            parse_task_json(task.model_dump_json())
+            self.assertEqual((serialize.call_count, encode.call_count), (1, 1))
+            serialize.reset_mock()
+            encode.reset_mock()
+            build_task(
+                project="Example", instruction="Review.", model="m", effort="high",
+                allowed_paths=["a.txt"], artifacts={"a.txt": "hé😀"}, force_indexed=True,
+            )
+            self.assertEqual((serialize.call_count, encode.call_count), (1, 1))
+
+    def test_indexed_external_validation_rejects_raw_early_and_canonical_once(self):
+        fields = {
+            "task_version": 2, "project": "Example", "instruction": "Review.", "model": "m",
+            "effort": "high", "allowed_paths": ["a"],
+        }
+        oversized = {"a": "x" * 11}
+        with patch("babojubus.task_snapshot.MAX_TASK_BYTES", 10), \
+                patch("babojubus.task_snapshot.task_wire_payload", wraps=task_wire_payload) as serialize, \
+                patch("babojubus.task_snapshot.encoded", wraps=encoded) as encode:
+            with self.assertRaisesRegex(ValueError, "Task exceeds the 2 MiB serialized limit."):
+                Task(**fields, artifacts=oversized, indexed=True)
+            self.assertEqual((serialize.call_count, encode.call_count), (0, 0))
+            raw = json.dumps({**fields, "artifacts": oversized, "indexed": True})
+            with self.assertRaisesRegex(ValueError, "2 MiB serialized"):
+                parse_task_json(raw)
+            self.assertEqual((serialize.call_count, encode.call_count), (0, 0))
+
+        minimal = Task(**fields, artifacts={"a": "x"}, indexed=True)
+        metadata_cap = len(encoded(task_wire_payload(minimal)).encode("utf-8")) - 1
+        with patch("babojubus.task_snapshot.MAX_TASK_BYTES", metadata_cap), \
+                patch("babojubus.task_snapshot.task_wire_payload", wraps=task_wire_payload) as serialize, \
+                patch("babojubus.task_snapshot.encoded", wraps=encoded) as encode:
+            with self.assertRaisesRegex(ValueError, "Task exceeds the 2 MiB serialized limit."):
+                Task(**fields, artifacts={"a": "x"}, indexed=True)
+            self.assertEqual((serialize.call_count, encode.call_count), (1, 1))
+
+        baseline = Task(**fields, artifacts={"a": "x" * 20}, indexed=True)
+        escaping_cap = len(encoded(task_wire_payload(baseline)).encode("utf-8"))
+        self.assertLess(len(b"\x00" * 20), escaping_cap)
+        with patch("babojubus.task_snapshot.MAX_TASK_BYTES", escaping_cap), \
+                patch("babojubus.task_snapshot.task_wire_payload", wraps=task_wire_payload) as serialize, \
+                patch("babojubus.task_snapshot.encoded", wraps=encoded) as encode:
+            with self.assertRaisesRegex(ValueError, "Task exceeds the 2 MiB serialized limit."):
+                Task(**fields, artifacts={"a": "\x00" * 20}, indexed=True)
+            self.assertEqual((serialize.call_count, encode.call_count), (1, 1))
+
+    def test_indexed_admission_revalidates_mutated_inputs_and_checks_cap_once(self):
+        base = Task(
+            task_version=2, project="Example", instruction="Review.", model="m", effort="high",
+            allowed_paths=["a"], artifacts={"a": "x"}, indexed=True,
+        )
+        for name, mutated, message in (
+            ("duplicate", base.model_copy(update={"allowed_paths": ["a", "a"]}), "allowed_paths contains duplicates"),
+            ("artifact", base.model_copy(update={"artifacts": {"other": "x"}}), "exact list of allowed_paths"),
+            ("indexed-false", base.model_copy(update={"indexed": False}), "indexed must be true"),
+        ):
+            batch = f"mutated-indexed-{name}"
+            with self.subTest(name=name), \
+                    patch("babojubus.task_snapshot.task_wire_payload", wraps=task_wire_payload) as serialize, \
+                    patch("babojubus.task_snapshot.encoded", wraps=encoded) as encode:
+                with self.assertRaisesRegex(ValueError, message):
+                    self.queue.enqueue(batch, "dot", [mutated], "none")
+                self.assertEqual((serialize.call_count, encode.call_count), (1, 1))
+            with self.assertRaisesRegex(ValueError, "Unknown batch"):
+                self.queue.status(batch)
+        baseline_size = len(encoded(task_wire_payload(base)).encode("utf-8"))
+        over_cap = base.model_copy(update={"artifacts": {"a": "\x00" * 2}})
+        with patch("babojubus.task_snapshot.MAX_TASK_BYTES", baseline_size), \
+                patch("babojubus.task_snapshot.task_wire_payload", wraps=task_wire_payload) as serialize, \
+                patch("babojubus.task_snapshot.encoded", wraps=encoded) as encode:
+            with self.assertRaisesRegex(ValueError, "2 MiB serialized"):
+                self.queue.enqueue("mutated-indexed-over-cap", "dot", [over_cap], "none")
+            self.assertEqual((serialize.call_count, encode.call_count), (1, 1))
+        with self.assertRaisesRegex(ValueError, "Unknown batch"):
+            self.queue.status("mutated-indexed-over-cap")
+
     def test_indexed_artifact_index_and_bounded_utf8_reads(self):
         task = Task(
             task_version=2, project="Example", instruction="Review.", model="m", effort="high",
@@ -257,8 +369,108 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
             self.queue.read_artifact("other", task_id, token, 1, "a.txt", 0, 1)
         self.assertEqual(self.queue.get_task("dot", task_id, token)["lease_until"], 1060)
 
+    def test_snapshot_build_thresholds_force_index_and_canonical_cap(self):
+        base = {
+            "project": "Example", "instruction": "Review.", "model": "m", "effort": "high",
+            "allowed_paths": ["a"],
+        }
+        with patch("babojubus.task_snapshot.MAX_ARTIFACT_BYTES", 10):
+            exact = build_task(**base, artifacts={"a": "é" * 5})
+            self.assertIsNone(exact.indexed)
+            over = build_task(**base, artifacts={"a": "é" * 6})
+            self.assertIs(over.indexed, True)
+            forced = build_task(**base, artifacts={"a": "x"}, force_indexed=True)
+            self.assertIs(forced.indexed, True)
+        baseline = build_task(**base, artifacts={"a": "x" * 20}, force_indexed=True)
+        cap = len(encoded(task_wire_payload(baseline)).encode("utf-8"))
+        with patch("babojubus.task_snapshot.MAX_TASK_BYTES", cap):
+            exact_cap = build_task(**base, artifacts={"a": "x" * 20}, force_indexed=True)
+            self.assertEqual(len(encoded(task_wire_payload(exact_cap)).encode("utf-8")), cap)
+            with self.assertRaisesRegex(ValueError, "2 MiB serialized"):
+                build_task(**base, artifacts={"a": "\x00" + "x" * 19}, force_indexed=True)
+
+    def test_admission_revalidates_mutated_task_scope_and_committed_metadata(self):
+        preamble = f"Base commit {'a' * 40}\nHead commit {'b' * 40}\n"
+        base = Task(
+            task_version=2, project="Example", instruction="Review.", model="m", effort="high",
+            allowed_paths=["a", DIFF_ARTIFACT], artifacts={"a": "x", DIFF_ARTIFACT: preamble},
+        )
+        self.queue.enqueue("valid-scope", "dot", [
+            base.model_copy(update={"committed_paths": ["a"]}),
+        ], "none")
+        for name, mutated, message in (
+            ("duplicate", base.model_copy(update={"allowed_paths": ["a", "a"]}), "allowed_paths contains duplicates"),
+            ("artifact", base.model_copy(update={"artifacts": {"other": "x"}}), "exact list of allowed_paths"),
+            ("committed-outside", base.model_copy(update={"committed_paths": ["other"]}), "within allowed_paths"),
+            ("diff-committed", base.model_copy(update={"committed_paths": [DIFF_ARTIFACT]}), "generated diff path"),
+            ("missing-preamble", base.model_copy(update={"artifacts": {"a": "x"}, "committed_paths": ["a"]}), "prepared diff preamble"),
+            ("indexed-false", base.model_copy(update={"indexed": False}), "indexed must be true"),
+        ):
+            batch = f"mutated-{name}"
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, message):
+                self.queue.enqueue(batch, "dot", [mutated], "none")
+            with self.assertRaisesRegex(ValueError, "Unknown batch"):
+                self.queue.status(batch)
+
+    def test_artifact_range_multibyte_pagination_split_start_and_exact_eof(self):
+        task = Task(
+            task_version=2, project="Example", instruction="Review.", model="m", effort="high",
+            allowed_paths=["a.txt"], artifacts={"a.txt": "aé😀b"}, indexed=True,
+        )
+        claim = self.claim_one(task=task)
+        task_id, token = claim["task_id"], claim["claim_token"]
+        self.assertEqual(self.queue.read_artifact("dot", task_id, token, 1, "a.txt", 0, 1), {
+            "path": "a.txt", "offset": 0, "next_offset": 1, "eof": False, "content": "a",
+        })
+        with self.assertRaisesRegex(ValueError, "too small to fit the next UTF-8 character"):
+            self.queue.read_artifact("dot", task_id, token, 1, "a.txt", 1, 1)
+        self.assertEqual(self.queue.read_artifact("dot", task_id, token, 1, "a.txt", 1, 2), {
+            "path": "a.txt", "offset": 1, "next_offset": 3, "eof": False, "content": "é",
+        })
+        with self.assertRaisesRegex(ValueError, "too small to fit the next UTF-8 character"):
+            self.queue.read_artifact("dot", task_id, token, 1, "a.txt", 3, 3)
+        self.assertEqual(self.queue.read_artifact("dot", task_id, token, 1, "a.txt", 3, 4), {
+            "path": "a.txt", "offset": 3, "next_offset": 7, "eof": False, "content": "😀",
+        })
+        with self.assertRaisesRegex(ValueError, "UTF-8 character boundary"):
+            self.queue.read_artifact("dot", task_id, token, 1, "a.txt", 4, 1)
+        self.assertEqual(self.queue.read_artifact("dot", task_id, token, 1, "a.txt", 7, 1), {
+            "path": "a.txt", "offset": 7, "next_offset": 8, "eof": True, "content": "b",
+        })
+        self.assertEqual(self.queue.read_artifact("dot", task_id, token, 1, "a.txt", 8, 1), {
+            "path": "a.txt", "offset": 8, "next_offset": 8, "eof": True, "content": "",
+        })
+        with self.assertRaisesRegex(ValueError, "past the end"):
+            self.queue.read_artifact("dot", task_id, token, 1, "a.txt", 9, 1)
+        with self.assertRaisesRegex(ValueError, "revision changed"):
+            self.queue.read_artifact("dot", task_id, token, 2, 1, -1, 0)
+        with self.assertRaisesRegex(ValueError, "exact supplied path"):
+            self.queue.read_artifact("dot", task_id, token, 1, 1, -1, 0)
+        with self.assertRaisesRegex(ValueError, "non-negative integer"):
+            self.queue.read_artifact("dot", task_id, token, 1, "a.txt", -1, 0)
+        with self.assertRaisesRegex(ValueError, "between 1 and 16384"):
+            self.queue.read_artifact("dot", task_id, token, 1, "a.txt", 0, 0)
+        self.assertEqual(self.queue.get_task("dot", task_id, token)["lease_until"], 1060)
+
+    def test_nonindexed_artifact_read_error_order(self):
+        task = Task(
+            task_version=2, project="Example", instruction="Review.", model="m", effort="high",
+            allowed_paths=["a.txt"], artifacts={"a.txt": "x"},
+        )
+        claim = self.claim_one(task=task)
+        task_id, token = claim["task_id"], claim["claim_token"]
+        with self.assertRaisesRegex(ValueError, "exact supplied path"):
+            self.queue.read_artifact("dot", task_id, token, 1, None, -1, 0)
+        with self.assertRaisesRegex(ValueError, "non-negative integer"):
+            self.queue.read_artifact("dot", task_id, token, 1, "a.txt", -1, 0)
+        with self.assertRaisesRegex(ValueError, "between 1 and 16384"):
+            self.queue.read_artifact("dot", task_id, token, 1, "a.txt", 0, 0)
+        with self.assertRaisesRegex(ValueError, "require an indexed task"):
+            self.queue.read_artifact("dot", task_id, token, 1, "missing", 0, 1)
+        self.assertEqual(self.queue.get_task("dot", task_id, token)["lease_until"], 1060)
+
     def test_legacy_nonindexed_reads_survive_above_wire_cap_but_indexed_admission_does_not(self):
-        with patch("babojubus.queue.MAX_TASK_BYTES", 1000):
+        with patch("babojubus.task_snapshot.MAX_TASK_BYTES", 1000):
             legacy = Task(
                 task_version=2, project="Example", instruction="Review.", model="m", effort="high",
                 allowed_paths=["a"], artifacts={"a": "\x00" * 200},
@@ -268,12 +480,18 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
                 self.queue.get_task("dot", claim["task_id"], claim["claim_token"])["artifacts"],
                 legacy.artifacts,
             )
-            escaped = Task(
+            small_indexed = Task(
                 task_version=2, project="Example", instruction="Review.", model="m", effort="high",
-                allowed_paths=["a"], artifacts={"a": "\x00" * 200}, indexed=True,
+                allowed_paths=["a"], artifacts={"a": "x"}, indexed=True,
             )
+            mutated = small_indexed.model_copy(update={"artifacts": {"a": "\x00" * 200}})
             with self.assertRaisesRegex(ValueError, "2 MiB serialized"):
-                self.queue.enqueue("cap", "dot", [escaped], "none")
+                self.queue.enqueue("cap", "dot", [mutated], "none")
+            with self.assertRaisesRegex(ValueError, "2 MiB serialized"):
+                Task(
+                    task_version=2, project="Example", instruction="Review.", model="m", effort="high",
+                    allowed_paths=["a"], artifacts={"a": "\x00" * 200}, indexed=True,
+                )
             with self.assertRaisesRegex(ValueError, "2 MiB serialized"):
                 Task(
                     task_version=2, project="Example", instruction="Review.", model="m", effort="high",

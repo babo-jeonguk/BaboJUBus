@@ -9,9 +9,10 @@ import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from babojubus import hub_maintenance
+from babojubus import hub_instance, hub_maintenance
 from babojubus._hub_nodes import HubNodes
 from babojubus._hub_storage import (
     DEFAULT_COMPLETED_RETENTION,
@@ -25,6 +26,7 @@ from babojubus.config import Config
 from babojubus.doorbell import Doorbell
 from babojubus.errors import BridgeError, PublicBridgeError
 from babojubus._delivery import Notice
+from babojubus.hub_delivery import HubDelivery
 from babojubus.queue import HubQueue, Queue, Result, Task
 
 
@@ -479,17 +481,28 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(uncertain[0]["state"], "uncertain")
         pending_before = [n["id"] for n in migrated_notices.values() if n["state"] == "pending"]
         self.callback.delivered.clear()
+        hub_config = Config.model_validate(json.loads(hub_cfg.read_text()))
         doorbell = Doorbell(
-            migrated_store,
-            Config.model_validate(json.loads(hub_cfg.read_text())),
-            clock=self.clock, events=migrated_events,
+            migrated_store, hub_config, clock=self.clock, events=migrated_events,
         )
-        await doorbell.drain_pending(100)
-        self.assertLessEqual(len(self.callback.delivered), len(pending_before))
-        after = {n["id"]: n for n in queue_a.status("shared")["notifications"]}
-        self.assertEqual(after[uncertain[0]["id"]]["state"], "uncertain")
-        for notice_id in pending_before:
-            self.assertNotEqual(after[notice_id]["state"], "pending")
+        delivery = HubDelivery(
+            SimpleNamespace(store=migrated_store, doorbell=doorbell, clock=self.clock),
+            hub_config,
+        )
+        with patch("babojubus.hub_delivery._HUB_DRAIN_INTERVAL", 0.01):
+            async with delivery.running():
+                deadline = asyncio.get_running_loop().time() + 2
+                while True:
+                    after = {n["id"]: n for n in queue_a.status("shared")["notifications"]}
+                    if all(after[notice_id]["state"] != "pending" for notice_id in pending_before):
+                        break
+                    if asyncio.get_running_loop().time() >= deadline:
+                        self.fail("Hub delivery did not drain migrated pending notices")
+                    await asyncio.sleep(0.01)
+                self.assertLessEqual(len(self.callback.delivered), len(pending_before))
+                self.assertEqual(after[uncertain[0]["id"]]["state"], "uncertain")
+                for notice_id in pending_before:
+                    self.assertNotEqual(after[notice_id]["state"], "pending")
 
     def test_migration_blocks_active_lease_and_requeues_expired_claim(self):
         hub_cfg, hub_db, hub_store, hub_nodes, node = self.make_hub("leasehub")
@@ -648,6 +661,36 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
             hub_maintenance.stage_migration(
                 hub_cfg, source_cfg, changed, stage, stopped=True, clock=self.clock,
             )
+
+    def test_live_hub_without_usable_marker_and_stopped_busy_writer_are_distinct(self):
+        config_path, database, store, nodes, node = self.make_hub("liveunmarked")
+        config = Config.load(config_path)
+        self.assertFalse(hub_instance.owner_present(config))
+        writer = sqlite3.connect(str(database))
+        writer.execute("BEGIN IMMEDIATE")
+        try:
+            with self.assertRaises(BridgeError) as busy:
+                hub_maintenance.backup(
+                    config_path, self.root / "stopped-busy", stopped=True, clock=self.clock,
+                )
+            self.assertEqual(busy.exception.code, "MAINTENANCE_BUSY")
+            self.assertFalse((self.root / "stopped-busy").exists())
+        finally:
+            writer.rollback()
+            writer.close()
+
+        with hub_instance.own(config):
+            hub_instance.hub_state_path(config).unlink()
+            with self.assertRaises(BridgeError) as busy:
+                hub_maintenance.backup(
+                    config_path, self.root / "live-busy", stopped=True, clock=self.clock,
+                )
+            self.assertEqual(busy.exception.code, "MAINTENANCE_BUSY")
+            self.assertFalse((self.root / "live-busy").exists())
+            self.assertTrue(hub_instance.owner_present(config))
+            status = hub_instance.status(config)
+            self.assertFalse(status["reachable"])
+            self.assertFalse(status["ready"])
 
     def test_stopped_confirmation_and_writer_locking(self):
         config_path, database, store, nodes, node = self.make_hub("lockhub")

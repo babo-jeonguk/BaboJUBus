@@ -5,6 +5,7 @@ import os
 import tempfile
 import threading
 import unittest
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -12,10 +13,12 @@ from unittest.mock import patch
 from pydantic import ValidationError
 
 from babojubus import runtime
+from babojubus._notifications import DrainCursor, next_drain_ids
 from babojubus._storage import _Store
 from babojubus._subscriptions import EventSubscriptions
 from babojubus.config import Config
 from babojubus.doorbell import Doorbell
+from babojubus.hub_delivery import HubDelivery
 from babojubus.queue import HubQueue, Queue, Result, Task
 from babojubus.residual_reminder import (
     RESIDUAL_REMINDER_IDLE_SECONDS,
@@ -181,6 +184,70 @@ class ResidualReminderTests(unittest.IsolatedAsyncioTestCase):
             return db.execute(
                 "SELECT COUNT(*) FROM deliveries WHERE notification = ?", (notification_id,),
             ).fetchone()[0]
+
+    def recovery(self, *, store=None, doorbell=None, config=None, scanner=None) -> HubDelivery:
+        parts = SimpleNamespace(
+            store=self.store if store is None else store,
+            doorbell=self.doorbell if doorbell is None else doorbell,
+            clock=self.clock,
+        )
+        return HubDelivery(parts, config, scanner=scanner)
+
+    @asynccontextmanager
+    async def observe_recovery_passes(
+        self, delivery, *, lanes=("ordinary", "automatic"), timeout: float = 2.0,
+    ):
+        """Await one complete real recovery pass from each requested lane."""
+        completed = {name: asyncio.Event() for name in lanes}
+        lane_objects = {"ordinary": delivery._ordinary, "automatic": delivery._automatic}
+        for name in lanes:
+            lane = lane_objects[name]
+            real_recover = lane.recover
+
+            async def observe_recover(limit, *, _name=name, _real=real_recover):
+                receipts = await _real(limit)
+                completed[_name].set()
+                return receipts
+
+            lane.recover = observe_recover
+
+        async def wait_for_passes():
+            await asyncio.wait_for(
+                asyncio.gather(*(completed[name].wait() for name in lanes)),
+                timeout,
+            )
+
+        yield wait_for_passes
+
+    @asynccontextmanager
+    async def recovery_passes(
+        self, *, store=None, doorbell=None, lanes=("ordinary", "automatic"), timeout: float = 2.0,
+    ):
+        """Run recovery and await one complete real pass from each requested lane."""
+        delivery = self.recovery(store=store, doorbell=doorbell)
+        async with self.observe_recovery_passes(
+            delivery, lanes=lanes, timeout=timeout,
+        ) as wait_for_passes:
+            async with delivery.running():
+                yield wait_for_passes
+
+    async def wait_for(self, predicate, *, timeout: float = 2.0):
+        deadline = asyncio.get_running_loop().time() + timeout
+        while asyncio.get_running_loop().time() < deadline:
+            result = predicate()
+            if result:
+                return result
+            await asyncio.sleep(0.01)
+        self.fail("Timed out waiting for Hub delivery state.")
+
+    async def wait_for_state(self, doorbell, notification_id: str, state: str, *, timeout: float = 2.0):
+        return await self.wait_for(
+            lambda: (
+                receipt if (receipt := doorbell.notification_receipt(notification_id))["state"] == state
+                else None
+            ),
+            timeout=timeout,
+        )
 
     async def reserve_pending_auto(self, batch: str) -> tuple[str, str]:
         _, _, ref = await self.prepare_eligible(batch)
@@ -422,19 +489,20 @@ class ResidualReminderTests(unittest.IsolatedAsyncioTestCase):
             item for item in self.notifications("restart-eligible") if item["kind"] == "manual"
         ]
         self.assertEqual([(item["kind"], item["state"]) for item in pending], [("manual", "pending")])
+        manual_id = pending[0]["id"]
         self.assertEqual(self.callback.deliveries, 1)
 
         restarted_store = _Store(self.database, mode="hub", key_source=self.key, clock=self.clock)
         restarted_events = EventSubscriptions(restarted_store, clock=self.clock, callback=self.callback)
         restarted_doorbell = Doorbell(restarted_store, self.config, clock=self.clock, events=restarted_events)
-        restarted_scanner = ResidualReminderScanner(restarted_store, restarted_doorbell, clock=self.clock)
-        self.assertEqual(await restarted_doorbell.drain_pending(), [])
-        receipts = await restarted_doorbell.drain_automatic()
-        self.assertEqual([receipt["state"] for receipt in receipts], ["accepted"])
+        async with self.recovery(store=restarted_store, doorbell=restarted_doorbell).running():
+            receipt = await self.wait_for_state(restarted_doorbell, manual_id, "accepted")
+        self.assertEqual(receipt["state"], "accepted")
         self.assertEqual(self.callback.deliveries, 2)
-        self.assertEqual(await restarted_doorbell.drain_automatic(), [])
+        restarted_scanner = ResidualReminderScanner(restarted_store, restarted_doorbell, clock=self.clock)
         self.assertEqual(await restarted_scanner.scan_once(), [])
         self.assertEqual(self.callback.deliveries, 2)
+        self.assertEqual(self.delivery_count(manual_id), 1)
 
         # A pending reminder whose state changed before restart is canceled instead of sent.
         await self.subscribe()
@@ -448,18 +516,18 @@ class ResidualReminderTests(unittest.IsolatedAsyncioTestCase):
         canceled_store = _Store(self.database, mode="hub", key_source=self.key, clock=self.clock)
         canceled_events = EventSubscriptions(canceled_store, clock=self.clock, callback=self.callback)
         canceled_doorbell = Doorbell(canceled_store, self.config, clock=self.clock, events=canceled_events)
-        canceled_receipts = await canceled_doorbell.drain_automatic()
-        self.assertEqual(
-            [(item["state"], item["detail"]) for item in canceled_receipts],
-            [("disabled", CANCELED_DETAIL)],
+        canceled_manual = next(
+            item for item in self.notifications("restart-canceled") if item["kind"] == "manual"
         )
-        self.assertEqual(await canceled_doorbell.drain_automatic(), [])
+        async with self.recovery(store=canceled_store, doorbell=canceled_doorbell).running():
+            canceled = await self.wait_for_state(canceled_doorbell, canceled_manual["id"], "disabled")
+        self.assertEqual((canceled["state"], canceled["detail"]), ("disabled", CANCELED_DETAIL))
         notices = self.notifications("restart-canceled")
         manual = next(item for item in notices if item["kind"] == "manual")
         self.assertEqual((manual["state"], manual["detail"]), ("disabled", CANCELED_DETAIL))
-        attempts = self.queue.status("restart-canceled")["notifications"][-1]["attempts"]
-        self.assertEqual(attempts, [])
+        self.assertEqual(manual["attempts"], [])
         self.assertEqual(self.callback.deliveries, 3)
+        self.assertEqual(self.delivery_count(canceled_manual["id"]), 0)
 
     async def test_disabled_config_cancels_pending_automatic_reminder_on_restart(self):
         await self.prepare_eligible("restart-disabled")
@@ -467,6 +535,9 @@ class ResidualReminderTests(unittest.IsolatedAsyncioTestCase):
             self.doorbell, "deliver_automatic", side_effect=RuntimeError("simulated pre-send crash"),
         ):
             self.assertEqual(await self.scanner.scan_once(), [])
+        manual = next(
+            item for item in self.notifications("restart-disabled") if item["kind"] == "manual"
+        )
         disabled_config = self.config.model_copy(
             update={"residual_reminder": type(self.config.residual_reminder)(enabled=False)},
         )
@@ -475,17 +546,17 @@ class ResidualReminderTests(unittest.IsolatedAsyncioTestCase):
         restarted_doorbell = Doorbell(
             restarted_store, disabled_config, clock=self.clock, events=restarted_events,
         )
-        receipts = await restarted_doorbell.drain_automatic()
-        self.assertEqual(
-            [(item["state"], item["detail"]) for item in receipts],
-            [("disabled", CANCELED_DETAIL)],
-        )
+        async with self.recovery(
+            store=restarted_store, doorbell=restarted_doorbell, config=disabled_config,
+        ).running():
+            receipt = await self.wait_for_state(restarted_doorbell, manual["id"], "disabled")
+        self.assertEqual((receipt["state"], receipt["detail"]), ("disabled", CANCELED_DETAIL))
         self.assertEqual(self.callback.deliveries, 1)
-        manual = next(
-            item for item in self.notifications("restart-disabled") if item["kind"] == "manual"
-        )
-        self.assertEqual((manual["state"], manual["detail"]), ("disabled", CANCELED_DETAIL))
-        self.assertEqual(manual["attempts"], [])
+        notices = self.notifications("restart-disabled")
+        canceled = next(item for item in notices if item["kind"] == "manual")
+        self.assertEqual((canceled["state"], canceled["detail"]), ("disabled", CANCELED_DETAIL))
+        self.assertEqual(canceled["attempts"], [])
+        self.assertEqual(self.delivery_count(manual["id"]), 0)
 
     async def test_guard_rechecks_state_immediately_before_sending(self):
         _, initial, ref = await self.prepare_eligible("pre-send")
@@ -662,7 +733,21 @@ class ResidualReminderTests(unittest.IsolatedAsyncioTestCase):
                 manual_id = manual["id"]
                 self.assertEqual(manual["state"], "pending")
                 self.assertEqual(self.delivery_count(manual_id), 0)
-                self.assertEqual(await self.doorbell.drain_pending(), [])
+                ordinary_calls = []
+                real_deliver = self.doorbell.deliver
+
+                async def spy_deliver(notification_id):
+                    ordinary_calls.append(notification_id)
+                    return await real_deliver(notification_id)
+
+                with patch.object(self.doorbell, "deliver", new=spy_deliver):
+                    calls_before = len(self.callback.calls)
+                    async with self.recovery_passes(lanes=("ordinary",)) as wait_for_passes:
+                        await wait_for_passes()
+                        self.assertEqual(ordinary_calls, [])
+                        self.assertEqual(self.notice_row(manual_id)["state"], "pending")
+                        self.assertEqual(self.delivery_count(manual_id), 0)
+                        self.assertEqual(len(self.callback.calls), calls_before)
                 self.assertIsNone(await self.doorbell.deliver(manual_id))
                 self.assertEqual(self.notice_row(manual_id)["state"], "pending")
                 self.assertEqual(self.delivery_count(manual_id), 0)
@@ -676,16 +761,14 @@ class ResidualReminderTests(unittest.IsolatedAsyncioTestCase):
     async def test_reverse_paths_skip_without_state_change_and_classification(self):
         await self.accepted_batch("explicit-path", 2)
         explicit_id = self.queue.ring("explicit-path", "dot", "ring-path", "events")
-        self.assertEqual(await self.doorbell.drain_automatic(), [])
         self.assertIsNone(await self.doorbell.deliver_automatic(explicit_id))
         explicit = self.notice_row(explicit_id)
         self.assertEqual(explicit["state"], "pending")
         self.assertEqual(self.delivery_count(explicit_id), 0)
-        receipts = await self.doorbell.drain_pending()
-        self.assertEqual(
-            [(item["id"], item["state"]) for item in receipts],
-            [(explicit_id, "accepted")],
-        )
+        async with self.recovery().running():
+            explicit_receipt = await self.wait_for_state(self.doorbell, explicit_id, "accepted")
+        self.assertEqual(explicit_receipt["state"], "accepted")
+        self.assertEqual(self.delivery_count(explicit_id), 1)
 
         auto_id, _ = await self.reserve_pending_auto("auto-path")
         with self.store.transaction(read_only=True) as db:
@@ -698,20 +781,25 @@ class ResidualReminderTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(is_automatic_reminder(self.store, explicit_row))
         self.assertTrue(is_automatic_reminder(self.store, auto_row))
         calls_before = len(self.callback.calls)
-        self.assertEqual(await self.doorbell.drain_pending(), [])
         self.assertIsNone(await self.doorbell.deliver(auto_id))
         self.assertEqual(self.notice_row(auto_id)["state"], "pending")
         self.assertEqual(self.delivery_count(auto_id), 0)
         self.assertEqual(len(self.callback.calls), calls_before)
+        async with self.recovery().running():
+            auto_receipt = await self.wait_for_state(self.doorbell, auto_id, "accepted")
+        self.assertEqual(auto_receipt["state"], "accepted")
+        self.assertEqual(self.delivery_count(auto_id), 1)
 
-    async def test_automatic_delivery_without_guard_fails_closed(self):
+    async def test_automatic_lane_fails_closed_when_disabled(self):
         auto_id, _ = await self.reserve_pending_auto("no-guard")
-        calls_before = len(self.callback.calls)
-        receipt = await self.doorbell._delivery.deliver_once(
-            auto_id, worker_for=self.config.worker,
-            send_channels=self.doorbell._send_channels,
-            automatic=True, guard=None,
+        disabled_config = self.config.model_copy(
+            update={"residual_reminder": type(self.config.residual_reminder)(enabled=False)},
         )
+        disabled_doorbell = Doorbell(
+            self.store, disabled_config, clock=self.clock, events=self.events,
+        )
+        calls_before = len(self.callback.calls)
+        receipt = await disabled_doorbell.deliver_automatic(auto_id)
         self.assertEqual(
             (receipt["state"], receipt["detail"]), ("disabled", CANCELED_DETAIL),
         )
@@ -752,10 +840,13 @@ class ResidualReminderTests(unittest.IsolatedAsyncioTestCase):
                     (manual_id, state, self.now + index),
                 )
             calls_before = len(self.callback.calls)
-            self.assertEqual(await self.doorbell.drain_automatic(), [])
-            self.assertEqual(len(self.callback.calls), calls_before)
-            self.assertEqual(self.notice_row(manual_id)["state"], state)
-            self.assertEqual(self.delivery_count(manual_id), 1)
+            receipt = await self.doorbell.deliver_automatic(manual_id)
+            self.assertEqual((receipt["state"], receipt["detail"]), (state, None))
+            async with self.recovery_passes() as wait_for_passes:
+                await wait_for_passes()
+                self.assertEqual(len(self.callback.calls), calls_before)
+                self.assertEqual(self.notice_row(manual_id)["state"], state)
+                self.assertEqual(self.delivery_count(manual_id), 1)
 
     async def test_new_and_explicit_manual_accepted_while_auto_transport_blocked(self):
         _, _, auto_ref = await self.prepare_eligible("auto-blocked")
@@ -778,13 +869,18 @@ class ResidualReminderTests(unittest.IsolatedAsyncioTestCase):
         scan_task = asyncio.create_task(self.scanner.scan_once())
         try:
             self.assertTrue(await asyncio.to_thread(started.wait, 2))
-            receipts = await self.doorbell.drain_pending()
-            by_id = {item["id"]: item["state"] for item in receipts}
-            self.assertEqual(by_id.get(manual_id), "accepted")
-            self.assertEqual(by_id.get(new_id), "accepted")
-            self.assertEqual(self.doorbell.notification_receipt(manual_id)["state"], "accepted")
-            self.assertEqual(self.doorbell.notification_receipt(new_id)["state"], "accepted")
-            self.assertFalse(scan_task.done())
+            delivery = self.recovery()
+            async with delivery.running():
+                delivery.wake()
+                await self.wait_for(
+                    lambda: (
+                        self.doorbell.notification_receipt(manual_id)["state"] == "accepted"
+                        and self.doorbell.notification_receipt(new_id)["state"] == "accepted"
+                    ),
+                )
+                self.assertEqual(self.doorbell.notification_receipt(manual_id)["state"], "accepted")
+                self.assertEqual(self.doorbell.notification_receipt(new_id)["state"], "accepted")
+                self.assertFalse(scan_task.done())
         finally:
             scan_task.cancel()
             release.set()
@@ -805,13 +901,15 @@ class ResidualReminderTests(unittest.IsolatedAsyncioTestCase):
         restarted_doorbell = Doorbell(
             restarted_store, self.config, clock=self.clock, events=restarted_events,
         )
-        self.assertEqual(await restarted_doorbell.drain_pending(), [])
-        self.assertEqual(await restarted_doorbell.drain_automatic(), [])
-        self.assertEqual(len(self.callback.calls), calls_before_restart)
-        self.assertEqual(self.notice_row(auto_pending["id"])["state"], "sending")
-        self.assertEqual(self.delivery_count(auto_pending["id"]), 1)
+        async with self.recovery_passes(
+            store=restarted_store, doorbell=restarted_doorbell,
+        ) as wait_for_passes:
+            await wait_for_passes()
+            self.assertEqual(len(self.callback.calls), calls_before_restart)
+            self.assertEqual(self.notice_row(auto_pending["id"])["state"], "sending")
+            self.assertEqual(self.delivery_count(auto_pending["id"]), 1)
 
-    async def test_drain_cursors_page_physical_rows_for_long_history(self):
+    async def test_hub_delivery_pages_physical_rows_for_long_history(self):
         await self.prepare_eligible("auto-history")
         auto_ref = self.batch_ref("auto-history")
         await self.accepted_batch("history", 1)
@@ -843,48 +941,115 @@ class ResidualReminderTests(unittest.IsolatedAsyncioTestCase):
                 (reminder_event(self.store, auto_ref, "dot"), auto_ref, self.now),
             )
 
-        self.assertEqual(await self.doorbell.drain_pending(), [])
-        self.assertGreater(self.doorbell._drain_cursor.after_rowid, 0)
-        normal = await self.doorbell.drain_pending()
-        self.assertEqual(
-            sorted(item["id"] for item in normal), ["normal-long-1", "normal-long-2"],
-        )
-        self.assertTrue(all(item["state"] == "accepted" for item in normal))
-        self.assertEqual(self.notice_row("auto-long")["state"], "pending")
-        self.assertEqual(self.delivery_count("auto-long"), 0)
+        started = asyncio.Event()
+        release = asyncio.Event()
+        real_deliver_automatic = self.doorbell.deliver_automatic
 
-        self.assertEqual(await self.doorbell.drain_automatic(), [])
-        auto = await self.doorbell.drain_automatic()
-        self.assertEqual(
-            [(item["id"], item["state"]) for item in auto], [("auto-long", "accepted")],
-        )
+        async def blocked_automatic(notification_id):
+            if notification_id == "auto-long":
+                started.set()
+                await release.wait()
+            return await real_deliver_automatic(notification_id)
+
+        with patch.object(self.doorbell, "deliver_automatic", new=blocked_automatic), patch(
+            "babojubus.hub_delivery._HUB_DRAIN_INTERVAL", 0.01,
+        ):
+            async with self.recovery().running():
+                try:
+                    await asyncio.wait_for(started.wait(), 2)
+                    await self.wait_for(
+                        lambda: all(
+                            self.notice_row(item)["state"] == "accepted"
+                            for item in ("normal-long-1", "normal-long-2")
+                        ),
+                    )
+                    self.assertEqual(self.notice_row("normal-long-1")["state"], "accepted")
+                    self.assertEqual(self.notice_row("normal-long-2")["state"], "accepted")
+                    self.assertEqual(self.notice_row("auto-long")["state"], "pending")
+                    self.assertEqual(self.delivery_count("auto-long"), 0)
+                    self.assertEqual(self.callback.deliveries, 2)
+                finally:
+                    release.set()
+                await self.wait_for_state(self.doorbell, "auto-long", "accepted")
         self.assertEqual(self.callback.deliveries, 3)
-        self.assertEqual(self.notice_row("normal-long-1")["state"], "accepted")
 
-    async def test_hub_drain_limit_is_one_per_path(self):
+    async def test_hub_delivery_sends_at_most_20_per_path_tick(self):
         await self.subscribe()
-        normal_a = self.queue.enqueue("normal-limit-a", "dot", [make_task("n1")], "events")
-        normal_b = self.queue.enqueue("normal-limit-b", "dot", [make_task("n2")], "events")
-        first = await self.doorbell.drain_pending(limit=1)
-        self.assertEqual([item["id"] for item in first], [normal_a])
-        with self.store.transaction(read_only=True) as db:
-            first_rowid = db.execute(
-                "SELECT rowid FROM notifications WHERE id = ?", (normal_a,),
-            ).fetchone()[0]
-        self.assertEqual(self.doorbell._drain_cursor.after_rowid, first_rowid)
-        self.assertEqual(self.notice_row(normal_b)["state"], "pending")
-        second = await self.doorbell.drain_pending(limit=1)
-        self.assertEqual([item["id"] for item in second], [normal_b])
-        self.assertEqual(self.notice_row(normal_b)["state"], "accepted")
+        notifications = [
+            self.queue.enqueue(f"normal-limit-{index}", "dot", [make_task(f"n{index}")], "events")
+            for index in range(25)
+        ]
+        delivery = self.recovery()
+        with patch("babojubus.hub_delivery._HUB_DRAIN_INTERVAL", 5.0):
+            async with self.observe_recovery_passes(
+                delivery, lanes=("ordinary",),
+            ) as wait_for_passes:
+                async with delivery.running():
+                    await wait_for_passes()
+                    self.assertEqual(
+                        sum(
+                            self.notice_row(item)["state"] == "accepted"
+                            for item in notifications
+                        ),
+                        20,
+                    )
+                    self.assertEqual(
+                        [self.notice_row(item)["state"] for item in notifications[20:]],
+                        ["pending"] * 5,
+                    )
+                    delivery.wake()
+                    await self.wait_for(
+                        lambda: all(
+                            self.notice_row(item)["state"] == "accepted"
+                            for item in notifications
+                        ),
+                    )
+        self.assertEqual(self.callback.deliveries, 25)
 
-        auto_a, _ = await self.reserve_pending_auto("auto-limit-a")
-        auto_b, _ = await self.reserve_pending_auto("auto-limit-b")
-        auto_first = await self.doorbell.drain_automatic(limit=1)
-        self.assertEqual([item["id"] for item in auto_first], [auto_a])
-        self.assertEqual(self.notice_row(auto_b)["state"], "pending")
-        auto_second = await self.doorbell.drain_automatic(limit=1)
-        self.assertEqual([item["id"] for item in auto_second], [auto_b])
-        self.assertEqual(self.notice_row(auto_b)["state"], "accepted")
+        # The automatic lane has its own independent cap; periodic scanning stays disabled.
+        automatic = []
+        for index in range(25):
+            auto_id, _ = await self.reserve_pending_auto(f"auto-limit-{index}")
+            automatic.append(auto_id)
+        deliveries_before = self.callback.deliveries
+        delivery = self.recovery()
+        allow_next_pass = asyncio.Event()
+        automatic_passes = 0
+        real_automatic_recover = delivery._automatic.recover
+
+        async def gated_automatic_recover(limit):
+            nonlocal automatic_passes
+            automatic_passes += 1
+            if automatic_passes == 2:
+                await allow_next_pass.wait()
+            return await real_automatic_recover(limit)
+
+        delivery._automatic.recover = gated_automatic_recover
+        with patch("babojubus.hub_delivery._HUB_DRAIN_INTERVAL", 0.01):
+            async with self.observe_recovery_passes(
+                delivery, lanes=("automatic",),
+            ) as wait_for_passes:
+                async with delivery.running():
+                    await wait_for_passes()
+                    self.assertEqual(
+                        sum(
+                            self.notice_row(item)["state"] == "accepted"
+                            for item in automatic
+                        ),
+                        20,
+                    )
+                    self.assertEqual(
+                        [self.notice_row(item)["state"] for item in automatic[20:]],
+                        ["pending"] * 5,
+                    )
+                    allow_next_pass.set()
+                    await self.wait_for(
+                        lambda: all(
+                            self.notice_row(item)["state"] == "accepted"
+                            for item in automatic
+                        ),
+                    )
+        self.assertEqual(self.callback.deliveries, deliveries_before + 25)
 
     async def test_drain_cycles_fix_upper_bound_and_wrap_for_both_paths(self):
         await self.accepted_batch("wrap-normal", 1)
@@ -904,54 +1069,112 @@ class ResidualReminderTests(unittest.IsolatedAsyncioTestCase):
                            'accepted', NULL, ?)""",
                 (normal_ref, self.now),
             )
-        with patch("babojubus._notifications.DRAIN_PAGE_SIZE", 1):
-            self.assertEqual(await self.doorbell.drain_pending(10), [])
-            self.assertEqual(self.doorbell._drain_cursor.cycle_max, 3)
-            with self.store.transaction() as db:
-                db.execute(
-                    """INSERT INTO notifications(id, event, batch, worker, kind, channel,
-                                                 state, detail, updated_at)
-                       VALUES ('normal-B', 'normal-event-B', ?, 'dot', 'new', 'events',
-                               'pending', NULL, ?)""",
-                    (normal_ref, self.now),
-                )
-            self.assertEqual(self.doorbell._drain_cursor.cycle_max, 3)
-            self.assertEqual(
-                [item["id"] for item in await self.doorbell.drain_pending(10)], ["normal-A"],
-            )
-            self.assertEqual(await self.doorbell.drain_pending(10), [])
-            self.assertEqual(self.notice_row("normal-B")["state"], "pending")
-            for _ in range(3):
-                self.assertEqual(await self.doorbell.drain_pending(10), [])
-            delivered = await self.doorbell.drain_pending(10)
-            self.assertEqual([item["id"] for item in delivered], ["normal-B"])
-            self.assertEqual(self.doorbell._drain_cursor.cycle_max, None)
-            self.assertEqual(self.doorbell._drain_cursor.after_rowid, 0)
+        delivery = self.recovery()
+        loop = asyncio.get_running_loop()
+        first_scans = asyncio.Event()
+        scans_remaining = [2]
+        scan_lock = threading.Lock()
+        real_next_drain_ids = next_drain_ids
 
-        # Independent automatic cursor fixes its own cycle bound and wraps too.
+        def observe_next_drain_ids(*args, **kwargs):
+            selected = real_next_drain_ids(*args, **kwargs)
+            with scan_lock:
+                if scans_remaining[0] > 0:
+                    scans_remaining[0] -= 1
+                    if scans_remaining[0] == 0:
+                        loop.call_soon_threadsafe(first_scans.set)
+            return selected
+
+        with patch("babojubus._notifications.DRAIN_PAGE_SIZE", 1), patch(
+            "babojubus.hub_delivery._HUB_DRAIN_INTERVAL", 5.0,
+        ), patch("babojubus.hub_delivery.next_drain_ids", new=observe_next_drain_ids):
+            async with delivery.running():
+                await asyncio.wait_for(first_scans.wait(), 2)
+                # Both lanes have scanned their first page and fixed the cycle high-water mark at row 3.
+                with self.store.transaction() as db:
+                    db.execute(
+                        """INSERT INTO notifications(id, event, batch, worker, kind, channel,
+                                                     state, detail, updated_at)
+                           VALUES ('normal-B', 'normal-event-B', ?, 'dot', 'new', 'events',
+                                   'pending', NULL, ?)""",
+                        (normal_ref, self.now),
+                    )
+                delivery.wake()
+                await self.wait_for_state(self.doorbell, "normal-A", "accepted")
+                self.assertEqual(self.notice_row("normal-B")["state"], "pending")
+                for _ in range(10):
+                    if self.notice_row("normal-B")["state"] == "accepted":
+                        break
+                    delivery.wake()
+                    await asyncio.sleep(0.05)
+                self.assertEqual(self.notice_row("normal-B")["state"], "accepted")
+
+        # The automatic lane has its own cursor and wraps across later reservations too.
         auto_a, _ = await self.reserve_pending_auto("wrap-auto-a")
         self.callback.calls.clear()
-        with patch("babojubus._notifications.DRAIN_PAGE_SIZE", 1):
-            self.assertEqual(await self.doorbell.drain_automatic(10), [])
-            fixed_auto_max = self.doorbell._automatic_cursor.cycle_max
-            self.assertIsNotNone(fixed_auto_max)
-            auto_b, _ = await self.reserve_pending_auto("wrap-auto-b")
-            self.assertEqual(self.doorbell._automatic_cursor.cycle_max, fixed_auto_max)
-            delivered_a = []
-            for _ in range(10):
-                delivered_a.extend(await self.doorbell.drain_automatic(10))
-                if delivered_a:
-                    break
-            self.assertEqual([item["id"] for item in delivered_a], [auto_a])
-            self.assertEqual(self.notice_row(auto_b)["state"], "pending")
-            delivered_b = []
-            for _ in range(12):
-                delivered_b.extend(await self.doorbell.drain_automatic(10))
-                if delivered_b:
-                    break
-            self.assertEqual([item["id"] for item in delivered_b], [auto_b])
-            self.assertEqual(self.doorbell._automatic_cursor.cycle_max, None)
-            self.assertEqual(self.doorbell._automatic_cursor.after_rowid, 0)
+        auto_delivery = self.recovery()
+        with patch("babojubus._notifications.DRAIN_PAGE_SIZE", 1), patch(
+            "babojubus.hub_delivery._HUB_DRAIN_INTERVAL", 0.01,
+        ):
+            async with auto_delivery.running():
+                await self.wait_for_state(self.doorbell, auto_a, "accepted")
+                auto_b, _ = await self.reserve_pending_auto("wrap-auto-b")
+                await self.wait_for_state(self.doorbell, auto_b, "accepted")
+        self.assertEqual(self.notice_row(auto_a)["state"], "accepted")
+        self.assertEqual(self.notice_row(auto_b)["state"], "accepted")
+
+    async def test_next_drain_ids_excludes_new_row_until_original_cycle_wraps(self):
+        with self.store.transaction() as db:
+            db.execute(
+                "INSERT INTO batches(id, submission_hash, created_at) VALUES ('cycle', 'hash', ?)",
+                (self.now,),
+            )
+            db.execute(
+                """INSERT INTO notifications(id, event, batch, worker, kind, channel,
+                                             state, detail, updated_at)
+                   VALUES ('normal-A', 'normal-event-A', 'cycle', 'dot', 'new', 'events',
+                           'pending', NULL, ?)""",
+                (self.now,),
+            )
+            db.execute(
+                """INSERT INTO notifications(id, event, batch, worker, kind, channel,
+                                             state, detail, updated_at)
+                   VALUES ('normal-filler', 'normal-event-filler', 'cycle', 'dot', 'new', 'events',
+                           'accepted', NULL, ?)""",
+                (self.now,),
+            )
+            original_max = db.execute("SELECT MAX(rowid) FROM notifications").fetchone()[0]
+        cursor = DrainCursor()
+        wants_pending = lambda row: row["state"] == "pending"
+
+        def next_page():
+            with self.store.transaction(read_only=True) as db:
+                return next_drain_ids(
+                    db, cursor, wants=wants_pending, limit=20, page_size=1,
+                )
+
+        self.assertEqual(next_page(), ["normal-A"])
+        self.assertEqual(cursor.cycle_max, original_max)
+        with self.store.transaction() as db:
+            db.execute("UPDATE notifications SET state = 'accepted' WHERE id = 'normal-A'")
+            db.execute(
+                """INSERT INTO notifications(id, event, batch, worker, kind, channel,
+                                             state, detail, updated_at)
+                   VALUES ('normal-B', 'normal-event-B', 'cycle', 'dot', 'new', 'events',
+                           'pending', NULL, ?)""",
+                (self.now,),
+            )
+            self.assertGreater(
+                db.execute("SELECT MAX(rowid) FROM notifications").fetchone()[0],
+                original_max,
+            )
+
+        # The inserted row is beyond the fixed high-water mark, so it must wait for a wrap.
+        self.assertEqual(next_page(), [])
+        self.assertIsNone(cursor.cycle_max)
+        self.assertEqual(next_page(), [])
+        self.assertEqual(next_page(), [])
+        self.assertEqual(next_page(), ["normal-B"])
 
     async def test_pins_reminder_to_actual_accepted_transport_not_auto(self):
         smtp_config = Config(
@@ -1050,25 +1273,48 @@ class ResidualReminderRuntimeTests(unittest.IsolatedAsyncioTestCase):
     def manual_notices(self, batch: str):
         return [item for item in self.queue.status(batch)["notifications"] if item["kind"] == "manual"]
 
+    async def wait_for(self, predicate, *, timeout: float = 2.0):
+        deadline = asyncio.get_running_loop().time() + timeout
+        while asyncio.get_running_loop().time() < deadline:
+            result = predicate()
+            if result:
+                return result
+            await asyncio.sleep(0.01)
+        self.fail("Timed out waiting for Hub delivery state.")
+
+    async def wait_for_state(self, doorbell, notification_id: str, state: str, *, timeout: float = 2.0):
+        def current():
+            receipt = doorbell.notification_receipt(notification_id)
+            return receipt if receipt["state"] == state else None
+        return await self.wait_for(current, timeout=timeout)
+
+    async def reserve_pending_automatic(self, batch: str):
+        await self.make_eligible(batch)
+        scanner = ResidualReminderScanner(self.store, self.doorbell, clock=self.clock)
+        with patch.object(
+            self.doorbell, "deliver_automatic", side_effect=RuntimeError("simulated crash"),
+        ):
+            await scanner.scan_once()
+        ref = self.queue.status(batch)["tasks"][0]["task_id"].rsplit(":", 1)[0]
+        with self.store.transaction(read_only=True) as db:
+            manual = db.execute(
+                "SELECT id FROM notifications WHERE batch = ? AND kind = 'manual'",
+                (ref,),
+            ).fetchone()
+        return manual["id"], ref
+
     async def test_hub_loop_scans_when_enabled_and_stays_off_by_default(self):
         await self.make_eligible("enabled")
-        task = asyncio.create_task(runtime._hub_delivery_loop(
-            self.parts, asyncio.Event(), config=self.config,
-        ))
-        try:
-            deadline = asyncio.get_running_loop().time() + 2
-            while asyncio.get_running_loop().time() < deadline and not any(
-                item["state"] == "accepted" for item in self.manual_notices("enabled")
-            ):
-                await asyncio.sleep(0.01)
+        delivery = HubDelivery(self.parts, self.config)
+        async with delivery.running():
+            await self.wait_for(
+                lambda: any(item["state"] == "accepted" for item in self.manual_notices("enabled")),
+            )
             self.assertEqual(
                 [(item["kind"], item["state"]) for item in self.queue.status("enabled")["notifications"]],
                 [("new", "accepted"), ("manual", "accepted")],
             )
             self.assertEqual(self.callback.deliveries, 2)
-        finally:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
 
         await self.events.subscribe("dot", url=EVENT_URL, secret=EVENT_SECRET)
         self.callback.calls.clear()
@@ -1093,16 +1339,11 @@ class ResidualReminderRuntimeTests(unittest.IsolatedAsyncioTestCase):
         default_parts = SimpleNamespace(
             store=self.store, doorbell=default_doorbell, clock=self.clock,
         )
-        task = asyncio.create_task(runtime._hub_delivery_loop(
-            default_parts, asyncio.Event(), config=default_config,
-        ))
-        try:
+        delivery = HubDelivery(default_parts, default_config)
+        async with delivery.running():
             await asyncio.sleep(0.35)
             self.assertEqual(self.manual_notices("disabled"), [])
             self.assertEqual(self.callback.deliveries, 1)
-        finally:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
 
     async def test_slow_scan_runs_once_without_blocking_drain_and_cancels_cleanly(self):
         await self.events.subscribe("dot", url=EVENT_URL, secret=EVENT_SECRET)
@@ -1137,82 +1378,54 @@ class ResidualReminderRuntimeTests(unittest.IsolatedAsyncioTestCase):
         clock = lambda: clock_now[0]
         scanner = SlowScanner()
         parts = SimpleNamespace(store=self.store, doorbell=self.doorbell, clock=clock)
-        task = asyncio.create_task(runtime._hub_delivery_loop(
-            parts, asyncio.Event(), scanner=scanner,
-        ))
-        try:
+        delivery = HubDelivery(parts, scanner=scanner)
+        async with delivery.running():
             await asyncio.wait_for(scanner.first_started.wait(), 2)
             pending = self.queue.enqueue("slow-drain", "dot", [make_task("slow")], "events")
-            deadline = asyncio.get_running_loop().time() + 2
-            while asyncio.get_running_loop().time() < deadline:
-                if self.doorbell.notification_receipt(pending)["state"] == "accepted":
-                    break
-                await asyncio.sleep(0.01)
-            self.assertEqual(self.doorbell.notification_receipt(pending)["state"], "accepted")
+            await self.wait_for_state(self.doorbell, pending, "accepted")
             self.assertEqual(self.callback.deliveries, 1)
 
             clock_now[0] += 120
             await asyncio.sleep(0.35)
             self.assertEqual(scanner.calls, 1)
-            self.assertFalse(task.done())
 
             scanner.release_first.set()
             await asyncio.wait_for(scanner.second_started.wait(), 2)
             self.assertEqual(scanner.calls, 2)
-        finally:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
         self.assertEqual(scanner.cancelled, 1)
         self.assertEqual(scanner.finished, 2)
 
     async def test_automatic_recovery_is_independent_and_cancels_on_shutdown(self):
-        await self.events.subscribe("dot", url=EVENT_URL, secret=EVENT_SECRET)
-        self.callback.calls.clear()
+        auto_id, ref = await self.reserve_pending_automatic("automatic-slow")
         started = asyncio.Event()
         cancelled = asyncio.Event()
 
-        async def slow_drain_automatic(limit):
-            started.set()
-            try:
-                await asyncio.Event().wait()
-            except asyncio.CancelledError:
-                cancelled.set()
-                raise
+        async def slow_deliver_automatic(notification_id):
+            if notification_id == auto_id:
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    cancelled.set()
+                    raise
+            return await real_deliver_automatic(notification_id)
 
-        with patch.object(self.doorbell, "drain_automatic", new=slow_drain_automatic):
-            task = asyncio.create_task(runtime._hub_delivery_loop(
-                self.parts, asyncio.Event(), config=self.config,
-            ))
-            try:
+        real_deliver_automatic = self.doorbell.deliver_automatic
+        with patch.object(self.doorbell, "deliver_automatic", new=slow_deliver_automatic):
+            delivery = HubDelivery(self.parts, None)
+            async with delivery.running():
                 await asyncio.wait_for(started.wait(), 2)
-                pending = self.queue.enqueue("automatic-slow", "dot", [make_task("slow")], "events")
-                deadline = asyncio.get_running_loop().time() + 2
-                while asyncio.get_running_loop().time() < deadline:
-                    if self.doorbell.notification_receipt(pending)["state"] == "accepted":
-                        break
-                    await asyncio.sleep(0.01)
-                self.assertEqual(self.doorbell.notification_receipt(pending)["state"], "accepted")
-                self.assertEqual(self.callback.deliveries, 1)
-                self.assertFalse(task.done())
-            finally:
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
+                pending = self.queue.enqueue("automatic-slow-normal", "dot", [make_task("slow")], "events")
+                delivery.wake()
+                await self.wait_for_state(self.doorbell, pending, "accepted")
+                self.assertEqual(self.callback.deliveries, 2)
+                self.assertEqual(
+                    self.doorbell.notification_receipt(auto_id)["state"], "pending",
+                )
         self.assertTrue(cancelled.is_set())
 
     async def test_automatic_recovery_cancels_pending_when_disabled_on_startup(self):
-        await self.make_eligible("disabled-startup")
-        scanner = ResidualReminderScanner(self.store, self.doorbell, clock=self.clock)
-        with patch.object(
-            self.doorbell, "deliver_automatic", side_effect=RuntimeError("simulated crash"),
-        ):
-            await scanner.scan_once()
-        ref = self.queue.status("disabled-startup")["tasks"][0]["task_id"].rsplit(":", 1)[0]
-        with self.store.transaction(read_only=True) as db:
-            manual = db.execute(
-                "SELECT id, state FROM notifications WHERE batch = ? AND kind = 'manual'",
-                (ref,),
-            ).fetchone()
-        self.assertEqual(manual["state"], "pending")
+        manual_id, _ = await self.reserve_pending_automatic("disabled-startup")
         default_config = Config(database=self.database, workers={"dot": {}})
         self.assertFalse(default_config.residual_reminder.enabled)
         disabled_doorbell = Doorbell(
@@ -1221,31 +1434,21 @@ class ResidualReminderRuntimeTests(unittest.IsolatedAsyncioTestCase):
         disabled_parts = SimpleNamespace(
             store=self.store, doorbell=disabled_doorbell, clock=self.clock,
         )
-        task = asyncio.create_task(runtime._hub_delivery_loop(
-            disabled_parts, asyncio.Event(), config=default_config,
-        ))
-        try:
-            deadline = asyncio.get_running_loop().time() + 2
-            while asyncio.get_running_loop().time() < deadline:
-                with self.store.transaction(read_only=True) as db:
-                    row = db.execute(
-                        "SELECT state, detail FROM notifications WHERE id = ?",
-                        (manual["id"],),
-                    ).fetchone()
-                if row["state"] == "disabled":
-                    break
-                await asyncio.sleep(0.01)
-            self.assertEqual((row["state"], row["detail"]), ("disabled", CANCELED_DETAIL))
+        delivery = HubDelivery(disabled_parts, default_config)
+        async with delivery.running():
+            await self.wait_for_state(disabled_doorbell, manual_id, "disabled")
             with self.store.transaction(read_only=True) as db:
+                row = db.execute(
+                    "SELECT state, detail FROM notifications WHERE id = ?",
+                    (manual_id,),
+                ).fetchone()
                 attempts = db.execute(
                     "SELECT COUNT(*) FROM deliveries WHERE notification = ?",
-                    (manual["id"],),
+                    (manual_id,),
                 ).fetchone()[0]
+            self.assertEqual((row["state"], row["detail"]), ("disabled", CANCELED_DETAIL))
             self.assertEqual(attempts, 0)
             self.assertEqual(self.callback.deliveries, 1)
-        finally:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
 
     async def test_reopened_automatic_pending_recovers_while_normal_notices_drain(self):
         await self.make_eligible("auto-restart-slow")
@@ -1282,88 +1485,74 @@ class ResidualReminderRuntimeTests(unittest.IsolatedAsyncioTestCase):
             return 202, b""
 
         callback.delivery = blocked
-        wake = asyncio.Event()
         parts = SimpleNamespace(
             store=reopened_store, doorbell=reopened_doorbell, clock=self.clock,
         )
-        task = asyncio.create_task(runtime._hub_delivery_loop(
-            parts, wake, config=self.config,
-        ))
+        delivery = HubDelivery(parts, self.config)
         try:
-            self.assertTrue(await asyncio.to_thread(started.wait, 2))
-            self.assertEqual(reopened_doorbell.notification_receipt(manual["id"])["state"], "sending")
-            new_id = reopened_queue.enqueue(
-                "normal-restart-slow", "dot", [make_task("normal")], "events",
-            )
-            ring_id = reopened_queue.ring(
-                "normal-restart-slow", "dot", "ring-restart-slow", "events",
-            )
-            wake.set()
-            deadline = asyncio.get_running_loop().time() + 2
-            while asyncio.get_running_loop().time() < deadline:
-                if (
-                    reopened_doorbell.notification_receipt(new_id)["state"] == "accepted"
-                    and reopened_doorbell.notification_receipt(ring_id)["state"] == "accepted"
-                ):
-                    break
-                await asyncio.sleep(0.01)
-            self.assertEqual(reopened_doorbell.notification_receipt(new_id)["state"], "accepted")
-            self.assertEqual(reopened_doorbell.notification_receipt(ring_id)["state"], "accepted")
-            self.assertEqual(reopened_doorbell.notification_receipt(manual["id"])["state"], "sending")
-            self.assertFalse(release.is_set())
+            async with delivery.running():
+                try:
+                    self.assertTrue(await asyncio.to_thread(started.wait, 2))
+                    self.assertEqual(reopened_doorbell.notification_receipt(manual["id"])["state"], "sending")
+                    new_id = reopened_queue.enqueue(
+                        "normal-restart-slow", "dot", [make_task("normal")], "events",
+                    )
+                    ring_id = reopened_queue.ring(
+                        "normal-restart-slow", "dot", "ring-restart-slow", "events",
+                    )
+                    delivery.wake()
+                    await self.wait_for(
+                        lambda: (
+                            reopened_doorbell.notification_receipt(new_id)["state"] == "accepted"
+                            and reopened_doorbell.notification_receipt(ring_id)["state"] == "accepted"
+                        ),
+                    )
+                    self.assertEqual(reopened_doorbell.notification_receipt(new_id)["state"], "accepted")
+                    self.assertEqual(reopened_doorbell.notification_receipt(ring_id)["state"], "accepted")
+                    self.assertEqual(reopened_doorbell.notification_receipt(manual["id"])["state"], "sending")
+                    self.assertFalse(release.is_set())
 
-            release.set()
-            self.assertTrue(await asyncio.to_thread(finished.wait, 2))
-            deadline = asyncio.get_running_loop().time() + 2
-            while asyncio.get_running_loop().time() < deadline:
-                if reopened_doorbell.notification_receipt(manual["id"])["state"] == "accepted":
-                    break
-                await asyncio.sleep(0.01)
-            self.assertEqual(reopened_doorbell.notification_receipt(manual["id"])["state"], "accepted")
-            await asyncio.sleep(0.35)
-            self.assertEqual(reopened_doorbell.notification_receipt(manual["id"])["state"], "accepted")
-            with reopened_store.transaction(read_only=True) as db:
-                attempts = db.execute(
-                    "SELECT COUNT(*) FROM deliveries WHERE notification = ?",
-                    (manual["id"],),
-                ).fetchone()[0]
-                manual_count = db.execute(
-                    "SELECT COUNT(*) FROM notifications WHERE batch = ? AND kind = 'manual'",
-                    (ref,),
-                ).fetchone()[0]
-            self.assertEqual((attempts, manual_count), (1, 1))
-            self.assertFalse(task.done())
+                    release.set()
+                    self.assertTrue(await asyncio.to_thread(finished.wait, 2))
+                    await self.wait_for_state(reopened_doorbell, manual["id"], "accepted")
+                    await asyncio.sleep(0.35)
+                    self.assertEqual(reopened_doorbell.notification_receipt(manual["id"])["state"], "accepted")
+                    with reopened_store.transaction(read_only=True) as db:
+                        attempts = db.execute(
+                            "SELECT COUNT(*) FROM deliveries WHERE notification = ?",
+                            (manual["id"],),
+                        ).fetchone()[0]
+                        manual_count = db.execute(
+                            "SELECT COUNT(*) FROM notifications WHERE batch = ? AND kind = 'manual'",
+                            (ref,),
+                        ).fetchone()[0]
+                    self.assertEqual((attempts, manual_count), (1, 1))
+                finally:
+                    release.set()
         finally:
             release.set()
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
 
     async def test_scanner_errors_do_not_block_existing_notification_drain(self):
         await self.events.subscribe("dot", url=EVENT_URL, secret=EVENT_SECRET)
         self.callback.calls.clear()
         pending = self.queue.enqueue("pending-drain", "dot", [make_task("pending")], "events")
 
+        scanner_called = asyncio.Event()
+
         class BrokenScanner:
             async def scan_once(self, *, limit):
+                scanner_called.set()
                 raise RuntimeError("simulated scanner failure")
 
-        task = asyncio.create_task(runtime._hub_delivery_loop(
-            self.parts, asyncio.Event(), scanner=BrokenScanner(),
-        ))
-        try:
-            deadline = asyncio.get_running_loop().time() + 2
-            while asyncio.get_running_loop().time() < deadline:
-                receipt = self.doorbell.notification_receipt(pending)
-                if receipt["state"] == "accepted":
-                    break
-                await asyncio.sleep(0.01)
-            receipt = self.doorbell.notification_receipt(pending)
-            self.assertEqual(receipt["state"], "accepted")
+        delivery = HubDelivery(self.parts, scanner=BrokenScanner())
+        async with delivery.running():
+            await self.wait_for_state(self.doorbell, pending, "accepted")
             self.assertEqual(self.callback.deliveries, 1)
-            self.assertFalse(task.done())
-        finally:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+            await asyncio.wait_for(scanner_called.wait(), 2)
+            another = self.queue.enqueue("pending-drain-2", "dot", [make_task("pending")], "events")
+            delivery.wake()
+            await self.wait_for_state(self.doorbell, another, "accepted")
+            self.assertEqual(self.callback.deliveries, 2)
 
 
 if __name__ == "__main__":

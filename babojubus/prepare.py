@@ -6,7 +6,8 @@ from pathlib import Path
 from pydantic import TypeAdapter
 
 from . import bounded_capture, bounded_file
-from ._encoding import MAX_TASK_BYTES, encoded
+from ._encoding import MAX_TASK_BYTES
+from ._task_outcome import Instruction
 from .bounded_capture import MAX_GIT_STDERR_BYTES as MAX_GIT_STDERR_BYTES
 from ._task_selection import PreparedSelection, resolve_batch_selections
 from .model_catalog import ModelCatalog
@@ -21,13 +22,11 @@ from .prepare_inputs import (
     single_spec,
 )
 from .private_workspace import create_task_files
-from .queue import (
-    DIFF_ARTIFACT,
-    MAX_ARTIFACT_BYTES,
-    Instruction,
-    Parallelism,
-    Task,
-    task_wire_payload,
+from .queue import Parallelism
+from .task_snapshot import (
+    DIFF_ARTIFACT as DIFF_ARTIFACT,
+    Task as Task,
+    build_task,
 )
 
 
@@ -220,20 +219,17 @@ def _prepare_one(
     artifacts = pinned.artifacts(spec.include, budget)
     for attachment in spec.artifacts:
         artifacts[attachment.path] = budget.read_text(attachment.file)
-    indexed = spec.indexed or budget.used_bytes > MAX_ARTIFACT_BYTES
-    kwargs = {
-        "task_version": 2, "model": selection.model, "effort": selection.effort,
-        "project": spec.project, "instruction": instruction, "allowed_paths": list(selection.paths),
-        "artifacts": artifacts, "committed_paths": list(spec.include),
-    }
-    if selection.profile_id is not None:
-        kwargs["profile_id"] = selection.profile_id
-    if indexed:
-        kwargs["indexed"] = True
-    task = Task(**kwargs)
-    if indexed and len(encoded(task_wire_payload(task)).encode("utf-8")) > MAX_TASK_BYTES:
-        raise ValueError(_BUDGET_ERROR)
-    return task
+    return build_task(
+        project=spec.project,
+        instruction=instruction,
+        model=selection.model,
+        effort=selection.effort,
+        allowed_paths=selection.paths,
+        artifacts=artifacts,
+        committed_paths=spec.include,
+        profile_id=selection.profile_id,
+        force_indexed=spec.indexed,
+    )
 
 
 def prepare_task(

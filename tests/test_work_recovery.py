@@ -26,6 +26,7 @@ from babojubus._subscriptions import EventSubscriptions
 from babojubus.config import Config, Worker
 from babojubus.doorbell import Doorbell
 from babojubus.errors import PublicBridgeError
+from babojubus.hub_delivery import HubDelivery
 from babojubus.manifest import create_manifest
 from babojubus.queue import (
     HUB_STATUS_ATTEMPT_LIMIT,
@@ -404,10 +405,15 @@ class WorkRecoveryTests(unittest.IsolatedAsyncioTestCase):
             notice_id = sent["notification"]["id"]
             self.assertEqual(sent["notification"]["state"], "pending")
 
-            receipts = await self.parts.doorbell.drain_pending()
-            self.assertEqual(receipts, [{
+            async with HubDelivery(self.parts).running():
+                deadline = asyncio.get_running_loop().time() + 2
+                while self.parts.doorbell.notification_receipt(notice_id)["state"] in {"pending", "sending"}:
+                    if asyncio.get_running_loop().time() >= deadline:
+                        self.fail("Hub delivery did not settle failed notice.")
+                    await asyncio.sleep(0.01)
+            self.assertEqual(self.parts.doorbell.notification_receipt(notice_id), {
                 "id": notice_id, "state": "failed", "detail": "MCP event rejected (HTTP 400).",
-            }])
+            })
             failed_status = self.dispatcher.batch_status("notice-fail")
             task_id = failed_status["tasks"][0]["task_id"]
             self.assertEqual(failed_status["tasks"][0]["state"], "queued")
@@ -431,12 +437,17 @@ class WorkRecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(reminder["state"], "pending")
 
             # Only the explicit reminder is pending; the failed notice is not retried.
-            receipts = await self.parts.doorbell.drain_pending()
+            async with HubDelivery(self.parts).running():
+                deadline = asyncio.get_running_loop().time() + 2
+                while self.parts.doorbell.notification_receipt(reminder["id"])["state"] in {"pending", "sending"}:
+                    if asyncio.get_running_loop().time() >= deadline:
+                        self.fail("Hub delivery did not settle explicit reminder.")
+                    await asyncio.sleep(0.01)
             accepted = {
                 "id": reminder["id"], "state": "accepted",
                 "detail": "MCP event acknowledged (HTTP 202).",
             }
-            self.assertEqual(receipts, [accepted])
+            self.assertEqual(self.parts.doorbell.notification_receipt(reminder["id"]), accepted)
             self.assertEqual(self.callback.deliveries, 2)
 
             # Replaying the reminder returns the durable receipt without another delivery.

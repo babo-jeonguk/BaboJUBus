@@ -30,7 +30,7 @@ from typing import Any, Iterator
 
 from pydantic import TypeAdapter
 
-from . import _notifications
+from . import _notifications, hub_instance
 from ._encoding import DuplicateJsonKeyError, encoded, load_unique_json
 from ._hub_storage import (
     FORMAT_VERSION,
@@ -256,14 +256,6 @@ def _parse_json_unique(raw: bytes, label: str) -> Any:
         raise _fail("MAINTENANCE_INVALID", f"{label} is not valid unique-key UTF-8 JSON.") from None
 
 
-def _sidecar_paths(database: Path) -> tuple[Path, Path, Path]:
-    return (
-        Path(str(database) + "-wal"),
-        Path(str(database) + "-shm"),
-        Path(str(database) + "-journal"),
-    )
-
-
 def _paths_overlap(first: Path, second: Path) -> bool:
     left, right = _lexical(first), _lexical(second)
     return left == right or left in right.parents or right in left.parents
@@ -272,12 +264,11 @@ def _paths_overlap(first: Path, second: Path) -> bool:
 def _reserved_live_paths(config: Config) -> list[tuple[str, Path]]:
     _reject_parent_traversal(config.database, "Hub database")
     database = _lexical(config.database)
-    from . import runtime
     reserved = [
         ("live Hub database", database),
-        ("live Hub instance lock", _lexical(runtime.hub_lock_path(config))),
+        ("live Hub instance lock", _lexical(hub_instance.hub_lock_path(config))),
     ]
-    for sidecar in _sidecar_paths(database):
+    for sidecar in hub_instance.sidecar_paths(database):
         reserved.append(("live Hub SQLite sidecar", _lexical(sidecar)))
     for label, path in reserved:
         _reject_symlink_components(path, label)
@@ -298,7 +289,7 @@ def _ensure_outputs_outside_reserved(outputs: list[tuple[str, Path]], config: Co
 
 
 def _reject_unsafe_sidecars(database: Path, label: str) -> None:
-    for sidecar in _sidecar_paths(database):
+    for sidecar in hub_instance.sidecar_paths(database):
         target = _lexical(sidecar)
         _reject_symlink_components(target, f"{label} SQLite sidecar")
         try:
@@ -318,7 +309,7 @@ def _reject_output(path: Path, label: str) -> None:
     _reject_symlink_components(target, label)
     if os.path.lexists(target):
         raise _fail("MAINTENANCE_CONFLICT", f"{label} already exists; refusing to overwrite it.")
-    for sidecar in _sidecar_paths(target):
+    for sidecar in hub_instance.sidecar_paths(target):
         if os.path.lexists(sidecar):
             raise _fail("MAINTENANCE_CONFLICT", f"{label} has a conflicting SQLite sidecar path.")
 
@@ -529,9 +520,9 @@ def _load_hub_config(config_path: str | os.PathLike[str]) -> tuple[Config, Path,
     if config.mode != "hub" or config.hub is None:
         raise _fail("MAINTENANCE_HUB_MODE_REQUIRED", "Hub mode configuration is required for maintenance.")
     _reject_parent_traversal(config.database, "Hub database")
-    from . import runtime
+    from .runtime import require_hub_operator
     try:
-        runtime.require_hub_operator(config)
+        require_hub_operator(config)
     except BridgeError as error:
         raise _fail(error.code, str(error)) from None
     key_path = _require_regular(config.hub.key_file, "Hub encryption key")
@@ -568,9 +559,7 @@ def _config_binding_sha256(config: Config) -> str:
 
 
 def _check_hub_not_running(config: Config) -> None:
-    from . import runtime
-    held, _instance = runtime._hub_lock_state(config)
-    if held:
+    if hub_instance.owner_present(config):
         raise _fail(
             "MAINTENANCE_BUSY",
             "The Hub instance lock is held; stop the Hub and all senders before maintenance.",
@@ -582,7 +571,7 @@ def _writer_lock(path: Path, label: str) -> Iterator[None]:
     """Acquire SQLite's writer lock and leave source bytes/sidecars unchanged."""
     target = _require_regular(path, label)
     _reject_unsafe_sidecars(target, label)
-    wal, shm, journal = _sidecar_paths(target)
+    wal, shm, journal = hub_instance.sidecar_paths(target)
     if journal.exists():
         raise _fail(
             "MAINTENANCE_BUSY",
@@ -905,7 +894,7 @@ class _Stage:
             if os.path.lexists(self.root):
                 return reuse()
             _reject_output(self.root, "Stage output")
-            if any(os.path.lexists(path) for path in _sidecar_paths(self.database)):
+            if any(os.path.lexists(path) for path in hub_instance.sidecar_paths(self.database)):
                 raise _fail("MAINTENANCE_CONFLICT", "Stage destination has a conflicting SQLite sidecar path.")
         parent = _ensure_parent(self.root, create=not check_only)
         work_parent = parent if parent.is_dir() else Path(tempfile.gettempdir())
@@ -2310,7 +2299,7 @@ def stage_migration(
     output = _Stage(stage)
     stage_path, database_path, receipt_path = output.root, output.database, output.receipt
     _ensure_no_overlap(stage_path, input_entries)
-    if any(_paths_overlap(stage_path, sidecar) for sidecar in _sidecar_paths(source_database)):
+    if any(_paths_overlap(stage_path, sidecar) for sidecar in hub_instance.sidecar_paths(source_database)):
         raise _fail("MAINTENANCE_CONFLICT", "Stage overlaps a standalone SQLite sidecar.")
     _ensure_outputs_outside_reserved([
         ("Stage output", stage_path),
