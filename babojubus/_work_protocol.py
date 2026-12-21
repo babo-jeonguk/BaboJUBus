@@ -1,0 +1,109 @@
+"""Shared Hub work v1 wire contract: fixed paths, request fields and receipts.
+
+This module handles JSON values only. Authentication, transport, local
+credentials, storage and worker registration remain in their adapters.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Final
+
+from ._wire_rules import NOTIFICATION_STATES, valid_notice_detail, valid_text
+
+
+WORK_PATHS: Final[dict[str, str]] = {
+    "profiles": "/hub/v1/work/profiles",
+    "submit": "/hub/v1/work/submit",
+    "status": "/hub/v1/work/status",
+    "ring": "/hub/v1/work/ring",
+    "instruction": "/hub/v1/work/instruction",
+    "reassign": "/hub/v1/work/reassign",
+}
+
+WORK_BODY_KEYS: Final[dict[str, frozenset[str]]] = {
+    "profiles": frozenset(),
+    "submit": frozenset({"batch_id", "worker", "channel", "tasks"}),
+    "status": frozenset({"batch_id"}),
+    "ring": frozenset({"batch_id", "worker", "request_id", "channel"}),
+    "instruction": frozenset({"task_id", "request_id", "instruction"}),
+    "reassign": frozenset({"task_id", "request_id", "worker"}),
+}
+
+_RECEIPT_KEYS = frozenset({"id", "state", "detail"})
+_MUTATION_OPERATIONS = frozenset({"submit", "ring", "instruction", "reassign"})
+
+
+def check_fields(operation: str, document: Any, *, enveloped: bool) -> None:
+    """Require the exact v1 request field set for one operation.
+
+    Caller bodies never carry a destination. The actual request envelope has
+    exactly one destination beside the operation's body fields.
+    """
+    if operation not in WORK_BODY_KEYS:
+        raise ValueError("Unknown work operation.")
+    if not isinstance(document, dict):
+        raise ValueError("Invalid work request document.")
+    expected = set(WORK_BODY_KEYS[operation])
+    if enveloped:
+        expected.add("destination")
+    if set(document) != expected:
+        raise ValueError("Invalid work request fields.")
+
+
+def valid_receipt(value: Any) -> bool:
+    if not isinstance(value, dict) or set(value) != _RECEIPT_KEYS:
+        return False
+    return (
+        valid_text(value.get("id"))
+        and value.get("state") in NOTIFICATION_STATES
+        and valid_notice_detail(value["detail"])
+    )
+
+
+def _receipt_copy(value: Any) -> dict[str, Any]:
+    if not valid_receipt(value):
+        raise ValueError("Invalid delivery receipt.")
+    return {"id": value["id"], "state": value["state"], "detail": value["detail"]}
+
+
+def submission_reply(batch_id: str, notification: dict[str, Any]) -> dict[str, Any]:
+    return {"batch_id": batch_id, "notification": notification}
+
+
+def change_reply(notifications: list[dict[str, Any]]) -> dict[str, Any]:
+    return {"notifications": list(notifications)}
+
+
+def _decode_change_reply(document: Any, *, counts: tuple[int, ...]) -> dict[str, Any]:
+    if not isinstance(document, dict) or set(document) != {"notifications"}:
+        raise ValueError("Invalid change response.")
+    values = document["notifications"]
+    if not isinstance(values, list) or len(values) not in counts:
+        raise ValueError("Invalid change response.")
+    receipts = [_receipt_copy(value) for value in values]
+    if len({receipt["id"] for receipt in receipts}) != len(receipts):
+        raise ValueError("Invalid change response.")
+    return change_reply(receipts)
+
+
+def decode_mutation_reply(
+    operation: str, document: Any, *, batch_id: str | None = None,
+) -> dict[str, Any]:
+    """Validate one successful mutation response and return its public shape."""
+    if operation not in _MUTATION_OPERATIONS:
+        raise ValueError("Unknown mutation operation.")
+    if operation == "submit":
+        if (
+            not isinstance(document, dict)
+            or set(document) != {"batch_id", "notification"}
+            or not isinstance(batch_id, str)
+            or document["batch_id"] != batch_id
+        ):
+            raise ValueError("Invalid submission response.")
+        notification = _receipt_copy(document["notification"])
+        return submission_reply(batch_id, notification)
+    if operation == "ring":
+        return _receipt_copy(document)
+    if operation == "instruction":
+        return _decode_change_reply(document, counts=(1,))
+    return _decode_change_reply(document, counts=(1, 2))

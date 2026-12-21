@@ -9,51 +9,25 @@ from typing import Any, get_args
 
 from pydantic import TypeAdapter
 
+from . import _work_protocol
 from . import remote as remote_client
 from ._dispatch_target import Destination, Remote as RemoteDestination, require_supplied_destination
-from ._hub_status import valid_notice_detail, valid_text, validate_status
-from ._notifications import _NOTIFICATION_STATES
+from ._hub_status import valid_text, validate_status
 from .config import Config, identifier
 from .dispatcher import BatchSubmission, ChangeDelivery
 from .doorbell import Channel, DeliveryReceipt
 from .errors import BridgeError, BridgeRejection, PublicBridgeError
 from .queue import (
-    LEGACY_TASK_ERROR,
     TERMINAL_STATES,
     AdmittedBatch,
     BatchStatus,
     Instruction,
     Task,
-    admit_batch,
+    admit_submitted_tasks,
 )
 
 
 _instruction_adapter = TypeAdapter(Instruction)
-
-
-def _valid_receipt(value: Any) -> bool:
-    if not isinstance(value, dict) or set(value) != {"id", "state", "detail"}:
-        return False
-    return (
-        valid_text(value.get("id"))
-        and value.get("state") in _NOTIFICATION_STATES
-        and valid_notice_detail(value["detail"])
-    )
-
-
-def _receipt_copy(value: Any) -> DeliveryReceipt:
-    if not _valid_receipt(value):
-        raise ValueError("Invalid delivery receipt.")
-    return {"id": value["id"], "state": value["state"], "detail": value["detail"]}
-
-
-def _receipt_list(value: Any, *, counts: tuple[int, ...]) -> list[DeliveryReceipt]:
-    if not isinstance(value, list) or len(value) not in counts:
-        raise ValueError("Invalid change response.")
-    receipts = [_receipt_copy(item) for item in value]
-    if len({receipt["id"] for receipt in receipts}) != len(receipts):
-        raise ValueError("Invalid change response.")
-    return receipts
 
 
 class RemoteDispatcher:
@@ -103,11 +77,7 @@ class RemoteDispatcher:
     ) -> BatchSubmission:
         require_supplied_destination(self._destination, destination)
         self._channel(channel)
-        if any(not isinstance(task, Task) for task in tasks):
-            raise BridgeRejection("Expected Task instances.")
-        if any(getattr(task, "task_version", None) != 2 for task in tasks):
-            raise BridgeRejection(LEGACY_TASK_ERROR)
-        admitted = admit_batch(batch_id, tasks)
+        admitted = admit_submitted_tasks(batch_id, tasks)
         return await self.send_admitted(admitted, worker, channel=channel)
 
     async def send_admitted(
@@ -124,14 +94,11 @@ class RemoteDispatcher:
         }
         document = await asyncio.to_thread(self._call, "submit", body)
         try:
-            if not isinstance(document, dict) or set(document) != {"batch_id", "notification"}:
-                raise ValueError("Invalid submission response.")
-            if document["batch_id"] != batch.batch_id:
-                raise ValueError("Invalid submission response.")
-            notification = _receipt_copy(document["notification"])
+            return _work_protocol.decode_mutation_reply(
+                "submit", document, batch_id=batch.batch_id,
+            )
         except (ValueError, TypeError):
             raise self._unknown("submit", body) from None
-        return {"batch_id": batch.batch_id, "notification": notification}
 
     async def ring_doorbell(
         self, batch_id: str, worker: str, request_id: str, *, channel: Channel,
@@ -147,7 +114,7 @@ class RemoteDispatcher:
         }
         document = await asyncio.to_thread(self._call, "ring", body)
         try:
-            return _receipt_copy(document)
+            return _work_protocol.decode_mutation_reply("ring", document)
         except (ValueError, TypeError):
             raise self._unknown("ring", body) from None
 
@@ -158,9 +125,7 @@ class RemoteDispatcher:
         body = {"task_id": task_id, "request_id": request_id, "instruction": normalized}
         document = await asyncio.to_thread(self._call, "instruction", body)
         try:
-            if not isinstance(document, dict) or set(document) != {"notifications"}:
-                raise ValueError("Invalid change response.")
-            return {"notifications": _receipt_list(document["notifications"], counts=(1,))}
+            return _work_protocol.decode_mutation_reply("instruction", document)
         except (ValueError, TypeError):
             raise self._unknown("instruction", body) from None
 
@@ -172,9 +137,7 @@ class RemoteDispatcher:
         body = {"task_id": task_id, "request_id": request_id, "worker": worker}
         document = await asyncio.to_thread(self._call, "reassign", body)
         try:
-            if not isinstance(document, dict) or set(document) != {"notifications"}:
-                raise ValueError("Invalid change response.")
-            return {"notifications": _receipt_list(document["notifications"], counts=(1, 2))}
+            return _work_protocol.decode_mutation_reply("reassign", document)
         except (ValueError, TypeError):
             raise self._unknown("reassign", body) from None
 

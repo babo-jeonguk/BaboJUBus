@@ -1599,6 +1599,39 @@ class CliScenarios(unittest.TestCase):
         self.assertIn("Task payload exceeds the allowed size.", diagnostic)
         self.assertFalse(self.database.exists())
 
+    def test_dispatch_loads_sources_lazily_and_checks_raw_byte_boundary(self):
+        from babojubus.__main__ import _load_dispatch_batch
+
+        self.write_config(workers={"dot": {}})
+        invalid = self.root / "first-invalid.json"
+        invalid.write_text("{invalid", encoding="utf-8")
+        missing = self.root / "second-missing.json"
+        with self.assertRaisesRegex(ValueError, "not valid JSON"):
+            _load_dispatch_batch(SimpleNamespace(
+                batch_id="batch", task=[str(invalid), str(missing)],
+            ))
+
+        task = Task(
+            task_version=2, project="Example", instruction="Review é.",
+            model="m", effort="high", allowed_paths=["a"], artifacts={"a": "é"},
+        )
+        data = task.model_dump_json().encode("utf-8")
+        exact = self.root / "exact.json"
+        exact.write_bytes(data)
+        with patch("babojubus.__main__.MAX_TASK_BYTES", len(data)):
+            admitted = _load_dispatch_batch(SimpleNamespace(
+                batch_id="batch", task=[str(exact)],
+            ))
+        self.assertEqual(len(admitted.payloads), 1)
+
+        padded = self.root / "padded.json"
+        padded.write_bytes(data + b" ")
+        with patch("babojubus.__main__.MAX_TASK_BYTES", len(data)):
+            with self.assertRaisesRegex(ValueError, "exceeds the allowed size"):
+                _load_dispatch_batch(SimpleNamespace(
+                    batch_id="batch", task=[str(padded)],
+                ))
+
     def test_bounded_runner_propagates_read_error_and_reader_owns_close(self):
         from babojubus.bounded_capture import run
 

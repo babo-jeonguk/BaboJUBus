@@ -7,9 +7,14 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Literal, Protocol, TypedDict, TypeVar
 
+from ._claim_leases import MAX_ACTIVE_CLAIMS, ClaimLeases
 from ._delivery import Notice, Outcome
 from ._storage import _Store
 from ._task_outcome import TERMINAL_STATES
+from ._wire_rules import (
+    DELIVERY_STATES as _DELIVERY_STATES,
+    NOTIFICATION_STATES as _NOTIFICATION_STATES,
+)
 from .config import Worker
 from .errors import PublicBridgeError
 
@@ -18,7 +23,7 @@ Transport = Literal["mcp-events", "smtp"]
 _OutcomeT = TypeVar("_OutcomeT", bound=Outcome)
 _RESIDUAL_REMINDER_NAMESPACE = "residual-reminder"
 RESIDUAL_REMINDER_IDLE_SECONDS = 300
-RESIDUAL_REMINDER_MAX_ACTIVE_CLAIMS = 6
+RESIDUAL_REMINDER_MAX_ACTIVE_CLAIMS = MAX_ACTIVE_CLAIMS
 _REMINDER_CHANNELS = ("auto", "smtp", "events")
 _REMINDER_TERMINAL_SQL = ", ".join(f"'{state}'" for state in sorted(TERMINAL_STATES))
 _SAFE_DETAILS = frozenset({
@@ -50,8 +55,6 @@ _SAFE_DETAIL_PATTERNS = (
         r"BrokenPipeError|RuntimeError|TypeError|ValueError)\)\.$"
     ),
 )
-_NOTIFICATION_STATES = frozenset({"pending", "sending", "accepted", "failed", "uncertain", "disabled"})
-_DELIVERY_STATES = frozenset({"sending", "accepted", "failed", "uncertain", "disabled"})
 _TRANSPORTS = frozenset({"mcp-events", "smtp"})
 _MISSING_WORKER_DETAIL = "Worker is not registered; notification failed."
 _RESIDUAL_REMINDER_CANCELED_DETAIL = "Residual reminder canceled because the batch state changed."
@@ -172,13 +175,6 @@ def eligible_channel(
     channel = _initial_channel(db, batch, worker)
     if channel is None:
         return None
-    if db.execute(
-        """SELECT 1 FROM tasks WHERE batch = ? AND worker = ?
-           AND (state = 'queued' OR (state = 'claimed' AND lease_until <= ?))
-           LIMIT 1""",
-        (batch, worker, now),
-    ).fetchone() is None:
-        return None
     terminal_at = db.execute(
         f"""SELECT MAX(terminal_at) FROM tasks
             WHERE batch = ? AND worker = ? AND state IN ({_REMINDER_TERMINAL_SQL})
@@ -187,17 +183,7 @@ def eligible_channel(
     ).fetchone()[0]
     if terminal_at is None:
         return None
-    if db.execute(
-        """SELECT 1 FROM tasks
-           WHERE batch = ? AND worker = ? AND state = 'claimed' AND lease_until > ? LIMIT 1""",
-        (batch, worker, now),
-    ).fetchone() is not None:
-        return None
-    active_worker_claims = db.execute(
-        "SELECT COUNT(*) FROM tasks WHERE worker = ? AND state = 'claimed' AND lease_until > ?",
-        (worker, now),
-    ).fetchone()[0]
-    if active_worker_claims >= RESIDUAL_REMINDER_MAX_ACTIVE_CLAIMS:
+    if not ClaimLeases(db, now).reminder_has_room(batch, worker):
         return None
     activity_values = [
         terminal_at,

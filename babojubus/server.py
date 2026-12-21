@@ -20,6 +20,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
+from . import _work_protocol
 from ._dispatch_target import Destination
 from ._encoding import (
     MAX_TASK_BYTES,
@@ -42,12 +43,12 @@ from .queue import (
     Instruction,
     Queue,
     Result,
-    admit_batch,
+    TaskAdmissionError,
+    admit_task_documents,
 )
 from .task_snapshot import (
     MAX_ARTIFACT_READ_BYTES,
     Task,
-    parse_task_json,
 )
 
 
@@ -280,16 +281,6 @@ def hub_node_routes(nodes: HubNodes) -> list[Route]:
     ]
 
 
-_WORK_PATHS = {
-    "profiles": "/hub/v1/work/profiles",
-    "submit": "/hub/v1/work/submit",
-    "status": "/hub/v1/work/status",
-    "ring": "/hub/v1/work/ring",
-    "instruction": "/hub/v1/work/instruction",
-    "reassign": "/hub/v1/work/reassign",
-}
-
-
 class _WorkRequestError(Exception):
     def __init__(self, status: int, code: str, message: str):
         self.status = status
@@ -435,6 +426,19 @@ def hub_work_routes(parts, config: Config, *, wake=None) -> list[Route]:
         except Exception:
             pass
 
+    async def acknowledge(operation: str, notification_ids: list[str], *, batch_id=None):
+        receipts = [await receipt(item) for item in notification_ids]
+        if operation == "submit":
+            result = _work_protocol.submission_reply(batch_id, receipts[0])
+        elif operation == "ring":
+            result = receipts[0]
+        elif operation in ("instruction", "reassign"):
+            result = _work_protocol.change_reply(receipts)
+        else:
+            raise ValueError("Unknown work acknowledgement operation.")
+        await wake_delivery()
+        return result
+
     async def handle(request: Request, operation: str) -> JSONResponse:
         rejected = host_error(request)
         if rejected is not None:
@@ -450,16 +454,10 @@ def hub_work_routes(parts, config: Config, *, wake=None) -> list[Route]:
             return _work_json_error(500, "HUB_ERROR", "Hub request failed.")
         try:
             document = await _read_work_body(request)
-            expected_fields = {
-                "profiles": set(),
-                "submit": {"batch_id", "worker", "channel", "tasks"},
-                "status": {"batch_id"},
-                "ring": {"batch_id", "worker", "request_id", "channel"},
-                "instruction": {"task_id", "request_id", "instruction"},
-                "reassign": {"task_id", "request_id", "worker"},
-            }[operation]
-            if set(document) != expected_fields | {"destination"}:
-                raise _WorkRequestError(400, "INVALID_REQUEST", "Invalid request fields.")
+            try:
+                _work_protocol.check_fields(operation, document, enveloped=True)
+            except ValueError:
+                raise _WorkRequestError(400, "INVALID_REQUEST", "Invalid request fields.") from None
             _check_work_destination(document, principal, nodes)
             if operation == "profiles":
                 try:
@@ -475,26 +473,30 @@ def hub_work_routes(parts, config: Config, *, wake=None) -> list[Route]:
                 raw_tasks = document["tasks"]
                 if not isinstance(raw_tasks, list) or not 1 <= len(raw_tasks) <= MAX_BATCH_TASKS:
                     raise _WorkRequestError(400, "INVALID_TASK", "A batch must contain 1–6 tasks.")
-                tasks: list[Task] = []
-                for raw_task in raw_tasks:
-                    if not bounded_utf8(raw_task, max_bytes=MAX_TASK_BYTES):
-                        raise _WorkRequestError(400, "INVALID_TASK", "Invalid task payload.")
-                    try:
-                        tasks.append(parse_task_json(raw_task))
-                    except (ValueError, UnicodeError, RecursionError):
-                        raise _WorkRequestError(400, "INVALID_TASK", "Invalid task payload.") from None
+
+                def bounded_task_documents():
+                    for raw_task in raw_tasks:
+                        if not bounded_utf8(raw_task, max_bytes=MAX_TASK_BYTES):
+                            raise _WorkRequestError(400, "INVALID_TASK", "Invalid task payload.")
+                        yield raw_task
+
                 try:
-                    admitted = admit_batch(batch_id, tasks)
-                except BridgeRejection as error:
-                    raise _WorkRequestError(
-                        400, _work_rejection_code(error), str(error),
-                    ) from None
+                    admitted = admit_task_documents(batch_id, bounded_task_documents())
+                except TaskAdmissionError as failure:
+                    if failure.stage == "parse":
+                        raise _WorkRequestError(
+                            400, "INVALID_TASK", "Invalid task payload.",
+                        ) from None
+                    if isinstance(failure.cause, BridgeRejection):
+                        raise _WorkRequestError(
+                            400, _work_rejection_code(failure.cause), str(failure.cause),
+                        ) from None
+                    raise failure.cause from None
                 notification_id = await asyncio.to_thread(
                     queue.enqueue_admitted, admitted, worker, channel,
                     validate_worker=config.worker,
                 )
-                result = {"batch_id": batch_id, "notification": await receipt(notification_id)}
-                await wake_delivery()
+                result = await acknowledge("submit", [notification_id], batch_id=batch_id)
                 return JSONResponse(
                     result, headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
                 )
@@ -513,8 +515,7 @@ def hub_work_routes(parts, config: Config, *, wake=None) -> list[Route]:
                     queue.ring, batch_id, worker, request_id, channel,
                     validate_worker=config.worker,
                 )
-                result = await receipt(notification_id)
-                await wake_delivery()
+                result = await acknowledge("ring", [notification_id])
                 return JSONResponse(
                     result, headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
                 )
@@ -534,8 +535,7 @@ def hub_work_routes(parts, config: Config, *, wake=None) -> list[Route]:
                     queue.change, task_id, request_id, "reassign", worker,
                     validate_worker=config.worker,
                 )
-            result = {"notifications": [await receipt(item) for item in notification_ids]}
-            await wake_delivery()
+            result = await acknowledge(operation, notification_ids)
             return JSONResponse(
                 result, headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
             )
@@ -556,8 +556,8 @@ def hub_work_routes(parts, config: Config, *, wake=None) -> list[Route]:
         return call
 
     return [
-        Route(_WORK_PATHS[name], endpoint(name), methods=["POST"])
-        for name in _WORK_PATHS
+        Route(_work_protocol.WORK_PATHS[name], endpoint(name), methods=["POST"])
+        for name in _work_protocol.WORK_PATHS
     ]
 
 

@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from mcp import Client, StdioServerParameters
 
+from babojubus import _notifications
 from babojubus._storage import _Store
 from babojubus.config import Config
 from babojubus.dispatcher import Dispatcher
@@ -534,6 +535,73 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reopened.status("exception"), snapshot)
         with self.assertRaisesRegex(ValueError, "claim is invalid"):
             reopened.get_task("dot", task_id, claim["claim_token"])
+
+    async def test_reserve_failure_rolls_back_every_mutation_before_delivery(self):
+        await self.submit("seed")
+        claim, = self.queue.claim("dot", 1, "seed")
+        before = self.dispatcher.batch_status("seed")
+        operations = (
+            ("fresh", lambda: self.dispatcher.batch_send(
+                "fresh", "dot", [TASK], channel="none",
+            )),
+            ("seed", lambda: self.dispatcher.ring_doorbell(
+                "seed", "dot", "ring-fail", channel="none",
+            )),
+            ("seed", lambda: self.dispatcher.add_instruction(
+                claim["task_id"], "instr-fail", "More guidance.",
+            )),
+            ("seed", lambda: self.dispatcher.reassign_task(
+                claim["task_id"], "move-fail", "other",
+            )),
+        )
+        with patch.object(self.dispatcher.doorbell, "deliver", new_callable=AsyncMock) as deliver:
+            for batch, operation in operations:
+                with self.subTest(operation=batch), patch.object(
+                    _notifications, "reserve",
+                    side_effect=sqlite3.OperationalError("reserve failed"),
+                ):
+                    with self.assertRaisesRegex(sqlite3.OperationalError, "reserve failed"):
+                        await operation()
+                if batch == "fresh":
+                    with self.assertRaisesRegex(ValueError, "Unknown batch"):
+                        self.dispatcher.batch_status("fresh")
+                else:
+                    self.assertEqual(self.dispatcher.batch_status("seed"), before)
+            deliver.assert_not_awaited()
+        self.assertEqual(
+            self.queue.get_task("dot", claim["task_id"], claim["claim_token"])["revision"], 1,
+        )
+
+    async def test_failed_delivery_replay_on_reopened_store_keeps_notice_and_attempt_count(self):
+        callback = ScriptedCallback(delivery=lambda *_: (400, b""))
+        events = EventSubscriptions(self.store, clock=self.clock, callback=callback)
+        await events.subscribe("dot", url=URL, secret=signing_secret())
+        dispatcher = self.open_dispatcher(self.store, self.queue, self.config, events=events)
+        second = TASK.model_copy(update={"project": "Second"})
+        first = await dispatcher.batch_send(
+            "committed", "dot", [TASK, second], channel="events",
+        )
+        self.assertEqual(first["notification"]["state"], "failed")
+
+        reopened_store = _Store(self.config.database)
+        reopened_events = EventSubscriptions(reopened_store, clock=self.clock, callback=callback)
+        reopened = self.open_dispatcher(
+            reopened_store, Queue(reopened_store, 1800, clock=self.clock), self.config,
+            events=reopened_events,
+        )
+        with patch.object(_notifications, "reserve", side_effect=AssertionError("new reservation")):
+            replay = await reopened.batch_send(
+                "committed", "dot", [TASK, second], channel="events",
+            )
+        self.assertEqual(replay, first)
+        snapshot = reopened.batch_status("committed")
+        self.assertEqual(
+            [task["task_id"] for task in snapshot["tasks"]],
+            ["committed:1", "committed:2"],
+        )
+        self.assertEqual(len(snapshot["notifications"]), 1)
+        self.assertEqual(len(snapshot["notifications"][0]["attempts"]), 1)
+        self.assertEqual(len([call for call in callback.calls if not call[-1]]), 1)
 
     async def test_status_snapshot_and_wait(self):
         await self.submit()

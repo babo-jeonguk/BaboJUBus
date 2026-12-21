@@ -9,6 +9,7 @@ from typing import Any, Literal, NotRequired, Protocol, TypedDict
 
 from . import _hub_status
 from . import _notifications as _notifications
+from ._claim_leases import MAX_ACTIVE_CLAIMS, ClaimLeases
 from ._encoding import encoded as encoded
 from ._hub_replay import DispatcherReplay, batch_ref
 from ._hub_storage import DEFAULT_COMPLETED_RETENTION
@@ -92,6 +93,46 @@ def validate_batch_submission(batch_id: str, tasks: list[Task]) -> list[dict[str
     return [payload for payload, _ in _validated_v2_payloads(batch_id, tasks)]
 
 
+AdmissionStage = Literal["parse", "freeze"]
+
+
+class TaskAdmissionError(ValueError):
+    """Stage-tagged raw task admission failure for adapter-specific translation."""
+
+    def __init__(self, stage: AdmissionStage, cause: BaseException):
+        self.stage = stage
+        self.cause = cause
+        super().__init__(str(cause))
+
+
+def admit_submitted_tasks(batch_id: str, tasks: list[Task]) -> AdmittedBatch:
+    """Validate every Task type, then every v2 version, then admit the batch."""
+    if any(not isinstance(task, Task) for task in tasks):
+        raise BridgeRejection("Expected Task instances.")
+    if any(getattr(task, "task_version", None) != 2 for task in tasks):
+        raise BridgeRejection(LEGACY_TASK_ERROR)
+    return admit_batch(batch_id, tasks)
+
+
+def admit_task_documents(batch_id: str, documents) -> AdmittedBatch:
+    """Strictly parse ordered raw task documents, then use the same freeze path."""
+    tasks: list[Task] = []
+    documents = iter(documents)
+    while True:
+        try:
+            document = next(documents)
+        except StopIteration:
+            break
+        try:
+            tasks.append(parse_task_json(document))
+        except (ValueError, UnicodeError, RecursionError) as error:
+            raise TaskAdmissionError("parse", error) from error
+    try:
+        return admit_batch(batch_id, tasks)
+    except (ValueError, BridgeRejection) as error:
+        raise TaskAdmissionError("freeze", error) from error
+
+
 class Claim(TypedDict):
     task_id: str
     batch_id: str
@@ -169,13 +210,11 @@ class _Claims:
         self._now = now
         self._lease_seconds = lease_seconds
         self._records = records
+        self._leases = ClaimLeases(db, now)
 
     def acquire(self, worker: str, limit: int, batch: str | None) -> list[Claim]:
-        self._expire(worker)
-        active = self._db.execute(
-            "SELECT count(*) FROM tasks WHERE worker = ? AND state = 'claimed'", (worker,)
-        ).fetchone()[0]
-        available = min(limit, max(0, Parallelism - active))
+        self._leases.expire(worker=worker)
+        available = min(limit, self._leases.available(worker))
         if available == 0:
             return []
         rows = self._db.execute(
@@ -208,9 +247,9 @@ class _Claims:
 
     def status(self, batch: str, *, expire_all: bool = True) -> list[TaskStatus]:
         if expire_all:
-            self._expire()
+            self._leases.expire()
         else:
-            self._expire(batch=batch)
+            self._leases.expire(batch=batch)
         tasks = []
         for row in self._db.execute(
             """SELECT id AS task_id, worker, state, revision, claimed_at, lease_until, progress, result
@@ -229,14 +268,6 @@ class _Claims:
                 result=result,
             ))
         return tasks
-
-    def _expire(self, worker: str | None = None, batch: str | None = None) -> None:
-        self._db.execute(
-            """UPDATE tasks SET state = 'queued', claim_token = NULL, lease_until = NULL, progress = NULL
-               WHERE state = 'claimed' AND lease_until <= ?
-                 AND (? IS NULL OR worker = ?) AND (? IS NULL OR batch = ?)""",
-            (self._now, worker, worker, batch, batch),
-        )
 
     def read(self, worker: str, task_id: str, token: str) -> TaskView:
         task, payload = self._owned(worker, task_id, token)
@@ -353,7 +384,7 @@ class _Claims:
         raise BridgeRejection("Task claim is invalid, reassigned, expired, or already finished.")
 
     def _live(self, task: sqlite3.Row) -> bool:
-        return task["state"] == "claimed" and task["lease_until"] > self._now
+        return self._leases.is_live(task)
 
 
 class _DispatcherCore:
@@ -453,8 +484,8 @@ class Queue(_DispatcherCore):
         super().__init__(store, lease_seconds, clock=clock)
 
     def claim(self, worker: str, limit: int, batch: str | None = None) -> list[Claim]:
-        if not 1 <= limit <= Parallelism:
-            raise BridgeRejection("Claim 1–6 tasks at a time.")
+        if not 1 <= limit <= MAX_ACTIVE_CLAIMS:
+            raise BridgeRejection(f"Claim 1–{MAX_ACTIVE_CLAIMS} tasks at a time.")
         with self._store.transaction() as db:
             now = int(self._clock())
             self._store.prune_completed_in(db, now, limit=20)

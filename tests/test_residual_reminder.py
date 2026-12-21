@@ -400,6 +400,67 @@ class ResidualReminderTests(unittest.IsolatedAsyncioTestCase):
             ["new", "manual"],
         )
 
+    async def test_scan_deadline_boundaries_match_logical_queued_claims(self):
+        for offset in (-1, 0, 1):
+            with self.subTest(offset=offset):
+                batch = f"scan-boundary-{offset}"
+                self.now += 1000
+                base = self.now
+                await self.accepted_batch(batch, 2)
+                self.now = base + 10
+                ref = self.batch_ref(batch)
+                self.complete_one(ref, run_reference=f"run-boundary-{offset}")
+                remaining, = self.worker.claim("dot", 1, ref)
+                self.now = remaining["lease_until"] + offset
+                receipts = await self.scanner.scan_once()
+                if offset < 0:
+                    self.assertEqual(receipts, [])
+                    self.assertEqual(
+                        [item["kind"] for item in self.notifications(batch)], ["new"],
+                    )
+                    self.worker.submit(
+                        "dot", remaining["task_id"], remaining["claim_token"], remaining["revision"],
+                        Result(
+                            outcome="completed", body="Done.", model=remaining["model"],
+                            effort=remaining["effort"], run_reference=f"run-finish-{offset}",
+                        ),
+                    )
+                else:
+                    self.assertEqual([receipt["state"] for receipt in receipts], ["accepted"])
+                    self.assertEqual(
+                        [item["kind"] for item in self.notifications(batch)],
+                        ["new", "manual"],
+                    )
+
+    async def test_expired_claim_scan_observation_is_read_only(self):
+        await self.accepted_batch("read-only", 2)
+        ref = self.batch_ref("read-only")
+        self.now += 10
+        self.complete_one(ref, run_reference="run-readonly")
+        claim, = self.worker.claim("dot", 1, ref)
+        self.now = claim["lease_until"]
+        query = (
+            "SELECT state, claim_token, claimed_at, lease_until, progress FROM tasks WHERE id = ?"
+        )
+        with self.store.transaction(read_only=True) as db:
+            before = tuple(db.execute(query, (claim["task_id"],)).fetchone())
+            notices_before = db.execute(
+                "SELECT COUNT(*) FROM notifications WHERE batch = ?", (ref,),
+            ).fetchone()[0]
+            deliveries_before = db.execute("SELECT COUNT(*) FROM deliveries").fetchone()[0]
+        observer = ResidualReminderScanner(
+            self.store, self.doorbell, clock=self.clock, worker_registered=lambda worker: False,
+        )
+        self.assertEqual(await observer.scan_once(), [])
+        with self.store.transaction(read_only=True) as db:
+            after = tuple(db.execute(query, (claim["task_id"],)).fetchone())
+            notices_after = db.execute(
+                "SELECT COUNT(*) FROM notifications WHERE batch = ?", (ref,),
+            ).fetchone()[0]
+            deliveries_after = db.execute("SELECT COUNT(*) FROM deliveries").fetchone()[0]
+        self.assertEqual(after, before)
+        self.assertEqual((notices_after, deliveries_after), (notices_before, deliveries_before))
+
     async def test_requires_worker_capacity(self):
         await self.prepare_eligible("capacity")
         other_batches = []
@@ -437,7 +498,14 @@ class ResidualReminderTests(unittest.IsolatedAsyncioTestCase):
     async def test_requires_both_terminal_and_queued_tasks(self):
         await self.accepted_batch("no-completion", 2)
         self.now += RESIDUAL_REMINDER_IDLE_SECONDS
-        self.assertEqual(await self.scanner.scan_once(), [])
+        with patch(
+            "babojubus._notifications.ClaimLeases.reminder_has_room",
+            side_effect=AssertionError("worker capacity scan before terminal check"),
+        ):
+            self.assertEqual(await self.scanner.scan_once(), [])
+        self.assertEqual(
+            [item["kind"] for item in self.notifications("no-completion")], ["new"],
+        )
 
         await self.subscribe()
         await self.accepted_batch("no-residual", 1)
