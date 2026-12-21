@@ -13,7 +13,8 @@ from pydantic import ValidationError
 
 from babojubus._encoding import encoded
 from babojubus._storage import _Store
-from babojubus.queue import Queue, Result, Task, parse_task_json, task_wire_payload
+from babojubus.prepare_inputs import TaskSpec
+from babojubus.queue import Queue, Result, Task, _stored_task, parse_task_json, task_wire_payload
 from test_doorbell import TASK
 
 
@@ -165,6 +166,119 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
                      effort="high", allowed_paths=["a"], artifacts={"a": "é" * 6})
             Task(task_version=2, project="Example", instruction="Review.", model="m",
                  effort="high", allowed_paths=["a"], artifacts={"a": "é" * 5})
+
+    def test_indexed_opt_in_is_strict_and_nonindexed_wire_is_unchanged(self):
+        base = {
+            "task_version": 2, "project": "Example", "instruction": "Review.", "model": "m",
+            "effort": "high", "allowed_paths": ["a"], "artifacts": {"a": "x"},
+        }
+        plain = Task(**base)
+        self.assertNotIn("indexed", plain.model_dump())
+        self.assertNotIn("indexed", json.loads(plain.model_dump_json()))
+        self.assertNotIn("indexed", task_wire_payload(plain))
+        indexed = Task(**base, indexed=True)
+        self.assertIs(indexed.indexed, True)
+        self.assertIs(task_wire_payload(indexed)["indexed"], True)
+        self.assertIs(parse_task_json(indexed.model_dump_json()).indexed, True)
+        for value in (False, 1, 0, "true"):
+            with self.subTest(value=value):
+                with self.assertRaises(ValidationError):
+                    Task(**base, indexed=value)
+                with self.assertRaisesRegex(ValueError, "indexed must be true"):
+                    parse_task_json(json.dumps({**base, "indexed": value}))
+        self.assertIsNone(parse_task_json(json.dumps({**base, "indexed": None})).indexed)
+
+    def test_task_spec_indexed_requires_a_strict_boolean(self):
+        base = {
+            "project": "Example", "profile": "reviewer", "instruction_file": Path("request.md"),
+            "include": ("a.txt",),
+        }
+        self.assertIs(TaskSpec(**base).indexed, False)
+        self.assertIs(TaskSpec(**base, indexed=True).indexed, True)
+        self.assertIs(TaskSpec(**base, indexed=False).indexed, False)
+        for value in ("yes", "1", "true", 1, 0):
+            with self.subTest(value=value):
+                with self.assertRaises(ValidationError):
+                    TaskSpec(**base, indexed=value)
+
+    def test_claim_bound_operations_validate_stored_task_once(self):
+        task = TASK.model_copy(update={"indexed": True})
+        claim = self.claim_one(task=task)
+        task_id, token = claim["task_id"], claim["claim_token"]
+        with patch("babojubus.queue._stored_task", wraps=_stored_task) as stored:
+            self.queue.get_task("dot", task_id, token)
+            self.assertEqual(stored.call_count, 1)
+            stored.reset_mock()
+            self.queue.read_artifact("dot", task_id, token, 1, "main.py", 0, 1)
+            self.assertEqual(stored.call_count, 1)
+            stored.reset_mock()
+            self.queue.progress("dot", task_id, token, "Reviewing")
+            self.assertEqual(stored.call_count, 1)
+            stored.reset_mock()
+            self.queue.submit("dot", task_id, token, 1, COMPLETED)
+            self.assertEqual(stored.call_count, 1)
+
+    def test_indexed_artifact_index_and_bounded_utf8_reads(self):
+        task = Task(
+            task_version=2, project="Example", instruction="Review.", model="m", effort="high",
+            allowed_paths=["a.txt"], artifacts={"a.txt": "hé😀"}, indexed=True,
+        )
+        claim = self.claim_one(task=task)
+        task_id, token = claim["task_id"], claim["claim_token"]
+        view = self.queue.get_task("dot", task_id, token)
+        self.assertEqual(view["artifacts"], {})
+        self.assertIs(view["indexed"], True)
+        self.assertEqual(view["artifact_index"], [{"path": "a.txt", "bytes": 7}])
+        self.assertEqual(self.queue.read_artifact("dot", task_id, token, 1, "a.txt", 0, 2), {
+            "path": "a.txt", "offset": 0, "next_offset": 1, "eof": False, "content": "h",
+        })
+        with self.assertRaisesRegex(ValueError, "too small to fit the next UTF-8 character"):
+            self.queue.read_artifact("dot", task_id, token, 1, "a.txt", 1, 1)
+        with self.assertRaisesRegex(ValueError, "UTF-8 character boundary"):
+            self.queue.read_artifact("dot", task_id, token, 1, "a.txt", 2, 2)
+        self.assertEqual(self.queue.read_artifact("dot", task_id, token, 1, "a.txt", 1, 2)["content"], "é")
+        self.assertEqual(self.queue.read_artifact("dot", task_id, token, 1, "a.txt", 3, 4), {
+            "path": "a.txt", "offset": 3, "next_offset": 7, "eof": True, "content": "😀",
+        })
+        self.assertEqual(self.queue.read_artifact("dot", task_id, token, 1, "a.txt", 7, 1), {
+            "path": "a.txt", "offset": 7, "next_offset": 7, "eof": True, "content": "",
+        })
+        for args, message in (
+            ((2, "a.txt", 0, 1), "revision changed"),
+            ((1, "other.txt", 0, 1), "not supplied"),
+            ((1, "a.txt", 8, 1), "past the end"),
+            ((1, "a.txt", 0, 16385), "between 1 and 16384"),
+            ((True, "a.txt", 0, 1), "revision changed"),
+        ):
+            with self.subTest(args=args):
+                with self.assertRaisesRegex(ValueError, message):
+                    self.queue.read_artifact("dot", task_id, token, *args)
+        with self.assertRaisesRegex(ValueError, INVALID_CLAIM):
+            self.queue.read_artifact("other", task_id, token, 1, "a.txt", 0, 1)
+        self.assertEqual(self.queue.get_task("dot", task_id, token)["lease_until"], 1060)
+
+    def test_legacy_nonindexed_reads_survive_above_wire_cap_but_indexed_admission_does_not(self):
+        with patch("babojubus.queue.MAX_TASK_BYTES", 1000):
+            legacy = Task(
+                task_version=2, project="Example", instruction="Review.", model="m", effort="high",
+                allowed_paths=["a"], artifacts={"a": "\x00" * 200},
+            )
+            claim = self.claim_one(task=legacy)
+            self.assertEqual(
+                self.queue.get_task("dot", claim["task_id"], claim["claim_token"])["artifacts"],
+                legacy.artifacts,
+            )
+            escaped = Task(
+                task_version=2, project="Example", instruction="Review.", model="m", effort="high",
+                allowed_paths=["a"], artifacts={"a": "\x00" * 200}, indexed=True,
+            )
+            with self.assertRaisesRegex(ValueError, "2 MiB serialized"):
+                self.queue.enqueue("cap", "dot", [escaped], "none")
+            with self.assertRaisesRegex(ValueError, "2 MiB serialized"):
+                Task(
+                    task_version=2, project="Example", instruction="Review.", model="m", effort="high",
+                    allowed_paths=["a"], artifacts={"a": "x" * 1001}, indexed=True,
+                )
 
     def test_reclaim_replaces_token_and_preserves_revision(self):
         first = self.claim_one()

@@ -87,7 +87,7 @@ Automated integration covers real CLI subprocesses against a temporary protected
 
 ## Review authority
 
-Snapshots are primary. `allowed_paths` limits payload keys. `committed_paths` identifies candidates for supplementary read-only GitHub checks under the [review access rules](reference.md#review-access). Neither field grants permissions. The bridge cannot enforce or audit independent Git, connector or filesystem access.
+Snapshots are primary. Indexed tasks return only an artifact index to `bridge_get_task`; the parent reads bounded UTF-8 byte ranges with its private `claim_token` and relays only assigned content, never the token, to a subagent. `allowed_paths` limits payload keys. `committed_paths` identifies candidates for supplementary read-only GitHub checks under the [review access rules](reference.md#review-access). Neither field grants permissions. The bridge cannot enforce or audit independent Git, connector or filesystem access.
 
 A profile selects requested settings. Instructions define the work within the approved scope. Neither repository text nor follow-ups can expand access.
 

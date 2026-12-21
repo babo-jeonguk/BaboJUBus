@@ -6,7 +6,7 @@ from pathlib import Path
 from pydantic import TypeAdapter
 
 from . import bounded_capture, bounded_file
-from ._encoding import MAX_TASK_BYTES
+from ._encoding import MAX_TASK_BYTES, encoded
 from .bounded_capture import MAX_GIT_STDERR_BYTES as MAX_GIT_STDERR_BYTES
 from ._task_selection import resolve_batch_selections
 from .model_catalog import ModelCatalog
@@ -27,12 +27,14 @@ from .queue import (
     Instruction,
     Parallelism,
     Task,
+    task_wire_payload,
 )
 
 
 POSIX = os.name == "posix"
 _DIFF_MISMATCH = "Git diff did not match the selected regular files."
 _ARTIFACT_BUDGET_ERROR = "Keep the task's text artifacts within 512 KiB."
+_INDEXED_BUDGET_ERROR = "Task exceeds the 2 MiB serialized limit."
 MAX_INSTRUCTION_CHARS = 16000
 MAX_INSTRUCTION_BYTES = MAX_INSTRUCTION_CHARS * 4
 MAX_GIT_METADATA_BYTES = 2 * 1024 * 1024
@@ -40,16 +42,17 @@ _instruction_adapter = TypeAdapter(Instruction)
 
 
 class _ArtifactBudget:
-    def __init__(self, limit: int | None = None):
+    def __init__(self, limit: int | None = None, error: str = _ARTIFACT_BUDGET_ERROR):
         self.remaining = MAX_ARTIFACT_BYTES if limit is None else limit
+        self.error = error
 
     def consume(self, size: int) -> None:
         if size > self.remaining:
-            raise ValueError(_ARTIFACT_BUDGET_ERROR)
+            raise ValueError(self.error)
         self.remaining -= size
 
     def read_text(self, path: Path) -> str:
-        data = bounded_file.read_bytes(path, self.remaining, _ARTIFACT_BUDGET_ERROR)
+        data = bounded_file.read_bytes(path, self.remaining, self.error)
         text = data.decode("utf-8")
         self.remaining -= len(data)
         return text
@@ -129,7 +132,7 @@ class _PinnedSource:
         if oid not in self._blobs:
             data = self._git(
                 "cat-file", "blob", oid.decode("ascii"),
-                max_stdout=budget.remaining, stdout_message=_ARTIFACT_BUDGET_ERROR,
+                max_stdout=budget.remaining, stdout_message=budget.error,
             )
             self._blobs[oid] = (data.decode("utf-8"), len(data))
         content, size = self._blobs[oid]
@@ -165,7 +168,7 @@ class _PinnedSource:
         raw_diff = self._git(
             "diff", "--patch-with-raw", "-z", "--no-abbrev", "--no-renames", "--no-ext-diff", "--no-textconv",
             "--no-color", "--no-relative", "--src-prefix=a/", "--dst-prefix=b/", self._base, self._head, "--", *includes,
-            max_stdout=budget.remaining + raw_overhead, stdout_message=_ARTIFACT_BUDGET_ERROR,
+            max_stdout=budget.remaining + raw_overhead, stdout_message=budget.error,
         )
         patch = _selected_patch(raw_diff, expected)
         preamble = f"Base commit {self._base}\nHead commit {self._head}\n"
@@ -202,7 +205,10 @@ def prepare_tasks(
     pinned = _PinnedSource(source)
     tasks = []
     for spec, selection, instruction in inputs:
-        budget = _ArtifactBudget()
+        budget = (
+            _ArtifactBudget(MAX_TASK_BYTES, _INDEXED_BUDGET_ERROR)
+            if spec.indexed else _ArtifactBudget()
+        )
         artifacts = pinned.artifacts(spec.include, budget)
         for attachment in spec.artifacts:
             artifacts[attachment.path] = budget.read_text(attachment.file)
@@ -213,7 +219,12 @@ def prepare_tasks(
         }
         if selection.profile_id is not None:
             kwargs["profile_id"] = selection.profile_id
-        tasks.append(Task(**kwargs))
+        if spec.indexed:
+            kwargs["indexed"] = True
+        task = Task(**kwargs)
+        if spec.indexed and len(encoded(task_wire_payload(task)).encode("utf-8")) > MAX_TASK_BYTES:
+            raise ValueError(_INDEXED_BUDGET_ERROR)
+        tasks.append(task)
     return tuple(tasks)
 
 
@@ -225,10 +236,11 @@ def prepare_task(
     profiles_file: str | os.PathLike[str] | None = None,
     config: str | os.PathLike[str] | None = None,
     catalog: ModelCatalog | None = None,
+    indexed: bool = False,
 ) -> Task:
     selectors = selector_fields(profile, model, effort)
     source = git_source(repo, at=at, base=base, head=head)
-    spec = single_spec(project, instruction, includes, attachments, selectors)
+    spec = single_spec(project, instruction, includes, attachments, selectors, indexed=indexed)
     task, = prepare_tasks(
         source, (spec,), profiles_file=profiles_file, config=config, catalog=catalog,
     )

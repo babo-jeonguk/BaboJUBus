@@ -3,6 +3,7 @@ import re
 import sqlite3
 import uuid
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import Literal, Protocol, TypedDict, TypeVar
 
 from ._delivery import Notice, Outcome
@@ -24,6 +25,7 @@ _SAFE_DETAILS = frozenset({
     "MCP event destination failed validation.",
     "Notification delivery failed.",
     "Worker is not registered; notification failed.",
+    "Residual reminder canceled because the batch state changed.",
 })
 _SAFE_EXCEPTION_NAMES = frozenset({
     "OSError", "SSLError", "SMTPServerDisconnected", "SMTPDataError",
@@ -45,6 +47,9 @@ _NOTIFICATION_STATES = frozenset({"pending", "sending", "accepted", "failed", "u
 _DELIVERY_STATES = frozenset({"sending", "accepted", "failed", "uncertain", "disabled"})
 _TRANSPORTS = frozenset({"mcp-events", "smtp"})
 _MISSING_WORKER_DETAIL = "Worker is not registered; notification failed."
+_RESIDUAL_REMINDER_CANCELED_DETAIL = "Residual reminder canceled because the batch state changed."
+DRAIN_PAGE_SIZE = 100
+DRAIN_MAX_SENDS = 20
 
 
 def _safe_transport(transport: object) -> str:
@@ -111,6 +116,66 @@ def pending_ids(db: sqlite3.Connection, limit: int) -> list[str]:
             (limit,),
         )
     ]
+
+
+@dataclass
+class DrainCursor:
+    after_rowid: int = 0
+    cycle_max: int | None = None
+
+
+def next_drain_ids(
+    db: sqlite3.Connection, cursor: DrainCursor, *, wants: Callable[[sqlite3.Row], bool],
+    limit: int, page_size: int | None = None,
+) -> list[str]:
+    """Scan physical notification rows in bounded pages and return matching pending IDs."""
+    if page_size is None:
+        page_size = DRAIN_PAGE_SIZE
+
+    def fetch(bound: int) -> list[sqlite3.Row]:
+        return db.execute(
+            """SELECT rowid AS notice_rowid, id, batch, worker, kind, event, state
+               FROM notifications WHERE rowid > ? AND rowid <= ?
+               ORDER BY rowid LIMIT ?""",
+            (cursor.after_rowid, bound, page_size),
+        ).fetchall()
+
+    bound = cursor.cycle_max
+    if bound is None:
+        bound = db.execute("SELECT COALESCE(MAX(rowid), 0) FROM notifications").fetchone()[0]
+        cursor.cycle_max = bound
+    rows = fetch(bound)
+    if not rows and cursor.after_rowid != 0:
+        cursor.after_rowid = 0
+        cursor.cycle_max = None
+        bound = db.execute("SELECT COALESCE(MAX(rowid), 0) FROM notifications").fetchone()[0]
+        cursor.cycle_max = bound
+        rows = fetch(bound)
+    if not rows:
+        cursor.after_rowid = 0
+        cursor.cycle_max = None
+        return []
+
+    page_complete = len(rows) < page_size or rows[-1]["notice_rowid"] >= bound
+    selected: list[str] = []
+    last_examined = cursor.after_rowid
+    for row in rows:
+        last_examined = row["notice_rowid"]
+        if row["state"] == "pending" and wants(row):
+            selected.append(row["id"])
+            if len(selected) >= limit:
+                if page_complete and last_examined == rows[-1]["notice_rowid"]:
+                    cursor.after_rowid = 0
+                    cursor.cycle_max = None
+                else:
+                    cursor.after_rowid = last_examined
+                return selected
+    if page_complete:
+        cursor.after_rowid = 0
+        cursor.cycle_max = None
+    else:
+        cursor.after_rowid = last_examined
+    return selected
 
 
 def event_worker_id(db: sqlite3.Connection, event: str, worker: str) -> str | None:
@@ -204,8 +269,14 @@ class Delivery:
     async def deliver_once(
         self, notification_id: str, *, worker_for: Callable[[str], Worker],
         send_channels: Callable[[Notice, str, Worker, Attempt], Awaitable[tuple[str, str]]],
-    ) -> DeliveryReceipt:
-        claimed = await asyncio.to_thread(self._claim, notification_id, worker_for)
+        guard: Callable[[sqlite3.Connection, int, sqlite3.Row], bool] | None = None,
+        automatic: bool = False,
+    ) -> DeliveryReceipt | None:
+        claimed = await asyncio.to_thread(
+            self._claim, notification_id, worker_for, guard, automatic,
+        )
+        if claimed is None:
+            return None
         if not isinstance(claimed, tuple):
             return claimed
         notice, channel, worker = claimed
@@ -222,7 +293,9 @@ class Delivery:
 
     def _claim(
         self, notification_id: str, worker_for: Callable[[str], Worker],
-    ) -> tuple[Notice, str, Worker] | DeliveryReceipt:
+        guard: Callable[[sqlite3.Connection, int, sqlite3.Row], bool] | None = None,
+        automatic: bool = False,
+    ) -> tuple[Notice, str, Worker] | DeliveryReceipt | None:
         with self._store.transaction() as db:
             now = int(self._clock())
             row = db.execute("SELECT * FROM notifications WHERE id = ?", (notification_id,)).fetchone()
@@ -236,7 +309,22 @@ class Delivery:
                         "id": notification_id, "state": "disabled",
                         "detail": "Notification suppressed because the work expired.",
                     }
+            from . import residual_reminder
+            if residual_reminder.is_automatic_reminder(self._store, row) != automatic:
+                return None
             if row["state"] != "pending":
+                return _receipt(row)
+            if automatic and (guard is None or not guard(db, now, row)):
+                update = db.execute(
+                    """UPDATE notifications SET state = 'disabled', detail = ?, updated_at = ?
+                       WHERE id = ? AND state = 'pending'""",
+                    (_RESIDUAL_REMINDER_CANCELED_DETAIL, now, notification_id),
+                )
+                if update.rowcount != 1:
+                    raise RuntimeError("Expected a pending notification.")
+                row = db.execute(
+                    "SELECT id, state, detail FROM notifications WHERE id = ?", (notification_id,),
+                ).fetchone()
                 return _receipt(row)
             try:
                 worker = worker_for(row["worker"])

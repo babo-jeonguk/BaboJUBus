@@ -10,11 +10,20 @@ from json import JSONDecodeError
 from pathlib import PurePosixPath
 from typing import Annotated, Any, Final, Literal, NotRequired, Protocol, TypedDict
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, model_serializer, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    ValidationError,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 from . import _hub_status
 from . import _notifications as _notifications
-from ._encoding import encoded as encoded, load_unique_json
+from ._encoding import MAX_TASK_BYTES, encoded as encoded, load_unique_json
 from ._hub_replay import DispatcherReplay, batch_ref
 from ._hub_storage import DEFAULT_COMPLETED_RETENTION
 from ._hub_status import (
@@ -42,6 +51,7 @@ Parallelism = _hub_status.MAX_BATCH_TASKS
 LEGACY_TASK_ERROR: Final = "Legacy task format; prepare and approve a new v2 task."
 MAX_TASK_PATHS = 100
 MAX_ARTIFACT_BYTES: Final = 512 * 1024
+MAX_ARTIFACT_READ_BYTES: Final = 16 * 1024
 _UTF8_CHUNK_CHARS = 8192
 DIFF_ARTIFACT = ".dot-bridge/diff.patch"
 
@@ -74,7 +84,7 @@ class Task(BaseModel):
     )
     artifacts: dict[str, str] = Field(
         min_length=1, max_length=MAX_TASK_PATHS,
-        description="1–100 supplied untrusted primary review inputs keyed by allowed_paths; subset allowed, at most 512 KiB combined UTF-8.",
+        description="1–100 supplied untrusted primary review inputs keyed by allowed_paths; subset allowed, at most 512 KiB combined UTF-8, or within the 2 MiB serialized task limit when indexed is true.",
     )
     committed_paths: list[str] = Field(
         default_factory=list, max_length=MAX_TASK_PATHS,
@@ -84,6 +94,17 @@ class Task(BaseModel):
         default=None,
         description="Optional informational request-profile provenance resolved before approval; not a permission grant or execution evidence.",
     )
+    indexed: Literal[True] | None = Field(
+        default=None,
+        description="Opt-in to indexed artifact reads: get_task returns path/byte sizes and artifacts={} instead of raw content. Only explicit true is accepted.",
+    )
+
+    @field_validator("indexed", mode="before")
+    @classmethod
+    def reject_non_boolean_indexed(cls, value):
+        if value is not None and value is not True:
+            raise ValueError("indexed must be true when present.")
+        return value
 
     @model_validator(mode="before")
     @classmethod
@@ -124,7 +145,9 @@ class Task(BaseModel):
             for start in range(0, len(content), _UTF8_CHUNK_CHARS):
                 chunk = content[start:start + _UTF8_CHUNK_CHARS]
                 total_bytes += len(chunk.encode("utf-8"))
-                if total_bytes > MAX_ARTIFACT_BYTES:
+                if self.indexed is True and total_bytes > MAX_TASK_BYTES:
+                    raise ValueError("Task exceeds the 2 MiB serialized limit.")
+                if self.indexed is not True and total_bytes > MAX_ARTIFACT_BYTES:
                     raise ValueError("Keep the task's text artifacts within 512 KiB.")
         return self
 
@@ -133,6 +156,8 @@ class Task(BaseModel):
         data = handler(self)
         if self.profile_id is None:
             data.pop("profile_id", None)
+        if self.indexed is None:
+            data.pop("indexed", None)
         return data
 
 
@@ -141,6 +166,8 @@ def task_wire_payload(task: Task) -> dict[str, Any]:
     payload = task.model_dump()
     if payload.get("profile_id") is None:
         payload.pop("profile_id", None)
+    if payload.get("indexed") is None:
+        payload.pop("indexed", None)
     if not payload.get("committed_paths"):
         payload.pop("committed_paths", None)
     return payload
@@ -225,6 +252,8 @@ def _validated_v2_payloads(batch_id: str, tasks: list[Task]) -> Iterator[tuple[d
         validated = _stored_task(canonical_json)
         if validated.task_version != 2:
             raise BridgeRejection("Task wire version must be 2.")
+        if validated.indexed is True and len(canonical_json.encode("utf-8")) > MAX_TASK_BYTES:
+            raise BridgeRejection("Task payload exceeds the 2 MiB serialized limit.")
         yield payload, canonical_json
 
 
@@ -255,6 +284,19 @@ class _TaskUpdate(TypedDict):
     instruction: str
 
 
+class ArtifactIndexEntry(TypedDict):
+    path: str
+    bytes: int
+
+
+class ArtifactChunk(TypedDict):
+    path: str
+    offset: int
+    next_offset: int
+    eof: bool
+    content: str
+
+
 class TaskView(TypedDict):
     task_version: Literal[2]
     project: str
@@ -263,8 +305,10 @@ class TaskView(TypedDict):
     effort: EffortId
     allowed_paths: list[str]
     artifacts: dict[str, str]
+    artifact_index: NotRequired[list[ArtifactIndexEntry]]
     committed_paths: list[str]
     profile_id: NotRequired[str]
+    indexed: NotRequired[Literal[True]]
     task_id: str
     batch_id: str
     revision: int
@@ -382,7 +426,7 @@ class _Claims:
         )
 
     def read(self, worker: str, task_id: str, token: str) -> TaskView:
-        task = self._owned(worker, task_id, token)
+        task, payload = self._owned(worker, task_id, token)
         instructions = [
             _TaskUpdate(
                 revision=row["revision"],
@@ -394,7 +438,7 @@ class _Claims:
                 (task_id,),
             )
         ]
-        payload = _stored_task(self._records.open_task_payload(task_id, task["payload"]))
+        indexed = payload.indexed is True
         view: TaskView = {
             "task_version": payload.task_version,
             "project": payload.project,
@@ -402,17 +446,58 @@ class _Claims:
             "model": payload.model,
             "effort": payload.effort,
             "allowed_paths": list(payload.allowed_paths),
-            "artifacts": dict(payload.artifacts),
+            "artifacts": {} if indexed else dict(payload.artifacts),
             "committed_paths": list(payload.committed_paths),
             "task_id": task_id, "batch_id": task["batch"],
             "revision": task["revision"], "lease_until": task["lease_until"], "updates": instructions,
         }
         if payload.profile_id is not None:
             view["profile_id"] = payload.profile_id
+        if indexed:
+            view["indexed"] = True
+            view["artifact_index"] = [
+                {"path": path, "bytes": len(content.encode("utf-8"))}
+                for path, content in payload.artifacts.items()
+            ]
         return view
 
+    def read_artifact(
+        self, worker: str, task_id: str, token: str, revision: int,
+        path: str, offset: int, limit: int,
+    ) -> ArtifactChunk:
+        task, payload = self._owned(worker, task_id, token)
+        if type(revision) is not int or revision != task["revision"]:
+            raise BridgeRejection("Task revision changed. Read the task again and incorporate the latest instructions.")
+        if not isinstance(path, str):
+            raise BridgeRejection("Artifact path must be an exact supplied path.")
+        if type(offset) is not int or offset < 0:
+            raise BridgeRejection("Artifact offset must be a non-negative integer.")
+        if type(limit) is not int or not 1 <= limit <= MAX_ARTIFACT_READ_BYTES:
+            raise BridgeRejection("Artifact limit must be between 1 and 16384 bytes.")
+        if payload.indexed is not True:
+            raise BridgeRejection("Artifact reads require an indexed task.")
+        if path not in payload.artifacts:
+            raise BridgeRejection("Artifact path is not supplied by this task.")
+        data = payload.artifacts[path].encode("utf-8")
+        if offset > len(data):
+            raise BridgeRejection("Artifact offset is past the end of the artifact.")
+        if offset < len(data) and data[offset] & 0xC0 == 0x80:
+            raise BridgeRejection("Artifact offset must align to a UTF-8 character boundary.")
+        end = min(len(data), offset + limit)
+        while end < len(data) and data[end] & 0xC0 == 0x80:
+            end -= 1
+        if end == offset and offset < len(data):
+            raise BridgeRejection("Artifact limit is too small to fit the next UTF-8 character.")
+        return {
+            "path": path,
+            "offset": offset,
+            "next_offset": end,
+            "eof": end == len(data),
+            "content": data[offset:end].decode("utf-8"),
+        }
+
     def renew(self, worker: str, task_id: str, token: str, progress: str) -> ProgressReceipt:
-        task = self._owned(worker, task_id, token)
+        task, _payload = self._owned(worker, task_id, token)
         expiration = self._now + self._lease_seconds
         stored_progress = self._records.seal_task_progress(task_id, progress)
         self._db.execute(
@@ -422,7 +507,7 @@ class _Claims:
         return {"revision": task["revision"], "lease_until": expiration}
 
     def finish(self, worker: str, task_id: str, token: str, revision: int, result: Result) -> SubmitReceipt:
-        task = self._owned(worker, task_id, token, allow_terminal=True)
+        task, requested = self._owned(worker, task_id, token, allow_terminal=True)
         if revision != task["revision"]:
             raise BridgeRejection("Task revision changed. Read the task again and incorporate the latest instructions.")
         body = encoded(result.model_dump())
@@ -431,7 +516,6 @@ class _Claims:
             if body == existing:
                 return {"task_id": task_id, "state": task["state"]}
             raise BridgeRejection("A different result was already submitted.")
-        requested = _stored_task(self._records.open_task_payload(task_id, task["payload"]))
         matching = (
             result.model == requested.model
             and result.effort == requested.effort
@@ -463,7 +547,7 @@ class _Claims:
 
     def _owned(
         self, worker: str, task_id: str, token: str, *, allow_terminal: bool = False,
-    ) -> sqlite3.Row:
+    ) -> tuple[sqlite3.Row, Task]:
         task = self._db.execute(
             "SELECT * FROM tasks WHERE id = ? AND worker = ?",
             (task_id, worker),
@@ -480,8 +564,8 @@ class _Claims:
         ):
             # Every claim-bound operation, including progress renewal, must prove the stored
             # task is readable before mutating or renewing its lease.
-            _stored_task(self._records.open_task_payload(task_id, task["payload"]))
-            return task
+            payload = _stored_task(self._records.open_task_payload(task_id, task["payload"]))
+            return task, payload
         raise BridgeRejection("Task claim is invalid, reassigned, expired, or already finished.")
 
     def _live(self, task: sqlite3.Row) -> bool:
@@ -598,6 +682,17 @@ class Queue(_DispatcherCore):
             now = int(self._clock())
             records = self._store.accessor(db)
             return _Claims(db, now, self.lease_seconds, records).read(worker, task_id, claim_token)
+
+    def read_artifact(
+        self, worker: str, task_id: str, claim_token: str, revision: int,
+        path: str, offset: int, limit: int,
+    ) -> ArtifactChunk:
+        with self._store.transaction(read_only=True) as db:
+            now = int(self._clock())
+            records = self._store.accessor(db)
+            return _Claims(db, now, self.lease_seconds, records).read_artifact(
+                worker, task_id, claim_token, revision, path, offset, limit,
+            )
 
     def progress(self, worker: str, task_id: str, claim_token: str, progress: str) -> ProgressReceipt:
         with self._store.transaction() as db:

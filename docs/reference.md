@@ -200,9 +200,10 @@ For [one task](../README.md#quick-test) supply `--project`, one selector, `--ins
 | `--base A [--head B]` | Comparison with head defaulting to `HEAD`. Choose this or `--at`. |
 | `--include PATH` | Distinct literal paths to committed regular files. Unchanged files come from head. Deleted files appear in the patch. Directories, symlinks and submodules are excluded. |
 | `--artifact "PATH=FILE"` | Add a local UTF-8 attachment at a distinct relative destination. |
+| `--indexed` | Opt in to indexed artifact reads. `get_task` returns an `artifact_index` (exact path and UTF-8 byte size) with `artifacts={}`; the parent alone reads bounded UTF-8 byte ranges with `bridge_read_artifact`. Allows artifacts above 512 KiB. |
 | `--instruction-file` | UTF-8, 1–16,000 characters after trimming |
 
-Use normalized repository-relative POSIX paths without `..`, backslashes or control characters. Each task allows 100 paths and 512 KiB including attachments and the reserved `.dot-bridge/diff.patch` with both commit SHAs. A serialized workspace task must fit 2 MiB. Check the pins against the requested comparison.
+Use normalized repository-relative POSIX paths without `..`, backslashes or control characters. Each task allows 100 paths. By default artifacts are limited to 512 KiB combined, including attachments and the reserved `.dot-bridge/diff.patch` with both commit SHAs. With `--indexed` (or `"indexed": true` in a task spec), artifacts may exceed 512 KiB while the serialized v2 task still fits 2 MiB. A serialized workspace task must fit 2 MiB. Check the pins against the requested comparison.
 
 For 1–6 ordered tasks, use `--tasks-file` with `--output-workspace`. Share one worktree and source pair. Set per-task options only in the spec. Choose `profile` or `model` with optional `effort` per entry. Omit nulls and extra fields. Use unique keys. Relative instruction and attachment files resolve beside the spec.
 
@@ -404,7 +405,8 @@ Expired tasks show `expired` without a result. Unfinished tasks remain available
 | Tool | Purpose |
 | --- | --- |
 | `bridge_claim_tasks` | Lease up to 6 queued v2 tasks (optionally filtered by `batch_id`), subject to the 6-active-lease cap per worker. Non-idempotent: repeating a lost response can claim additional tasks. |
-| `bridge_get_task` | Read a live claim's v2 task: approved instruction, ordered updates, requested `model`/`effort`, optional informational `profile_id`, `allowed_paths`, `committed_paths`, supplied artifacts, `revision`, and lease expiry without renewing the lease. Missing artifacts are not permission to fetch them; connected GitHub reads are limited to `committed_paths` at the same repository and pinned commit SHAs. |
+| `bridge_get_task` | Read a live claim's v2 task: approved instruction, ordered updates, requested `model`/`effort`, optional informational `profile_id`, `allowed_paths`, `committed_paths`, supplied artifacts, `revision`, and lease expiry without renewing the lease. For indexed tasks, returns `indexed: true`, `artifact_index` entries with `path` and UTF-8 `bytes`, and `artifacts: {}` instead of raw content. Missing artifacts are not permission to fetch them; connected GitHub reads are limited to `committed_paths` at the same repository and pinned commit SHAs. |
+| `bridge_read_artifact` | For a live indexed claim at the reviewed `revision`, read an exact supplied `path`. `offset` and `limit` are UTF-8 byte counts; `limit` is 1–16384 bytes (16 KiB maximum) and offsets align to UTF-8 character boundaries. Without renewing the lease, returns `path`, `offset`, `next_offset` (the next byte offset, or unchanged at `eof`), `eof`, and `content`. The parent alone uses its `claim_token`; never share it with a subagent. |
 | `bridge_report_progress` | Replace progress text and renew the live claim lease by `lease_seconds`. Compare the returned `revision` against the reviewed revision. |
 | `bridge_submit_result` | Submit `completed`, `unverified`, or `blocked` for the reviewed `revision` (`body` up to 100,000 chars). Report run start, answer, sources used, conflicts or limits, and evidence verification separately in `body`. Identical `(claim_token, revision, result)` replays are idempotent. |
 
