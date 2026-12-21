@@ -2,16 +2,7 @@
 
 Send selected files from a Git repository to ChatGPT Dot for a read-only review or design check. Read the answer from your terminal or a local coding agent.
 
-## Choose a setup
-
-| Goal | Start here | Skill |
-| --- | --- | --- |
-| Keep the Dispatcher and Worker on one machine | [Install](#install), [connect Dot](#connect-chatgpt-dot) and [send a test](#quick-test) | `/setup-babojubus` |
-| Submit from another machine | [Install the CLI](#install) and [join an existing Hub](skills/setup-babojubus/references/remote.md) | `/setup-babojubus` |
-| Host one Worker for multiple nodes | [Deploy a fresh Hub](skills/setup-babojubus-hub/references/deploy.md) and [manage access](skills/setup-babojubus-hub/references/operations.md) | `/setup-babojubus-hub` |
-| Move existing work | [Migrate a stopped standalone queue](docs/reference.md#migrate-a-stopped-standalone-queue) | `/setup-babojubus-hub` |
-
-Each node prepares snapshots locally and submits over HTTPS to a trusted Hub that can read them. Only the Hub opens its database. Nodes can disconnect after acceptance and retrieve their own results later.
+For a single-machine setup, [install the CLI](#install), [connect Dot](#connect-chatgpt-dot) and [send one test](#quick-test). To share one Hub across multiple machines, [deploy a Hub](skills/setup-babojubus-hub/references/deploy.md) or [join an existing Hub](skills/setup-babojubus/references/remote.md) after installing the CLI.
 
 ## Requirements
 
@@ -20,8 +11,6 @@ The standalone walkthrough requires the following tools and services.
 - Python 3.11+, Git and a Bash shell on Linux, macOS or WSL. Use the same environment throughout. The private workspace and manifest commands require POSIX permissions.
 - A ChatGPT Dot with access to a [custom MCP server](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt).
 - A public HTTPS reverse proxy or tunnel and an OAuth 2.1 provider supporting authorization code with PKCE and RS256 access tokens.
-
-Upgrading an existing installation? Check the [v2 cutover](docs/reference.md#rolling-upgrade-and-v2-cutover) before starting a new worker.
 
 ## Install
 
@@ -67,7 +56,7 @@ Check that both paths are absolute and the CLI lists available requests.
 
 Set your provider's issuer, signing key URL, public MCP URL and the stable `sub` from the access token issued for your account. The token audience must match the public URL and its scope must include `bridge:worker`.
 
-For a new installation, run this block and edit the placeholders in `"$config"`. If the file exists, edit it in place. Use a fresh database for v2.
+For a new installation, run this block and edit the placeholders in `"$config"`. If the file exists, edit it in place.
 
 ```bash
 (

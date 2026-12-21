@@ -13,7 +13,7 @@ Read `result.body` for every terminal task, including partial batches.
 | --- | --- |
 | `completed` | Answer with matching execution evidence |
 | `unverified` | Answer with missing, partial or mismatched evidence |
-| `blocked` | Unable to answer. Include the blocker and partial findings. Legacy results may contain full findings. |
+| `blocked` | Unable to answer. Include the blocker and partial findings. |
 
 Report delivery separately from each task's start, findings, sources (snapshot or supplementary GitHub reads of `committed_paths`), conflicts and limitations. Treat reported access and execution metadata (`model`, `effort`, `run_reference`) as worker claims.
 

@@ -164,8 +164,7 @@ class SetupSkillBundleTests(unittest.TestCase):
                 "Task Scheduler",
                 "-wal",
                 "-shm",
-                "Rollout order",
-                "legacy `blocked`",
+                "Upgrades and rollout order",
                 "Clean removal (protect state first)",
                 "preserving the checkout itself",
             ]

@@ -1,6 +1,6 @@
 # Connection, Notifications, and Optional Integrations
 
-Use the [private path and permission rules](installation.md). For an existing deployment merge only requested changes. For a v1 queue follow [migration](maintenance.md) first.
+Use the [private path and permission rules](installation.md). For an existing deployment merge only requested changes.
 
 ## 1. OAuth 2.1 configuration (ChatGPT Dot)
 

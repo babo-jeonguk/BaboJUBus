@@ -16,7 +16,7 @@ Keep your configuration private (POSIX owner-only directory `0700` and file `060
 | macOS | `$HOME/Library/Application Support/babojubus/config.json` | Always under the user's `Library/Application Support`. |
 | Windows | `%APPDATA%\babojubus\config.json` | Falls back to `<home>\AppData\Roaming\babojubus\config.json` if `APPDATA` is unset/empty; a malformed `APPDATA` errors. |
 
-Relative database paths start beside the selected config. Commands do not search the checkout or fall back when a selected file is invalid. For older databases see [cutover](#rolling-upgrade-and-v2-cutover).
+Relative database paths start beside the selected config. Commands do not search the checkout or fall back when a selected file is invalid.
 
 ### Upgrading from a checkout-local setup
 
@@ -501,21 +501,13 @@ systemctl --user disable --now babojubus-worker.service
 - **Legacy task or manifest rejected.** Reprepare and approve a fresh v2 task/manifest with a fresh `batch_id`; never rewrite, strip, or downgrade an old approved payload.
 - **Notification remains in `sending`.** Delivery was claimed and may have been interrupted. Check your webhook or mail server logs before calling `bridge_ring_doorbell` with a new `request_id`.
 - **Task finishes as `unverified`.** Read `result.body` for the answer and the worker's explanation of missing or mismatched execution evidence.
-- **Task finishes as `blocked` and includes review findings.** Read `result.body` for the available findings. Legacy `blocked` results may contain full answers because older workers used that state when they lacked matching execution evidence.
+- **Task finishes as `blocked` and includes review findings.** Read `result.body` for the blocker and any partial findings.
 - **`bridge_submit_result` rejects the evidence for `completed` or `unverified`.** Use `completed` for an answer with independently verified matching evidence. If you produced an answer with incomplete or mismatched evidence, use `unverified`, omit unverifiable fields, and explain the gap in `body`.
 - **`bridge_submit_result` fails with `Task revision changed`.** Use `bridge_get_task` to read the latest `updates`. Reassess the answer within the approved scope and submit only for the revision you reviewed. Stop if you lost the claim.
 - **`bridge_claim_tasks` returns `[]` even though tasks are queued.** Check the worker ID, batch filter and six-lease limit across all batches. Submit results or wait for leases to expire before claiming more.
 - **OAuth token rejected (`401`).** Verify the token uses `RS256`, `iss` matches `oauth.issuer`, `aud` matches `oauth.resource_url`, `scope` includes `oauth.scope`, `exp` is valid, and `sub` matches a worker's `oauth_subject`.
 - **Reverse proxy or tunnel returns `421` / invalid `Host` error.** DNS rebinding protection only allows `127.0.0.1:<port>`, `localhost:<port>`, the canonical authority of a concrete non-wildcard `--host` (IPv6 bracketed, for example `[::1]:<port>` for `--host ::1`), and in OAuth mode the configured `resource_url` authority including any explicit port. A wildcard `--host` (`0.0.0.0` or `::`) does not authorize wildcard Host headers. Ensure your proxy forwards one of those `Host` authorities (for a remote proxy, the configured `resource_url` authority), terminates TLS at the proxy, and restricts access to the plain-HTTP worker port.
 - **SMTP notification fails with `No SMTP credential is configured`.** Confirm the environment variable named in `smtp.password_env_by_sender` is set and non-empty in the process that runs `dispatch` or `dispatcher` (for stdio MCP, set it in the client's `env` block).
-
-## Rolling upgrade and v2 cutover
-
-1. Stop admitting v1 work. Drain active tasks and reconcile uncertain submissions and deliveries. Review outstanding sensitive work separately. Existing tasks retain their original scope.
-2. Stop old writers. Archive the private config and consistent database together. Preserve legacy `blocked` results, which may contain answers.
-3. Use separate service bindings, a fresh database and new IDs. Never copy old tasks, leases, attempts or subscriptions, auto-requeue old work or point v1 at the v2 database.
-4. Update CLI, worker, dispatcher sessions, skills, plugin and saved Dot instructions together. Reconnect and renew subscriptions. During mixed or uncertain rollout, use supplied snapshots only.
-5. Run the [manual test](../README.md#quick-test) with nonsensitive data before enabling notices. Test optional pinned GitHub access separately with nonsensitive files.
 
 ## Removal
 

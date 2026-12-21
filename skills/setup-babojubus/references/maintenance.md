@@ -50,14 +50,8 @@ Before replacing a running installation, pause submissions, account for active w
 
 - For a pinned tool install, repeat the [installation](installation.md) with the new reviewed ref and `uv tool install --reinstall` or `pipx install --force`.
 - For a clean development checkout, fetch the target, detach at the reviewed SHA, verify HEAD and reinstall in its existing environment.
-
-### Rollout order for v1 → v2
-
-1. Drain queued and claimed work and reconcile outstanding receipts before replacing binaries. Stop all writers. Archive the v1 config, database and sidecars together. Keep legacy `blocked` findings in that archive.
-2. Use a fresh v2 database path and fresh batch IDs. Keep v1 processes isolated. Prepare and approve new tasks separately. Leave old tasks and subscriptions in the archive.
-3. For custom profiles retain model and effort, move role guidance into instructions and set the catalog version to 2. Verify with a local preparation.
-4. Update the CLI, worker, dispatcher sessions, installed skills and authorized Dot instructions together. Reconnect clients and renew subscriptions. When versions are mixed or rollout is uncertain, keep to supplied snapshots.
-5. Run an authorized [snapshot round trip](verification.md) before enabling notifications.
+- Update the CLI, worker, dispatcher sessions, installed skills and authorized Dot instructions together. Reconnect clients and renew subscriptions. When versions are mixed or rollout is uncertain, keep to supplied snapshots.
+- Run an authorized [snapshot round trip](verification.md) before enabling notifications.
 
 ## 3. Migrating a checkout-local config/DB (only when needed)
 
