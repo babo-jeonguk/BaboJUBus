@@ -39,12 +39,14 @@ from .errors import BridgeRejection, PublicBridgeError
 from .mcp_events import EventsMCPServer
 from .profiles import shared_document
 from .queue import (
-    MAX_ARTIFACT_READ_BYTES,
     Instruction,
     Queue,
     Result,
-    Task,
     admit_batch,
+)
+from .task_snapshot import (
+    MAX_ARTIFACT_READ_BYTES,
+    Task,
     parse_task_json,
 )
 

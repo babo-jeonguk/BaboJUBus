@@ -32,7 +32,7 @@ from cryptography.x509.oid import NameOID
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 
-from babojubus import remote, runtime
+from babojubus import hub_instance, remote, runtime
 from babojubus._hub_nodes import HubNodes, PROTOCOL_VERSION
 from babojubus._hub_storage import HubStorageError, generate_hub_key
 from babojubus._storage import _Store, open_hub
@@ -771,7 +771,7 @@ class HubLockAndProtectionTests(unittest.TestCase):
         generate_hub_key(self.root / "hub.key")
         self.listener = socket.socket()
         self.listener.bind(("127.0.0.1", 0))
-        self.listener.listen(1)
+        self.listener.listen(16)
         self.addCleanup(self.listener.close)
         self.port = self.listener.getsockname()[1]
         self.origin = f"https://127.0.0.1:{self.port}"
@@ -788,87 +788,323 @@ class HubLockAndProtectionTests(unittest.TestCase):
         })
         self.config = Config.load(self.config_path)
 
-    def test_status_uses_lock_marker_reachability_without_pid_probe_and_scoped_cleanup(self):
-        state_path = runtime.hub_state_path(self.config)
-        with patch.object(runtime.os, "kill", side_effect=AssertionError("PID probe must not run")):
-            with runtime._hub_instance_lock(self.config) as instance_id:
-                lock_path = runtime.hub_lock_path(self.config)
+    def _hub_config(self, name: str, *, listen: dict, origin: str | None = None) -> Config:
+        path = self.root / f"{name}.json"
+        _write_config(path, {
+            "mode": "hub", "database": f"{name}.sqlite3", "workers": {"dot": {}},
+            "hub": {
+                "origin": origin or self.origin, "key_file": "hub.key", "listen": listen,
+            },
+        })
+        return Config.load(path)
+
+    def _write_marker(
+        self, config: Config, instance_id: str, *, origin: str | None = None, ready: bool = True,
+    ) -> None:
+        _write_private(hub_instance.hub_state_path(config), json.dumps({
+            "instance_id": instance_id, "origin": origin or config.hub.origin, "ready": ready,
+        }))
+
+    def test_status_uses_lock_marker_reachability_and_scoped_cleanup(self):
+        state_path = hub_instance.hub_state_path(self.config)
+        lock_path = hub_instance.hub_lock_path(self.config)
+        with patch.object(hub_instance.os, "kill", side_effect=AssertionError("PID probe must not run")):
+            with hub_instance.own(self.config) as lease:
                 self.assertTrue(lock_path.exists())
                 self.assertEqual(lock_path.stat().st_mode & 0o777, 0o600)
-                runtime._write_hub_state(
-                    state_path, instance_id=instance_id, origin=self.origin, ready=False,
-                )
-                status = runtime.hub_status(self.config)
+                self.assertEqual(state_path.stat().st_mode & 0o777, 0o600)
+                status = hub_instance.status(self.config)
                 self.assertEqual(
                     {key: status[key] for key in ("configured", "reachable", "ready")},
                     {"configured": True, "reachable": True, "ready": False},
                 )
                 self.assertNotIn("pid", status)
-                runtime._write_hub_state(
-                    state_path, instance_id=instance_id, origin=self.origin, ready=True,
-                )
-                status = runtime.hub_status(self.config)
+                lease.mark_listening()
+                status = hub_instance.status(self.config)
+                self.assertTrue(status["reachable"])
                 self.assertTrue(status["ready"])
                 marker_before = state_path.read_bytes()
                 with self.assertRaises(BridgeError) as caught:
-                    with runtime._hub_instance_lock(self.config):
+                    with hub_instance.own(self.config):
                         pass
                 self.assertEqual(caught.exception.code, "HUB_ALREADY_RUNNING")
                 self.assertEqual(state_path.read_bytes(), marker_before)
 
                 other_instance = "b" * 32
-                runtime._write_hub_state(
-                    state_path, instance_id=other_instance, origin=self.origin, ready=True,
-                )
+                self._write_marker(self.config, other_instance, ready=True)
                 other_marker = state_path.read_bytes()
-                runtime.remove_hub_state(state_path, instance_id=instance_id)
-                self.assertEqual(state_path.read_bytes(), other_marker)
-                runtime._write_hub_state(
-                    state_path, instance_id=instance_id, origin=self.origin, ready=True,
-                )
+                with patch.object(
+                    hub_instance, "_probe_hub_listener", side_effect=AssertionError("probe ran"),
+                ):
+                    stale_active = hub_instance.status(self.config)
+                self.assertFalse(stale_active["reachable"])
+                self.assertFalse(stale_active["ready"])
+            # Cleanup deletes only the matching instance marker and keeps the shared lock file.
+            self.assertEqual(state_path.read_bytes(), other_marker)
             self.assertTrue(lock_path.exists())
-            stale = runtime.hub_status(self.config)
+            with patch.object(
+                hub_instance, "_probe_hub_listener", side_effect=AssertionError("probe ran"),
+            ):
+                stale = hub_instance.status(self.config)
             self.assertFalse(stale["reachable"])
             self.assertFalse(stale["ready"])
-            runtime.remove_hub_state(state_path, instance_id=instance_id)
-            self.assertFalse(state_path.exists())
+            state_path.unlink()
 
-    def test_status_skips_lock_probe_without_marker_and_start_retries_transient_contention(self):
-        with patch.object(runtime, "_hub_lock_state", side_effect=AssertionError("lock probe ran")):
-            status = runtime.hub_status(self.config)
+            with hub_instance.own(self.config) as lease:
+                lease.mark_listening()
+                lock_instance = lock_path.read_text(encoding="ascii")
+                self._write_marker(
+                    self.config, lock_instance, origin="https://other.example.test", ready=True,
+                )
+                with patch.object(
+                    hub_instance, "_probe_hub_listener", side_effect=AssertionError("probe ran"),
+                ):
+                    wrong_origin = hub_instance.status(self.config)
+                self.assertFalse(wrong_origin["reachable"])
+                self.assertFalse(wrong_origin["ready"])
+            self.assertFalse(state_path.exists())
+            self.assertTrue(lock_path.exists())
+
+            with hub_instance.own(self.config) as lease:
+                lease.mark_listening()
+                self.assertTrue(state_path.exists())
+            self.assertFalse(state_path.exists())
+            self.assertTrue(lock_path.exists())
+
+    def test_status_skips_lock_probe_without_marker_and_own_retries_transient_contention(self):
+        with patch.object(hub_instance, "_lock_state", side_effect=AssertionError("lock probe ran")):
+            status = hub_instance.status(self.config)
         self.assertEqual(
             {key: status[key] for key in ("configured", "reachable", "ready")},
             {"configured": True, "reachable": False, "ready": False},
         )
-        real_flock = runtime.fcntl.flock
+        real_flock = hub_instance.fcntl.flock
         attempts = {"count": 0}
 
         def flaky_flock(descriptor, operation):
-            if (operation & runtime.fcntl.LOCK_EX) and (operation & runtime.fcntl.LOCK_NB) and attempts["count"] == 0:
+            if (
+                (operation & hub_instance.fcntl.LOCK_EX)
+                and (operation & hub_instance.fcntl.LOCK_NB)
+                and attempts["count"] == 0
+            ):
                 attempts["count"] += 1
                 raise BlockingIOError(errno.EAGAIN, "busy")
             return real_flock(descriptor, operation)
 
-        with patch.object(runtime.fcntl, "flock", side_effect=flaky_flock):
-            with runtime._hub_instance_lock(self.config) as instance_id:
-                self.assertEqual(len(instance_id), 32)
+        with patch.object(hub_instance.fcntl, "flock", side_effect=flaky_flock):
+            with hub_instance.own(self.config) as lease:
+                lease.mark_listening()
+                self.assertTrue(hub_instance.status(self.config)["ready"])
         self.assertEqual(attempts["count"], 1)
+        self.assertFalse(hub_instance.hub_state_path(self.config).exists())
+        self.assertTrue(hub_instance.hub_lock_path(self.config).exists())
 
     def test_start_reports_busy_for_stalled_shared_reader(self):
-        descriptor = runtime._open_private_lock(runtime.hub_lock_path(self.config), create=True)
+        with hub_instance.own(self.config):
+            pass
+        lock_path = hub_instance.hub_lock_path(self.config)
+        descriptor = os.open(lock_path, os.O_RDWR)
         try:
-            runtime.fcntl.flock(descriptor, runtime.fcntl.LOCK_SH | runtime.fcntl.LOCK_NB)
-            with patch.object(runtime, "_HUB_LOCK_RETRY_SECONDS", 0):
+            hub_instance.fcntl.flock(descriptor, hub_instance.fcntl.LOCK_SH | hub_instance.fcntl.LOCK_NB)
+            with patch.object(hub_instance, "_HUB_LOCK_RETRY_SECONDS", 0):
                 with self.assertRaises(BridgeError) as caught:
-                    with runtime._hub_instance_lock(self.config):
+                    with hub_instance.own(self.config):
                         pass
             self.assertEqual(caught.exception.code, "HUB_LOCK_BUSY")
         finally:
             try:
-                runtime.fcntl.flock(descriptor, runtime.fcntl.LOCK_UN)
+                hub_instance.fcntl.flock(descriptor, hub_instance.fcntl.LOCK_UN)
             except OSError:
                 pass
             os.close(descriptor)
+        self.assertTrue(lock_path.exists())
+
+    def test_status_probes_tcp_and_unix_listeners_and_rejects_unreachable_listener(self):
+        unreachable_port = _free_port()
+        unreachable_origin = f"https://127.0.0.1:{unreachable_port}"
+        unreachable = self._hub_config(
+            "unreachable", origin=unreachable_origin,
+            listen={
+                "mode": "ingress", "trusted_upstream": True,
+                "host": "127.0.0.1", "port": unreachable_port,
+            },
+        )
+        with hub_instance.own(unreachable) as lease:
+            lease.mark_listening()
+            status = hub_instance.status(unreachable)
+        self.assertEqual(
+            (status["reachable"], status["ready"]), (False, False),
+        )
+        self.assertFalse(hub_instance.hub_state_path(unreachable).exists())
+
+        unix_listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        unix_socket = self.root / "hub.sock"
+        unix_listener.bind(str(unix_socket))
+        unix_listener.listen(8)
+        self.addCleanup(unix_listener.close)
+        unix_config = self._hub_config(
+            "unix",
+            listen={
+                "mode": "ingress", "trusted_upstream": True,
+                "host": "127.0.0.1", "port": self.port, "unix_socket": "hub.sock",
+            },
+        )
+        with hub_instance.own(unix_config) as lease:
+            status = hub_instance.status(unix_config)
+            self.assertEqual((status["reachable"], status["ready"]), (True, False))
+            lease.mark_listening()
+            status = hub_instance.status(unix_config)
+            self.assertEqual((status["reachable"], status["ready"]), (True, True))
+            unix_listener.close()
+            status = hub_instance.status(unix_config)
+            self.assertEqual((status["reachable"], status["ready"]), (False, False))
+        self.assertFalse(unix_socket.exists())
+        self.assertFalse(hub_instance.hub_state_path(unix_config).exists())
+        self.assertTrue(hub_instance.hub_lock_path(unix_config).exists())
+
+    def test_competing_starts_only_one_owner_runs(self):
+        entered = threading.Event()
+        release = threading.Event()
+        outcomes: list[BaseException] = []
+
+        class BlockingServer:
+            def __init__(self, _config, *, on_listening):
+                self.on_listening = on_listening
+
+            def run(self):
+                self.on_listening()
+                entered.set()
+                release.wait(5)
+
+        def first_start():
+            try:
+                runtime.start_hub(self.config)
+            except BaseException as error:  # pragma: no cover - assertion helper
+                outcomes.append(error)
+
+        with patch.object(runtime, "hub_parts", return_value=object()), \
+                patch.object(runtime, "build_hub_app", return_value=object()), \
+                patch.object(runtime, "_HubUvicornServer", BlockingServer), \
+                patch.object(runtime.uvicorn, "Config", side_effect=lambda app, **kwargs: (app, kwargs)):
+            thread = threading.Thread(target=first_start)
+            thread.start()
+            try:
+                self.assertTrue(entered.wait(5))
+                self.assertTrue(hub_instance.status(self.config)["ready"])
+                with self.assertRaises(BridgeError) as caught:
+                    runtime.start_hub(self.config)
+                self.assertEqual(caught.exception.code, "HUB_ALREADY_RUNNING")
+                self.assertTrue(hub_instance.owner_present(self.config))
+                self.assertTrue(hub_instance.status(self.config)["ready"])
+            finally:
+                release.set()
+                thread.join(10)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(outcomes, [])
+        self.assertFalse(hub_instance.hub_state_path(self.config).exists())
+        self.assertTrue(hub_instance.hub_lock_path(self.config).exists())
+        self.assertFalse(hub_instance.owner_present(self.config))
+
+    def test_start_hub_publishes_not_ready_then_ready_and_cleans_on_failure(self):
+        order: list[str] = []
+        observed: dict[str, dict] = {}
+
+        def fake_parts(config, *, clock):
+            order.append("parts")
+            self.assertTrue(hub_instance.hub_state_path(self.config).exists())
+            observed["parts"] = hub_instance.status(self.config)
+            return object()
+
+        def fake_build(config, *, parts=None, clock):
+            order.append("app")
+            return object()
+
+        status_config = self.config
+
+        class FailingServer:
+            def __init__(self, _config, *, on_listening):
+                self.on_listening = on_listening
+
+            def run(self):
+                order.append("run")
+                observed["before_ready"] = hub_instance.status(status_config)
+                self.on_listening()
+                observed["after_ready"] = hub_instance.status(status_config)
+                raise RuntimeError("simulated startup failure")
+
+        old_mask = os.umask(0o077)
+        os.umask(old_mask)
+        try:
+            with patch.object(runtime, "hub_parts", side_effect=fake_parts), \
+                    patch.object(runtime, "build_hub_app", side_effect=fake_build), \
+                    patch.object(runtime, "_HubUvicornServer", FailingServer), \
+                    patch.object(runtime.uvicorn, "Config", side_effect=lambda app, **kwargs: (app, kwargs)):
+                with self.assertRaises(RuntimeError):
+                    runtime.start_hub(self.config)
+            current_mask = os.umask(old_mask)
+            self.assertEqual(current_mask, old_mask)
+        finally:
+            os.umask(old_mask)
+        self.assertEqual(order, ["parts", "app", "run"])
+        self.assertEqual(
+            (observed["parts"]["reachable"], observed["parts"]["ready"]), (True, False),
+        )
+        self.assertEqual(
+            (observed["before_ready"]["reachable"], observed["before_ready"]["ready"]), (True, False),
+        )
+        self.assertEqual(
+            (observed["after_ready"]["reachable"], observed["after_ready"]["ready"]), (True, True),
+        )
+        self.assertFalse(hub_instance.hub_state_path(self.config).exists())
+        self.assertTrue(hub_instance.hub_lock_path(self.config).exists())
+        self.assertFalse(hub_instance.owner_present(self.config))
+        with hub_instance.own(self.config):
+            pass
+
+    def test_start_hub_failure_cleans_only_socket_type_unix_paths(self):
+        for kind in ("regular", "socket"):
+            with self.subTest(kind=kind):
+                name = f"unix-{kind}"
+                config = self._hub_config(
+                    name,
+                    listen={
+                        "mode": "ingress", "trusted_upstream": True,
+                        "host": "127.0.0.1", "port": self.port,
+                        "unix_socket": f"{name}.sock",
+                    },
+                )
+                socket_path = Path(config.hub.listen.unix_socket)
+
+                class CreatingServer:
+                    def __init__(self, _config, *, on_listening):
+                        pass
+
+                    def run(self):
+                        if kind == "regular":
+                            socket_path.write_bytes(b"unrelated")
+                        else:
+                            created = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                            try:
+                                created.bind(str(socket_path))
+                            finally:
+                                created.close()
+                        raise RuntimeError("simulated startup failure")
+
+                with patch.object(runtime, "hub_parts", return_value=object()), \
+                        patch.object(runtime, "build_hub_app", return_value=object()), \
+                        patch.object(runtime, "_HubUvicornServer", CreatingServer), \
+                        patch.object(
+                            runtime.uvicorn, "Config", side_effect=lambda app, **kwargs: (app, kwargs),
+                        ):
+                    with self.assertRaises(RuntimeError):
+                        runtime.start_hub(config)
+                self.assertFalse(hub_instance.hub_state_path(config).exists())
+                self.assertFalse(hub_instance.owner_present(config))
+                if kind == "regular":
+                    self.assertEqual(socket_path.read_bytes(), b"unrelated")
+                    socket_path.unlink()
+                else:
+                    self.assertFalse(socket_path.exists())
 
     def test_require_hub_operator_fails_closed_when_key_protection_cannot_be_verified(self):
         with patch.object(runtime.os, "name", "nt"):

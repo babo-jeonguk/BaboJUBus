@@ -25,7 +25,8 @@ from babojubus.doorbell import Doorbell
 from babojubus.manifest import MAX_TASK_BYTES
 from babojubus.model_catalog import parse_model_catalog
 from babojubus.prepare import DIFF_ARTIFACT, prepare_task, save_workspace
-from babojubus.queue import Queue, Task, _notifications, encoded, task_wire_payload
+from babojubus.queue import Queue, Task, _notifications
+from babojubus.task_snapshot import encoded, task_wire_payload
 from babojubus.server import OAuthVerifier
 from tests.test_skill_bundle import _init_tiny_repo, _isolated_git_env
 
@@ -1293,7 +1294,7 @@ class CliScenarios(unittest.TestCase):
         path = self.root / "task.json"
         path.write_text(task.model_dump_json(), encoding="utf-8")
         args = SimpleNamespace(batch_id="batch", worker="dot", channel="none", task=[str(path)])
-        with patch("babojubus.queue.task_wire_payload", wraps=task_wire_payload) as serialize:
+        with patch("babojubus.task_snapshot.task_wire_payload", wraps=task_wire_payload) as serialize:
             stored = asyncio.run(dispatch(args, dispatcher))
             serialize.assert_called_once()
 
@@ -1370,8 +1371,8 @@ class CliScenarios(unittest.TestCase):
                 patch.object(_notifications, "reserve", wraps=_notifications.reserve) as reserve:
             receipts = []
             for count, command in enumerate((submit, submit, (*raw, "--task", paths[0], "--task", paths[1])), 1):
-                with patch("babojubus.queue.task_wire_payload", wraps=task_wire_payload) as serialize, \
-                        patch("babojubus.queue.encoded", wraps=encoded) as encode:
+                with patch("babojubus.task_snapshot.task_wire_payload", wraps=task_wire_payload) as serialize, \
+                        patch("babojubus.task_snapshot.encoded", wraps=encoded) as encode:
                     receipts.append(self.cli(*command))
                 self.assertEqual(serialize.call_count, len(paths))
                 self.assertEqual([call.args[0] for call in encode.call_args_list if isinstance(call.args[0], dict)],

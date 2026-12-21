@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 from typing import get_args
 
+from . import approved_submit
 from . import remote as remote_client
 from . import runtime
 from ._dispatch_target import cli_expected_destination
@@ -16,7 +17,7 @@ from .dispatcher import DispatcherOperations
 from .doctor import diagnose, render_text
 from .errors import BridgeError
 from .doorbell import Channel
-from .manifest import create_manifest, load_approved_manifest
+from .manifest import create_manifest
 from .model_catalog import load_bundled_catalog, visible_models
 from .prepare import prepare_tasks, require_private_workspace, save_workspace
 from .prepare_inputs import git_source, load_task_specs, selector_fields, single_spec
@@ -455,25 +456,14 @@ def main():
         if args.command == "submit":
             if args.config is None:
                 raise ValueError("Pass --config PATH before submit.")
-            approved = load_approved_manifest(
+            verified = approved_submit.verify(
                 args.work, args.approved_sha256, cli=args.cli, config=args.config,
                 batch_id=args.batch_id, worker=args.worker, channel=args.channel,
             )
-            send_args = approved.send_args()
-            if args.dry_run:
-                payloads = [task.model_dump(mode="json") for task in send_args["tasks"]]
-                mcp_args = {
-                    **send_args, "tasks": payloads,
-                    "destination": approved.bindings.destination.public(),
-                }
-                print(json.dumps(
-                    {"verified": True, "tasks": payloads, "send_args": mcp_args},
-                    ensure_ascii=False, indent=2,
-                ))
-                return
-            config_path = Path(approved.bindings.config)
-        else:
-            config_path = Path(resolve_config_path(args.config))
+            result = verified.preview() if args.dry_run else asyncio.run(verified.send())
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return
+        config_path = Path(resolve_config_path(args.config))
         if args.command != "worker":
             config = Config.load_verified(config_path)
         else:
@@ -481,9 +471,7 @@ def main():
         if args.command == "worker":
             runtime.build_worker_server(config, args.port, oauth=args.oauth, host=args.host).run(transport="streamable-http")
             return
-        expected_destination = cli_expected_destination(
-            config, config_path, approved.bindings.destination if args.command == "submit" else None,
-        )
+        expected_destination = cli_expected_destination(config, config_path, None)
         dispatch_batch = _load_dispatch_batch(args) if args.command == "dispatch" else None
         dispatcher = runtime.select_dispatcher(
             config, config_path=config_path, expected_destination=expected_destination,
@@ -493,11 +481,6 @@ def main():
         elif dispatch_batch is not None:
             print(json.dumps(
                 asyncio.run(dispatcher.send_admitted(dispatch_batch, args.worker, channel=args.channel)),
-                ensure_ascii=False, indent=2,
-            ))
-        elif args.command == "submit":
-            print(json.dumps(
-                asyncio.run(dispatcher.batch_send(**send_args)),
                 ensure_ascii=False, indent=2,
             ))
         else:

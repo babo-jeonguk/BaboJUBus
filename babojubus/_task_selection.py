@@ -10,7 +10,7 @@ from .model_catalog import (
 )
 from .prepare_inputs import TaskSpec
 from .profiles import ResolvedProfile, resolve_profiles
-from .queue import DIFF_ARTIFACT, MAX_TASK_PATHS, validate_path
+from .task_snapshot import DIFF_ARTIFACT, MAX_TASK_PATHS, validate_path
 
 
 @dataclass(frozen=True)

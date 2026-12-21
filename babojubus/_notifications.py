@@ -1,4 +1,5 @@
 import asyncio
+import hmac
 import re
 import sqlite3
 import uuid
@@ -8,12 +9,18 @@ from typing import Literal, Protocol, TypedDict, TypeVar
 
 from ._delivery import Notice, Outcome
 from ._storage import _Store
+from ._task_outcome import TERMINAL_STATES
 from .config import Worker
 from .errors import PublicBridgeError
 
 
 Transport = Literal["mcp-events", "smtp"]
 _OutcomeT = TypeVar("_OutcomeT", bound=Outcome)
+_RESIDUAL_REMINDER_NAMESPACE = "residual-reminder"
+RESIDUAL_REMINDER_IDLE_SECONDS = 300
+RESIDUAL_REMINDER_MAX_ACTIVE_CLAIMS = 6
+_REMINDER_CHANNELS = ("auto", "smtp", "events")
+_REMINDER_TERMINAL_SQL = ", ".join(f"'{state}'" for state in sorted(TERMINAL_STATES))
 _SAFE_DETAILS = frozenset({
     "Notification suppressed by channel=none.",
     "SMTP notification is disabled.",
@@ -116,6 +123,160 @@ def pending_ids(db: sqlite3.Connection, limit: int) -> list[str]:
             (limit,),
         )
     ]
+
+
+def reminder_event(store: _Store, batch: str, worker: str) -> str:
+    """Deterministic protected event key for one batch/worker automatic reminder."""
+    return store.protected_tag("event", _RESIDUAL_REMINDER_NAMESPACE, batch, worker)
+
+
+def is_automatic_reminder(store: _Store, row: sqlite3.Row) -> bool:
+    """Classify Hub automatic reminders by manual kind plus the protected tag only."""
+    if not store.is_hub or row["kind"] != "manual":
+        return False
+    event = row["event"]
+    if not isinstance(event, str):
+        return False
+    expected = reminder_event(store, row["batch"], row["worker"])
+    return hmac.compare_digest(event, expected)
+
+
+def _initial_channel(db: sqlite3.Connection, batch: str, worker: str) -> str | None:
+    initial = db.execute(
+        """SELECT id, channel FROM notifications
+           WHERE batch = ? AND worker = ? AND kind = 'new' AND state = 'accepted'
+           ORDER BY rowid LIMIT 1""",
+        (batch, worker),
+    ).fetchone()
+    if initial is None or initial["channel"] not in _REMINDER_CHANNELS:
+        return None
+    if initial["channel"] in ("smtp", "events"):
+        return initial["channel"]
+    # For channel=auto, pin the reminder to the transport that actually accepted
+    # the initial notice instead of re-evaluating auto if configuration changes.
+    attempt = db.execute(
+        """SELECT transport FROM deliveries
+           WHERE notification = ? AND state = 'accepted'
+           ORDER BY sequence DESC LIMIT 1""",
+        (initial["id"],),
+    ).fetchone()
+    if attempt is None:
+        return None
+    return {"smtp": "smtp", "mcp-events": "events"}.get(attempt["transport"])
+
+
+def eligible_channel(
+    db: sqlite3.Connection, now: int, batch: str, worker: str, *,
+    exclude_notification_id: str | None = None,
+) -> str | None:
+    channel = _initial_channel(db, batch, worker)
+    if channel is None:
+        return None
+    if db.execute(
+        """SELECT 1 FROM tasks WHERE batch = ? AND worker = ?
+           AND (state = 'queued' OR (state = 'claimed' AND lease_until <= ?))
+           LIMIT 1""",
+        (batch, worker, now),
+    ).fetchone() is None:
+        return None
+    terminal_at = db.execute(
+        f"""SELECT MAX(terminal_at) FROM tasks
+            WHERE batch = ? AND worker = ? AND state IN ({_REMINDER_TERMINAL_SQL})
+              AND terminal_at IS NOT NULL""",
+        (batch, worker),
+    ).fetchone()[0]
+    if terminal_at is None:
+        return None
+    if db.execute(
+        """SELECT 1 FROM tasks
+           WHERE batch = ? AND worker = ? AND state = 'claimed' AND lease_until > ? LIMIT 1""",
+        (batch, worker, now),
+    ).fetchone() is not None:
+        return None
+    active_worker_claims = db.execute(
+        "SELECT COUNT(*) FROM tasks WHERE worker = ? AND state = 'claimed' AND lease_until > ?",
+        (worker, now),
+    ).fetchone()[0]
+    if active_worker_claims >= RESIDUAL_REMINDER_MAX_ACTIVE_CLAIMS:
+        return None
+    activity_values = [
+        terminal_at,
+        db.execute(
+            "SELECT MAX(claimed_at) FROM tasks WHERE batch = ? AND worker = ?",
+            (batch, worker),
+        ).fetchone()[0],
+        db.execute(
+            """SELECT MAX(updated_at) FROM notifications
+               WHERE batch = ? AND worker = ? AND (? IS NULL OR id != ?)""",
+            (batch, worker, exclude_notification_id, exclude_notification_id),
+        ).fetchone()[0],
+        db.execute(
+            """SELECT MAX(ch.created_at) FROM changes ch
+               JOIN tasks ct ON ct.id = ch.task
+               WHERE ct.batch = ? AND ct.worker = ?""",
+            (batch, worker),
+        ).fetchone()[0],
+        db.execute(
+            """SELECT MAX(d.updated_at) FROM deliveries d
+               JOIN notifications dn ON dn.id = d.notification
+               WHERE dn.batch = ? AND dn.worker = ? AND (? IS NULL OR dn.id != ?)""",
+            (batch, worker, exclude_notification_id, exclude_notification_id),
+        ).fetchone()[0],
+    ]
+    last_activity = max(value for value in activity_values if value is not None)
+    if now - last_activity < RESIDUAL_REMINDER_IDLE_SECONDS:
+        return None
+    existing = db.execute(
+        """SELECT 1 FROM notifications
+           WHERE batch = ? AND worker = ? AND (? IS NULL OR id != ?)
+             AND (kind = 'manual' OR state IN ('pending', 'sending', 'uncertain') OR channel = 'none')
+           LIMIT 1""",
+        (batch, worker, exclude_notification_id, exclude_notification_id),
+    ).fetchone()
+    if existing is not None:
+        return None
+    unresolved = db.execute(
+        """SELECT 1 FROM deliveries d
+           JOIN notifications n ON n.id = d.notification
+           WHERE n.batch = ? AND n.worker = ? AND (? IS NULL OR n.id != ?)
+             AND d.state IN ('sending', 'uncertain')
+           LIMIT 1""",
+        (batch, worker, exclude_notification_id, exclude_notification_id),
+    ).fetchone()
+    if unresolved is not None:
+        return None
+    return channel
+
+
+@dataclass(frozen=True)
+class _LanePolicy:
+    automatic: bool
+    guard: Callable[[sqlite3.Connection, int, sqlite3.Row], bool] | None
+
+    def matches(self, store: _Store, row: sqlite3.Row) -> bool:
+        return is_automatic_reminder(store, row) == self.automatic
+
+    def permits(self, db: sqlite3.Connection, now: int, row: sqlite3.Row) -> bool:
+        if not self.automatic:
+            return True
+        if self.guard is None:
+            return False
+        return self.guard(db, now, row)
+
+
+def _automatic_guard(
+    *, enabled: bool,
+) -> Callable[[sqlite3.Connection, int, sqlite3.Row], bool]:
+    def guard(db: sqlite3.Connection, now: int, row: sqlite3.Row) -> bool:
+        if not enabled:
+            return False
+        channel = eligible_channel(
+            db, int(now), row["batch"], row["worker"],
+            exclude_notification_id=row["id"],
+        )
+        return channel is not None and channel == row["channel"]
+
+    return guard
 
 
 @dataclass
@@ -262,18 +423,30 @@ def project(
 
 
 class Delivery:
-    def __init__(self, store: _Store, *, clock: Callable[[], float]):
+    def __init__(
+        self, store: _Store, *, clock: Callable[[], float], automatic_enabled: bool = True,
+    ):
         self._store = store
         self._clock = clock
+        self._lanes = {
+            "ordinary": _LanePolicy(automatic=False, guard=None),
+            "automatic": _LanePolicy(
+                automatic=True,
+                guard=_automatic_guard(enabled=automatic_enabled),
+            ),
+        }
 
     async def deliver_once(
         self, notification_id: str, *, worker_for: Callable[[str], Worker],
         send_channels: Callable[[Notice, str, Worker, Attempt], Awaitable[tuple[str, str]]],
-        guard: Callable[[sqlite3.Connection, int, sqlite3.Row], bool] | None = None,
-        automatic: bool = False,
+        lane: Literal["ordinary", "automatic"] = "ordinary",
     ) -> DeliveryReceipt | None:
+        try:
+            policy = self._lanes[lane]
+        except KeyError:
+            raise ValueError("Unknown notification lane.") from None
         claimed = await asyncio.to_thread(
-            self._claim, notification_id, worker_for, guard, automatic,
+            self._claim, notification_id, worker_for, policy,
         )
         if claimed is None:
             return None
@@ -292,9 +465,7 @@ class Delivery:
         return await asyncio.to_thread(self._finalize, notification_id, state, detail)
 
     def _claim(
-        self, notification_id: str, worker_for: Callable[[str], Worker],
-        guard: Callable[[sqlite3.Connection, int, sqlite3.Row], bool] | None = None,
-        automatic: bool = False,
+        self, notification_id: str, worker_for: Callable[[str], Worker], lane: _LanePolicy,
     ) -> tuple[Notice, str, Worker] | DeliveryReceipt | None:
         with self._store.transaction() as db:
             now = int(self._clock())
@@ -309,12 +480,11 @@ class Delivery:
                         "id": notification_id, "state": "disabled",
                         "detail": "Notification suppressed because the work expired.",
                     }
-            from . import residual_reminder
-            if residual_reminder.is_automatic_reminder(self._store, row) != automatic:
+            if not lane.matches(self._store, row):
                 return None
             if row["state"] != "pending":
                 return _receipt(row)
-            if automatic and (guard is None or not guard(db, now, row)):
+            if not lane.permits(db, now, row):
                 update = db.execute(
                     """UPDATE notifications SET state = 'disabled', detail = ?, updated_at = ?
                        WHERE id = ? AND state = 'pending'""",
