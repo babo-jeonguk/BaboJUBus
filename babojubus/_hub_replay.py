@@ -9,6 +9,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Literal, TypeVar
 
 from . import _notifications
+from ._claim_leases import ClaimLeases
 from ._storage import _Store
 from .errors import BridgeRejection, PublicBridgeError
 
@@ -221,7 +222,7 @@ class DispatcherReplay:
                 kind="new_assignment" if operation == "reassign" else "update",
                 channel="auto", task=task_id,
             )]
-            if operation == "reassign" and target["state"] == "claimed" and target["lease_until"] > self._now:
+            if operation == "reassign" and ClaimLeases(self._db, self._now).is_live(target):
                 ids.append(_notifications.reserve(
                     self._db, now=self._now, event=event, batch=target["batch"], worker=target["worker"],
                     kind="revoked", channel="auto", task=task_id,

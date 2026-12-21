@@ -10,7 +10,7 @@ from .config import Config
 from .doorbell import Channel, DeliveryReceipt, Doorbell
 from .errors import BridgeRejection
 from .queue import (
-    LEGACY_TASK_ERROR, TERMINAL_STATES, AdmittedBatch, BatchStatus, DispatcherQueue, Instruction, Task, admit_batch,
+    TERMINAL_STATES, AdmittedBatch, BatchStatus, DispatcherQueue, Instruction, Task, admit_submitted_tasks,
 )
 
 
@@ -72,11 +72,7 @@ class Dispatcher:
         destination: Destination | None = None,
     ) -> BatchSubmission:
         self._validate_destination(worker, channel, destination)
-        if any(not isinstance(task, Task) for task in tasks):
-            raise BridgeRejection("Expected Task instances.")
-        if any(getattr(task, "task_version", None) != 2 for task in tasks):
-            raise BridgeRejection(LEGACY_TASK_ERROR)
-        admitted = await asyncio.to_thread(admit_batch, batch_id, tasks)
+        admitted = await asyncio.to_thread(admit_submitted_tasks, batch_id, tasks)
         return await self._store_and_deliver(admitted, worker, channel)
 
     async def send_admitted(self, batch: AdmittedBatch, worker: str, *, channel: Channel) -> BatchSubmission:

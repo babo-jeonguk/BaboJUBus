@@ -9,6 +9,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from . import _notifications
+from ._claim_leases import ClaimLeases
 from ._notifications import (
     DeliveryReceipt,
     RESIDUAL_REMINDER_IDLE_SECONDS as RESIDUAL_REMINDER_IDLE_SECONDS,
@@ -50,13 +51,7 @@ class ResidualReminderScanner:
                 cycle_max = db.execute(
                     "SELECT COALESCE(MAX(rowid), 0) FROM tasks",
                 ).fetchone()[0]
-            rows = db.execute(
-                """SELECT rowid AS task_rowid, batch, worker FROM tasks
-                   WHERE (state = 'queued' OR (state = 'claimed' AND lease_until <= ?))
-                     AND rowid > ? AND rowid <= ?
-                   ORDER BY rowid LIMIT ?""",
-                (now, cursor, cycle_max, page_size),
-            ).fetchall()
+            rows = ClaimLeases(db, now).candidate_page(cursor, cycle_max, page_size)
             return cycle_max, rows
 
     def _reserve(self, batch: str, worker: str) -> str | None:

@@ -22,7 +22,15 @@ from .model_catalog import load_bundled_catalog, visible_models
 from .prepare import prepare_tasks, require_private_workspace, save_workspace
 from .prepare_inputs import git_source, load_task_specs, selector_fields, single_spec
 from .profiles import resolve_profiles
-from .queue import AdmittedBatch, Task, admit_batch, parse_task_json, validate_batch_identity
+from .queue import (
+    AdmittedBatch,
+    Task,
+    TaskAdmissionError,
+    admit_batch,
+    admit_task_documents,
+    parse_task_json,
+    validate_batch_identity,
+)
 from .server import dispatcher_server
 
 
@@ -66,21 +74,35 @@ def _read_wire_source(source: str, limit: int) -> bytes:
         return _read_bounded_binary(handle, limit)
 
 
-def _read_dispatch_tasks(args) -> list[Task]:
+def _dispatch_sources(args) -> list[str]:
     sources = args.task or ["-"]
     validate_batch_identity(args.batch_id, len(sources))
     if sources.count("-") > 1:
         raise ValueError("Read at most one task from stdin.")
     if "-" in sources and hasattr(sys.stdin, "reconfigure"):
         sys.stdin.reconfigure(encoding="utf-8")
+    return list(sources)
+
+
+def _dispatch_task_documents(sources):
+    for source in sources:
+        yield _read_wire_source(source, MAX_TASK_BYTES)
+
+
+def _read_dispatch_tasks(args) -> list[Task]:
+    sources = _dispatch_sources(args)
     return [
-        parse_task_json(_read_wire_source(source, MAX_TASK_BYTES))
-        for source in sources
+        parse_task_json(document)
+        for document in _dispatch_task_documents(sources)
     ]
 
 
 def _load_dispatch_batch(args) -> AdmittedBatch:
-    return admit_batch(args.batch_id, _read_dispatch_tasks(args))
+    sources = _dispatch_sources(args)
+    try:
+        return admit_task_documents(args.batch_id, _dispatch_task_documents(sources))
+    except TaskAdmissionError as failure:
+        raise failure.cause from failure
 
 
 def load_dispatch_tasks(args) -> list[Task]:

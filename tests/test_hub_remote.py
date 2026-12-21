@@ -22,7 +22,7 @@ from mcp import Client, StdioServerParameters
 from mcp.client.streamable_http import streamable_http_client
 
 from babojubus import _notifications, remote, runtime
-from babojubus._encoding import MAX_WORK_RESPONSE_BYTES, load_unique_json
+from babojubus._encoding import MAX_WORK_RESPONSE_BYTES, bounded_utf8, load_unique_json
 from babojubus._hub_nodes import PROTOCOL_VERSION, HubNodes
 from babojubus._hub_storage import generate_hub_key
 from babojubus._remote_dispatcher import RemoteDispatcher
@@ -425,6 +425,368 @@ class HubWorkRequestTests(unittest.TestCase):
 
         asyncio.run(exercise())
         self.assertEqual(nodes.writes, [])
+
+
+class WorkProtocolFixtureTests(unittest.TestCase):
+    origin = "https://hub.example.test"
+    destination = {
+        "kind": "remote", "origin": origin, "hub_id": "hub_one",
+        "node_id": "node_one", "protocol_version": 1,
+    }
+    paths = {
+        "/hub/v1/work/profiles", "/hub/v1/work/submit", "/hub/v1/work/status",
+        "/hub/v1/work/ring", "/hub/v1/work/instruction", "/hub/v1/work/reassign",
+    }
+    receipts = {
+        "submit-notice": {"id": "submit-notice", "state": "pending", "detail": None},
+        "ring-notice": {"id": "ring-notice", "state": "pending", "detail": None},
+        "instruction-notice": {"id": "instruction-notice", "state": "pending", "detail": None},
+        "move-one": {"id": "move-one", "state": "pending", "detail": None},
+        "move-two": {"id": "move-two", "state": "pending", "detail": None},
+    }
+    status_document = {
+        "batch_id": "b",
+        "tasks": [{
+            "task_id": "b:1", "worker": "dot", "state": "queued", "revision": 1,
+            "claimed_at": None, "lease_until": None, "progress": None, "result": None,
+        }],
+        "notifications": [],
+    }
+
+    class Queue:
+        def __init__(self):
+            self.calls = []
+
+        def enqueue_admitted(self, batch, worker, channel, *, validate_worker=None):
+            self.calls.append(("submit", batch, worker, channel, validate_worker))
+            return "submit-notice"
+
+        def ring(self, batch, worker, request_id, channel, *, validate_worker=None):
+            self.calls.append(("ring", batch, worker, request_id, channel, validate_worker))
+            return "ring-notice"
+
+        def change(self, task_id, request_id, operation, value, *, validate_worker=None):
+            self.calls.append(("change", task_id, request_id, operation, value, validate_worker))
+            return ["instruction-notice"] if operation == "instruction" else ["move-one", "move-two"]
+
+        def status(self, batch):
+            self.calls.append(("status", batch))
+            return WorkProtocolFixtureTests.status_document
+
+    class Nodes:
+        origin = "https://hub.example.test"
+        hub_id = "hub_one"
+
+        def __init__(self, queue):
+            self.queue = queue
+
+        def authenticate(self, token):
+            if token != "node-token":
+                raise ValueError("invalid")
+            return SimpleNamespace(node_id="node_one", protocol_version=1)
+
+        def queue_for(self, principal, lease, *, clock):
+            return self.queue
+
+    class Doorbell:
+        def notification_receipt(self, notification_id):
+            return dict(WorkProtocolFixtureTests.receipts[notification_id])
+
+    def _build(self, *, with_workspace=True):
+        from babojubus.server import hub_work_routes
+
+        queue = self.Queue()
+        nodes = self.Nodes(queue)
+        wake_calls = []
+        config = Config(
+            mode="hub", workers={"dot": {}, "other": {}},
+            hub={
+                "origin": self.origin, "key_file": "hub.key",
+                "listen": {"mode": "ingress", "trusted_upstream": True},
+            },
+        ) if with_workspace else Config(workers={"dot": {}, "other": {}})
+        route_objects = hub_work_routes(
+            SimpleNamespace(nodes=nodes, doorbell=self.Doorbell(), clock=time.time),
+            config, wake=lambda: wake_calls.append(None),
+        )
+        routes = {route.path: route.endpoint for route in route_objects}
+        return queue, routes, wake_calls, route_objects
+
+    @staticmethod
+    def _request(path: str, body: bytes, *, content_length: int | None = None):
+        from starlette.requests import Request
+
+        delivered = False
+
+        async def receive():
+            nonlocal delivered
+            if delivered:
+                return {"type": "http.disconnect"}
+            delivered = True
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        headers = [
+            (b"host", b"hub.example.test"),
+            (b"authorization", b"Bearer node-token"),
+        ]
+        if content_length is not None:
+            headers.append((b"content-length", str(content_length).encode()))
+        return Request({
+            "type": "http", "http_version": "1.1", "method": "POST", "scheme": "https",
+            "path": path, "raw_path": path.encode(), "query_string": b"", "root_path": "",
+            "headers": headers, "client": ("127.0.0.1", 1234), "server": ("127.0.0.1", 8743),
+        }, receive)
+
+    @staticmethod
+    def _json(response):
+        return load_unique_json(response.body.decode("utf-8"), document="fixture response")
+
+    def test_handcrafted_raw_requests_round_trip_all_six_operations(self):
+        queue, routes, wake_calls, route_objects = self._build()
+        self.assertEqual(set(routes), self.paths)
+        self.assertEqual({route.path for route in route_objects}, self.paths)
+        for route in route_objects:
+            self.assertEqual(route.methods, {"POST"})
+        raw_task = (
+            r'{ "task_version": 2, "project": "Example", "instruction": "Review.", '
+            r'"model": "m", "effort": "high", "allowed_paths": ["a.txt"], '
+            r'"artifacts": {"a.txt": "h\u00e9"} }'
+        )
+        canonical_task = (
+            '{"allowed_paths":["a.txt"],"artifacts":{"a.txt":"hé"},'
+            '"effort":"high","instruction":"Review.","model":"m","project":"Example","task_version":2}'
+        )
+        destination = self.destination
+        cases = (
+            (
+                "/hub/v1/work/submit",
+                {
+                    "destination": destination, "batch_id": "b", "worker": "dot",
+                    "channel": "none", "tasks": [raw_task],
+                },
+                {
+                    "batch_id": "b",
+                    "notification": self.receipts["submit-notice"],
+                },
+            ),
+            (
+                "/hub/v1/work/ring",
+                {
+                    "destination": destination, "batch_id": "b", "worker": "dot",
+                    "request_id": "ring-1", "channel": "none",
+                },
+                self.receipts["ring-notice"],
+            ),
+            (
+                "/hub/v1/work/instruction",
+                {
+                    "destination": destination, "task_id": "b:1",
+                    "request_id": "instr-1", "instruction": "Check.",
+                },
+                {"notifications": [self.receipts["instruction-notice"]]},
+            ),
+            (
+                "/hub/v1/work/reassign",
+                {
+                    "destination": destination, "task_id": "b:1",
+                    "request_id": "move-1", "worker": "other",
+                },
+                {"notifications": [
+                    self.receipts["move-one"], self.receipts["move-two"],
+                ]},
+            ),
+            (
+                "/hub/v1/work/status",
+                {"destination": destination, "batch_id": "b"},
+                self.status_document,
+            ),
+            (
+                "/hub/v1/work/profiles",
+                {"destination": destination},
+                {"version": 2, "profiles": {}},
+            ),
+        )
+
+        async def exercise():
+            for path, document, expected in cases:
+                with self.subTest(path=path):
+                    body = json.dumps(document, ensure_ascii=False).encode("utf-8")
+                    response = await routes[path](self._request(path, body))
+                    self.assertEqual(response.status_code, 200, response.body)
+                    self.assertEqual(self._json(response), expected)
+                    self.assertEqual(response.headers["cache-control"], "no-store")
+                    self.assertEqual(response.headers["pragma"], "no-cache")
+
+        asyncio.run(exercise())
+        submit = queue.calls[0]
+        self.assertEqual(submit[0], "submit")
+        self.assertEqual(submit[2:4], ("dot", "none"))
+        admitted = submit[1]
+        self.assertEqual(admitted.batch_id, "b")
+        self.assertEqual(admitted.payloads, (canonical_task,))
+        self.assertIsNotNone(submit[4])
+        self.assertEqual(queue.calls[1][:5], ("ring", "b", "dot", "ring-1", "none"))
+        self.assertIsNotNone(queue.calls[1][5])
+        self.assertEqual(
+            queue.calls[2][:5],
+            ("change", "b:1", "instr-1", "instruction", "Check."),
+        )
+        self.assertIsNone(queue.calls[2][5])
+        self.assertEqual(
+            queue.calls[3][:5],
+            ("change", "b:1", "move-1", "reassign", "other"),
+        )
+        self.assertIsNotNone(queue.calls[3][5])
+        self.assertEqual(queue.calls[4], ("status", "b"))
+        self.assertEqual(len(queue.calls), 5)
+        self.assertEqual(len(wake_calls), 4)
+
+    def test_rejects_missing_extra_and_duplicate_keys_before_queue(self):
+        queue, routes, wake_calls, _ = self._build()
+        path = "/hub/v1/work/submit"
+        raw_task = (
+            '{"task_version":2,"project":"Example","instruction":"Review.",'
+            '"model":"m","effort":"high","allowed_paths":["a.txt"],'
+            '"artifacts":{"a.txt":"x"}}'
+        )
+        document = {
+            "destination": self.destination, "batch_id": "b", "worker": "dot",
+            "channel": "none", "tasks": [raw_task],
+        }
+        encoded_document = json.dumps(document, ensure_ascii=False, separators=(",", ":"))
+        duplicate_task = raw_task.replace(
+            '"project":"Example"', '"project":"Example","project":"Changed"',
+        )
+        cases = (
+            (
+                "missing-destination",
+                json.dumps({k: v for k, v in document.items() if k != "destination"}).encode(),
+                "INVALID_REQUEST",
+            ),
+            (
+                "extra-field",
+                json.dumps({**document, "owner": "node_two"}).encode(),
+                "INVALID_REQUEST",
+            ),
+            (
+                "duplicate-top-level",
+                encoded_document.replace(
+                    '"batch_id":"b"', '"batch_id":"b","batch_id":"b"',
+                ).encode(),
+                "INVALID_REQUEST",
+            ),
+            (
+                "duplicate-nested-destination",
+                encoded_document.replace(
+                    '"kind":"remote"', '"kind":"remote","kind":"remote"',
+                ).encode(),
+                "INVALID_REQUEST",
+            ),
+            (
+                "duplicate-nested-task",
+                json.dumps({**document, "tasks": [duplicate_task]}).encode(),
+                "INVALID_TASK",
+            ),
+        )
+
+        async def exercise():
+            for name, body, code in cases:
+                with self.subTest(name=name):
+                    response = await routes[path](self._request(path, body))
+                    self.assertEqual(response.status_code, 400, response.body)
+                    self.assertEqual(self._json(response)["error"]["code"], code)
+
+        asyncio.run(exercise())
+        self.assertEqual(queue.calls, [])
+        self.assertEqual(wake_calls, [])
+
+    def test_request_and_task_byte_caps_are_exact_and_lazy_before_queue(self):
+        queue, routes, wake_calls, _ = self._build()
+        path = "/hub/v1/work/submit"
+        raw_task = (
+            '{"task_version":2,"project":"Example","instruction":"Review é.",'
+            '"model":"m","effort":"high","allowed_paths":["a.txt"],'
+            '"artifacts":{"a.txt":"hé"}}'
+        )
+        document = {
+            "destination": self.destination, "batch_id": "b", "worker": "dot",
+            "channel": "none", "tasks": [raw_task],
+        }
+        body = json.dumps(document, ensure_ascii=False).encode("utf-8")
+
+        async def post(raw):
+            return await routes[path](self._request(path, raw))
+
+        with patch("babojubus.server.MAX_WORK_REQUEST_BYTES", len(body)):
+            response = asyncio.run(post(body))
+            self.assertEqual(response.status_code, 200, response.body)
+        with patch("babojubus.server.MAX_WORK_REQUEST_BYTES", len(body) - 1):
+            response = asyncio.run(post(body))
+            self.assertEqual(response.status_code, 413)
+            self.assertEqual(self._json(response)["error"]["code"], "REQUEST_TOO_LARGE")
+        with patch("babojubus.server.MAX_WORK_REQUEST_BYTES", len(body)):
+            response = asyncio.run(routes[path](
+                self._request(path, body, content_length=len(body) + 1),
+            ))
+            self.assertEqual(response.status_code, 413)
+            self.assertEqual(self._json(response)["error"]["code"], "REQUEST_TOO_LARGE")
+
+        raw_task_bytes = raw_task.encode("utf-8")
+        queue.calls.clear()
+        with patch("babojubus.server.MAX_TASK_BYTES", len(raw_task_bytes)):
+            response = asyncio.run(post(body))
+            self.assertEqual(response.status_code, 200, response.body)
+        with patch("babojubus.server.MAX_TASK_BYTES", len(raw_task_bytes) - 1):
+            response = asyncio.run(post(body))
+            self.assertEqual(response.status_code, 400)
+            self.assertEqual(self._json(response)["error"]["code"], "INVALID_TASK")
+        self.assertEqual(len(queue.calls), 1)
+
+        # The first task parse failure is reported before a later invalid element is capped.
+        lazy_document = {
+            **document,
+            "tasks": ["{invalid", "x" * 100000],
+        }
+        lazy_body = json.dumps(lazy_document).encode("utf-8")
+        checked_tasks = []
+
+        def observe_task_bound(value, *, max_bytes=None):
+            if max_bytes == 32:
+                checked_tasks.append(value)
+            return bounded_utf8(value, max_bytes=max_bytes)
+
+        with patch("babojubus.server.MAX_TASK_BYTES", 32), patch(
+            "babojubus.server.bounded_utf8", side_effect=observe_task_bound,
+        ):
+            response = asyncio.run(post(lazy_body))
+            self.assertEqual(response.status_code, 400)
+            self.assertEqual(self._json(response)["error"]["code"], "INVALID_TASK")
+        self.assertEqual(checked_tasks, [lazy_document["tasks"][0]])
+        self.assertEqual(len(queue.calls), 1)
+
+    def test_freeze_stage_rejection_keeps_existing_code_and_message(self):
+        queue, routes, wake_calls, _ = self._build()
+        path = "/hub/v1/work/submit"
+        raw_task = (
+            '{"task_version":2,"project":"Example","instruction":"Review.",'
+            '"model":"m","effort":"high","allowed_paths":["a.txt"],'
+            '"artifacts":{"a.txt":"x"}}'
+        )
+        body = json.dumps({
+            "destination": self.destination, "batch_id": "b", "worker": "dot",
+            "channel": "none", "tasks": [raw_task],
+        }).encode("utf-8")
+        with patch(
+            "babojubus.queue.freeze_task",
+            side_effect=BridgeRejection("Task payload exceeds the 2 MiB serialized limit."),
+        ):
+            response = asyncio.run(routes[path](self._request(path, body)))
+        self.assertEqual(response.status_code, 400)
+        error = self._json(response)["error"]
+        self.assertEqual(error["code"], "REQUEST_REJECTED")
+        self.assertEqual(error["message"], "Task payload exceeds the 2 MiB serialized limit.")
+        self.assertEqual(queue.calls, [])
+        self.assertEqual(wake_calls, [])
 
 
 class RemoteHubIntegrationTests(unittest.IsolatedAsyncioTestCase):
@@ -975,6 +1337,47 @@ class _WorkFakeHandler(BaseHTTPRequestHandler):
         if mode == "empty_status":
             self._respond(200, {"batch_id": "b", "tasks": [], "notifications": []})
             return
+        if mode == "oversized_body":
+            self._respond(200, {
+                "batch_id": "b",
+                "notification": {"id": "notice-1", "state": "pending", "detail": None},
+                "padding": "x" * 256,
+            })
+            return
+        if mode == "oversized_error":
+            self._respond(409, {"error": {"code": "BATCH_CONFLICT", "message": "x" * 256}})
+            return
+        if mode == "v1_ok":
+            self._respond(200, {
+                "/hub/v1/work/submit": {
+                    "batch_id": "b",
+                    "notification": {"id": "submit-notice", "state": "pending", "detail": None},
+                },
+                "/hub/v1/work/ring": {
+                    "id": "ring-notice", "state": "pending", "detail": None,
+                },
+                "/hub/v1/work/instruction": {
+                    "notifications": [
+                        {"id": "instruction-notice", "state": "pending", "detail": None},
+                    ],
+                },
+                "/hub/v1/work/reassign": {
+                    "notifications": [
+                        {"id": "move-one", "state": "pending", "detail": None},
+                        {"id": "move-two", "state": "pending", "detail": None},
+                    ],
+                },
+                "/hub/v1/work/status": {
+                    "batch_id": "b",
+                    "tasks": [{
+                        "task_id": "b:1", "worker": "dot", "state": "queued", "revision": 1,
+                        "claimed_at": None, "lease_until": None, "progress": None, "result": None,
+                    }],
+                    "notifications": [],
+                },
+                "/hub/v1/work/profiles": {"version": 2, "profiles": {}},
+            }[self.path])
+            return
         if mode == "drop":
             self.close_connection = True
             return
@@ -1137,6 +1540,185 @@ class RemoteWorkClientTests(unittest.TestCase):
             )
         self.assertEqual(caught.exception.code, "REMOTE_REDIRECTED")
         self.assertEqual(len(self.server.requests), 2)
+
+    def test_handcrafted_v1_fixture_round_trips_all_six_operations(self):
+        dispatcher = RemoteDispatcher(self.config, self.config_path, self.destination)
+        task = Task(
+            task_version=2, project="Example", instruction="Review.", model="m", effort="high",
+            allowed_paths=["a.txt"], artifacts={"a.txt": "x"},
+        )
+        literal_task = (
+            '{"allowed_paths":["a.txt"],"artifacts":{"a.txt":"x"},'
+            '"effort":"high","instruction":"Review.","model":"m","project":"Example","task_version":2}'
+        )
+        destination = {
+            "kind": "remote", "origin": self.server.origin, "hub_id": "hub_one",
+            "node_id": "node_one", "protocol_version": 1,
+        }
+        cases = (
+            (
+                "/hub/v1/work/submit",
+                {"batch_id": "b", "worker": "dot", "channel": "none", "tasks": [literal_task]},
+                lambda: asyncio.run(dispatcher.batch_send(
+                    "b", "dot", [task], channel="none",
+                )),
+                {"batch_id": "b", "notification": {
+                    "id": "submit-notice", "state": "pending", "detail": None,
+                }},
+            ),
+            (
+                "/hub/v1/work/ring",
+                {"batch_id": "b", "worker": "dot", "request_id": "ring-1", "channel": "none"},
+                lambda: asyncio.run(dispatcher.ring_doorbell(
+                    "b", "dot", "ring-1", channel="none",
+                )),
+                {"id": "ring-notice", "state": "pending", "detail": None},
+            ),
+            (
+                "/hub/v1/work/instruction",
+                {"task_id": "b:1", "request_id": "instr-1", "instruction": "Check."},
+                lambda: asyncio.run(dispatcher.add_instruction(
+                    "b:1", "instr-1", "Check.",
+                )),
+                {"notifications": [{
+                    "id": "instruction-notice", "state": "pending", "detail": None,
+                }]},
+            ),
+            (
+                "/hub/v1/work/reassign",
+                {"task_id": "b:1", "request_id": "move-1", "worker": "other"},
+                lambda: asyncio.run(dispatcher.reassign_task(
+                    "b:1", "move-1", "other",
+                )),
+                {"notifications": [
+                    {"id": "move-one", "state": "pending", "detail": None},
+                    {"id": "move-two", "state": "pending", "detail": None},
+                ]},
+            ),
+            (
+                "/hub/v1/work/status",
+                {"batch_id": "b"},
+                lambda: dispatcher.batch_status("b"),
+                {
+                    "batch_id": "b",
+                    "tasks": [{
+                        "task_id": "b:1", "worker": "dot", "state": "queued", "revision": 1,
+                        "claimed_at": None, "lease_until": None, "progress": None, "result": None,
+                    }],
+                    "notifications": [],
+                },
+            ),
+            (
+                "/hub/v1/work/profiles",
+                {},
+                lambda: remote.work_call(
+                    self.config, self.config_path, self.destination, "profiles", {},
+                ),
+                {"version": 2, "profiles": {}},
+            ),
+        )
+        self.server.mode = "v1_ok"
+        for path, body, call, expected in cases:
+            with self.subTest(path=path):
+                self.server.requests.clear()
+                self.assertEqual(call(), expected)
+                self.assertEqual(
+                    [request[0] for request in self.server.requests], ["GET", "POST"],
+                )
+                _, actual_path, headers, raw = self.server.requests[-1]
+                self.assertEqual(actual_path, path)
+                self.assertEqual(headers["Authorization"], f"Bearer {_credential('W')}")
+                expected_document = {"destination": destination, **body}
+                self.assertEqual(
+                    load_unique_json(raw.decode("utf-8"), document="fixture request"),
+                    expected_document,
+                )
+                expected_raw = json.dumps(
+                    expected_document, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+                ).encode("utf-8")
+                self.assertEqual(raw, expected_raw)
+
+    def test_client_rejects_body_destination_and_caps_success_and_error_bodies(self):
+        self.server.mode = "v1_ok"
+        for operation, body in (
+            ("profiles", {}),
+            ("submit", self.body),
+            ("status", {"batch_id": "b"}),
+            ("ring", {
+                "batch_id": "b", "worker": "dot", "request_id": "ring-1", "channel": "none",
+            }),
+            ("instruction", {
+                "task_id": "b:1", "request_id": "instr-1", "instruction": "Check.",
+            }),
+            ("reassign", {
+                "task_id": "b:1", "request_id": "move-1", "worker": "other",
+            }),
+        ):
+            with self.subTest(operation=operation):
+                self.server.requests.clear()
+                with self.assertRaises(PublicBridgeError) as caught:
+                    remote.work_call(
+                        self.config, self.config_path, self.destination, operation,
+                        {**body, "destination": self.destination.public()},
+                    )
+                self.assertEqual(caught.exception.code, "REMOTE_BODY_INVALID")
+                self.assertEqual(self.server.requests, [])
+
+        self.server.mode = "oversized_body"
+        with patch("babojubus.remote.MAX_WORK_RESPONSE_BYTES", 64):
+            with self.assertRaises(remote.RemoteOutcomeUnknown) as caught:
+                remote.work_call(
+                    self.config, self.config_path, self.destination, "submit", self.body,
+                )
+        self.assertEqual(caught.exception.code, "REMOTE_OUTCOME_UNKNOWN")
+        with patch("babojubus.remote.MAX_PROFILES_BYTES", 64):
+            self.server.mode = "oversized_body"
+            with self.assertRaises(PublicBridgeError) as caught:
+                remote.work_call(
+                    self.config, self.config_path, self.destination, "profiles", {},
+                )
+        self.assertEqual(caught.exception.code, "REMOTE_UNAVAILABLE")
+
+        self.server.mode = "oversized_error"
+        with patch("babojubus.remote.MAX_WORK_ERROR_BYTES", 64):
+            with self.assertRaises(PublicBridgeError) as caught:
+                remote.work_call(
+                    self.config, self.config_path, self.destination, "submit", self.body,
+                )
+        self.assertEqual(caught.exception.code, "REMOTE_REJECTED")
+        self.assertNotIn("x" * 16, str(caught.exception))
+
+    def test_status_error_categories_stay_distinct_and_wrong_echo_is_unknown(self):
+        dispatcher = RemoteDispatcher(self.config, self.config_path, self.destination)
+        for mode in ("array", "null"):
+            with self.subTest(mode=mode):
+                self.server.mode = mode
+                with self.assertRaises(remote.RemoteOutcomeUnknown) as caught:
+                    dispatcher.batch_status("b")
+                self.assertEqual(caught.exception.code, "REMOTE_OUTCOME_UNKNOWN")
+                self.assertIn("Status outcome is unknown", str(caught.exception))
+        self.server.mode = "invalid_json"
+        with self.assertRaises(remote.RemoteOutcomeUnknown) as caught:
+            dispatcher.batch_status("b")
+        self.assertEqual(caught.exception.code, "REMOTE_OUTCOME_UNKNOWN")
+        self.assertIn("Status outcome is unknown", str(caught.exception))
+        self.server.mode = "invalid_schema"
+        with self.assertRaises(PublicBridgeError) as caught:
+            dispatcher.batch_status("b")
+        self.assertNotIsInstance(caught.exception, remote.RemoteOutcomeUnknown)
+        self.assertEqual(caught.exception.code, "REMOTE_HUB_ERROR")
+        self.assertIn("invalid status response", str(caught.exception))
+        document = {
+            "batch_id": "other",
+            "notification": {"id": "notice-1", "state": "pending", "detail": None},
+        }
+        with patch.object(dispatcher, "_call", return_value=document):
+            with self.assertRaises(remote.RemoteOutcomeUnknown) as caught:
+                asyncio.run(dispatcher.batch_send(
+                    "b", "dot", [make_task("client")], channel="none",
+                ))
+        self.assertEqual(caught.exception.code, "REMOTE_OUTCOME_UNKNOWN")
+        self.assertIn("batch b", str(caught.exception))
 
     def test_empty_status_projection_is_rejected(self):
         dispatcher = RemoteDispatcher(self.config, self.config_path, self.destination)

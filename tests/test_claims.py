@@ -13,8 +13,16 @@ from pydantic import ValidationError
 
 from babojubus._encoding import encoded
 from babojubus._storage import _Store
+from babojubus.errors import BridgeRejection
 from babojubus.prepare_inputs import TaskSpec
-from babojubus.queue import Queue, Result, _stored_task
+from babojubus.queue import (
+    Queue,
+    Result,
+    TaskAdmissionError,
+    _stored_task,
+    admit_submitted_tasks,
+    admit_task_documents,
+)
 from babojubus.task_snapshot import DIFF_ARTIFACT, Task, build_task, parse_task_json, task_wire_payload
 from test_doorbell import TASK
 
@@ -864,6 +872,167 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.queue.status("batch"), before)
         update, = self.queue.change(task_id, "change", "instruction", "Review again.")
         self.assertEqual(self.queue.status("batch")["notifications"][-1]["id"], update)
+
+    def test_lease_deadline_boundaries_across_public_operations(self):
+        for offset in (-1, 0, 1):
+            with self.subTest(offset=offset):
+                batch = f"boundary-{offset}"
+                self.now = 1000
+                self.queue.enqueue(batch, "dot", [TASK], "none")
+                claim, = self.queue.claim("dot", 1, batch)
+                task_id, token = claim["task_id"], claim["claim_token"]
+                self.now = claim["lease_until"] + offset
+                if offset < 0:
+                    self.assertEqual(self.queue.get_task("dot", task_id, token)["task_id"], task_id)
+                    self.assertEqual(
+                        self.queue.progress("dot", task_id, token, "Checking")["revision"], 1,
+                    )
+                    moved = self.queue.change(task_id, f"move-{batch}", "reassign", "other")
+                    self.assertEqual(len(moved), 2)
+                    status, = self.queue.status(batch)["tasks"]
+                    self.assertEqual((status["worker"], status["claimed_at"]), ("other", None))
+                else:
+                    with self.assertRaisesRegex(ValueError, INVALID_CLAIM):
+                        self.queue.get_task("dot", task_id, token)
+                    with self.assertRaisesRegex(ValueError, INVALID_CLAIM):
+                        self.queue.progress("dot", task_id, token, "Checking")
+                    moved = self.queue.change(task_id, f"move-{batch}", "reassign", "other")
+                    self.assertEqual(len(moved), 1)
+                    status, = self.queue.status(batch)["tasks"]
+                    self.assertEqual(
+                        (status["worker"], status["state"], status["claimed_at"], status["lease_until"]),
+                        ("other", "queued", None, None),
+                    )
+
+        self.now = 1000
+        self.queue.enqueue("deadline-reclaim", "dot", [TASK], "none")
+        claim, = self.queue.claim("dot", 1, "deadline-reclaim")
+        self.now = claim["lease_until"]
+        with self.assertRaisesRegex(ValueError, INVALID_CLAIM):
+            self.queue.get_task("dot", claim["task_id"], claim["claim_token"])
+        reclaimed, = self.queue.claim("dot", 1, "deadline-reclaim")
+        self.assertNotEqual(reclaimed["claim_token"], claim["claim_token"])
+        self.assertEqual((reclaimed["revision"], reclaimed["lease_until"]), (1, self.now + 60))
+        self.assertEqual(self.queue.get_task(
+            "dot", reclaimed["task_id"], reclaimed["claim_token"],
+        )["revision"], 1)
+
+    def test_claim_uses_one_timestamp(self):
+        self.queue.enqueue("clock", "dot", [TASK], "none")
+        clock = Mock(return_value=self.now)
+        queue = Queue(self.database, 60, clock=clock)
+        queue.claim("dot", 1, "clock")
+        clock.assert_called_once_with()
+
+    def test_claim_and_batch_limits_are_independent_in_both_directions(self):
+        with patch("babojubus.queue.Parallelism", 4):
+            for index in range(6):
+                self.queue.enqueue(f"small-{index}", "low", [TASK], "none")
+            self.assertEqual(len(self.queue.claim("low", 6)), 6)
+        with patch("babojubus.queue.Parallelism", 8):
+            self.queue.enqueue("wide", "high", [TASK] * 7, "none")
+            with self.assertRaisesRegex(ValueError, r"^Claim 1–6 tasks at a time\.$"):
+                self.queue.claim("high", 7, "wide")
+            self.assertEqual(len(self.queue.claim("high", 6, "wide")), 6)
+
+    def test_read_only_lease_observation_leaves_expired_claim_untouched(self):
+        from babojubus._claim_leases import ClaimLeases
+
+        claim = self.claim_one()
+        self.now = claim["lease_until"]
+        with self.queue._store.transaction(read_only=True) as db:
+            leases = ClaimLeases(db, self.now)
+            row = db.execute("SELECT * FROM tasks WHERE id = ?", (claim["task_id"],)).fetchone()
+            self.assertFalse(leases.is_live(row))
+            candidates = leases.candidate_page(0, 10**12, 10)
+            self.assertEqual(
+                [(item["batch"], item["worker"]) for item in candidates],
+                [("batch", "dot")],
+            )
+        with self.queue._store.transaction(read_only=True) as db:
+            stored = db.execute(
+                "SELECT state, claim_token, claimed_at, lease_until, progress FROM tasks WHERE id = ?",
+                (claim["task_id"],),
+            ).fetchone()
+        self.assertEqual(tuple(stored), (
+            "claimed", claim["claim_token"], 1000, claim["lease_until"], None,
+        ))
+
+    def test_raw_documents_and_object_submission_share_ordered_frozen_payloads(self):
+        first = Task(
+            task_version=2, project="Résumé", instruction="Review.", model="m", effort="high",
+            allowed_paths=["a.txt"], artifacts={"a.txt": "hé"},
+        )
+        second = Task(
+            task_version=2, project="Second", instruction="Check order.", model="m", effort="high",
+            allowed_paths=["b.txt"], artifacts={"b.txt": "value"},
+        )
+        raw_first = (
+            r'{ "artifacts": {"a.txt": "h\u00e9"}, "allowed_paths": ["a.txt"], '
+            r'"effort": "high", "instruction": "Review.", "model": "m", '
+            r'"project": "R\u00e9sum\u00e9", "task_version": 2 }'
+        )
+        raw_second = json.dumps(task_wire_payload(second), indent=2, ensure_ascii=False)
+        expected = admit_submitted_tasks("order", [first, second])
+        from_raw = admit_task_documents("order", [raw_first.encode("utf-8"), raw_second])
+        self.assertEqual(from_raw, expected)
+        self.assertEqual(from_raw.payloads, expected.payloads)
+        self.assertNotEqual(
+            len(raw_first.encode("utf-8")), len(expected.payloads[0].encode("utf-8")),
+        )
+        self.queue.enqueue_admitted(from_raw, "dot", "none")
+        claims = self.queue.claim("dot", 2, "order")
+        self.assertEqual([claim["task_id"] for claim in claims], ["order:1", "order:2"])
+        self.assertEqual([claim["project"] for claim in claims], ["Résumé", "Second"])
+
+    def test_raw_rejections_distinguish_parse_and_freeze_stages(self):
+        valid = TASK.model_dump_json()
+        duplicate_keys = valid.replace(
+            '"project":"Example"', '"project":"Example","project":"Changed"',
+        )
+        invalid_utf8 = b'{"task_version":2,"project":"\xff"}'
+        for raw in (duplicate_keys, invalid_utf8):
+            with self.subTest(raw=raw[:24]):
+                with self.assertRaises(TaskAdmissionError) as caught:
+                    admit_task_documents("batch", [raw])
+                self.assertEqual(caught.exception.stage, "parse")
+                self.assertIsInstance(caught.exception.cause, (ValueError, UnicodeError))
+
+        with patch(
+            "babojubus.queue.freeze_task",
+            side_effect=BridgeRejection("Task payload exceeds the 2 MiB serialized limit."),
+        ):
+            with self.assertRaises(TaskAdmissionError) as caught:
+                admit_task_documents("batch", [valid])
+        self.assertEqual(caught.exception.stage, "freeze")
+        self.assertIsInstance(caught.exception.cause, BridgeRejection)
+        self.assertIn("2 MiB serialized", str(caught.exception))
+
+    def test_frozen_admission_isolates_payloads_and_revalidates_mutated_tasks(self):
+        task = Task(
+            task_version=2, project="Example", instruction="Review.", model="m", effort="high",
+            allowed_paths=["a"], artifacts={"a": "x"},
+        )
+        admitted = admit_submitted_tasks("frozen", [task])
+        original = admitted.payloads
+        task.allowed_paths.append("a")
+        task.artifacts["a"] = "mutated"
+        self.assertEqual(admitted.payloads, original)
+
+        parsed = parse_task_json(Task(
+            task_version=2, project="Example", instruction="Review.", model="m", effort="high",
+            allowed_paths=["a"], artifacts={"a": "x"},
+        ).model_dump_json())
+        parsed.allowed_paths.append("a")
+        with self.assertRaisesRegex(ValueError, "allowed_paths contains duplicates"):
+            admit_submitted_tasks("mutated", [parsed])
+        parsed_artifact = parse_task_json(Task(
+            task_version=2, project="Example", instruction="Review.", model="m", effort="high",
+            allowed_paths=["a"], artifacts={"a": "x"},
+        ).model_dump_json())
+        parsed_artifact.artifacts["b"] = "outside"
+        with self.assertRaisesRegex(ValueError, "exact list of allowed_paths"):
+            admit_submitted_tasks("mutated-artifact", [parsed_artifact])
 
     @contextmanager
     def _reject_revoked_insert(self):

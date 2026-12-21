@@ -14,6 +14,7 @@ from typing import Any
 
 import httpx
 
+from . import _work_protocol
 from ._dispatch_target import Remote as RemoteDestination
 from ._encoding import (
     MAX_WORK_ERROR_BYTES,
@@ -34,22 +35,9 @@ except ImportError:  # pragma: no cover - non-POSIX
 
 ENROLL_PATH = "/hub/v1/nodes/enroll"
 WHOAMI_PATH = "/hub/v1/nodes/whoami"
-WORK_PATHS = {
-    "profiles": "/hub/v1/work/profiles",
-    "submit": "/hub/v1/work/submit",
-    "status": "/hub/v1/work/status",
-    "ring": "/hub/v1/work/ring",
-    "instruction": "/hub/v1/work/instruction",
-    "reassign": "/hub/v1/work/reassign",
-}
-_WORK_BODY_KEYS = {
-    "profiles": frozenset(),
-    "submit": frozenset({"batch_id", "worker", "channel", "tasks"}),
-    "status": frozenset({"batch_id"}),
-    "ring": frozenset({"batch_id", "worker", "request_id", "channel"}),
-    "instruction": frozenset({"task_id", "request_id", "instruction"}),
-    "reassign": frozenset({"task_id", "request_id", "worker"}),
-}
+# Compatibility alias; the shared v1 contract owns the path table.
+WORK_PATHS = _work_protocol.WORK_PATHS
+_WORK_BODY_KEYS = _work_protocol.WORK_BODY_KEYS
 _CLIENT_REJECTIONS = {
     "BATCH_CONFLICT": "This batch ID was already used for a different submission.",
     "BATCH_EXPIRED": "This batch has expired.",
@@ -649,10 +637,12 @@ def work_call(
 ) -> dict[str, Any]:
     """Send one bounded Dispatcher work request after local binding and live identity checks."""
     remote = _require_remote(config, public=pinned)
-    if operation not in WORK_PATHS:
+    if operation not in _work_protocol.WORK_PATHS:
         raise PublicBridgeError("REMOTE_BODY_INVALID", "Remote work operation is invalid.")
-    if not isinstance(body, dict) or set(body) != _WORK_BODY_KEYS[operation]:
-        raise PublicBridgeError("REMOTE_BODY_INVALID", "Remote work request body is invalid.")
+    try:
+        _work_protocol.check_fields(operation, body, enveloped=False)
+    except ValueError:
+        raise PublicBridgeError("REMOTE_BODY_INVALID", "Remote work request body is invalid.") from None
     if not isinstance(expected_destination, RemoteDestination):
         raise PublicBridgeError("REMOTE_DESTINATION_REQUIRED", "A verified remote destination is required.")
     _, credential = _bound_credential(
@@ -703,7 +693,7 @@ def work_call(
                     "REMOTE_IDENTITY_MISMATCH",
                     "Hub identity does not match the expected destination; no work was sent.",
                 )
-            url = remote.origin + WORK_PATHS[operation]
+            url = remote.origin + _work_protocol.WORK_PATHS[operation]
             headers = {
                 "Authorization": f"Bearer {credential.credential}",
                 "Content-Type": "application/json",

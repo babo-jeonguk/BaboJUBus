@@ -18,7 +18,7 @@ from starlette.testclient import TestClient
 from babojubus import __main__ as cli
 from babojubus import _notifications, remote, runtime
 from babojubus._encoding import MAX_WORK_RESPONSE_BYTES
-from babojubus._hub_nodes import HubNodes, NodeAuthenticationError
+from babojubus._hub_nodes import PROTOCOL_VERSION, HubNodes, NodeAuthenticationError
 from babojubus._hub_storage import generate_hub_key
 from babojubus._remote_dispatcher import RemoteDispatcher
 from babojubus._storage import open_hub
@@ -623,6 +623,129 @@ class WorkRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 call(old_queue)
             self.assertEqual(call(current), receipt)
         self.assertEqual(current.status("rotated"), committed)
+
+    async def test_hub_ack_reads_receipts_before_wake_and_survives_lookup_or_wake_failure(self):
+        from starlette.requests import Request
+
+        from babojubus.server import hub_work_routes
+
+        enrollment = self.parts.nodes.redeem(self.parts.nodes.issue_invite(ttl=3600).invitation)
+        credential = enrollment.credential
+        principal = self.parts.nodes.authenticate(credential)
+        node_queue = self.parts.nodes.queue_for(principal, 1800, clock=self.clock)
+        destination = {
+            "kind": "remote", "origin": ORIGIN, "hub_id": enrollment.hub_id,
+            "node_id": enrollment.node_id, "protocol_version": PROTOCOL_VERSION,
+        }
+        events = []
+
+        def waking():
+            events.append("wake")
+
+        routes = {
+            route.path: route.endpoint
+            for route in hub_work_routes(self.parts, self.hub_config, wake=waking)
+        }
+
+        def request(path, document):
+            body = json.dumps(document).encode("utf-8")
+            delivered = False
+
+            async def receive():
+                nonlocal delivered
+                if delivered:
+                    return {"type": "http.disconnect"}
+                delivered = True
+                return {"type": "http.request", "body": body, "more_body": False}
+
+            return Request({
+                "type": "http", "http_version": "1.1", "method": "POST", "scheme": "https",
+                "path": path, "raw_path": path.encode(), "query_string": b"", "root_path": "",
+                "headers": [
+                    (b"host", b"hub.example.test"),
+                    (b"authorization", f"Bearer {credential}".encode()),
+                ],
+                "client": ("127.0.0.1", 1234), "server": ("127.0.0.1", 8743),
+            }, receive)
+
+        submit_document = {
+            "destination": destination, "batch_id": "ack-failure", "worker": "dot",
+            "channel": "none", "tasks": [make_task("ack").model_dump_json()],
+        }
+        with patch.object(
+            self.parts.doorbell, "notification_receipt",
+            side_effect=RuntimeError("receipt lookup failed"),
+        ):
+            response = await routes["/hub/v1/work/submit"](request(
+                "/hub/v1/work/submit", submit_document,
+            ))
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(json.loads(response.body)["error"]["code"], "HUB_ERROR")
+        self.assertEqual(events, [])
+        status = node_queue.status("ack-failure")
+        self.assertEqual(len(status["tasks"]), 1)
+        self.assertEqual(len(status["notifications"]), 1)
+        notice_id = status["notifications"][0]["id"]
+
+        real_receipt = self.parts.doorbell.notification_receipt
+
+        def observed_receipt(notification_id):
+            events.append("receipt")
+            return real_receipt(notification_id)
+
+        with patch.object(
+            self.parts.doorbell, "notification_receipt", side_effect=observed_receipt,
+        ):
+            response = await routes["/hub/v1/work/submit"](request(
+                "/hub/v1/work/submit", submit_document,
+            ))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(json.loads(response.body), {
+            "batch_id": "ack-failure",
+            "notification": {"id": notice_id, "state": "pending", "detail": None},
+        })
+        self.assertEqual(events, ["receipt", "wake"])
+        self.assertEqual(len(node_queue.status("ack-failure")["notifications"]), 1)
+
+        def broken_wake():
+            events.append("wake")
+            raise RuntimeError("wake failed")
+
+        broken_routes = {
+            route.path: route.endpoint
+            for route in hub_work_routes(self.parts, self.hub_config, wake=broken_wake)
+        }
+        events.clear()
+        ring_document = {
+            "destination": destination, "batch_id": "ack-failure", "worker": "dot",
+            "request_id": "ring-ack", "channel": "none",
+        }
+        with patch.object(
+            self.parts.doorbell, "notification_receipt", side_effect=observed_receipt,
+        ):
+            response = await broken_routes["/hub/v1/work/ring"](request(
+                "/hub/v1/work/ring", ring_document,
+            ))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(events, ["receipt", "wake"])
+        self.assertEqual(json.loads(response.body)["state"], "pending")
+
+        claim, = self.parts.queue.claim("dot", 1)
+        events.clear()
+        reassign_document = {
+            "destination": destination, "task_id": claim["task_id"],
+            "request_id": "move-ack", "worker": "other",
+        }
+        with patch.object(
+            self.parts.doorbell, "notification_receipt", side_effect=observed_receipt,
+        ):
+            response = await routes["/hub/v1/work/reassign"](request(
+                "/hub/v1/work/reassign", reassign_document,
+            ))
+        self.assertEqual(response.status_code, 200)
+        payload = json.loads(response.body)
+        self.assertEqual(len(payload["notifications"]), 2)
+        self.assertEqual(events, ["receipt", "receipt", "wake"])
 
     def test_submit_replay_repairs_missing_receipt_without_revalidating_worker(self):
         nodes = self.parts.nodes

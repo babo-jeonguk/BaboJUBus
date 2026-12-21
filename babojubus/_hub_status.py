@@ -9,6 +9,12 @@ from . import _notifications
 from ._encoding import bounded_utf8
 from ._notifications import NotificationStatus
 from ._task_outcome import Instruction, Result, TERMINAL_STATES, TaskState, TerminalOutcome
+from ._wire_rules import (
+    DELIVERY_STATES,
+    NOTIFICATION_STATES,
+    valid_notice_detail,
+    valid_text,
+)
 
 
 MAX_BATCH_TASKS: Final = 6
@@ -38,20 +44,6 @@ _RESULT_STATES = get_args(TerminalOutcome)
 _TASK_STATES = frozenset({
     "queued", "claimed", *TERMINAL_STATES,
 })
-_ID_LIMIT = 256
-_DETAIL_LIMIT = 1024
-
-
-def valid_text(value: Any, *, limit: int = _ID_LIMIT, allow_empty: bool = False) -> bool:
-    return (
-        bounded_utf8(value) and (allow_empty or bool(value))
-        and len(value) <= limit and not any(ord(char) < 32 or ord(char) == 127 for char in value)
-    )
-
-
-def valid_notice_detail(value: Any) -> bool:
-    """Validate a present detail field in a receipt, notification, or delivery attempt."""
-    return value is None or valid_text(value, limit=_DETAIL_LIMIT, allow_empty=True)
 
 
 def _valid_progress(value: Any) -> bool:
@@ -81,7 +73,7 @@ def _valid_notification_status(value: Any) -> bool:
     if not (
         valid_text(value["id"]) and valid_text(value["worker"])
         and valid_text(value["kind"])
-        and isinstance(state, str) and state in _notifications._NOTIFICATION_STATES
+        and isinstance(state, str) and state in NOTIFICATION_STATES
         and isinstance(value["updated_at"], int) and not isinstance(value["updated_at"], bool)
         and (value["task"] is None or valid_text(value["task"]))
         and valid_notice_detail(value["detail"])
@@ -97,7 +89,7 @@ def _valid_notification_status(value: Any) -> bool:
         attempt_state = attempt["state"]
         if not (
             attempt["transport"] in ("mcp-events", "smtp", "unknown")
-            and isinstance(attempt_state, str) and attempt_state in _notifications._DELIVERY_STATES
+            and isinstance(attempt_state, str) and attempt_state in DELIVERY_STATES
             and valid_notice_detail(attempt["detail"])
             and isinstance(attempt["updated_at"], int) and not isinstance(attempt["updated_at"], bool)
         ):
