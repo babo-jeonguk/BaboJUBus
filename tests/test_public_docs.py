@@ -6,6 +6,7 @@ import re
 import unittest
 
 from babojubus.config import Config
+from babojubus.manifest import DESTINATION_MANIFEST_VERSION, MANIFEST_VERSION
 from babojubus.profiles import Catalog
 
 
@@ -43,19 +44,52 @@ def decision_rows(text, header):
 
 class PublicDocsTests(unittest.TestCase):
     def test_local_links_and_fragments(self):
-        for path in (README, REFERENCE, ARCHITECTURE, DEVELOPMENT):
+        guides = set((ROOT / "docs").rglob("*.md"))
+        skills = ROOT / "skills"
+        for path in (README, DOT, *guides, *skills.rglob("*.md")):
+            boundary = skills / path.relative_to(skills).parts[0] if path.is_relative_to(skills) else ROOT
             for link in re.findall(r"\[[^\]]+\]\(([^)]+)\)", prose(path)):
                 if link.startswith("https://"):
                     continue
                 with self.subTest(path=path.name, link=link):
                     name, _, fragment = link.partition("#")
                     target = (path.parent / name).resolve() if name else path
-                    self.assertTrue(target.is_relative_to(ROOT) and target.exists())
+                    self.assertTrue(target.is_relative_to(boundary) and target.exists())
                     if fragment:
                         self.assertIn(fragment, set(anchors(target)))
 
+    def test_guides_reachable_from_readme(self):
+        pending = [README]
+        visited = set()
+        while pending:
+            path = pending.pop()
+            if path in visited:
+                continue
+            visited.add(path)
+            for name in re.findall(r"\[[^\]]+\]\(([^)#]+\.md)(?:#[^)]*)?\)", prose(path)):
+                target = (path.parent / name).resolve()
+                if target.is_relative_to(ROOT / "docs") and target.is_file():
+                    pending.append(target)
+        self.assertFalse(set((ROOT / "docs").rglob("*.md")) - visited)
+
+    def test_approval_versions(self):
+        rows = decision_rows(prose(REFERENCE), "| Dispatcher mode | Task | Manifest | Destination check |")
+        self.assertCountEqual([row[:3] for row in rows], [
+            ("Standalone", "v2", f"v{MANIFEST_VERSION}"),
+            ("Remote", "v2", f"v{DESTINATION_MANIFEST_VERSION}"),
+        ])
+
+        for mode, _, _, binding in rows:
+            with self.subTest(mode=mode):
+                if mode == "Standalone":
+                    self.assertIn("config path", binding)
+                    self.assertIn("database path", binding)
+                else:
+                    for field in ("origin", "hub_id", "node_id", "protocol_version"):
+                        self.assertIn(f"`{field}`", binding)
+
     def test_guide_boundaries(self):
-        for path in (README, REFERENCE, ARCHITECTURE, DEVELOPMENT):
+        for path in (README, *(ROOT / "docs").rglob("*.md")):
             text = path.read_text(encoding="utf-8")
             with self.subTest(path=path.name):
                 self.assertNotRegex(text, r"\bbabojubus/[\w/]+\.py\b|(?im:^#+ Repository layout$)")

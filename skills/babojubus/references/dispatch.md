@@ -7,6 +7,8 @@ Confirm [bindings](bindings.md) and [review scope](prepare.md). Choose a fresh n
 
 ## Record the manifest
 
+Check task v2 in both modes. Expect manifest v2 for standalone or v3 for remote. For remote, match origin, Hub ID, node ID and protocol version to the intended enrollment.
+
 Use the returned work directory and repeat `--task` for every file in submission order.
 
 ```bash
@@ -29,7 +31,7 @@ Set `manifest_sha256` to the printed SHA-256 after inspection. Keep the files un
   --approved-sha256 "$manifest_sha256"
 ```
 
-On success, pass the full returned `send_args` unchanged to `bridge_batch_send`. Dry runs include the approved `destination` in `send_args` (the remote tuple or a SHA-256 standalone queue/config identity); keep it so the selected Dispatcher rejects a changed or mismatched destination before opening or storing work. A running standalone Dispatcher resolves its database path once and keeps that queue binding if a filesystem alias is later retargeted; this is path-based, so replacing the database at the resolved canonical path itself is not detected. Omitting the destination is a separate raw operation scoped to the selected Dispatcher, not manifest approval.
+Pass the full returned `send_args` unchanged to `bridge_batch_send`, including `destination`. Stop on a mismatch. A standalone path check cannot detect a database replaced at the same path.
 
 ### CLI dispatch
 

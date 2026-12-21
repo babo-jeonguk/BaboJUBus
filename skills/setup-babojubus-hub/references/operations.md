@@ -19,6 +19,10 @@ Run the relevant command locally as the operator. Set `$invite` to a fresh priva
 
 Set top-level `completed_retention` to positive seconds from terminal submission (default seven days) or `null` to keep results. Opening the store or writing can expire content. Expired IDs retain replay protection. Manage backup lifetimes separately.
 
+## Remaining work
+
+Hub reminders default to off. Set top-level `"residual_reminder": true` only when requested. After at least five minutes of inactivity, a partially completed batch may receive one extra notice per Worker on the original accepting transport. Check existing reminders, active claims and unresolved delivery before requesting another notice.
+
 ## Upgrade an existing Hub
 
 1. Verify the configured database exists at the recorded absolute path. Capture node IDs, states and generations with `hub nodes`. [Back up the stopped Hub](recovery.md#back-up) and match its Hub ID and origin to operator records.

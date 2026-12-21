@@ -482,10 +482,13 @@ class SkillBundleTests(unittest.TestCase):
                 "profiles.json",
                 "profile_id",
                 "task_version",
-                "Legacy task, manifest or database",
             ]
             for token in required_tokens:
                 self.assertIn(token, combined, f"Missing {token!r} in skill bundle")
+
+            self.assertIn("operator", _table_row(workflow_text, "| Unsupported database |"))
+            self.assertIn("fresh batch ID", _table_row(workflow_text, "| Legacy task or manifest"))
+            self.assertIn("original queue", _table_row(workflow_text, "| Submission response interrupted"))
 
             status = (bundle / "references/status.md").read_text(encoding="utf-8")
             self.assertIn("Read `result.body` for every terminal task", status)

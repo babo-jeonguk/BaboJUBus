@@ -53,6 +53,8 @@ Before replacing a running installation, pause submissions, account for active w
 - Update the CLI, worker, dispatcher sessions, installed skills and authorized Dot instructions together. Reconnect clients and renew subscriptions. When versions are mixed or rollout is uncertain, keep to supplied snapshots.
 - Run an authorized [snapshot round trip](verification.md) before enabling notifications.
 
+If the database format is unsupported, reconcile or drain work on the original release. Stop writers, senders and automatic restarts. Verify the private backup including sidecars. Use a separate fresh database and new IDs. Never edit or overwrite old state. Reconnect subscriptions and test manual processing before automatic delivery.
+
 ## 3. Migrating a checkout-local config/DB (only when needed)
 
 Bare commands use the platform per-user default instead of `./.babojubus/config.json`. Choose one option only when migrating an older checkout-local setup:

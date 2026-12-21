@@ -2,9 +2,10 @@
 
 | Evidence | Next action |
 | --- | --- |
-| Submission response interrupted or explicitly uncertain | Retry once using the identical [submission](dispatch.md), original interface, queue, batch ID, worker, channel, ordered files and digest. A status lookup alone cannot confirm payload agreement. |
+| Submission response interrupted or explicitly uncertain | Check [status](status.md) on the original queue. Never switch queues for replay. If reconciliation requires replay, retry once using the identical [submission](dispatch.md), original interface, queue, batch ID, worker, channel, ordered files and digest. A status lookup alone cannot confirm payload agreement. |
 | Conflict, unknown batch, missing originals, validation or unclear error | Stop and preserve originals. Check [bindings](bindings.md) and report the error. |
-| Legacy task, manifest or database | Preserve the old work for the operator. Resume on a verified v2 queue with fresh preparation, approval and batch ID. |
+| Legacy task or manifest definitively rejected | Preserve originals. Prepare a fresh batch ID and approve the [mode-specific manifest](dispatch.md). Never edit or downgrade approved files. |
+| Unsupported database | Stop and hand off to the operator. Preserve the database and sidecars. Do not initialize or select another queue on the operator’s behalf. |
 | `Unknown worker.` after an update or reassignment committed | Have the operator restore the original worker binding and reload the standalone Dispatcher or Hub. Replay the same request ID and arguments. |
 
 ## Registered batch
