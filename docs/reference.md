@@ -20,19 +20,24 @@ Relative database paths start beside the selected config. Commands do not search
 
 ### Upgrading from a checkout-local setup
 
-Older versions defaulted bare commands to `./.babojubus/config.json`. Before upgrading:
+For a compatible database, choose one way to keep using the former default `./.babojubus/config.json`.
 
 - Pin `--config /path/to/BaboJUBus/.babojubus/config.json` (or `BABOJUBUS_CONFIG`) in scripts, `dot-bridge-dispatcher` MCP registrations, and background service units; **or**
 - Stop all writers (`worker`, `dispatcher`, CLI runs), back up `config.json` and SQLite state (including any `-wal`/`-shm` sidecars), and move them together (or keep an absolute `database` path) to the new location. Never reassign an existing worker ID to a different principal.
+
+If the database format is unsupported, pause submissions and reconcile outstanding work with the original release. Stop writers, senders and automatic restarts. Verify a private backup of the config, database and sidecars. Use a separate fresh queue and new IDs. Never edit the old format in place. Reconnect clients and test manual processing before enabling automatic delivery.
+
+[Standalone migration](#migrate-a-stopped-standalone-queue) imports a stopped v2 queue into an existing Hub. It cannot upgrade an unsupported database.
 
 ### Fields
 
 | Field | Required | Default | Notes |
 | --- | --- | --- | --- |
-| `database` | No | `"state.sqlite3"` | SQLite database filename or relative path (drive/root-free, resolved against `config.json`'s lexical parent) or explicit absolute path. Blank, NUL, and ambiguous Windows drive-relative/rooted-without-drive paths are rejected. A standalone Dispatcher resolves the database path once at selection and uses that same resolved path for its destination identity and store connections; retargeting a filesystem alias afterward does not redirect that running Dispatcher, while replacing the database at the resolved canonical path itself is not detected (queue identity remains path-based, with no persistent UUID or schema change). |
+| `database` | No | `"state.sqlite3"` | Use an absolute path or a path relative to the config directory. Omit in remote mode. |
 | `lease_seconds` | No | `1800` | Claim lease duration in seconds (`60`–`86400`). |
 | `completed_retention` | No | 7 days (`604800`) | Hub completed-task retention in positive whole seconds, or `null` to disable automatic content expiry. Booleans, non-integers and non-positive values are rejected. |
-| `workers` | Yes | — | Map of worker IDs (`1`–`80` chars: `[A-Za-z0-9][A-Za-z0-9_.-]*`) to worker definitions. At least one worker is required. |
+| `residual_reminder` | No | `false` | [Remind a Worker about remaining tasks](#residual-work-reminders) on a Hub. Omit in remote mode. |
+| `workers` | Standalone or Hub | — | Map of worker IDs (`1`–`80` chars: `[A-Za-z0-9][A-Za-z0-9_.-]*`) to worker definitions. At least one worker is required. |
 | `oauth` | For `--oauth` | `null` | OAuth 2.1 verifier settings (`issuer`, `jwks_url`, `resource_url`, optional `scope` defaulting to `"bridge:worker"`). All URLs must use HTTPS without credentials, queries, or fragments; `resource_url` path must be `/mcp`. |
 | `smtp` | For Dot Mail | `null` | Outbound SMTP settings (`host`, `port` default `465`, `implicit_tls` default `true`, `password_env_by_sender` map of sender email → env var name). |
 | `mode` | No | `"standalone"` | Explicit `"standalone"`, `"hub"` or `"remote"`. Contradictory combinations of `hub`, `remote`, local storage or Worker/notification settings are rejected. |
@@ -108,7 +113,9 @@ Keep SMTP secrets out of the worker environment. Run `doctor --json` in the subm
 
 Omitting `mode` selects standalone. For complete configuration examples follow [fresh Hub deployment](../skills/setup-babojubus-hub/references/deploy.md) or [remote enrollment](../skills/setup-babojubus/references/remote.md).
 
-Remote mode stores no Hub database or key and no Worker/SMTP secrets. `remote connect` verifies system or explicit CA trust, reads the invitation from hidden input or protected stdin redirection, checks `whoami` identity, and saves an owner-only credential file bound to the config path, origin, Hub ID and node ID. One fixed owner-only lock file per verified physical credential directory serializes connect and disconnect across preflight, enrollment and install; first creation uses no-clobber creation and replacement requires revalidating the existing bound credential before atomic replacement. POSIX `0700` directory/`0600` files are verified; if protection cannot be assured, no credential is persisted. Existing config, CA or unrelated files and other configs' credentials are never overwritten or removed. Recovery guidance is generic until authenticated `whoami` confirms the node; only a verified node ID is named after local persistence failure, and unvalidated response text is never reflected. If terminal echo cannot be disabled, connect refuses before reading the invitation and requires protected stdin redirection. `remote status` separates local credential state from fresh server confirmation and never reads work batches. `remote disconnect` removes only local credentials, keeps remote mode and Hub data, and reports failure. Remote mode runs Dispatcher work only through the Hub's authenticated HTTPS work API: `dispatch`, `submit`, `status` and stdio `dispatcher` pin the enrolled node identity without opening local SQLite, events, SMTP, a listener or a Worker. Each remote operation reloads the current configuration through the bounded regular-file, unique-key verified loader, requires remote mode, compares its resolved destination to the pinned tuple and uses that verified snapshot for transport. Approved remote manifests (version 3) digest-bind the destination tuple `(origin, hub_id, node_id, protocol_version)` resolved offline from the protected path-bound credential; rotation for the same Hub/node keeps the destination valid, while reenrollment under another ID, same-path destination changes or legacy v2 remote manifests fail before sending content. Dry runs stay offline. Remote preparation may fetch shared profiles. Approved dry-run `send_args` include the explicit `destination` (remote tuple or SHA-256 identity derived from the canonical config path and resolved standalone database path, never the raw paths); standalone and remote `bridge_batch_send` accept that optional `destination` and reject a mismatch before opening or storing work, while raw CLI/stdio submissions without a destination remain valid selected-Dispatcher operations without claiming manifest approval. Verification resolves the selected config with a bounded 1 MiB regular-file read and unique-key JSON validation, rejecting Hub, invalid, indeterminate or ambiguous configurations without exposing their contents; legacy standalone v2 approvals remain valid. Hub work responses commit accepted work and reserve notices before acknowledgement, report delivery state separately, and never treat accepted as delivered. Definite pre-send failures, authoritative rejections, accepted work with pending delivery, and unknown outcomes (where a committed response may be lost, truncated or invalid) are reported distinctly; unknown outcomes preserve the original batch or request ID and direct status reconciliation or identical replay rather than a fresh ID. Delivery drains never-started pending reservations in a background loop started on Hub startup and on periodic scans without delaying readiness for pending delivery, and never resends sending, completed, failed or uncertain attempts; a fresh explicit reminder can retry delivery. Missing-worker reservations settle as failed with a safe detail so they cannot starve later pending notices, while transient storage failures leave reservations pending for retry. Hub exact retries and owner-scoped replay, conflict and expiry outcomes are resolved inside the authenticated transaction before current worker-registration policy is applied to new effects, and malformed terminal status projections, unencodable mutation acknowledgments, unencodable or oversized status projections or invalid follow-up receipt counts cannot be reported as accepted success.
+Remote nodes use the Hub for submissions, status and follow-ups. They open no local queue and run no Worker or notification sender. Keep the Hub key, database and service credentials on the Hub. A remote [profile lookup](#profiles-profilesjson) can require connectivity even before submission.
+
+Use [remote commands](#remote) to check enrollment, [approval versions](#approval-versions) to verify a destination and [retries](#retries) to reconcile interrupted submissions.
 
 ## Profiles (`profiles.json`)
 
@@ -125,7 +132,11 @@ Run `babojubus --config PATH profiles list [--json]` to inspect the effective ID
 2. **Hub** (`shared`). To publish a catalog, set `"shared_profiles_file": "shared-profiles.json"` inside the Hub config's `hub` object. Relative paths start at the Hub config directory. Restart the Hub after changing its config. The Hub reads the specified file on each lookup, so replacing its contents takes effect on the next request. Every enrolled node can read all entries. Keep private presets in a separate file. The Hub publishes an empty catalog when this setting is omitted. Back up the file separately from the queue.
 3. **Built-in** (`builtin`). Any name above can override a built-in. A local entry without effort uses `high`, even when the shared entry specifies `medium`.
 
-Standalone nodes use local and built-in entries. In remote mode, a batch with any local miss fetches the catalog once through authenticated `POST /hub/v1/work/profiles`. The request contains the destination only. No task content or profile names are sent. Listing always fetches the shared catalog in remote mode. Upgrade the Hub before upgrading nodes. If the Hub is unreachable, incompatible, or returns invalid data, the lookup fails. When a lookup needs the config, a missing path selected by `--config` or `BABOJUBUS_CONFIG` fails. An absent platform default allows standalone preparation. A missing explicit profile file also fails. Explicit model selections skip profile resolution and local hits work offline.
+Explicit models skip profile resolution. Local hits work offline. Standalone uses only local and built-in entries.
+
+Remote listing and batches with a local miss fetch the shared catalog once. Only the destination is sent. Upgrade the Hub first. A required lookup fails if the Hub is unreachable, incompatible or returns invalid data.
+
+When a lookup needs the config, a missing path selected by `--config` or `BABOJUBUS_CONFIG` fails. An absent platform default allows standalone preparation. A missing explicit profile file also fails.
 
 Both files use strict UTF-8 JSON with unique keys, up to 64 KiB and 100 profiles each. For example, a Hub operator can share the following presets.
 
@@ -155,7 +166,11 @@ Use the global `--json-errors` flag before the subcommand for machine-readable a
 
 ### `doctor`
 
-Run `babojubus doctor` for text or `babojubus --config "$config" doctor --json` for a report with `ok`, `config`, `workers`, `oauth_workers` and `checks`. Exit 1 indicates failed checks and still writes the report to stdout. Exit 0 means all performed checks passed. The command checks the config path, POSIX ownership and permissions, schema, OAuth subject availability and configured SMTP sender credentials in the current environment. Unsafe POSIX permissions or ownership stop inspection before loading the config. `oauth_workers` lists IDs with both global OAuth configuration and a subject. Mixed authentication passes with `OAUTH_PARTIAL`. Check the target ID even on exit 0. Use a canonical path without symlinks or parent traversal.
+Run `babojubus doctor` for text or `babojubus --config "$config" doctor --json` for a report with `ok`, `config`, `workers`, `oauth_workers` and `checks`. Exit 1 indicates failed checks and still writes the report to stdout. Exit 0 means all performed checks passed.
+
+The command checks the config path, POSIX ownership and permissions, schema, OAuth subject availability and configured SMTP sender credentials in the current environment. Unsafe POSIX permissions or ownership stop inspection before loading the config.
+
+`oauth_workers` lists IDs with both global OAuth configuration and a subject. Mixed authentication passes with `OAUTH_PARTIAL`. Check the target ID even on exit 0. Use a canonical path without symlinks or parent traversal.
 
 Add `--profiles` to also validate the profiles catalog locally. It reports `PROFILES_VALID` with a profile count, `PROFILES_INVALID` on a malformed, legacy-version, or unsafe catalog, or `PROFILES` skipped when the optional default catalog is absent. Values and raw validation errors are not printed; an explicit `--profiles-file PATH` must exist and be valid.
 
@@ -167,11 +182,14 @@ The check opens no database and makes no network requests. Service health, HTTPS
 
 ### `hub`
 
-All `hub` commands require `mode: "hub"`. `hub status` reads config, checks the stable owner-only POSIX `flock` lock state and instance marker, and probes listener reachability without opening or creating the store or probing PIDs; it reports `configured`, `reachable`, `ready` and `origin` and does not claim external TLS verification. Only one Hub instance can own a database at a time; readiness is published after listener startup and cleaned up only by the owning instance. Local operator key protection is verified on POSIX and fails closed when it cannot be verified.
+Use `mode: "hub"` and an owner-only key file. Only one Hub can serve a database. `hub status` reports `configured`, `reachable`, `ready` and `origin` without opening the database. Verify public HTTPS separately.
+
+Opening a compatible encrypted Hub v2 database with its original key authenticates it and upgrades the schema to v3 while preserving the Hub ID and data. The Hub rejects plaintext and unsupported databases unchanged. A stopped standalone v2 queue requires a separate [staged import](#migrate-a-stopped-standalone-queue).
 
 - `hub init-key` creates a random 32-byte key at `hub.key_file` for a fresh database. Use a dedicated owner-only directory. The command creates a new `0600` file exclusively and reports only creation status. Existing databases require their original key.
 - `hub start` opens the protected Hub store, reuses the existing Worker MCP/OAuth and notification wiring, and serves the versioned node identity routes (`/hub/v1/nodes/enroll`, `/hub/v1/nodes/whoami`) beside `/mcp`. Direct TLS requires certificate and key; ingress mode requires explicit `trusted_upstream` and a loopback or Unix-socket upstream. Access logging is disabled and unexpected errors return fixed messages.
-- `hub invite --output FILE [--ttl SECONDS]` issues one expiring single-use invitation. `--output` is required and creates a new owner-only protected file (`0600` in a `0700` directory) containing only the raw invitation line plus newline for protected stdin redirection. The secret is never printed; stdout carries metadata (`invite_ref`, `node_id`, `expires_at`, `mode`, `invitation_file`). Protected output publication happens before the issuance transaction commits, so output failure leaves no invitation or pending rotation. `hub rotate NODE_ID --output FILE [--ttl SECONDS]` issues a replacement tied to the node's current generation, adds `status: "rotation_pending"` and completes only when redeemed.
+- `hub invite --output FILE [--ttl SECONDS]` writes a single-use invitation to a new private file (`0600` in a `0700` directory). Transfer it securely. Standard output contains metadata only.
+- `hub rotate NODE_ID --output FILE [--ttl SECONDS]` issues a replacement. The old credential remains valid until redemption, which preserves the node ID. For compromise, revoke immediately.
 
 ```sh
 babojubus --config /absolute/private/hub.json hub invite --output /absolute/private/invite.txt
@@ -179,15 +197,19 @@ babojubus --config /absolute/private/remote.json remote connect < /absolute/priv
 ```
 - `hub nodes` lists node IDs, state, generation, timestamps and pending invitation expiry without secrets. `hub revoke NODE_ID` immediately denies the node, removes its verifier and invalidates outstanding recovery invitations across restarts while leaving accepted tasks and ownership mappings intact.
 
-Local operator commands require an owner-only Hub key file. Enrollment consumes an invitation atomically; concurrent redemption has one winner, expired/reused invitations fail, and a rotation invalidates the previous credential without changing the node ID or other nodes. If an enrollment response or local save fails, do not replay the invitation: inspect `hub nodes`, then rotate or revoke the node. Use `hub revoke` for compromise; remove a lost device's node server-side.
+If enrollment loses its response or the credential cannot be saved, inspect `hub nodes` and rotate or revoke. Never replay the invitation.
 
-- `hub backup --out NEW [--config-out NEW] --stopped` creates a new owner-only snapshot bundle. `--stopped` confirms that all Hub writers and notification senders are stopped; the command also takes SQLite's writer lock and refuses a running Hub instance, an active writer, an existing output or conflicting sidecars. `--config-out` writes a separate protected copy of the matching configuration outside the database bundle.
-- `hub restore --from SNAPSHOT --stage NEW [--check-only] [--expected-hub-id ID] [--expected-origin ORIGIN] [--revoke-node ID] [--apply-retention]` validates a backup and stages an isolated authenticated Hub generation without modifying the snapshot, live database or configuration. It starts no Hub service or sender.
-- `hub migrate-standalone --source-config OLD --owners MAP --stage NEW --stopped [--check-only] [--missing-timestamp-policy block|expire] [--completed-at FILE]` stages a stopped standalone v2 queue into a consistent clone of an existing Hub without changing the source queue, source configuration, destination Hub or destination configuration.
+For offline operations follow [hub backup](#prepare-and-back-up), [hub restore](#test-restore-and-reconciliation) or [hub migrate-standalone](#migrate-a-stopped-standalone-queue).
 
 ### `remote`
 
-All `remote` commands require `mode: "remote"`. `remote connect` prints the canonical destination and trust boundary before taking the invitation from hidden input or a protected stdin redirection, rejects redirects, origin changes, invalid certificates, URL credentials/query/fragments and identity mismatches, then confirms identity through authenticated `whoami` before saving the local credential. Failures report incomplete enrollment and recovery rather than automatically replaying. `remote status` exits `0` only when the destination and current node identity are freshly server-confirmed (local credential state is shown separately); otherwise it prints the report and exits `1`. `remote disconnect` validates that the file is a credential bound to this config before removing it, leaves config and Hub data untouched, and returns a nonzero exit if removal fails.
+Use `mode: "remote"` and a private credential directory (`0700`). Check the printed HTTPS origin before entering the invitation. Use system trust or a configured CA. Redirects, certificate errors and identity mismatches stop enrollment.
+
+| Command | Effect |
+| --- | --- |
+| `remote connect` | Read hidden input or protected stdin. Confirm identity through `whoami` before storing a `0600` credential bound to the config path, origin, Hub and node. See [enrollment recovery](#hub) if interrupted. |
+| `remote status` | Show local credential state separately. Exit 0 only for fresh server confirmation, otherwise 1. No batch lookup. |
+| `remote disconnect` | Remove only the bound local credential. Leave config, mode and Hub data intact. Removal failure returns a nonzero exit. Revoke lost devices on the Hub. |
 
 ### `prepare`
 
@@ -203,7 +225,10 @@ For [one task](../README.md#quick-test) supply `--project`, one selector, `--ins
 | `--indexed` | Force indexed artifact reads even when artifacts fit 512 KiB. Larger prepared snapshots are indexed automatically. For indexed tasks, `get_task` returns an `artifact_index` (exact path and UTF-8 byte size) with `artifacts={}`; the parent alone reads bounded UTF-8 byte ranges with `bridge_read_artifact`. |
 | `--instruction-file` | UTF-8, 1–16,000 characters after trimming |
 
-Use normalized repository-relative POSIX paths without `..`, backslashes or control characters. Each task allows 100 paths. Preparation counts aggregate artifact UTF-8 bytes, including attachments and the reserved `.dot-bridge/diff.patch` with both commit SHAs; more than 512 KiB selects indexed mode automatically. Indexed tasks must serialize to a v2 task within 2 MiB including metadata and JSON escaping, and preparation also stops collecting artifacts above 2 MiB. Omitted or `"indexed": false` in a task spec selects automatic mode; `--indexed` or `"indexed": true` forces indexed mode even below 512 KiB. A serialized workspace task must fit 2 MiB. Check the pins against the requested comparison.
+Check the commit pins and use up to 100 normalized repository-relative POSIX paths without `..`, backslashes or control characters.
+
+- Above 512 KiB of combined UTF-8 artifacts, including attachments and `.dot-bridge/diff.patch` with both commit SHAs, preparation selects indexed reads. Omitting `indexed` or setting it to `false` keeps this automatic behavior. Set it to `true` to force indexing.
+- Preparation stops collecting artifacts above 2 MiB. Indexed and workspace tasks must also fit 2 MiB after serialization, including metadata and JSON escaping.
 
 For 1–6 ordered tasks, use `--tasks-file` with `--output-workspace`. Share one worktree and source pair. Set per-task options only in the spec. Choose `profile` or `model` with optional `effort` per entry. Omit nulls and extra fields. Use unique keys. Relative instruction and attachment files resolve beside the spec.
 
@@ -275,10 +300,21 @@ Inspect both tasks and `manifest.json` for scope, destination and secrets. Set `
 ```
 
 - `manifest` requires a private user-owned POSIX directory with 1–6 distinct regular task files directly inside it. Use absolute CLI, config and work paths. Existing manifests are preserved.
-- `submit` checks the approved manifest digest, bindings, paths and exact file bytes before sharing. Standalone manifests remain version 2 with their existing bytes and bind the config path; remote manifests are version 3 and additionally bind the enrolled Hub destination tuple. Verification resolves the selected config from a bounded regular-file read (1 MiB limit, unique JSON keys) before reporting success, rejecting unreadable, oversized, malformed, ambiguous/duplicate-key or Hub configurations without exposing their contents. The final direct-submit read also uses this verified loader before any queue write. Confirm queue identity and authorization separately. Files remain available for retries.
-- For MCP, add `--dry-run` to `submit` and pass the returned `send_args` unchanged to `bridge_batch_send` on the verified queue. Dry-run does not submit. Dry runs include the approved `destination` in `send_args`: remote uses its destination tuple, while standalone uses a SHA-256 identity derived from the canonical config path and resolved database path (no raw path is sent). Standalone Dispatcher selection resolves the database path once and binds both this identity and the store connection to it, so retargeting a configured filesystem alias later keeps using the originally selected queue; replacing the database at the resolved canonical path itself is not detected. The standalone Dispatcher checks that identity before enqueueing work; remote rejects a mismatch with its pinned tuple. Omitting the destination is a separate raw operation scoped to the selected Dispatcher, not manifest approval.
+- `submit` verifies the digest, bindings, paths and exact task bytes. Use a readable regular config file with unique JSON keys (1 MiB maximum). Preserve the approved files for retries.
+- For MCP, use `submit --dry-run` offline and pass the entire returned `send_args` unchanged to `bridge_batch_send`. The Dispatcher checks `destination` before accepting work. Omitting it makes a raw submission without that approval check.
 - For direct submission use `babojubus --config PATH dispatch BATCH_ID --worker ID [--channel auto] --task FILE`. Repeat `--task` in order. Omit it or use `-` for one task on stdin. Inspect and retain the original payloads yourself.
 - Raw tasks require `task_version: 2`, project, instruction, explicit model and effort, allowed paths and artifacts. Use `prepare` output as a template. Duplicate keys, unknown fields, `role` and author selectors such as `profile` are rejected.
+
+### Approval versions
+
+| Dispatcher mode | Task | Manifest | Destination check |
+| --- | --- | --- | --- |
+| Standalone | v2 | v2 | Manifest binds the config path. MCP dry-run identifies the canonical config path and resolved database path by digest. |
+| Remote | v2 | v3 | Manifest also binds `origin`, `hub_id`, `node_id` and `protocol_version` from the local enrollment. |
+
+Confirm the queue separately. A running standalone Dispatcher keeps its resolved path even if an alias changes. Replacing the database at that same path cannot be detected by path checks.
+
+Rotating credentials for the same remote identity preserves the binding. A changed destination or v2 remote manifest fails before sending. Preserve the original approval and follow [troubleshooting](#troubleshooting).
 
 ### `status`
 
@@ -323,7 +359,7 @@ Use database paths without `..` components or symbolic links for both Hub and st
 
 If you see `MAINTENANCE_PARTIAL_OUTPUT`, the protected configuration copy was published but the database bundle could not be confirmed. Keep the copy private and leave the original Hub stopped. Retry with a fresh `--out` directory. Use a new `--config-out` path or omit it if the saved configuration still matches. Verify the new bundle with `hub restore --check-only` before relying on it.
 
-SQLite’s backup API includes committed WAL content in the image. The manifest is MAC-authenticated with the Hub key and binds the Hub ID, canonical origin, capture time, image size and SHA-256 digest, a non-path configuration binding, counts and the redacted inventory. The manifest digest is not independent proof of trust. Verify the Hub ID/origin and protect the separately stored key. Keep the recovery key in distinct custody from the database backup. Losing the key loses encrypted content, and restoring the key without a matching backup cannot reconstruct work. Historical snapshots retain encrypted content that later live retention may have deleted.
+The backup includes committed WAL content. The Hub key authenticates the manifest, including the Hub ID, origin, capture time, image digest, configuration binding and inventory. Check the identity against independent records. Keep the key separate and retain both the backup and the key. Historical snapshots can contain content that has expired on the live Hub.
 
 Standalone v2 databases, their sidecars, configuration and backups are plaintext and contain task content and claim tokens. Protect them with owner-only permissions and encrypted storage, and delete or securely treat them as retained plaintext after a verified migration. Hub encryption does not protect the original standalone files.
 
@@ -357,11 +393,17 @@ babojubus --config /absolute/private/hub.json hub migrate-standalone \
   --stage /absolute/private/migrated/legacy-1 --stopped --missing-timestamp-policy block
 ```
 
-The target configuration must describe an existing Hub. Migration clones a consistent copy of it and preserves its identity, existing nodes and existing work. Both the standalone database and destination Hub are writer-locked while snapshotted. Missing source paths, aliases/hardlinks, overlapping inputs/outputs, unknown destinations, conflicting local IDs, ownership mappings, change/reminder request keys, duplicate original reservations, unsupported records, active leases or interrupted publication stop safely without changing the original queue, source config, destination Hub or destination config. An active claim lease (`lease_until` in the future) must be drained before migration. An already expired claim follows normal expiry back to queued with its claim token and progress cleared. It is not silently reassigned.
+Use an existing Hub and distinct input and output paths without aliases or hardlinks. Migration stages a clone and leaves both originals unchanged. Resolve conflicting IDs, ownership or request keys before retrying. Drain live claims first. Expired claims return to the queue without a token or progress.
 
-The migration verifies each batch's original ordered task payloads and standalone submission fingerprint, deriving the original Worker and channel only from the unique valid new-work reservation. It preserves tasks, instructions, revisions, assignments, progress, retained results, change history, delivery sequences, transport states and both reassignment notices. New Hub-wide batch/task references and owner-scoped change/ring keys are allocated. The old-to-new mapping and source/target image bindings live in the private receipt. Notification IDs are preserved unless they conflict, in which case every dependent delivery is mapped. Terminal claim tokens are converted to the keyed Hub verifier when supported. Raw tokens and review content are never copied into the staged Hub.
+Check the private receipt for new Hub references and any remapped notification IDs. Migration verifies the original submission and preserves assignments, revisions, changes, retained content and delivery history. The Hub protects imported content and replaces supported terminal claim tokens with keyed verifiers.
 
-Standalone v2 has no per-task completion timestamp. With finite or disabled Hub retention, terminal tasks without a trustworthy completion time fail under the default `block` policy. `--missing-timestamp-policy expire` explicitly expires those terminal tasks with replay tombstones and removes their retained content, while outstanding queued work and siblings remain. No current time is invented as a completion timestamp. `--completed-at FILE` accepts a protected JSON map of terminal standalone task IDs to trustworthy Unix completion timestamps. Supplied timestamps are preserved, and a timestamp already past finite retention expires under normal expiry semantics. The original standalone record is never modified. Changes and task-specific notices of expired tasks are removed with tombstones. Notices and attempts still sending or marked uncertain retain their receipts.
+Standalone v2 lacks per-task completion times. Choose a policy for terminal tasks even if Hub retention is disabled.
+
+| Option | Result |
+| --- | --- |
+| Default (`block`) | Stop if any terminal task lacks a trustworthy time. |
+| `--completed-at FILE` | Supply a protected JSON map from terminal task IDs to Unix completion times. Normal expiry applies. |
+| `--missing-timestamp-policy expire` | Discard terminal content with missing times in the staged copy. Preserve replay protection, unfinished siblings and receipts for sending or uncertain attempts. |
 
 Store-bound standalone subscriptions are converted with the Hub key, preserving scopes, expiry timestamps and secret rotation overlap, or migration fails on a conflict. Live subscription verification rows are not migrated. Let them expire or re-register after cutover. If a pending standalone notice has an uncertain or unfinished attempt, migration marks it uncertain and keeps its attempt history. A Hub image with that inconsistent pending state fails validation. A pending never-started notice remains pending for the single active sender after reconciliation.
 
@@ -376,15 +418,18 @@ Before accepting writes, verify the staged generation on a disposable copy. Bloc
 3. Verify Worker routing (claim, read latest instruction and submit) and notification routing without live delivery. Use a recording transport or disabled channel for any deliberate new notice. Old receipts and uncertain deliveries must produce no new sends.
 4. Confirm the destination Hub ID/origin, node states, credential revocations, subscription scope/expiry/rotation and unresolved deliveries are reconciled.
 
-Keep the original Hub and standalone queue untouched until this verification passes. **Before any new production write or external effect**, fence both sides, stop the staged destination, leave or restore the untouched original queue/config and re-enable only the original side and one sender. Do not run both senders or blindly resend unknown deliveries. **After new writes or notifications have occurred**, rolling back to the older snapshot/queue requires fencing both sides and reconciling all new work, deliveries, credential changes and expiry deltas first. Otherwise a stale restore can lose work, restore revoked access or duplicate notice delivery. After cutover succeeds, keep the standalone plaintext original protected or dispose of it according to retention policy. Once the old side has accepted new writes, the snapshot is no longer a complete rollback target.
+Keep the originals protected and stopped. Obtain operator approval to activate the verified stage with one sender. Protect or securely dispose of the standalone plaintext according to retention policy.
 
-These commands cover local offline recovery with synthetic fixtures and simulated notifications. They do not perform live multi-host cutover, external DNS/TLS verification, automatic credential/configuration setup or background sender reconciliation. Use the setup and live deployment procedures for those separate concerns. Losing the Hub key has no recovery path, and a valid manifest MAC proves integrity only relative to the separately trusted key and expected Hub identity.
+- **Rollback before any new writes or external effects** — stop and isolate both sides, restore the original configuration and start only the original queue and sender.
+- **Rollback after activity** — isolate both sides and reconcile new work, deliveries, credential changes and expiry first. A stale snapshot can lose work, restore revoked access or duplicate delivery.
+
+Verify live routing, DNS and TLS separately. Offline checks cannot establish that all other senders have stopped.
 
 ## Protected Hub storage and retention
 
-Open the Hub store with `babojubus._storage.open_hub(database, key_source=key_path, completed_retention=604800)`. Provide the path to a separately stored 32-byte random key. Back it up independently. A missing key, wrong key or plaintext Hub database prevents startup. Standalone queues need no key.
+Keep a separate backup of the original 32-byte Hub key. A missing or wrong key or a plaintext database prevents Hub startup. See [key initialization](#hub) for a fresh installation.
 
-The default retention period is seven days. Supply a positive number of whole seconds or `None` to disable expiry. Time starts at the first terminal submission. Requests prioritize their own batch when removing expired content. The store also sweeps on open and during writes. For an idle Hub, schedule `store.prune_completed(limit=100)` periodically. Each call returns the number of tasks cleared.
+Set top-level `completed_retention` in the Hub config to positive whole seconds (default 604800, seven days) or `null` to disable expiry. The clock starts at first terminal submission. Identical retries do not reset it. Opening the store and writing can remove eligible content.
 
 Expired tasks show `expired` without a result. Unfinished tasks remain available. Reusing an expired batch ID cannot enqueue another review. Use a fresh ID for new work. Historical backups have their own lifetime. See [Hub storage](architecture.md) for exposed metadata, encryption, recovery and retry details.
 
@@ -443,9 +488,26 @@ Notices move from `pending` to `sending`, then `accepted`, `failed`, `uncertain`
 
 MCP Events supports eight active subscriptions per worker, renewal at capacity, a 24-hour maximum lifetime and a five-minute key overlap during rotation. Unsubscribe cancels pending verification too. Use public HTTPS callbacks without credentials or fragments. Verify Standard Webhooks HMAC-SHA256 signatures and the `X-MCP-Subscription-Id` header. Expect up to three attempts per subscription on retryable failures. Across attempts, acceptance takes precedence over uncertainty, then failure.
 
+### Residual work reminders
+
+Set `"residual_reminder": {"enabled": true}` or `"residual_reminder": true` in the Hub config. The default is off. Standalone ignores it and remote configs reject it.
+
+The Hub can send one extra notice per batch and Worker. It neither resubmits nor claims work. All conditions must hold.
+
+- The initial notice was accepted. Reuse the accepting transport even if `auto` would now choose another.
+- The Worker has a terminal result and work still queued in that batch. Expired claims count as queued. No claim for that Worker in the batch is live and the Worker has fewer than six live claims overall.
+- At least five minutes have passed since the latest completion, claim, notification update, change or delivery attempt.
+- There is no earlier reminder, suppressed channel (`none`), or pending, sending or uncertain notice or attempt for this batch and Worker.
+
+The Hub rechecks before sending, including after restart. Disabling the setting or losing eligibility cancels pending reminders. A canceled or failed reminder still uses the allowance. Explicit reminders remain available and suppress later automatic reminders. Check status before requesting one.
+
 ### Retries
 
-- Lost submission response? Check status on the original queue. Replay only with the original batch ID, worker, ordered payloads and channel. Keep the exact approved files. For changed inputs, inspect a new workspace and use a fresh ID.
+If submission may have succeeded, check status on the original queue first. Never switch queues or issue a new ID to resolve uncertainty.
+
+- **Approved submission** — replay only through the original interface with the same destination, manifest, approved digest and exact task files. Preserve the batch ID, worker, channel and task order.
+- **Raw CLI or MCP submission** — direct `dispatch` and raw `bridge_batch_send` require no approval digest. Replay only on the same queue and interface with the original batch ID, worker, channel and identical ordered payloads. Preserve any supplied destination.
+- **Accepted work** — delivery is separate. The Hub drains pending notices, including after restart. It does not automatically resend sending, uncertain or failed attempts. Reconcile delivery before a fresh reminder. Never resubmit for a failed notice.
 - Retry a reminder or change with the same `request_id` and arguments. Instructions and reassignments share an ID namespace. If a pending recipient was removed, restore its configuration before replaying.
 - A repeated claim can reserve additional work. A repeated identical result with the same token and revision returns its receipt even after lease expiry. A different terminal result conflicts.
 
@@ -498,7 +560,7 @@ systemctl --user disable --now babojubus-worker.service
 
 ## Troubleshooting
 
-- **Legacy task or manifest rejected.** Reprepare and approve a fresh v2 task/manifest with a fresh `batch_id`; never rewrite, strip, or downgrade an old approved payload.
+- **Legacy task or manifest definitively rejected.** Preserve the original files. Prepare and approve a new batch with a fresh ID using the [versions for your mode](#approval-versions). Never rewrite an approval or switch queues. For uncertain acceptance, follow [retries](#retries) first.
 - **Notification remains in `sending`.** Delivery was claimed and may have been interrupted. Check your webhook or mail server logs before calling `bridge_ring_doorbell` with a new `request_id`.
 - **Task finishes as `unverified`.** Read `result.body` for the answer and the worker's explanation of missing or mismatched execution evidence.
 - **Task finishes as `blocked` and includes review findings.** Read `result.body` for the blocker and any partial findings.

@@ -2,88 +2,45 @@
 
 ## Who handles a review?
 
-```text
-Local coding agent / shell
-   │ (MCP stdio or CLI)
-   ▼
-Dispatcher ──► SQLite queue ◄───────────── Worker (Streamable HTTP, loopback by default)
-   │                                       ▲
-   │ (Dot Mail SMTP / MCP Events webhook)  │ (HTTPS reverse proxy or tunnel + OAuth 2.1)
-   ▼                                       │
-ChatGPT Dot ───────────────────────────────┘
-```
+| Mode | Where work goes | Who sends notices |
+| --- | --- | --- |
+| Standalone | The CLI or stdio Dispatcher and Worker share one private SQLite database. | The local Dispatcher |
+| Remote | A Dispatcher node submits over HTTPS to a Hub. Only the Hub opens its database and serves the Worker endpoint. | The Hub |
 
-The local CLI and MCP dispatcher submit work to the same private queue the worker serves. Point them at the same configuration and database. Dot connects to the worker over authenticated HTTPS.
+Dot connects to the Worker through authenticated HTTPS in both modes. A remote node can disconnect after submission and retrieve results later. If the Hub is unavailable, the node cannot switch to a local queue automatically.
+
+## Multiple Dispatcher nodes
+
+The Hub authenticates a node separately from the Worker that claims tasks. Each node owns its submissions. Two nodes can use the same local batch ID without seeing or changing each other’s work. Reassigning a task changes the Worker and leaves ownership intact.
+
+Use the local ID for Dispatcher calls. The Hub assigns a stable, unique batch reference for Worker claims, notifications and task IDs. Work owned by another node appears unknown.
+
+## Hub node enrollment and remote connections
+
+An operator issues a single-use invitation. The node verifies the Hub over HTTPS and stores a credential bound to its configuration and identity. Rotation preserves ownership. Revocation cuts off node access but leaves accepted work in place.
+
+The Hub terminates TLS directly or trusts an explicitly configured, isolated ingress. Protect that upstream and the proxy as part of the Hub. See [connection and credential recovery](reference.md#hub).
 
 ## Data boundaries
 
 | Stage | Who can see the data? |
 | --- | --- |
-| Prepare | The local operator can inspect the instruction, committed files, scoped patch and attachments. Nothing is sent. |
-| Submit | The queue stores the task for the assigned worker. A manifest binds local files and settings to the approved digest. The operator confirms the actual queue and permission to share. |
-| Notify | Mail and event recipients receive routing metadata such as the batch ID, notice kind and optional task ID. Keep IDs nonsensitive. |
-| Claim | The authenticated assignee uses a live claim token to retrieve materials through the worker. Reassignment shares the original materials and updates with another worker. Prior access cannot be recalled. |
-| Report | The local operator can read progress, answers and reported evidence through status. Treat results and logs as potentially sensitive. |
-
-Protect the config, database, backups and workspaces. The database contains task contents and webhook signing secrets. Keep SMTP credentials on the submitting side and worker credentials on the worker side.
-
+| Prepare | Files and instructions stay local. Resolving a shared profile can contact the Hub. |
+| Approve | The operator inspects the exact files, settings and destination. A [manifest](reference.md#approval-versions) binds the approved bytes. |
+| Submit | The queue receives the snapshot even if notifications are disabled. |
+| Notify | Mail or event recipients see routing metadata including batch and sometimes task IDs. Choose nonsensitive IDs. |
+| Claim | The authenticated assignee retrieves materials with a live claim token. Reassignment shares the materials and updates again. Prior access cannot be recalled. |
+| Report | The submitting operator can read progress, answers and execution evidence. Protect logs and exports as carefully as the inputs. |
 
 ## Protected Hub storage and retention
 
-Hub stores protect review content and credentials before they reach SQLite. Standalone v2 stores remain keyless and compatible. A pre-encryption plaintext Hub database (including zero-sentinel variants) is refused unchanged; there is no destructive reset, automatic migration, key regeneration or plaintext fallback. Hub schema version 3 adds sealed node, node-credential and node-invitation records. An existing encrypted v2 Hub store is authenticated with its key and evolved in one atomic schema step that preserves its Hub ID and data; standalone stores have no migration path.
+Standalone databases and sidecars contain plaintext, including task content and claim tokens. Protect them, private workspaces and backups with owner-only access. Keep SMTP secrets on the sending host and Worker credentials on the serving host.
 
-### Encryption and keys
+The Hub encrypts content such as snapshots, changes, progress, results and webhook secrets. It uses keyed lookups for sensitive identifiers. Operational metadata remains visible, including node, batch, task and Worker IDs, states, revisions, times, delivery channels, counts and record sizes.
 
-Hub records use AES-256-GCM from the maintained `cryptography` package. A separately supplied master key is derived with HKDF-SHA256 into independent record-encryption and keyed-fingerprint keys. Every envelope has a fresh random 192-bit nonce, a versioned prefix, and authenticated, canonical length-delimited AAD binding the format version, random per-store ID, table, immutable record identity and field purpose. Mutable lease and revision values are not part of AAD. A keyed MAC authenticates the Hub format record; each protected row is authenticated again before use and on open.
+Trust the running Hub and anyone with both the database and master key. Encryption at rest cannot protect process memory, plaintext exports or old standalone copies. Keep the key and its backup separate from database backups. Losing either the key or the database prevents recovery.
 
-A webhook key rotation stores the previous secret and its overlap deadline together. The Hub refuses to reopen a database if only one of those fields is present.
-
-The master key is stored separately from the database and its backups. Prefer an owner-only (`0600`) key file outside backup/database directories, or supply 32 raw bytes, hex, base64 or the output of a callable key source. Keys must not be copied into SQLite, logs, config exports or database backups. Missing or incorrect keys and altered ciphertext fail closed with fixed errors and no writes. Losing the key loses the encrypted content; there is no recovery path without a separately retained key copy. Losing the database cannot be repaired from the key alone.
-
-### Plaintext inventory
-
-The Hub database exposes only operational metadata and keyed lookups: owner/local batch IDs and opaque batch refs, task IDs and worker IDs, state/revision/order, timestamps/deadlines, channel/kind/attempt sequence, safe fixed notification messages, task/relationship keys, keyed URL/subscription/ticket/request lookups, authenticated format metadata and keyed tombstones. Operator-supplied IDs must remain non-sensitive. Task payloads (instructions, projects, paths, snapshots and attachments), changes, progress, results, claim-token verifiers, webhook URLs/secrets (including previous rotation keys) and verification tickets are sealed or keyed; raw bearer tokens, URLs and secrets never appear in SQL predicates or parameters. Lengths, counts and access patterns remain observable.
-
-### Retention and backups
-
-Completed, unverified and blocked tasks receive an immutable `terminal_at` on first completion; identical retries do not reset it. Hub retention defaults to seven days (`DEFAULT_COMPLETED_RETENTION = 604800` seconds). `None` (`DISABLED_COMPLETED_RETENTION`) disables cleanup; booleans, non-integers and non-positive values are rejected. Cleanup runs bounded (`prune_completed(now, limit)`): on open, opportunistically with Hub write operations, and through an explicit idle sweep (`store.prune_completed`) using the injected clock. Eligibility is rechecked inside the write transaction with `terminal_at <= now - completed_retention`, so expiry occurs at the exact boundary.
-
-Expiry removes only eligible terminal task bodies, changes, claim verifiers and task-specific notices. Queued/claimed work, including expired leases that may return to the queue, is never deleted. In mixed batches survivors keep their owner mapping and batch-wide metadata; shared subscriptions are untouched. Before starting delivery, the Hub checks the target batch for expired work even when older work is waiting for cleanup. It suppresses pending notices for expired tasks and keeps batch-wide notices while any task remains unexpired. Expiry preserves receipts and attempts while a delivery is in progress or any attempt remains uncertain. When all outcomes are settled, the Hub returns the receipt and removes those records in the same transaction if the associated task has expired. For a batch-wide notice, all tasks must have expired. If delivery never finishes, routing metadata can remain indefinitely to prevent a duplicate send. Review content still expires on schedule. Hub connections keep SQLite temporary tables in memory. Keyed tombstones (`batch`, `change`, `ring`, owner-scoped) make delayed retries return stable expired errors without re-enqueueing or re-notifying while foreign owners remain indistinguishable from unknown targets. Tombstones are not bounded; the database therefore retains compact expiry history. Deleting completed content from the live store does not alter historical database backups, which remain encrypted and may still contain that content; restoring one and opening it under its original retention clock can prune those records. Backups still require the separately held key. Stop all writers when copying SQLite files or use SQLite's consistent backup API, because an active journal/WAL may be required.
-
-### Trust boundary
-
-A running Hub process and anyone who obtains both the database and the master key are trusted with all stored content. Live protection does not cover process memory, authorized plaintext responses/exports, pre-existing plaintext backups, whole-store rollback/replay, metadata traffic analysis or forensic erasure of old storage media. Node authentication, HTTPS termination, remote transport, operator key provisioning and offline maintenance boundaries are separate concerns.
-
-### Offline recovery
-
-The [offline maintenance commands](reference.md#backup-restore-and-standalone-migration) publish a new private directory. A backup contains a SQLite image and a manifest authenticated with the Hub key. The manifest binds the Hub identity, origin, configuration settings and image digest. Recover the key and matching configuration separately. An authentic image can still be stale.
-
-Restore and migration start no listener or sender. Migration reads the stopped standalone queue under a writer lock and seals the imported content under its new Hub references. The original queue and its backups still contain plaintext. A staging receipt binds the inputs to the output so an identical retry can reuse the verified directory. Reconcile later revocations, work, expiry and deliveries before enabling writes or switching senders.
-
-
-## Multiple Dispatcher nodes
-
-A Hub Dispatcher is bound once to one trusted node identity, separate from the assigned Worker. Callers submit and poll using node-local batch IDs; the queue maps each owner and local ID to a stable Hub-wide batch reference used for task IDs, notices and targeted Worker claims. Status, reminders, instructions and reassignment are authorized against that owner before any replay or change, so another node's work is indistinguishable from an unknown identifier. Retries and notification deduplication are owner-scoped across restarts. Reassignment changes the Worker but preserves node ownership. Node authentication, transport and standalone-to-Hub migration are separate concerns.
-
-## Hub node enrollment and remote connections
-
-Nodes are independent Dispatcher identities stored only in the Hub store. Each node has a server-generated immutable ID, a generation counter, an operator binding and a revocable state. Invitations are expiring and single-use. Raw invitation secrets and node credentials are never stored in SQLite, WAL, ordinary output or configuration; the Hub stores only keyed verifiers with separate purposes and sealed authenticated records. Issued and stored node credentials use the fixed `cred_` plus 43-character URL-safe ASCII grammar and are validated before use. High-entropy secrets appear only in explicit required owner-only invitation output files (raw invitation line for protected stdin redirection), one-time no-store enrollment responses and the node's protected local credential file.
-
-Invitation issuance publishes its required protected output file inside the write transaction before commit, so publication failure rolls back without leaving an unusable invitation or pending rotation. Redemption authenticates the invitation and checks unused state and exact expiry in one write transaction with node creation or generation rotation, verifier installation and invitation consumption. Concurrent redemption has one winner. A failed write leaves no partial identity or consumed invitation. A lost response is not replayed; the operator inspects `hub nodes` and issues a replacement with `hub rotate NODE_ID`. Rotation changes the generation, replaces the bearer atomically and invalidates the old bearer while preserving node ownership and other nodes. Revocation denies subsequent requests, deletes the current verifier and invalidates pending recovery invitations across restarts. Neither operation deletes accepted tasks, notifications, results or ownership mappings.
-
-The versioned node identity routes (`/hub/v1/nodes/enroll` and `/hub/v1/nodes/whoami`) are separate from Worker OAuth/bearer tools and have no public operator routes. Worker authentication remains Worker-only. Node authentication derives identity exclusively from the Hub store and never accepts caller-supplied owners, forwarded headers or loopback trust; loopback nodes use the same authenticated HTTPS route. `whoami` returns only the Hub ID, canonical origin, immutable node ID and protocol version, without reading the work queue. The owner-bound node-to-queue seam accepts only a verified node principal; the versioned work routes (`/hub/v1/work/submit`, `status`, `ring`, `instruction`, `reassign`) authenticate the current bearer, derive the immutable owner from that principal, validate a server-checked destination precondition and bounded operation fields, and recheck the live principal generation inside the Hub operation transaction before mutation, replay or projection. There is no owner override or deliver-by-ID endpoint. Remote Dispatcher clients use only the owner-bound Hub queue, preserving node-local batch IDs while task IDs, notices and Worker claims keep Hub-wide references.
-
-Remote connection settings contain only the expected canonical HTTPS origin, an optional CA reference and a protected local credential reference. `remote connect` shows the destination and trust boundary before reading the invitation from hidden input or protected stdin redirection, verifies the TLS chain and hostname with system or explicit CA trust, rejects redirects and origin changes, and confirms the issued credential with authenticated `whoami` before saving anything. Local credentials are bound to the configuration path, origin, Hub ID and node ID in an owner-only private file, using the fixed `cred_` plus 43-character URL-safe ASCII grammar; protection failure is reported without persisting. One fixed owner-only lock file per verified physical credential directory (never unlinked) serializes connect and disconnect across binding preflight, enrollment and install. The first save uses no-clobber creation; replacement requires revalidating the existing bound credential and uses atomic replacement. Existing paths are validated before redemption or removal so unrelated regular files, the config itself and another config's credentials are never overwritten or deleted. Recovery guidance uses generic node discovery until authenticated `whoami` confirms the new identity; only a verified node ID is named when local persistence fails, and unvalidated or unconfirmed response text is never reflected. A failed response or local write reports incomplete enrollment and operator recovery instead of replaying the invitation. Status separately reports local settings and fresh server-confirmed identity. Disconnect removes only the local credential, keeps remote mode and Hub data, and reports failure. None of these commands opens a standalone queue or sends review content. Remote Dispatcher work (`dispatch`, approved `submit`, `status`, stdio MCP and follow-ups) uses verified HTTPS work routes, confirms the local binding and live `whoami` before sending content, and pins the expected destination for approved submissions. Each operation reloads the current configuration through the bounded regular-file, unique-key verified loader, requires remote mode, compares its resolved destination to the pinned tuple and uses the same verified snapshot for transport, so enrollment or mode changes fail closed while an old credential remains valid; stdio Dispatcher startup and the final direct-submit read use that verified loader before opening or writing the queue while Worker startup remains separate. Approved dry-run send args include the explicit destination: the remote tuple or a standalone SHA-256 identity over canonical config path plus resolved database path (no raw paths on the wire). Both standalone and remote stdio `bridge_batch_send` accept that optional destination and reject a mismatch before opening/storing or sending work; standalone Dispatcher selection resolves the database path once and passes that exact resolved path to both the destination identity and the store connection, so retargeting a configured filesystem alias later keeps using the originally selected queue. This remains path-based: no persistent queue UUID or schema change is added, and replacing the database at the resolved canonical path itself is not detected. Omitted destinations remain valid raw selected-Dispatcher operations without manifest approval. Verification resolves the selected config with a bounded regular-file read and unique-key JSON validation, rejecting Hub, invalid, indeterminate or ambiguous configs without leaking content while preserving standalone v2 manifest bytes and legacy approvals. Credential rotation for the same Hub and node preserves the destination; reenrollment under another ID or other destination changes fail closed without sending work. Remote mode opens no local SQLite queue, events, SMTP, listener or Worker, and failures never fall back to standalone storage. Hub work responses report committed work with the existing notice ID and truthful durable delivery state; delivery starts in a background loop before the Hub yields without awaiting transports, so readiness does not depend on completing pending delivery, and bounded scans drain pending reservations on startup and periodically. A possibly-sent interrupted attempt or a completed delivery is never resent; a fresh reminder request ID may start a new delivery, while exact replays keep existing effects and expired work stays expired. Clients distinguish definite pre-send failure, authoritative rejection, accepted work with pending or failed delivery, and unknown outcomes where a committed response may have been lost, truncated or invalid; unknown outcomes keep the original operation ID for status reconciliation or identical replay. Owner-scoped replay, conflict and expiry are resolved before worker-registration policy for new Hub effects, pending notices for removed workers settle atomically as failed without starving other workers, and malformed terminal result projections, unencodable projected text or invalid follow-up receipt counts are rejected, while malformed work request bodies including deeply nested JSON are definitively rejected with 400 INVALID_REQUEST before any queue operation. Hub status projections bound notification history to the latest 100 notices in chronological order with the latest 20 delivery attempts per notice, keeping task progress and complete results retrievable within the remote response limit, and clients reject responses exceeding those cardinalities as invalid status; standalone status remains unbounded. Completed status results must include the reported model, effort and run reference.
-
-### HTTPS deployment and credential recovery
-
-Hub listeners support either direct TLS with a configured certificate chain and key or a provider-neutral HTTPS ingress in front of an explicitly trusted, isolated loopback or Unix-domain-socket plaintext upstream. Plaintext credential-bearing listeners are not exposed on non-loopback addresses. The canonical origin comes only from Hub configuration; requests using another Host are refused and forwarded headers never determine origin or identity. Hub startup acquires an exclusive POSIX `flock` on a stable owner-only lock file (never unlinked) before changing readiness markers; only one instance owns a Hub database, and marker cleanup is scoped to that lock instance and its token. The ready marker is published only after the listener starts, and a failed startup never removes another instance's marker. `hub status` checks that the lock is held, that the marker matches the lock instance and origin, and that the listener is reachable; it uses no PID probe, opens no store and does not claim external HTTPS verification. Protected key and operator commands fail closed when owner-only key protection cannot be verified (non-POSIX platforms). Logging disables access logs, avoids request headers/bodies/URLs and suppresses unexpected exception details.
-
-Keep the separately stored Hub key, database and invitation output private. Use immediate `hub revoke` for a compromised node; use rotation for planned or suspected credential replacement. If an enrollment response is lost or local persistence fails, do not reuse the invitation: list nodes on the Hub, then rotate the affected node or revoke it and issue a new invitation. If a device is lost, revoke its node; disconnect alone only removes the local copy.
-
-### Verification scope
-
-Automated integration covers real CLI subprocesses against a temporary protected Hub over verified HTTPS with independent node configurations, including a co-located loopback node using the same authenticated route. It verifies restart identity persistence, expiry, concurrent and reused invitation rejection, rotation/revocation, Worker continuity for accepted work, TLS/redirect/identity/role failures, wrong-key refusal, no local fallback and marker absence from Hub storage and diagnostics. Live multi-host deployment, external DNS and third-party ingress products are not claimed as validated here.
+An authentic backup can be stale. [Offline recovery](reference.md#backup-restore-and-standalone-migration) stages a separate database. Importing a stopped standalone v2 queue into an existing Hub leaves the plaintext source intact. Reconcile later work, deliveries and revocations before activating a single sender.
 
 ## Review authority
 
@@ -97,5 +54,6 @@ A profile selects requested settings. Instructions define the work within the ap
 2. A claim reserves a task until the lease expires. Progress renews the lease. Expired work can be claimed again.
 3. An instruction changes the revision. Reassignment also revokes the current claim. A worker must review the latest revision before submitting.
 4. A terminal answer releases capacity and remains immutable. The bridge checks reported evidence for consistency. Only independent runtime records can confirm the actual execution.
+5. [Hub retention](reference.md#protected-hub-storage-and-retention) can expire terminal content. Replay protection survives expiry. Historical backups follow their own retention policy.
 
 See [task states](reference.md#task-states-and-notification-channels) and [retries](reference.md#retries) for recovery decisions.

@@ -2,7 +2,11 @@
 
 Send selected files from a Git repository to ChatGPT Dot for a read-only review or design check. Read the answer from your terminal or a local coding agent.
 
-For a single-machine setup, [install the CLI](#install), [connect Dot](#connect-chatgpt-dot) and [send one test](#quick-test). To share one Hub across multiple machines, [deploy a Hub](skills/setup-babojubus-hub/references/deploy.md) or [join an existing Hub](skills/setup-babojubus/references/remote.md) after installing the CLI.
+Choose where the queue will run.
+
+- **One machine** — [install the CLI](#install), [connect Dot](#connect-chatgpt-dot) and [send a test](#quick-test).
+- **Existing Hub** — [install the CLI](#install) and [join as a Dispatcher](skills/setup-babojubus/references/remote.md).
+- **New Hub** — [install the CLI](#install) and [deploy the service](skills/setup-babojubus-hub/references/deploy.md).
 
 ## Requirements
 
@@ -218,7 +222,7 @@ Keep the worker and HTTPS proxy or tunnel running while Dot works. Once the test
 
 ## Known limits
 
-- A batch holds up to six tasks. Preparation counts aggregate artifact UTF-8 bytes, including the diff and attachments; snapshots above 512 KiB are indexed automatically, provided the serialized v2 task, including metadata and JSON escaping, fits 2 MiB. Indexed tasks return an artifact index for bounded parent-mediated reads; `prepare --indexed` forces indexed mode for smaller snapshots.
+- A batch holds up to six tasks. Snapshots above 512 KiB use indexed reads automatically. See [task size limits](docs/reference.md#prepare) before sending large files.
 - Read-only review is a policy. The bridge cannot restrict Dot's independent access or scan your files for secrets.
 - Model availability depends on Dot. Check runtime records for independent confirmation of execution.
 

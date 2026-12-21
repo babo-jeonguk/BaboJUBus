@@ -6,14 +6,17 @@ Install Python 3.11+, Git and Bash. From the repository root run `./scripts/setu
 
 ## Documentation
 
-| Document | Include |
-| --- | --- |
-| README | First successful review, common actions and links for variations |
-| Reference | Public options, examples, limits, errors and recovery |
-| Architecture | Actors, data exposure, trust and lifecycle guarantees |
-| Development | Contributor commands, compatibility checks and release procedures |
+| Reader’s question | Where to edit | What to check |
+| --- | --- | --- |
+| How do I get a first answer? | [README](../README.md) | Run the documented CLI examples with a temporary repository. Keep manual and automatic tests separate. |
+| Who owns the work and sees the data? | [Architecture](architecture.md) | Trace both modes through expiry. Leave implementation details with the code. |
+| Which options work and how do I recover? | [Reference](reference.md) | Check public settings, mode differences and failure decisions. Preserve existing links such as [residual reminders](residual-reminder.md). |
+| How do I verify a change? | This guide | Keep contributor commands, compatibility checks and release procedures current. |
+| How does an installed agent act? | [Skills](../skills/) | Keep principles and routing in each SKILL.md. Put recipes in local references and test each bundle independently. |
 
-Keep code structure and implementation details in source. When behavior changes, update the owning document and run the examples. Review readability, consent boundaries and recovery advice manually.
+Edit [Dot instructions](../dot-instructions.md) at the root and synchronize both setup templates. Changing a template does not authorize changing a user's saved instructions.
+
+Keep each rule in one public guide and link to it from the others. Split long explanations by the decision the reader needs to make. Check links and decision tables with `tests.test_public_docs`. The skill and manifest tests exercise isolated examples and approvals. Live OAuth, TLS and transport delivery need separately authorized checks.
 
 ## Commit convention
 

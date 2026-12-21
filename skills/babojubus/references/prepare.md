@@ -13,7 +13,7 @@ Resolve the [launcher](bindings.md). Use POSIX or WSL for submission. Native Win
   --at "$commit" --include="$path" --output-workspace
 ```
 
-Keep the returned `work` and `task` paths. Check pins, paths, instruction, `task_version: 2`, model and effort. Optional `profile_id` records the preset only. Prepared artifacts above 512 KiB are indexed automatically within the 2 MiB serialized task limit; `--indexed` (or `"indexed": true` in a task spec) forces indexed mode for smaller snapshots. For indexed tasks, the worker's parent uses `bridge_read_artifact` for bounded ranges without sharing `claim_token` with a subagent. Otherwise narrow oversized inputs or split them into authorized tasks.
+Keep the returned `work` and `task` paths. Check pins, paths, instruction, `task_version: 2`, model and effort. Optional `profile_id` records the preset only. Prepared artifacts above 512 KiB are indexed automatically within the 2 MiB serialized task limit; `--indexed` (or `"indexed": true` in a task spec) forces indexed mode for smaller snapshots. Confirm indexed read support before sharing an indexed task. Narrow oversized inputs or split them into authorized tasks.
 
 ## Scope for single and batch tasks
 
