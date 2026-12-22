@@ -5,18 +5,18 @@ from typing import get_args
 
 from pydantic import TypeAdapter
 
-from ._batch_admission import AdmittedBatch, admit_submitted_tasks
-from ._delivery import Channel, DeliveryReceipt
+from .core._batch_admission import AdmittedBatch, admit_submitted_tasks
+from .core._delivery import Channel, DeliveryReceipt
 from ._destination import Destination, Standalone, require_supplied_destination
 from ._dispatch_target import standalone_destination
 from ._dispatcher_contract import BatchSubmission, ChangeDelivery
-from ._hub_status import BatchStatus
-from ._task_outcome import Instruction, TERMINAL_STATES
-from .config import Config
+from .core._hub_status import BatchStatus
+from .core._task_outcome import Instruction, TERMINAL_STATES
+from .core.config import Config
 from .doorbell import Doorbell
-from .errors import BridgeRejection
+from .core.errors import BridgeRejection
 from .queue import DispatcherQueue
-from .task_snapshot import Task
+from .core.task_snapshot import Task
 
 
 _instruction_adapter = TypeAdapter(Instruction)

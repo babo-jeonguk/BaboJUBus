@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 import unittest
 
-from babojubus.config import Config
+from babojubus.core.config import Config
 from babojubus.manifest import DESTINATION_MANIFEST_VERSION, MANIFEST_VERSION
 from babojubus.profiles import Catalog
 

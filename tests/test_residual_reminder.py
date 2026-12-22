@@ -15,12 +15,12 @@ from babojubus import runtime
 from babojubus._notifications import DrainCursor, next_drain_ids
 from babojubus._storage import _Store
 from babojubus._subscriptions import EventSubscriptions
-from babojubus.config import Config
+from babojubus.core.config import Config
 from babojubus.doorbell import Doorbell
 from babojubus.hub_delivery import HubDelivery
 from babojubus.queue import HubQueue, Queue
-from babojubus._task_outcome import Result
-from babojubus.task_snapshot import Task
+from babojubus.core._task_outcome import Result
+from babojubus.core.task_snapshot import Task
 from babojubus.residual_reminder import (
     RESIDUAL_REMINDER_IDLE_SECONDS,
     ResidualReminderScanner,

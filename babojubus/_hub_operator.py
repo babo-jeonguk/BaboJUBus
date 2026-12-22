@@ -8,8 +8,8 @@ from pathlib import Path
 
 from . import hub_instance
 from ._hub_storage import generate_hub_key
-from .config import Config
-from .errors import BridgeError
+from .core.config import Config
+from .core.errors import BridgeError
 
 
 def require_hub_operator(config: Config) -> None:

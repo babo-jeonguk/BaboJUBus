@@ -9,15 +9,15 @@ from pathlib import Path
 from unittest.mock import patch
 
 from babojubus._storage import HUB_STORAGE_APPLICATION_ID, HUB_STORAGE_VERSION, STORAGE_APPLICATION_ID, _Store
-from babojubus.config import Config
+from babojubus.core.config import Config
 from babojubus.dispatcher import Dispatcher
 from babojubus.doorbell import Doorbell
-from babojubus.errors import BridgeRejection, PublicBridgeError
+from babojubus.core.errors import BridgeRejection, PublicBridgeError
 from babojubus.mcp_events import EventSubscriptions
 from babojubus.queue import HubQueue, Queue
-from babojubus._batch_admission import admit_batch
-from babojubus._task_outcome import Result
-from babojubus.task_snapshot import Task
+from babojubus.core._batch_admission import admit_batch
+from babojubus.core._task_outcome import Result
+from babojubus.core.task_snapshot import Task
 from babojubus.server import worker_server
 from test_bridge import OTHER, TOKEN, sdk_http_client
 from test_doorbell import INBOX, PASSWORD_ENV, SENDER, TASK, ScriptedSMTPFactory

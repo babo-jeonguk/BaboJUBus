@@ -22,24 +22,24 @@ from mcp import Client, StdioServerParameters
 from mcp.client.streamable_http import streamable_http_client
 
 from babojubus import _notifications, remote, runtime
-from babojubus._encoding import MAX_WORK_RESPONSE_BYTES, bounded_utf8, load_unique_json
+from babojubus.core._encoding import MAX_WORK_RESPONSE_BYTES, bounded_utf8, load_unique_json
 from babojubus._hub_nodes import HubNodes
-from babojubus._node_protocol import PROTOCOL_VERSION
+from babojubus.core._node_protocol import PROTOCOL_VERSION
 from babojubus._hub_storage import generate_hub_key
 from babojubus._remote_dispatcher import RemoteDispatcher
 from babojubus._storage import open_hub
-from babojubus.config import Config
+from babojubus.core.config import Config
 from babojubus.dispatcher import Dispatcher
 from babojubus.doorbell import Doorbell
-from babojubus.errors import BridgeError, BridgeRejection, PublicBridgeError
+from babojubus.core.errors import BridgeError, BridgeRejection, PublicBridgeError
 from babojubus.hub_delivery import HubDelivery, _NotificationLane
 from babojubus.manifest import MANIFEST_NAME, create_manifest, load_approved_manifest
 from babojubus._destination import Remote
 from babojubus.mcp_events import EventSubscriptions
 from babojubus.queue import HubQueue, Queue
-from babojubus._batch_admission import admit_batch
-from babojubus._task_outcome import Result
-from babojubus.task_snapshot import Task
+from babojubus.core._batch_admission import admit_batch
+from babojubus.core._task_outcome import Result
+from babojubus.core.task_snapshot import Task
 from babojubus.residual_reminder import RESIDUAL_REMINDER_IDLE_SECONDS
 
 from test_hub_nodes import (
@@ -789,7 +789,7 @@ class WorkProtocolFixtureTests(unittest.TestCase):
             "channel": "none", "tasks": [raw_task],
         }).encode("utf-8")
         with patch(
-            "babojubus._batch_admission.freeze_task",
+            "babojubus.core._batch_admission.freeze_task",
             side_effect=BridgeRejection("Task payload exceeds the 2 MiB serialized limit."),
         ):
             response = asyncio.run(routes[path](self._request(path, body)))
@@ -2042,7 +2042,7 @@ class RemoteWorkClientTests(unittest.TestCase):
         self.assertEqual([call.args for call in sleep.call_args_list], [(2,), (2,)])
 
     def test_status_projection_enforces_hub_cardinality_limits(self):
-        from babojubus._hub_status import HUB_STATUS_ATTEMPT_LIMIT, HUB_STATUS_NOTIFICATION_LIMIT
+        from babojubus.core._hub_status import HUB_STATUS_ATTEMPT_LIMIT, HUB_STATUS_NOTIFICATION_LIMIT
 
         def notification(attempts, ident="notice-1"):
             return {
@@ -2215,7 +2215,7 @@ class RemoteWorkClientTests(unittest.TestCase):
                 sleep.assert_not_called()
 
     def test_bounded_status_fits_worst_case_valid_projection(self):
-        from babojubus._hub_status import HUB_STATUS_ATTEMPT_LIMIT, HUB_STATUS_NOTIFICATION_LIMIT
+        from babojubus.core._hub_status import HUB_STATUS_ATTEMPT_LIMIT, HUB_STATUS_NOTIFICATION_LIMIT
 
         text = "\U0001f600" * 256
         detail = "\U0001f600" * 1024

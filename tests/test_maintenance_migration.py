@@ -11,7 +11,7 @@ from babojubus import hub_instance, hub_maintenance
 from babojubus._hub_nodes import HubNodes
 from babojubus._maintenance_errors import MaintenanceError as LeafMaintenanceError
 from babojubus._hub_storage import generate_hub_key
-from babojubus._retention_policy import DEFAULT_COMPLETED_RETENTION, DISABLED_COMPLETED_RETENTION
+from babojubus.core._retention_policy import DEFAULT_COMPLETED_RETENTION, DISABLED_COMPLETED_RETENTION
 from babojubus._offline_migration import (
     AppliedMigration,
     PreparedMigration,
@@ -20,8 +20,8 @@ from babojubus._offline_migration import (
 )
 from babojubus._storage import _Store, open_hub
 from babojubus._subscriptions import EventSubscriptions, VERIFY_CACHE_SECONDS
-from babojubus.config import Config
-from babojubus.errors import BridgeError, PublicBridgeError
+from babojubus.core.config import Config
+from babojubus.core.errors import BridgeError, PublicBridgeError
 from babojubus.queue import HubQueue, Queue
 from test_hub_maintenance import (
     MARK,

@@ -14,18 +14,18 @@ from unittest.mock import patch
 from babojubus import hub_instance, hub_maintenance
 from babojubus._hub_nodes import HubNodes
 from babojubus._hub_storage import generate_hub_key
-from babojubus._retention_policy import DEFAULT_COMPLETED_RETENTION, DISABLED_COMPLETED_RETENTION
+from babojubus.core._retention_policy import DEFAULT_COMPLETED_RETENTION, DISABLED_COMPLETED_RETENTION
 from babojubus._storage import open_hub
 from babojubus._subscriptions import EventSubscriptions
 from babojubus._webhook import PreparedEvent
-from babojubus.config import Config
+from babojubus.core.config import Config
 from babojubus.doorbell import Doorbell
-from babojubus.errors import BridgeError, PublicBridgeError
-from babojubus._delivery import Notice
+from babojubus.core.errors import BridgeError, PublicBridgeError
+from babojubus.core._delivery import Notice
 from babojubus.hub_delivery import HubDelivery
 from babojubus.queue import HubQueue, Queue
-from babojubus._task_outcome import Result
-from babojubus.task_snapshot import Task
+from babojubus.core._task_outcome import Result
+from babojubus.core.task_snapshot import Task
 
 
 ORIGIN = "https://hub.example.test"

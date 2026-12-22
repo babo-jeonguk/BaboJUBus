@@ -10,27 +10,27 @@ from typing import get_args
 from . import _hub_operator, approved_submit
 from . import remote as remote_client
 from . import runtime
-from ._batch_admission import (
+from .core._batch_admission import (
     AdmittedBatch,
     TaskAdmissionError,
     admit_batch,
     admit_task_documents,
     validate_batch_identity,
 )
-from ._delivery import Channel
+from .core._delivery import Channel
 from ._dispatch_target import cli_expected_destination
 from ._dispatcher_contract import DispatcherOperations
-from ._encoding import MAX_TASK_BYTES
-from .config import Config, resolve_config_path
+from .core._encoding import MAX_TASK_BYTES
+from .core.config import Config, resolve_config_path
 from .doctor import diagnose, render_text
-from .errors import BridgeError
+from .core.errors import BridgeError
 from .manifest import create_manifest
-from .model_catalog import load_bundled_catalog, visible_models
+from .core.model_catalog import load_bundled_catalog, visible_models
 from .prepare import prepare_tasks, require_private_workspace, save_workspace
 from .prepare_inputs import git_source, load_task_specs, selector_fields, single_spec
 from .profiles import resolve_profiles
 from .server import dispatcher_server
-from .task_snapshot import Task, parse_task_json
+from .core.task_snapshot import Task, parse_task_json
 
 
 _WIRE_CHUNK_BYTES = 64 * 1024

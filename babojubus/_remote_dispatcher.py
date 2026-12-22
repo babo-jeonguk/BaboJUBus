@@ -10,18 +10,18 @@ from typing import Any, get_args
 
 from pydantic import TypeAdapter
 
-from . import _work_protocol
-from ._batch_admission import AdmittedBatch, admit_submitted_tasks
-from ._delivery import Channel, DeliveryReceipt
+from .core import _work_protocol
+from .core._batch_admission import AdmittedBatch, admit_submitted_tasks
+from .core._delivery import Channel, DeliveryReceipt
 from ._destination import Destination, Remote as RemoteDestination, require_supplied_destination
 from ._dispatcher_contract import BatchSubmission, ChangeDelivery
-from ._hub_status import BatchStatus, validate_status
-from ._task_outcome import Instruction, TERMINAL_STATES
-from ._wire_rules import valid_text
-from .config import Config, identifier
-from .errors import BridgeError, BridgeRejection, PublicBridgeError
+from .core._hub_status import BatchStatus, validate_status
+from .core._task_outcome import Instruction, TERMINAL_STATES
+from .core._wire_rules import valid_text
+from .core.config import Config, identifier
+from .core.errors import BridgeError, BridgeRejection, PublicBridgeError
 from .remote import PinnedWorkCall, unknown_work_outcome
-from .task_snapshot import Task
+from .core.task_snapshot import Task
 
 
 _instruction_adapter = TypeAdapter(Instruction)

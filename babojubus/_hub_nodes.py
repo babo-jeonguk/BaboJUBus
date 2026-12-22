@@ -15,10 +15,10 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ._hub_storage import HubStorageError, RecordAccessor
-from ._node_protocol import CREDENTIAL_PATTERN, PROTOCOL_VERSION
+from .core._node_protocol import CREDENTIAL_PATTERN, PROTOCOL_VERSION
 from ._storage import _Store
-from .config import canonical_https_origin
-from .errors import BridgeRejection
+from .core.config import canonical_https_origin
+from .core.errors import BridgeRejection
 
 
 class NodeAuthenticationError(BridgeRejection):

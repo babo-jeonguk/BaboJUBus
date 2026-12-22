@@ -8,7 +8,7 @@ from typing import Any
 
 from . import manifest, runtime
 from ._dispatch_target import cli_expected_destination
-from .config import Config
+from .core.config import Config
 from .manifest import ApprovedSubmission
 
 

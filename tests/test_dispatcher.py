@@ -18,15 +18,15 @@ from mcp import Client, StdioServerParameters
 
 from babojubus import _notifications
 from babojubus._storage import _Store
-from babojubus.config import Config
+from babojubus.core.config import Config
 from babojubus.dispatcher import Dispatcher
 from babojubus.doorbell import Doorbell
-from babojubus.errors import BridgeError, BridgeRejection, PublicBridgeError
+from babojubus.core.errors import BridgeError, BridgeRejection, PublicBridgeError
 from babojubus.mcp_events import EventSubscriptions
 from babojubus.queue import Queue
-from babojubus._batch_admission import validate_batch_submission
-from babojubus._task_outcome import Result
-from babojubus.task_snapshot import LEGACY_TASK_ERROR, Task
+from babojubus.core._batch_admission import validate_batch_submission
+from babojubus.core._task_outcome import Result
+from babojubus.core.task_snapshot import LEGACY_TASK_ERROR, Task
 from test_doorbell import INBOX, PASSWORD_ENV, SENDER, TASK, ScriptedSMTPFactory
 from babojubus.server import bridge_call, dispatcher_server
 from test_mcp_events import URL, ScriptedCallback, during_reserved_write, signing_secret
@@ -177,7 +177,7 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
             await self.dispatcher.ring_doorbell("batch", "dot", "ring")
 
     async def test_task_and_admitted_submission_reject_destination_before_storage(self):
-        from babojubus._batch_admission import admit_batch
+        from babojubus.core._batch_admission import admit_batch
 
         admitted = admit_batch("batch", [TASK])
         with patch.object(self.store, "transaction", wraps=self.store.transaction) as transaction, \
@@ -201,7 +201,7 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(db.execute(f"SELECT COUNT(*) FROM {table}").fetchone(), (0,))
 
     async def test_concurrent_task_and_admitted_submissions_reuse_pending_notification(self):
-        from babojubus._batch_admission import admit_batch
+        from babojubus.core._batch_admission import admit_batch
 
         admitted = admit_batch("batch", [TASK])
         with patch.object(self.dispatcher.doorbell, "deliver", new_callable=AsyncMock) as deliver:

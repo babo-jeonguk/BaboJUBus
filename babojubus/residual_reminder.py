@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 
 from . import _notifications
 from ._claim_leases import ClaimLeases
-from ._delivery import DeliveryReceipt
+from .core._delivery import DeliveryReceipt
 from ._notifications import (
     RESIDUAL_REMINDER_IDLE_SECONDS,
     RESIDUAL_REMINDER_MAX_ACTIVE_CLAIMS,

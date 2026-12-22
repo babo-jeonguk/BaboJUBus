@@ -11,12 +11,12 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from babojubus import __main__ as cli
 from babojubus import approved_submit, remote, runtime
-from babojubus._node_protocol import PROTOCOL_VERSION
-from babojubus.config import Config
-from babojubus.errors import BridgeError
+from babojubus.core._node_protocol import PROTOCOL_VERSION
+from babojubus.core.config import Config
+from babojubus.core.errors import BridgeError
 from babojubus.manifest import create_manifest
 from babojubus._dispatch_target import standalone_destination
-from babojubus.task_snapshot import Task
+from babojubus.core.task_snapshot import Task
 
 
 def _task(index: int, **overrides) -> Task:

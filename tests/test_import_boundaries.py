@@ -12,15 +12,13 @@ _DATA_MODULES = {"importlib.metadata", "importlib.resources"}  # these only read
 
 # Modules at the package root. The ones that belong in a folder leave this list as they move.
 ROOT_MODULES = {
-    "__main__", "_batch_admission", "_claim_leases", "_delivery", "_destination", "_dispatch_target",
-    "_dispatcher_contract", "_encoding", "_hub_nodes", "_hub_operator", "_hub_replay", "_hub_status",
-    "_hub_storage", "_identity", "_image_inspection", "_maintenance_errors", "_maintenance_publication",
-    "_node_protocol", "_notifications", "_offline_migration", "_profile_contract", "_remote_dispatcher",
-    "_retention_policy", "_storage", "_subscriptions", "_task_outcome", "_task_selection", "_webhook",
-    "_wire_rules", "_work_protocol", "approved_submit", "bounded_capture", "bounded_file", "config",
-    "dispatcher", "doctor", "doorbell", "errors", "hub_delivery", "hub_instance", "hub_maintenance",
-    "manifest", "mcp_events", "model_catalog", "prepare", "prepare_inputs", "private_workspace", "profiles",
-    "queue", "remote", "residual_reminder", "runtime", "server", "task_snapshot",
+    "__main__", "_claim_leases", "_destination", "_dispatch_target", "_dispatcher_contract", "_hub_nodes",
+    "_hub_operator", "_hub_replay", "_hub_storage", "_identity", "_image_inspection", "_maintenance_errors",
+    "_maintenance_publication", "_notifications", "_offline_migration", "_remote_dispatcher", "_storage",
+    "_subscriptions", "_task_selection", "_webhook", "approved_submit", "bounded_capture", "bounded_file",
+    "dispatcher", "doctor", "doorbell", "hub_delivery", "hub_instance", "hub_maintenance", "manifest",
+    "mcp_events", "prepare", "prepare_inputs", "private_workspace", "profiles", "queue", "remote",
+    "residual_reminder", "runtime", "server",
 }
 
 # Folders each folder may import from, besides itself. Lower folders never import higher ones or the root.
@@ -37,18 +35,18 @@ FOLDER_IMPORTS = {
 
 # Contracts and owners shared by several modules. Each may import only what is listed.
 ALLOWED_IMPORTS = {
-    "_batch_admission": {"config", "errors", "task_snapshot"},
-    "_delivery": {"_wire_rules"},
-    "_node_protocol": set(),
-    "_profile_contract": set(),
-    "_retention_policy": set(),
-    "_task_outcome": {"model_catalog"},
-    "_wire_rules": {"_encoding"},
-    "_work_protocol": {"_wire_rules"},
-    "_destination": {"_node_protocol", "errors"},
+    "core._batch_admission": {"core.config", "core.errors", "core.task_snapshot"},
+    "core._delivery": {"core._wire_rules"},
+    "core._node_protocol": set(),
+    "core._profile_contract": set(),
+    "core._retention_policy": set(),
+    "core._task_outcome": {"core.model_catalog"},
+    "core._wire_rules": {"core._encoding"},
+    "core._work_protocol": {"core._wire_rules"},
+    "_destination": {"core._node_protocol", "core.errors"},
     "_dispatcher_contract": {
-        "_batch_admission", "_delivery", "_hub_status", "_task_outcome",
-        "task_snapshot", "_destination",
+        "core._batch_admission", "core._delivery", "core._hub_status", "core._task_outcome",
+        "core.task_snapshot", "_destination",
     },
     "_maintenance_publication": {"_maintenance_errors"},
 }
@@ -61,9 +59,9 @@ _LOCAL_HUB = {
 
 # Modules that must not reach another one, directly or through any chain.
 UNREACHABLE = {
-    "config": {"_hub_storage", "_storage"},
-    "_hub_status": {"_notifications", "_storage"},
-    "task_snapshot": {*_LOCAL_HUB, "profiles", "remote"},
+    "core.config": {"_hub_storage", "_storage"},
+    "core._hub_status": {"_notifications", "_storage"},
+    "core.task_snapshot": {*_LOCAL_HUB, "profiles", "remote"},
     "_remote_dispatcher": {*_ASSEMBLY, *_LOCAL_HUB},
     "remote": {*_ASSEMBLY, *_LOCAL_HUB, "_dispatch_target", "profiles"},
     "_hub_operator": {*_ASSEMBLY, "server", "queue", "_storage"},
@@ -74,7 +72,7 @@ UNREACHABLE = {
     "prepare": _LOCAL_HUB,
     "_hub_replay": {"queue"},
     "_storage": {
-        *_ASSEMBLY, "config", "task_snapshot", "server", "_image_inspection",
+        *_ASSEMBLY, "core.config", "core.task_snapshot", "server", "_image_inspection",
         "_offline_migration", "hub_maintenance", "_notifications", "queue",
     },
 }

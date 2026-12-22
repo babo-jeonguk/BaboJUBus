@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from babojubus.model_catalog import (  # noqa: E402
+from babojubus.core.model_catalog import (  # noqa: E402
     normalize_codex_catalog,
     parse_model_catalog,
     read_bounded_file,

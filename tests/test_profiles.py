@@ -18,7 +18,7 @@ from babojubus.profiles import (
     resolve_profiles,
     resolve_profiles_path,
 )
-from babojubus._profile_contract import MAX_PROFILES_BYTES
+from babojubus.core._profile_contract import MAX_PROFILES_BYTES
 
 
 class ProfileTests(unittest.TestCase):

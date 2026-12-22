@@ -20,16 +20,16 @@ from babojubus import _notifications
 from babojubus.__main__ import dispatch, main
 from babojubus._storage import _Store
 from babojubus._subscriptions import EventSubscriptions
-from babojubus.config import Config
+from babojubus.core.config import Config
 from babojubus.dispatcher import Dispatcher
 from babojubus.doorbell import Doorbell
 from babojubus.manifest import MAX_TASK_BYTES
-from babojubus.model_catalog import parse_model_catalog
+from babojubus.core.model_catalog import parse_model_catalog
 from babojubus.prepare import DIFF_ARTIFACT, prepare_task, save_workspace
 from babojubus.queue import Queue
-from babojubus.task_snapshot import Task
-from babojubus.task_snapshot import task_wire_payload
-from babojubus._encoding import encoded
+from babojubus.core.task_snapshot import Task
+from babojubus.core.task_snapshot import task_wire_payload
+from babojubus.core._encoding import encoded
 from babojubus.server import OAuthVerifier
 from tests.test_skill_bundle import _init_tiny_repo, _isolated_git_env
 
@@ -1033,7 +1033,7 @@ class CliScenarios(unittest.TestCase):
         profiles_path.chmod(0o600)
         submit = ("submit", "profile-batch", *common, "--approved-sha256", receipt["sha256"])
         with patch("babojubus.profiles.load_catalog", side_effect=AssertionError("Read catalog during submit")), \
-                patch("babojubus.model_catalog.load_bundled_catalog",
+                patch("babojubus.core.model_catalog.load_bundled_catalog",
                       side_effect=AssertionError("Read model catalog during submit")):
             dry = self.cli(*submit, "--dry-run")
             self.assertEqual(dry["tasks"][0]["model"], "custom-model-v2")
@@ -1297,7 +1297,7 @@ class CliScenarios(unittest.TestCase):
         path = self.root / "task.json"
         path.write_text(task.model_dump_json(), encoding="utf-8")
         args = SimpleNamespace(batch_id="batch", worker="dot", channel="none", task=[str(path)])
-        with patch("babojubus.task_snapshot.task_wire_payload", wraps=task_wire_payload) as serialize:
+        with patch("babojubus.core.task_snapshot.task_wire_payload", wraps=task_wire_payload) as serialize:
             stored = asyncio.run(dispatch(args, dispatcher))
             serialize.assert_called_once()
 
@@ -1374,8 +1374,8 @@ class CliScenarios(unittest.TestCase):
                 patch.object(_notifications, "reserve", wraps=_notifications.reserve) as reserve:
             receipts = []
             for count, command in enumerate((submit, submit, (*raw, "--task", paths[0], "--task", paths[1])), 1):
-                with patch("babojubus.task_snapshot.task_wire_payload", wraps=task_wire_payload) as serialize, \
-                        patch("babojubus.task_snapshot.encoded", wraps=encoded) as encode:
+                with patch("babojubus.core.task_snapshot.task_wire_payload", wraps=task_wire_payload) as serialize, \
+                        patch("babojubus.core.task_snapshot.encoded", wraps=encoded) as encode:
                     receipts.append(self.cli(*command))
                 self.assertEqual(serialize.call_count, len(paths))
                 self.assertEqual([call.args[0] for call in encode.call_args_list if isinstance(call.args[0], dict)],

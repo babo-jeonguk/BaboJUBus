@@ -24,10 +24,10 @@ from ._hub_nodes import HubNodes
 from ._hub_operator import require_hub_operator
 from ._storage import _Store, open_hub
 from ._subscriptions import EventSubscriptions
-from .config import Config
+from .core.config import Config
 from .dispatcher import Dispatcher
 from .doorbell import Doorbell
-from .errors import BridgeError, BridgeRejection
+from .core.errors import BridgeError, BridgeRejection
 from .hub_delivery import HubDelivery
 from .queue import Queue
 from .server import HubASGIErrorShield, hub_node_routes, hub_work_routes, worker_server

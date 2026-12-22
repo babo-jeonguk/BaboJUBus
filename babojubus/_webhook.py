@@ -11,9 +11,9 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 from urllib.parse import SplitResult, urlsplit
 
-from ._delivery import EventOutcome
-from ._encoding import encoded
-from .errors import BridgeRejection
+from .core._delivery import EventOutcome
+from .core._encoding import encoded
+from .core.errors import BridgeRejection
 
 
 CALLBACK_TIMEOUT = 5

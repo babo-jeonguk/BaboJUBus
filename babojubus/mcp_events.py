@@ -21,8 +21,8 @@ from mcp.types.version import MODERN_PROTOCOL_VERSIONS
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from ._delivery import EventOutcome as EventOutcome
-from ._encoding import encoded
+from .core._delivery import EventOutcome as EventOutcome
+from .core._encoding import encoded
 from ._identity import authenticated_worker
 from ._subscriptions import (
     EVENT as EVENT,
@@ -38,7 +38,7 @@ from ._webhook import (
     SendEvent as SendEvent,
     post_callback as post_callback,
 )
-from .errors import BridgeRejection
+from .core.errors import BridgeRejection
 
 
 EVENT_DEFINITION = {

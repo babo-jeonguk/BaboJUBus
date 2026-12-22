@@ -3,8 +3,8 @@
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from ._node_protocol import PROTOCOL_VERSION
-from .errors import PublicBridgeError
+from .core._node_protocol import PROTOCOL_VERSION
+from .core.errors import PublicBridgeError
 
 
 @dataclass(frozen=True)

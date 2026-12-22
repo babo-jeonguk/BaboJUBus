@@ -12,10 +12,10 @@ from test_hub_maintenance import ORIGIN, NOW, standalone_config, task, write_pri
 from babojubus import hub_maintenance
 from babojubus._hub_nodes import HubNodes
 from babojubus._hub_storage import generate_hub_key
-from babojubus._retention_policy import DEFAULT_COMPLETED_RETENTION
+from babojubus.core._retention_policy import DEFAULT_COMPLETED_RETENTION
 from babojubus._storage import _Store, open_hub
-from babojubus.config import Config
-from babojubus.errors import BridgeError
+from babojubus.core.config import Config
+from babojubus.core.errors import BridgeError
 from babojubus.queue import HubQueue, Queue
 
 

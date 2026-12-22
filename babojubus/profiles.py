@@ -13,11 +13,11 @@ from typing import Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from ._encoding import DuplicateJsonKeyError, load_unique_json
-from ._profile_contract import MAX_PROFILES_BYTES
-from .config import Config, IDENTIFIER, resolve_config_path
-from .errors import PublicBridgeError
-from .model_catalog import DEFAULT_EFFORT, DEFAULT_MODEL, EffortId, ModelId
+from .core._encoding import DuplicateJsonKeyError, load_unique_json
+from .core._profile_contract import MAX_PROFILES_BYTES
+from .core.config import Config, IDENTIFIER, resolve_config_path
+from .core.errors import PublicBridgeError
+from .core.model_catalog import DEFAULT_EFFORT, DEFAULT_MODEL, EffortId, ModelId
 
 
 Effort = EffortId

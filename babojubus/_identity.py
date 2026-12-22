@@ -1,6 +1,6 @@
 from mcp.server.auth.middleware.auth_context import get_access_token
 
-from .errors import BridgeRejection
+from .core.errors import BridgeRejection
 
 
 def authenticated_worker() -> str:
