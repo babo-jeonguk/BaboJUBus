@@ -19,9 +19,9 @@ from ._batch_admission import (
 )
 from ._delivery import Channel
 from ._dispatch_target import cli_expected_destination
+from ._dispatcher_contract import DispatcherOperations
 from ._encoding import MAX_TASK_BYTES
 from .config import Config, resolve_config_path
-from .dispatcher import DispatcherOperations
 from .doctor import diagnose, render_text
 from .errors import BridgeError
 from .manifest import create_manifest

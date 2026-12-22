@@ -23,8 +23,10 @@ CONTRACT_IMPORTS = {
 
 # Modules that must not reach another one, directly or through any chain.
 UNREACHABLE = {
+    "_dispatcher_contract": {"_remote_dispatcher", "_storage", "dispatcher", "doorbell", "queue", "remote"},
     "_hub_replay": {"queue"},
     "_hub_status": {"_notifications", "_storage"},
+    "_remote_dispatcher": {"_storage", "dispatcher", "doorbell", "queue"},
     "_storage": {
         "_image_inspection", "_notifications", "_offline_migration", "config", "hub_maintenance",
         "queue", "runtime", "server", "task_snapshot",

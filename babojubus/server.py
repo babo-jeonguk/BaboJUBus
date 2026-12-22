@@ -25,6 +25,7 @@ from ._batch_admission import MAX_BATCH_TASKS
 from ._batch_admission import TaskAdmissionError, admit_task_documents
 from ._delivery import Channel
 from ._destination import Destination
+from ._dispatcher_contract import DispatcherOperations
 from ._encoding import (
     MAX_TASK_BYTES,
     MAX_WORK_ERROR_BYTES,
@@ -39,7 +40,6 @@ from ._node_protocol import ENROLL_PATH, WHOAMI_PATH
 from ._subscriptions import EventSubscriptions
 from ._task_outcome import Instruction, Result
 from .config import Config, identifier, oauth_workers, worker_tokens
-from .dispatcher import DispatcherOperations
 from .errors import BridgeRejection, PublicBridgeError
 from .mcp_events import EventsMCPServer
 from .profiles import shared_document

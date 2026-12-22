@@ -65,6 +65,19 @@ def make_result(marker: str) -> Result:
     )
 
 
+class ScriptedWorkCall:
+    """Answer one kind of work call with decoded Hub replies, in order."""
+
+    def __init__(self, operation: str, *replies: dict):
+        self.operation = operation
+        self.replies = list(replies)
+
+    def __call__(self, operation: str, body: dict) -> dict:
+        if operation != self.operation or not self.replies:
+            raise AssertionError(f"Unexpected {operation} call: {body}")
+        return self.replies.pop(0)
+
+
 def make_work(root: Path, name: str, task: Task):
     work = root / name
     work.mkdir(mode=0o700)
@@ -1423,6 +1436,14 @@ class RemoteWorkClientTests(unittest.TestCase):
             "tasks": list(self.batch.payloads),
         }
 
+    def _answering(self, operation: str, *replies: dict) -> RemoteDispatcher:
+        """Build a Dispatcher whose Hub replies are given; the test must consume them all."""
+        script = ScriptedWorkCall(operation, *replies)
+        self.addCleanup(lambda: self.assertEqual(script.replies, []))
+        return RemoteDispatcher(
+            self.config, self.config_path, self.destination, work_call=script,
+        )
+
     def _write_remote_config(self, ca: str, credential_file: str = "credential.json"):
         _write_config(self.config_path, {"mode": "remote", "remote": {
             "origin": self.server.origin, "ca_file": ca, "credential_file": credential_file,
@@ -1687,7 +1708,7 @@ class RemoteWorkClientTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "REMOTE_REJECTED")
         self.assertNotIn("x" * 16, str(caught.exception))
 
-    def test_status_error_categories_stay_distinct_and_wrong_echo_is_unknown(self):
+    def test_status_error_categories_stay_distinct(self):
         dispatcher = RemoteDispatcher(self.config, self.config_path, self.destination)
         for mode in ("array", "null"):
             with self.subTest(mode=mode):
@@ -1707,15 +1728,17 @@ class RemoteWorkClientTests(unittest.TestCase):
         self.assertNotIsInstance(caught.exception, remote.RemoteOutcomeUnknown)
         self.assertEqual(caught.exception.code, "REMOTE_HUB_ERROR")
         self.assertIn("invalid status response", str(caught.exception))
+
+    def test_submit_acknowledgment_for_another_batch_is_unknown(self):
         document = {
             "batch_id": "other",
             "notification": {"id": "notice-1", "state": "pending", "detail": None},
         }
-        with patch.object(dispatcher, "_call", return_value=document):
-            with self.assertRaises(remote.RemoteOutcomeUnknown) as caught:
-                asyncio.run(dispatcher.batch_send(
-                    "b", "dot", [make_task("client")], channel="none",
-                ))
+        dispatcher = self._answering("submit", document)
+        with self.assertRaises(remote.RemoteOutcomeUnknown) as caught:
+            asyncio.run(dispatcher.batch_send(
+                "b", "dot", [make_task("client")], channel="none",
+            ))
         self.assertEqual(caught.exception.code, "REMOTE_OUTCOME_UNKNOWN")
         self.assertIn("batch b", str(caught.exception))
 
@@ -1809,8 +1832,6 @@ class RemoteWorkClientTests(unittest.TestCase):
         self.assertEqual(self.server.requests, [])
 
     def test_follow_up_acknowledgments_require_operation_receipt_counts(self):
-        dispatcher = RemoteDispatcher(self.config, self.config_path, self.destination)
-
         def receipts(count):
             return [
                 {"id": f"notice-{index + 1}", "state": "pending", "detail": None}
@@ -1827,46 +1848,44 @@ class RemoteWorkClientTests(unittest.TestCase):
                 for count in valid_counts:
                     with self.subTest(operation=operation, count=count):
                         document = {"notifications": receipts(count)}
-                        with patch.object(dispatcher, "_call", return_value=document):
-                            if operation == "instruction":
-                                result = await dispatcher.add_instruction(
-                                    "b:1", request_id, "Check the change.",
-                                )
-                            else:
-                                result = await dispatcher.reassign_task("b:1", request_id, "other")
+                        dispatcher = self._answering(operation, document)
+                        if operation == "instruction":
+                            result = await dispatcher.add_instruction(
+                                "b:1", request_id, "Check the change.",
+                            )
+                        else:
+                            result = await dispatcher.reassign_task("b:1", request_id, "other")
                         self.assertEqual(result["notifications"], receipts(count))
                 for count in invalid_counts:
                     with self.subTest(operation=operation, invalid=count):
                         document = {"notifications": receipts(count)}
-                        with patch.object(dispatcher, "_call", return_value=document):
-                            with self.assertRaises(remote.RemoteOutcomeUnknown) as caught:
-                                if operation == "instruction":
-                                    await dispatcher.add_instruction(
-                                        "b:1", request_id, "Check the change.",
-                                    )
-                                else:
-                                    await dispatcher.reassign_task("b:1", request_id, "other")
+                        dispatcher = self._answering(operation, document)
+                        with self.assertRaises(remote.RemoteOutcomeUnknown) as caught:
+                            if operation == "instruction":
+                                await dispatcher.add_instruction(
+                                    "b:1", request_id, "Check the change.",
+                                )
+                            else:
+                                await dispatcher.reassign_task("b:1", request_id, "other")
                         self.assertEqual(caught.exception.code, "REMOTE_OUTCOME_UNKNOWN")
                         self.assertIn(request_id, str(caught.exception))
 
         asyncio.run(exercise())
 
     def test_reassign_receipts_must_have_distinct_notice_ids(self):
-        dispatcher = RemoteDispatcher(self.config, self.config_path, self.destination)
         receipt = {"id": "notice-1", "state": "pending", "detail": None}
         document = {"notifications": [receipt, receipt]}
 
         async def exercise():
-            with patch.object(dispatcher, "_call", return_value=document):
-                with self.assertRaises(remote.RemoteOutcomeUnknown) as caught:
-                    await dispatcher.reassign_task("b:1", "move-dup", "other")
+            dispatcher = self._answering("reassign", document)
+            with self.assertRaises(remote.RemoteOutcomeUnknown) as caught:
+                await dispatcher.reassign_task("b:1", "move-dup", "other")
             self.assertEqual(caught.exception.code, "REMOTE_OUTCOME_UNKNOWN")
             self.assertIn("move-dup", str(caught.exception))
 
         asyncio.run(exercise())
 
     def test_unencodable_mutation_acknowledgments_keep_outcome_unknown_id(self):
-        dispatcher = RemoteDispatcher(self.config, self.config_path, self.destination)
         bad_receipts = (
             {"id": "\ud800", "state": "pending", "detail": None},
             {"id": "notice-1", "state": "pending", "detail": "bad\ud800"},
@@ -1876,38 +1895,37 @@ class RemoteWorkClientTests(unittest.TestCase):
             for receipt in bad_receipts:
                 cases = (
                     (
-                        {"batch_id": "b", "notification": receipt},
-                        lambda: dispatcher.batch_send("b", "dot", [make_task("client")], channel="none"),
+                        "submit", {"batch_id": "b", "notification": receipt},
+                        lambda dispatcher: dispatcher.batch_send("b", "dot", [make_task("client")], channel="none"),
                         "batch b",
                     ),
                     (
-                        receipt,
-                        lambda: dispatcher.ring_doorbell("b", "dot", "remind-1", channel="none"),
+                        "ring", receipt,
+                        lambda dispatcher: dispatcher.ring_doorbell("b", "dot", "remind-1", channel="none"),
                         "remind-1",
                     ),
                     (
-                        {"notifications": [receipt]},
-                        lambda: dispatcher.add_instruction("b:1", "change-1", "Check."),
+                        "instruction", {"notifications": [receipt]},
+                        lambda dispatcher: dispatcher.add_instruction("b:1", "change-1", "Check."),
                         "change-1",
                     ),
                     (
-                        {"notifications": [receipt]},
-                        lambda: dispatcher.reassign_task("b:1", "move-1", "other"),
+                        "reassign", {"notifications": [receipt]},
+                        lambda dispatcher: dispatcher.reassign_task("b:1", "move-1", "other"),
                         "move-1",
                     ),
                 )
-                for document, call, expected in cases:
+                for operation, document, call, expected in cases:
                     with self.subTest(expected=expected):
-                        with patch.object(dispatcher, "_call", return_value=document):
-                            with self.assertRaises(remote.RemoteOutcomeUnknown) as caught:
-                                await call()
+                        dispatcher = self._answering(operation, document)
+                        with self.assertRaises(remote.RemoteOutcomeUnknown) as caught:
+                            await call(dispatcher)
                         self.assertEqual(caught.exception.code, "REMOTE_OUTCOME_UNKNOWN")
                         self.assertIn(expected, str(caught.exception))
 
         asyncio.run(exercise())
 
     def test_notice_detail_contract_matches_receipt_status_and_attempt(self):
-        dispatcher = RemoteDispatcher(self.config, self.config_path, self.destination)
         missing = object()
         cases = (
             ("null", None, True),
@@ -1919,7 +1937,8 @@ class RemoteWorkClientTests(unittest.TestCase):
         for label, detail, valid in cases:
             fields = {} if detail is missing else {"detail": detail}
             receipt = {"id": "notice-1", "state": "failed", **fields}
-            with self.subTest(source="receipt", detail=label), patch.object(dispatcher, "_call", return_value=receipt):
+            with self.subTest(source="receipt", detail=label):
+                dispatcher = self._answering("ring", receipt)
                 call = dispatcher.ring_doorbell("b", "dot", "ring-1", channel="none")
                 if valid:
                     self.assertEqual(asyncio.run(call), receipt)
@@ -1946,16 +1965,15 @@ class RemoteWorkClientTests(unittest.TestCase):
                             "claimed_at": None, "lease_until": None, "progress": None, "result": None,
                         }],
                     }
-                    with patch.object(dispatcher, "_call", return_value=document):
-                        if valid:
-                            self.assertEqual(dispatcher.batch_status("b"), document)
-                        else:
-                            with self.assertRaises(PublicBridgeError) as caught:
-                                dispatcher.batch_status("b")
-                            self.assertEqual(caught.exception.code, "REMOTE_HUB_ERROR")
+                    dispatcher = self._answering("status", document)
+                    if valid:
+                        self.assertEqual(dispatcher.batch_status("b"), document)
+                    else:
+                        with self.assertRaises(PublicBridgeError) as caught:
+                            dispatcher.batch_status("b")
+                        self.assertEqual(caught.exception.code, "REMOTE_HUB_ERROR")
 
     def test_status_projection_validates_projected_text_and_progress_contract(self):
-        dispatcher = RemoteDispatcher(self.config, self.config_path, self.destination)
         result = make_result("text").model_dump(mode="json")
 
         def status_document(
@@ -1982,8 +2000,8 @@ class RemoteWorkClientTests(unittest.TestCase):
             }
 
         multiline = status_document(progress="line one\nline two")
-        with patch.object(dispatcher, "_call", return_value=multiline):
-            self.assertEqual(dispatcher.batch_status("b"), multiline)
+        dispatcher = self._answering("status", multiline)
+        self.assertEqual(dispatcher.batch_status("b"), multiline)
 
         invalid = (
             status_document(progress="bad\ud800"),
@@ -1997,17 +2015,34 @@ class RemoteWorkClientTests(unittest.TestCase):
         )
         for index, document in enumerate(invalid):
             with self.subTest(index=index):
-                with patch.object(dispatcher, "_call", return_value=document), \
-                        patch.object(__import__("babojubus._remote_dispatcher", fromlist=["time"]).time, "sleep") as sleep:
+                dispatcher = self._answering("status", document)
+                with patch("babojubus._remote_dispatcher.time.sleep") as sleep:
                     with self.assertRaises(PublicBridgeError) as caught:
                         dispatcher.batch_status("b", wait=1)
                 self.assertEqual(caught.exception.code, "REMOTE_HUB_ERROR")
                 sleep.assert_not_called()
 
+    def test_status_wait_asks_again_until_every_task_is_terminal(self):
+        def status_document(state, result):
+            return {
+                "batch_id": "b",
+                "tasks": [{
+                    "task_id": "b:1", "worker": "dot", "state": state, "revision": 1,
+                    "claimed_at": None, "lease_until": None, "progress": None, "result": result,
+                }],
+                "notifications": [],
+            }
+
+        finished = status_document("completed", make_result("wait").model_dump(mode="json"))
+        dispatcher = self._answering(
+            "status", status_document("queued", None), status_document("claimed", None), finished,
+        )
+        with patch("babojubus._remote_dispatcher.time.sleep") as sleep:
+            self.assertEqual(dispatcher.batch_status("b", wait=60), finished)
+        self.assertEqual([call.args for call in sleep.call_args_list], [(2,), (2,)])
+
     def test_status_projection_enforces_hub_cardinality_limits(self):
         from babojubus._hub_status import HUB_STATUS_ATTEMPT_LIMIT, HUB_STATUS_NOTIFICATION_LIMIT
-
-        dispatcher = RemoteDispatcher(self.config, self.config_path, self.destination)
 
         def notification(attempts, ident="notice-1"):
             return {
@@ -2037,8 +2072,8 @@ class RemoteWorkClientTests(unittest.TestCase):
         )
         for document in valid:
             with self.subTest(valid=True):
-                with patch.object(dispatcher, "_call", return_value=document):
-                    self.assertEqual(dispatcher.batch_status("b"), document)
+                dispatcher = self._answering("status", document)
+                self.assertEqual(dispatcher.batch_status("b"), document)
         invalid = (
             status_document([
                 notification(0, f"notice-{index}")
@@ -2048,31 +2083,28 @@ class RemoteWorkClientTests(unittest.TestCase):
         )
         for document in invalid:
             with self.subTest(valid=False):
-                with patch.object(dispatcher, "_call", return_value=document), \
-                        patch.object(__import__("babojubus._remote_dispatcher", fromlist=["time"]).time, "sleep") as sleep:
+                dispatcher = self._answering("status", document)
+                with patch("babojubus._remote_dispatcher.time.sleep") as sleep:
                     with self.assertRaises(PublicBridgeError) as caught:
                         dispatcher.batch_status("b", wait=1)
                 self.assertEqual(caught.exception.code, "REMOTE_HUB_ERROR")
                 sleep.assert_not_called()
 
     def test_status_projection_rejects_duplicate_task_ids_before_terminal_state(self):
-        dispatcher = RemoteDispatcher(self.config, self.config_path, self.destination)
         task = {
             "task_id": "b:1", "worker": "dot", "state": "completed", "revision": 1,
             "claimed_at": None, "lease_until": None, "progress": None,
             "result": make_result("duplicate").model_dump(mode="json"),
         }
         document = {"batch_id": "b", "tasks": [task, task], "notifications": []}
-        with patch.object(dispatcher, "_call", return_value=document), \
-                patch.object(__import__("babojubus._remote_dispatcher", fromlist=["time"]).time, "sleep") as sleep:
+        dispatcher = self._answering("status", document)
+        with patch("babojubus._remote_dispatcher.time.sleep") as sleep:
             with self.assertRaises(PublicBridgeError) as caught:
                 dispatcher.batch_status("b", wait=1)
         self.assertEqual(caught.exception.code, "REMOTE_HUB_ERROR")
         sleep.assert_not_called()
 
     def test_status_projection_requires_distinct_notice_ids_and_listed_task_references(self):
-        dispatcher = RemoteDispatcher(self.config, self.config_path, self.destination)
-
         def status_document(notifications):
             return {
                 "batch_id": "b",
@@ -2090,23 +2122,22 @@ class RemoteWorkClientTests(unittest.TestCase):
             }
 
         valid = status_document([notification("notice-1", None), notification("notice-2", "b:1")])
-        with patch.object(dispatcher, "_call", return_value=valid):
-            self.assertEqual(dispatcher.batch_status("b"), valid)
+        dispatcher = self._answering("status", valid)
+        self.assertEqual(dispatcher.batch_status("b"), valid)
         invalid = (
             status_document([notification("notice-1", "b:1"), notification("notice-1", None)]),
             status_document([notification("notice-1", "b:2")]),
         )
         for document in invalid:
             with self.subTest(document=document):
-                with patch.object(dispatcher, "_call", return_value=document), \
-                        patch.object(__import__("babojubus._remote_dispatcher", fromlist=["time"]).time, "sleep") as sleep:
+                dispatcher = self._answering("status", document)
+                with patch("babojubus._remote_dispatcher.time.sleep") as sleep:
                     with self.assertRaises(PublicBridgeError) as caught:
                         dispatcher.batch_status("b", wait=1)
                 self.assertEqual(caught.exception.code, "REMOTE_HUB_ERROR")
                 sleep.assert_not_called()
 
     def test_status_projection_validates_terminal_result_and_outcome(self):
-        dispatcher = RemoteDispatcher(self.config, self.config_path, self.destination)
         results = {
             "completed": make_result("status").model_dump(mode="json"),
             "unverified": {"outcome": "unverified", "body": "Answer without evidence."},
@@ -2126,18 +2157,18 @@ class RemoteWorkClientTests(unittest.TestCase):
         for state in ("completed", "unverified", "blocked"):
             with self.subTest(valid=state):
                 document = status_document(state, results[state])
-                with patch.object(dispatcher, "_call", return_value=document):
-                    self.assertEqual(dispatcher.batch_status("b"), document)
+                dispatcher = self._answering("status", document)
+                self.assertEqual(dispatcher.batch_status("b"), document)
         for state in ("queued", "claimed", "expired"):
             with self.subTest(nonterminal_null=state):
                 document = status_document(state, None)
-                with patch.object(dispatcher, "_call", return_value=document):
-                    self.assertEqual(dispatcher.batch_status("b"), document)
+                dispatcher = self._answering("status", document)
+                self.assertEqual(dispatcher.batch_status("b"), document)
             with self.subTest(nonterminal_result=state):
                 document = status_document(state, results["completed"])
-                with patch.object(dispatcher, "_call", return_value=document):
-                    with self.assertRaises(PublicBridgeError) as caught:
-                        dispatcher.batch_status("b", wait=1)
+                dispatcher = self._answering("status", document)
+                with self.assertRaises(PublicBridgeError) as caught:
+                    dispatcher.batch_status("b", wait=1)
                 self.assertEqual(caught.exception.code, "REMOTE_HUB_ERROR")
 
         invalid_results = (
@@ -2155,15 +2186,14 @@ class RemoteWorkClientTests(unittest.TestCase):
         for state, result in invalid_results:
             with self.subTest(invalid=(state, result)):
                 document = status_document(state, result)
-                with patch.object(dispatcher, "_call", return_value=document), \
-                        patch.object(__import__("babojubus._remote_dispatcher", fromlist=["time"]).time, "sleep") as sleep:
+                dispatcher = self._answering("status", document)
+                with patch("babojubus._remote_dispatcher.time.sleep") as sleep:
                     with self.assertRaises(PublicBridgeError) as caught:
                         dispatcher.batch_status("b", wait=1)
                 self.assertEqual(caught.exception.code, "REMOTE_HUB_ERROR")
                 sleep.assert_not_called()
 
     def test_completed_status_projection_requires_execution_evidence(self):
-        dispatcher = RemoteDispatcher(self.config, self.config_path, self.destination)
         completed = make_result("evidence").model_dump(mode="json")
         for field in ("model", "effort", "run_reference"):
             with self.subTest(missing=field):
@@ -2177,8 +2207,8 @@ class RemoteWorkClientTests(unittest.TestCase):
                     }],
                     "notifications": [],
                 }
-                with patch.object(dispatcher, "_call", return_value=document), \
-                        patch.object(__import__("babojubus._remote_dispatcher", fromlist=["time"]).time, "sleep") as sleep:
+                dispatcher = self._answering("status", document)
+                with patch("babojubus._remote_dispatcher.time.sleep") as sleep:
                     with self.assertRaises(PublicBridgeError) as caught:
                         dispatcher.batch_status("b", wait=1)
                 self.assertEqual(caught.exception.code, "REMOTE_HUB_ERROR")
@@ -2207,9 +2237,8 @@ class RemoteWorkClientTests(unittest.TestCase):
         } for index in range(HUB_STATUS_NOTIFICATION_LIMIT)]
         batch_id = "b" * 80
         document = {"batch_id": batch_id, "tasks": tasks, "notifications": notifications}
-        dispatcher = RemoteDispatcher(self.config, self.config_path, self.destination)
-        with patch.object(dispatcher, "_call", return_value=document):
-            self.assertEqual(dispatcher.batch_status(batch_id), document)
+        dispatcher = self._answering("status", document)
+        self.assertEqual(dispatcher.batch_status(batch_id), document)
         self.assertLess(
             len(json.dumps(document, ensure_ascii=False, separators=(",", ":")).encode("utf-8")),
             MAX_WORK_RESPONSE_BYTES,

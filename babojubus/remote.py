@@ -623,6 +623,11 @@ def _guidance_for(operation: str, body: dict[str, Any]) -> str:
     return "Status outcome is unknown; retry status, which does not change work."
 
 
+def unknown_work_outcome(operation: str, body: dict[str, Any]) -> RemoteOutcomeUnknown:
+    """Describe a request the Hub may have committed, with the safe way to retry it."""
+    return RemoteOutcomeUnknown(_guidance_for(operation, body))
+
+
 def _raise_work_rejection(code: Any) -> None:
     if isinstance(code, str) and code in _CLIENT_REJECTIONS:
         raise PublicBridgeError(code, _CLIENT_REJECTIONS[code])
@@ -769,6 +774,20 @@ def work_call(
         raise PublicBridgeError("REMOTE_UNREACHABLE", "Could not reach the Hub over verified HTTPS.") from None
     except (OSError, UnicodeError, ValueError, TypeError):
         raise PublicBridgeError("REMOTE_UNREACHABLE", "Could not complete the request to the Hub.") from None
+
+
+class PinnedWorkCall:
+    """Work calls bound to one configuration path and destination, rechecked on every call."""
+
+    def __init__(self, config_path: str | os.PathLike[str], destination: RemoteDestination) -> None:
+        self._config_path = config_path
+        self._destination = destination
+
+    def __call__(self, operation: str, body: dict[str, Any]) -> dict[str, Any]:
+        current = Config.load_verified(Path(self._config_path))
+        return work_call(
+            current, self._config_path, self._destination, operation, body, pinned=True,
+        )
 
 
 def _same_path(first: str | os.PathLike[str], second: str | os.PathLike[str]) -> bool:

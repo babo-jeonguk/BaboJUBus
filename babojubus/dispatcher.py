@@ -1,7 +1,7 @@
 import asyncio
 import os
 import time
-from typing import Protocol, TypedDict, get_args
+from typing import get_args
 
 from pydantic import TypeAdapter
 
@@ -9,6 +9,7 @@ from ._batch_admission import AdmittedBatch, admit_submitted_tasks
 from ._delivery import Channel, DeliveryReceipt
 from ._destination import Destination, Standalone, require_supplied_destination
 from ._dispatch_target import standalone_destination
+from ._dispatcher_contract import BatchSubmission, ChangeDelivery
 from ._hub_status import BatchStatus
 from ._task_outcome import Instruction, TERMINAL_STATES
 from .config import Config
@@ -18,33 +19,7 @@ from .queue import DispatcherQueue
 from .task_snapshot import Task
 
 
-BatchSubmission = TypedDict("BatchSubmission", {"batch_id": str, "notification": DeliveryReceipt})
-ChangeDelivery = TypedDict("ChangeDelivery", {"notifications": list[DeliveryReceipt]})
-
 _instruction_adapter = TypeAdapter(Instruction)
-
-
-class DispatcherOperations(Protocol):
-    async def batch_send(
-        self, batch_id: str, worker: str, tasks: list[Task], *, channel: Channel,
-        destination: Destination | None = None,
-    ) -> BatchSubmission: ...
-
-    async def send_admitted(
-        self, batch: AdmittedBatch, worker: str, *, channel: Channel,
-    ) -> BatchSubmission: ...
-
-    async def ring_doorbell(
-        self, batch_id: str, worker: str, request_id: str, *, channel: Channel,
-    ) -> DeliveryReceipt: ...
-
-    async def add_instruction(
-        self, task_id: str, request_id: str, instruction: Instruction,
-    ) -> ChangeDelivery: ...
-
-    async def reassign_task(self, task_id: str, request_id: str, worker: str) -> ChangeDelivery: ...
-
-    def batch_status(self, batch_id: str, *, wait: int = 0) -> BatchStatus: ...
 
 
 class Dispatcher:

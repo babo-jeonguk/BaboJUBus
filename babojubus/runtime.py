@@ -19,12 +19,13 @@ from starlette.routing import Mount
 from . import hub_instance
 from ._destination import Remote, Standalone
 from ._dispatch_target import bind_dispatch_target, require_standalone
+from ._dispatcher_contract import DispatcherOperations
 from ._hub_nodes import HubNodes
 from ._hub_storage import generate_hub_key
 from ._storage import _Store, open_hub
 from ._subscriptions import EventSubscriptions
 from .config import Config
-from .dispatcher import Dispatcher, DispatcherOperations
+from .dispatcher import Dispatcher
 from .doorbell import Doorbell
 from .errors import BridgeError, BridgeRejection
 from .hub_delivery import HubDelivery

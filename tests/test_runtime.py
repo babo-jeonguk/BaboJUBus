@@ -15,7 +15,7 @@ from babojubus import runtime
 from babojubus.__main__ import main
 from babojubus._storage import _Store
 from babojubus.config import Config
-from babojubus.dispatcher import BatchSubmission, ChangeDelivery
+from babojubus._dispatcher_contract import BatchSubmission, ChangeDelivery
 from babojubus._delivery import Channel, DeliveryReceipt
 from babojubus.errors import BridgeError, BridgeRejection
 from babojubus.manifest import create_manifest
