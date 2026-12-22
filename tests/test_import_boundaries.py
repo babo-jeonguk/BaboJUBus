@@ -8,7 +8,7 @@ from pathlib import Path
 
 PACKAGE = Path(__file__).resolve().parent.parent / "babojubus"
 _LOADERS = {"importlib", "pkgutil", "runpy"}
-_DATA_IMPORTLIB = {"metadata", "resources"}  # importlib submodules that only read package data
+_DATA_MODULES = {"importlib.metadata", "importlib.resources"}  # these only read package data
 
 # Contracts and owners shared by several modules. Each may import only what is listed.
 ALLOWED_IMPORTS = {
@@ -109,11 +109,11 @@ def _dynamic_imports(tree: ast.AST) -> list[int]:
         if isinstance(node, ast.Import):
             found = any(alias.name.partition(".")[0] in _LOADERS for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
-            names = {alias.name for alias in node.names}
-            top, _, rest = (node.module or "").partition(".")
-            found = "__import__" in names or (
-                top in _LOADERS and not node.level
-                and not ({rest.partition(".")[0]} if rest else names) <= _DATA_IMPORTLIB
+            names = [f"{node.module}.{alias.name}".split(".") for alias in node.names]
+            found = any(
+                name[-1] == "__import__"
+                or not node.level and name[0] in _LOADERS and ".".join(name[:2]) not in _DATA_MODULES
+                for name in names
             )
         elif isinstance(node, (ast.Name, ast.Attribute)):
             found = (node.id if isinstance(node, ast.Name) else node.attr) == "__import__"
@@ -222,6 +222,8 @@ class CollectorTests(unittest.TestCase):
             "from importlib import *",
             "from pkgutil import resolve_name\nresolve_name('pkg.b')",
             "import runpy",
+            "from pkgutil import resources",
+            "from runpy import metadata",
         ):
             with self.subTest(source=source), self.assertRaisesRegex(AssertionError, "dynamically"):
                 self.edges(a=source, b="")
