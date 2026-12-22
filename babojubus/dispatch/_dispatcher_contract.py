@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from typing import Protocol, TypedDict
 
-from .core._batch_admission import AdmittedBatch
-from .core._delivery import Channel, DeliveryReceipt
+from ..core._batch_admission import AdmittedBatch
+from ..core._delivery import Channel, DeliveryReceipt
 from ._destination import Destination
-from .core._hub_status import BatchStatus
-from .core._task_outcome import Instruction
-from .core.task_snapshot import Task
+from ..core._hub_status import BatchStatus
+from ..core._task_outcome import Instruction
+from ..core.task_snapshot import Task
 
 
 BatchSubmission = TypedDict("BatchSubmission", {"batch_id": str, "notification": DeliveryReceipt})

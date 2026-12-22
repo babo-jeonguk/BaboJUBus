@@ -13,8 +13,8 @@ from pathlib import Path
 from typing import Any, TypedDict
 
 from .core._batch_admission import MAX_BATCH_TASKS
-from ._destination import Destination, Remote, Standalone
-from ._dispatch_target import (
+from .dispatch._destination import Destination, Remote, Standalone
+from .dispatch._dispatch_target import (
     bind_approval,
     destination_for_manifest,
     resolve_standalone_database,

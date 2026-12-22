@@ -14,18 +14,18 @@ from typing import Any
 
 import httpx
 
-from .core import _work_protocol
+from ..core import _work_protocol
 from ._destination import Remote as RemoteDestination
-from .core._encoding import (
+from ..core._encoding import (
     MAX_WORK_ERROR_BYTES,
     MAX_WORK_REQUEST_BYTES,
     MAX_WORK_RESPONSE_BYTES,
     load_unique_json,
 )
-from .core._node_protocol import CREDENTIAL_PATTERN, ENROLL_PATH, PROTOCOL_VERSION, WHOAMI_PATH
-from .core._profile_contract import MAX_PROFILES_BYTES
-from .core.config import Config, canonical_https_origin
-from .core.errors import BridgeError, PublicBridgeError
+from ..core._node_protocol import CREDENTIAL_PATTERN, ENROLL_PATH, PROTOCOL_VERSION, WHOAMI_PATH
+from ..core._profile_contract import MAX_PROFILES_BYTES
+from ..core.config import Config, canonical_https_origin
+from ..core.errors import BridgeError, PublicBridgeError
 
 try:
     import fcntl

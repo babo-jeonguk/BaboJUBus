@@ -12,7 +12,7 @@ from babojubus.storage._hub_storage import HubStorageError, generate_hub_key
 from babojubus.core._retention_policy import DEFAULT_COMPLETED_RETENTION, DISABLED_COMPLETED_RETENTION
 from babojubus.storage._storage import HUB_STORAGE_APPLICATION_ID, STORAGE_APPLICATION_ID, _Store, open_hub
 from babojubus.core.config import Config
-from babojubus.dispatcher import Dispatcher
+from babojubus.dispatch.dispatcher import Dispatcher
 from babojubus.notify.doorbell import Doorbell
 from babojubus.core.errors import BridgeRejection, PublicBridgeError
 from babojubus.mcp_events import EventSubscriptions

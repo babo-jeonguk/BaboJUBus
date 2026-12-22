@@ -17,12 +17,13 @@ from starlette.testclient import TestClient
 
 from babojubus import __main__ as cli
 from babojubus.notify import _notifications
-from babojubus import remote, runtime
+from babojubus.dispatch import remote
+from babojubus import runtime
 from babojubus.core._encoding import MAX_WORK_RESPONSE_BYTES
 from babojubus._hub_nodes import HubNodes, NodeAuthenticationError
 from babojubus.core._node_protocol import PROTOCOL_VERSION
 from babojubus.storage._hub_storage import generate_hub_key
-from babojubus._remote_dispatcher import RemoteDispatcher
+from babojubus.dispatch._remote_dispatcher import RemoteDispatcher
 from babojubus.storage._storage import open_hub
 from babojubus.notify._subscriptions import EventSubscriptions
 from babojubus.core.config import Config, Worker
@@ -35,7 +36,7 @@ from babojubus.core._batch_admission import admit_batch
 from babojubus.core._hub_status import HUB_STATUS_ATTEMPT_LIMIT, HUB_STATUS_NOTIFICATION_LIMIT
 from babojubus.core._task_outcome import Result
 from babojubus.core.task_snapshot import Task
-from babojubus.remote import RemoteOutcomeUnknown
+from babojubus.dispatch.remote import RemoteOutcomeUnknown
 
 
 ORIGIN = "https://hub.example.test"

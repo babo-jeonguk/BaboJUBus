@@ -19,7 +19,7 @@ from mcp import Client, StdioServerParameters
 from babojubus.notify import _notifications
 from babojubus.storage._storage import _Store
 from babojubus.core.config import Config
-from babojubus.dispatcher import Dispatcher
+from babojubus.dispatch.dispatcher import Dispatcher
 from babojubus.notify.doorbell import Doorbell
 from babojubus.core.errors import BridgeError, BridgeRejection, PublicBridgeError
 from babojubus.mcp_events import EventSubscriptions
@@ -617,7 +617,7 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
             now += seconds
 
         fake_time = SimpleNamespace(monotonic=lambda: now, sleep=Mock(side_effect=sleep))
-        with patch("babojubus.dispatcher.time", fake_time):
+        with patch("babojubus.dispatch.dispatcher.time", fake_time):
             queued = self.dispatcher.batch_status("batch")
             fake_time.sleep.assert_not_called()
             self.assertEqual(self.dispatcher.batch_status("batch", wait=5), queued)
@@ -651,7 +651,7 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
             self.queue.submit("dot", claim["task_id"], claim["claim_token"], claim["revision"], BLOCKED)
 
         fake_time = SimpleNamespace(monotonic=Mock(side_effect=[0, 0, 2]), sleep=Mock(side_effect=finish))
-        with patch("babojubus.dispatcher.time", fake_time):
+        with patch("babojubus.dispatch.dispatcher.time", fake_time):
             status = self.dispatcher.batch_status("batch", wait=10)
             fake_time.sleep.assert_called_once_with(2)
             self.assertEqual([task["state"] for task in status["tasks"]], ["completed", "unverified", "blocked"])

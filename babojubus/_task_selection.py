@@ -9,7 +9,7 @@ from .core.model_catalog import (
     validate_model_selection, validate_profile_selection,
 )
 from .prepare_inputs import TaskSpec
-from .profiles import ResolvedProfile, resolve_profiles
+from .dispatch.profiles import ResolvedProfile, resolve_profiles
 from .core.task_snapshot import DIFF_ARTIFACT, MAX_TASK_PATHS, validate_path
 
 

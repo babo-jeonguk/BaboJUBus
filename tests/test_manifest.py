@@ -17,7 +17,7 @@ from mcp import Client
 from babojubus import __main__ as cli
 from babojubus import runtime
 from babojubus.core.config import MAX_CONFIG_BYTES, Config
-from babojubus.dispatcher import Dispatcher
+from babojubus.dispatch.dispatcher import Dispatcher
 from babojubus.manifest import (
     MANIFEST_NAME,
     MAX_MANIFEST_BYTES,
@@ -25,7 +25,7 @@ from babojubus.manifest import (
     create_manifest,
     load_approved_manifest,
 )
-from babojubus._dispatch_target import standalone_destination
+from babojubus.dispatch._dispatch_target import standalone_destination
 from babojubus.core.task_snapshot import Task
 from babojubus.server import dispatcher_server
 

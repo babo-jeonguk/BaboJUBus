@@ -7,8 +7,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ._destination import Destination, Remote, Standalone
-from .core.config import Config
-from .core.errors import BridgeError
+from ..core.config import Config
+from ..core.errors import BridgeError
 
 
 @dataclass(frozen=True)

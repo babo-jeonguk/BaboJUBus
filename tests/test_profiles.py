@@ -8,8 +8,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from babojubus import profiles
-from babojubus.profiles import (
+from babojubus.dispatch import profiles
+from babojubus.dispatch.profiles import (
     MAX_PROFILES,
     PROFILES_V1_MIGRATION,
     ResolvedProfile,
@@ -64,7 +64,7 @@ class ProfileTests(unittest.TestCase):
             "origin": "https://hub.example.test", "credential_file": "credential.json",
         }}))
         shared = {"model": "shared-model", "effort": "medium"}
-        with patch("babojubus.remote.bound_destination"), patch("babojubus.remote.work_call") as call:
+        with patch("babojubus.dispatch.remote.bound_destination"), patch("babojubus.dispatch.remote.work_call") as call:
             self.resolve("fast-review")
             call.assert_not_called()
             call.return_value = {"version": 2, "profiles": {"reviewer": shared, "fast-review": shared}}
@@ -144,7 +144,7 @@ class ProfileTests(unittest.TestCase):
             os.mkfifo(fifo, 0o600)
             script = (
                 "import sys\n"
-                "from babojubus.profiles import load_catalog\n"
+                "from babojubus.dispatch.profiles import load_catalog\n"
                 "try:\n"
                 "    load_catalog(sys.argv[1])\n"
                 "except ValueError as error:\n"
@@ -251,7 +251,7 @@ class ProfileTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "posix", "POSIX ownership checks")
     def test_loader_checks_owner_on_posix(self):
-        with patch("babojubus.profiles.os.geteuid", return_value=os.geteuid() + 1):
+        with patch("babojubus.dispatch.profiles.os.geteuid", return_value=os.geteuid() + 1):
             with self.assertRaisesRegex(ValueError, "owned by the current user"):
                 load_catalog(self.path)
 

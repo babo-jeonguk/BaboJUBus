@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from babojubus.storage._storage import _Store
 from babojubus.core.config import Config
-from babojubus.dispatcher import Dispatcher
+from babojubus.dispatch.dispatcher import Dispatcher
 from babojubus.doctor import diagnose
 from babojubus.notify.doorbell import Doorbell
 from babojubus.mcp_events import EventSubscriptions, event_time

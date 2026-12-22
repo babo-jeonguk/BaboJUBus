@@ -32,7 +32,8 @@ from cryptography.x509.oid import NameOID
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 
-from babojubus import hub_instance, remote, runtime
+from babojubus import hub_instance, runtime
+from babojubus.dispatch import remote
 from babojubus._hub_nodes import HubNodes
 from babojubus.core._node_protocol import PROTOCOL_VERSION
 from babojubus._hub_operator import require_hub_operator

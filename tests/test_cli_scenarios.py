@@ -21,7 +21,7 @@ from babojubus.__main__ import dispatch, main
 from babojubus.storage._storage import _Store
 from babojubus.notify._subscriptions import EventSubscriptions
 from babojubus.core.config import Config
-from babojubus.dispatcher import Dispatcher
+from babojubus.dispatch.dispatcher import Dispatcher
 from babojubus.notify.doorbell import Doorbell
 from babojubus.manifest import MAX_TASK_BYTES
 from babojubus.core.model_catalog import parse_model_catalog
@@ -747,7 +747,7 @@ class CliScenarios(unittest.TestCase):
         request.write_text("Review.")
         common = ("prepare", "--repo", repo, "--project", "example", "--instruction-file", request,
                   "--at", "HEAD", "--include", "app.py")
-        with patch("babojubus.remote.work_call", side_effect=AssertionError):
+        with patch("babojubus.dispatch.remote.work_call", side_effect=AssertionError):
             self.assertEqual(self.cli(*common, "--profile", "reviewer", exit_code=2)["error"]["code"],
                              "CONFIG_INVALID")
             with patch.dict(os.environ, BABOJUBUS_CONFIG=str(self.config)):
@@ -886,7 +886,7 @@ class CliScenarios(unittest.TestCase):
              "instruction_file": "review.md", "include": ["app.py"]},
             {"project": "example", "profile": "other-review", "instruction_file": "review.md", "include": ["app.py"]},
         ]), encoding="utf-8")
-        with patch("babojubus.profiles.load_catalog", wraps=__import__("babojubus.profiles", fromlist=["load_catalog"]).load_catalog) as load, \
+        with patch("babojubus.dispatch.profiles.load_catalog", wraps=__import__("babojubus.dispatch.profiles", fromlist=["load_catalog"]).load_catalog) as load, \
                 patch.object(tempfile, "tempdir", str(self.root)):
             workspace = self.cli("prepare", "--repo", repo, "--base", "HEAD", "--head", "HEAD",
                                  "--tasks-file", spec, "--output-workspace")
@@ -924,7 +924,7 @@ class CliScenarios(unittest.TestCase):
         ] + [{**common, "model": "gpt-6.2-astra"}]))
         args = ("prepare", "--repo", repo, "--at", "HEAD", "--tasks-file", spec, "--output-workspace")
         shared = {"model": "shared-custom", "effort": "medium"}
-        with patch("babojubus.remote.bound_destination"), patch("babojubus.remote.work_call") as call, \
+        with patch("babojubus.dispatch.remote.bound_destination"), patch("babojubus.dispatch.remote.work_call") as call, \
                 patch.object(tempfile, "tempdir", str(self.root)):
             call.return_value = {"version": 2, "profiles": {
                 "reviewer": shared, "analyst": shared, "extra": shared,
@@ -1032,7 +1032,7 @@ class CliScenarios(unittest.TestCase):
         }), encoding="utf-8")
         profiles_path.chmod(0o600)
         submit = ("submit", "profile-batch", *common, "--approved-sha256", receipt["sha256"])
-        with patch("babojubus.profiles.load_catalog", side_effect=AssertionError("Read catalog during submit")), \
+        with patch("babojubus.dispatch.profiles.load_catalog", side_effect=AssertionError("Read catalog during submit")), \
                 patch("babojubus.core.model_catalog.load_bundled_catalog",
                       side_effect=AssertionError("Read model catalog during submit")):
             dry = self.cli(*submit, "--dry-run")

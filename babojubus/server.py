@@ -25,8 +25,8 @@ from .core import _work_protocol
 from .core._batch_admission import MAX_BATCH_TASKS
 from .core._batch_admission import TaskAdmissionError, admit_task_documents
 from .core._delivery import Channel, DeliveryReceipt
-from ._destination import Destination
-from ._dispatcher_contract import DispatcherOperations
+from .dispatch._destination import Destination
+from .dispatch._dispatcher_contract import DispatcherOperations
 from .core._encoding import (
     MAX_TASK_BYTES,
     MAX_WORK_ERROR_BYTES,
@@ -43,7 +43,7 @@ from .core._task_outcome import Instruction, Result
 from .core.config import Config, identifier, oauth_workers, worker_tokens
 from .core.errors import BridgeRejection, PublicBridgeError
 from .mcp_events import EventsMCPServer
-from .profiles import shared_document
+from .dispatch.profiles import shared_document
 from .queue.queue import Queue
 from .core.task_snapshot import (
     MAX_ARTIFACT_READ_BYTES,

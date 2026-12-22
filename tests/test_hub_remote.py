@@ -22,20 +22,21 @@ from mcp import Client, StdioServerParameters
 from mcp.client.streamable_http import streamable_http_client
 
 from babojubus.notify import _notifications
-from babojubus import remote, runtime
+from babojubus.dispatch import remote
+from babojubus import runtime
 from babojubus.core._encoding import MAX_WORK_RESPONSE_BYTES, bounded_utf8, load_unique_json
 from babojubus._hub_nodes import HubNodes
 from babojubus.core._node_protocol import PROTOCOL_VERSION
 from babojubus.storage._hub_storage import generate_hub_key
-from babojubus._remote_dispatcher import RemoteDispatcher
+from babojubus.dispatch._remote_dispatcher import RemoteDispatcher
 from babojubus.storage._storage import open_hub
 from babojubus.core.config import Config
-from babojubus.dispatcher import Dispatcher
+from babojubus.dispatch.dispatcher import Dispatcher
 from babojubus.notify.doorbell import Doorbell
 from babojubus.core.errors import BridgeError, BridgeRejection, PublicBridgeError
 from babojubus.notify.hub_delivery import HubDelivery, _NotificationLane
 from babojubus.manifest import MANIFEST_NAME, create_manifest, load_approved_manifest
-from babojubus._destination import Remote
+from babojubus.dispatch._destination import Remote
 from babojubus.mcp_events import EventSubscriptions
 from babojubus.queue.queue import HubQueue, Queue
 from babojubus.core._batch_admission import admit_batch
@@ -915,7 +916,7 @@ class RemoteHubIntegrationTests(unittest.IsolatedAsyncioTestCase):
         )
 
     def test_shared_profiles_and_node_overrides_over_tls(self):
-        from babojubus.profiles import resolve_profile
+        from babojubus.dispatch.profiles import resolve_profile
 
         hub = json.loads(self.hub_config_path.read_text())
         hub["hub"]["shared_profiles_file"] = "shared.json"
@@ -1451,7 +1452,7 @@ class RemoteWorkClientTests(unittest.TestCase):
         }})
 
     def test_profile_lookup_failures_never_report_an_uncertain_write(self):
-        from babojubus.profiles import resolve_profile
+        from babojubus.dispatch.profiles import resolve_profile
 
         for mode in ("drop", "invalid_json", "oversized_profiles", "server_error"):
             with self.subTest(mode=mode):
@@ -1686,13 +1687,13 @@ class RemoteWorkClientTests(unittest.TestCase):
                 self.assertEqual(self.server.requests, [])
 
         self.server.mode = "oversized_body"
-        with patch("babojubus.remote.MAX_WORK_RESPONSE_BYTES", 64):
+        with patch("babojubus.dispatch.remote.MAX_WORK_RESPONSE_BYTES", 64):
             with self.assertRaises(remote.RemoteOutcomeUnknown) as caught:
                 remote.work_call(
                     self.config, self.config_path, self.destination, "submit", self.body,
                 )
         self.assertEqual(caught.exception.code, "REMOTE_OUTCOME_UNKNOWN")
-        with patch("babojubus.remote.MAX_PROFILES_BYTES", 64):
+        with patch("babojubus.dispatch.remote.MAX_PROFILES_BYTES", 64):
             self.server.mode = "oversized_body"
             with self.assertRaises(PublicBridgeError) as caught:
                 remote.work_call(
@@ -1701,7 +1702,7 @@ class RemoteWorkClientTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "REMOTE_UNAVAILABLE")
 
         self.server.mode = "oversized_error"
-        with patch("babojubus.remote.MAX_WORK_ERROR_BYTES", 64):
+        with patch("babojubus.dispatch.remote.MAX_WORK_ERROR_BYTES", 64):
             with self.assertRaises(PublicBridgeError) as caught:
                 remote.work_call(
                     self.config, self.config_path, self.destination, "submit", self.body,
@@ -2017,7 +2018,7 @@ class RemoteWorkClientTests(unittest.TestCase):
         for index, document in enumerate(invalid):
             with self.subTest(index=index):
                 dispatcher = self._answering("status", document)
-                with patch("babojubus._remote_dispatcher.time.sleep") as sleep:
+                with patch("babojubus.dispatch._remote_dispatcher.time.sleep") as sleep:
                     with self.assertRaises(PublicBridgeError) as caught:
                         dispatcher.batch_status("b", wait=1)
                 self.assertEqual(caught.exception.code, "REMOTE_HUB_ERROR")
@@ -2038,7 +2039,7 @@ class RemoteWorkClientTests(unittest.TestCase):
         dispatcher = self._answering(
             "status", status_document("queued", None), status_document("claimed", None), finished,
         )
-        with patch("babojubus._remote_dispatcher.time.sleep") as sleep:
+        with patch("babojubus.dispatch._remote_dispatcher.time.sleep") as sleep:
             self.assertEqual(dispatcher.batch_status("b", wait=60), finished)
         self.assertEqual([call.args for call in sleep.call_args_list], [(2,), (2,)])
 
@@ -2085,7 +2086,7 @@ class RemoteWorkClientTests(unittest.TestCase):
         for document in invalid:
             with self.subTest(valid=False):
                 dispatcher = self._answering("status", document)
-                with patch("babojubus._remote_dispatcher.time.sleep") as sleep:
+                with patch("babojubus.dispatch._remote_dispatcher.time.sleep") as sleep:
                     with self.assertRaises(PublicBridgeError) as caught:
                         dispatcher.batch_status("b", wait=1)
                 self.assertEqual(caught.exception.code, "REMOTE_HUB_ERROR")
@@ -2099,7 +2100,7 @@ class RemoteWorkClientTests(unittest.TestCase):
         }
         document = {"batch_id": "b", "tasks": [task, task], "notifications": []}
         dispatcher = self._answering("status", document)
-        with patch("babojubus._remote_dispatcher.time.sleep") as sleep:
+        with patch("babojubus.dispatch._remote_dispatcher.time.sleep") as sleep:
             with self.assertRaises(PublicBridgeError) as caught:
                 dispatcher.batch_status("b", wait=1)
         self.assertEqual(caught.exception.code, "REMOTE_HUB_ERROR")
@@ -2132,7 +2133,7 @@ class RemoteWorkClientTests(unittest.TestCase):
         for document in invalid:
             with self.subTest(document=document):
                 dispatcher = self._answering("status", document)
-                with patch("babojubus._remote_dispatcher.time.sleep") as sleep:
+                with patch("babojubus.dispatch._remote_dispatcher.time.sleep") as sleep:
                     with self.assertRaises(PublicBridgeError) as caught:
                         dispatcher.batch_status("b", wait=1)
                 self.assertEqual(caught.exception.code, "REMOTE_HUB_ERROR")
@@ -2188,7 +2189,7 @@ class RemoteWorkClientTests(unittest.TestCase):
             with self.subTest(invalid=(state, result)):
                 document = status_document(state, result)
                 dispatcher = self._answering("status", document)
-                with patch("babojubus._remote_dispatcher.time.sleep") as sleep:
+                with patch("babojubus.dispatch._remote_dispatcher.time.sleep") as sleep:
                     with self.assertRaises(PublicBridgeError) as caught:
                         dispatcher.batch_status("b", wait=1)
                 self.assertEqual(caught.exception.code, "REMOTE_HUB_ERROR")
@@ -2209,7 +2210,7 @@ class RemoteWorkClientTests(unittest.TestCase):
                     "notifications": [],
                 }
                 dispatcher = self._answering("status", document)
-                with patch("babojubus._remote_dispatcher.time.sleep") as sleep:
+                with patch("babojubus.dispatch._remote_dispatcher.time.sleep") as sleep:
                     with self.assertRaises(PublicBridgeError) as caught:
                         dispatcher.batch_status("b", wait=1)
                 self.assertEqual(caught.exception.code, "REMOTE_HUB_ERROR")

@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from . import manifest, runtime
-from ._dispatch_target import cli_expected_destination
+from .dispatch._dispatch_target import cli_expected_destination
 from .core.config import Config
 from .manifest import ApprovedSubmission
 

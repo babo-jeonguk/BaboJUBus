@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import get_args
 
 from . import _hub_operator, approved_submit
-from . import remote as remote_client
+from .dispatch import remote as remote_client
 from . import runtime
 from .core._batch_admission import (
     AdmittedBatch,
@@ -18,8 +18,8 @@ from .core._batch_admission import (
     validate_batch_identity,
 )
 from .core._delivery import Channel
-from ._dispatch_target import cli_expected_destination
-from ._dispatcher_contract import DispatcherOperations
+from .dispatch._dispatch_target import cli_expected_destination
+from .dispatch._dispatcher_contract import DispatcherOperations
 from .core._encoding import MAX_TASK_BYTES
 from .core.config import Config, resolve_config_path
 from .doctor import diagnose, render_text
@@ -28,7 +28,7 @@ from .manifest import create_manifest
 from .core.model_catalog import load_bundled_catalog, visible_models
 from .prepare import prepare_tasks, require_private_workspace, save_workspace
 from .prepare_inputs import git_source, load_task_specs, selector_fields, single_spec
-from .profiles import resolve_profiles
+from .dispatch.profiles import resolve_profiles
 from .server import dispatcher_server
 from .core.task_snapshot import Task, parse_task_json
 

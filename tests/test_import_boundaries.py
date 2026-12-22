@@ -12,11 +12,10 @@ _DATA_MODULES = {"importlib.metadata", "importlib.resources"}  # these only read
 
 # Modules at the package root. The ones that belong in a folder leave this list as they move.
 ROOT_MODULES = {
-    "__main__", "_destination", "_dispatch_target", "_dispatcher_contract", "_hub_nodes", "_hub_operator",
-    "_identity", "_image_inspection", "_maintenance_errors", "_maintenance_publication", "_offline_migration",
-    "_remote_dispatcher", "_task_selection", "approved_submit", "bounded_capture", "bounded_file",
-    "dispatcher", "doctor", "hub_instance", "hub_maintenance", "manifest", "mcp_events", "prepare",
-    "prepare_inputs", "private_workspace", "profiles", "remote", "runtime", "server",
+    "__main__", "_hub_nodes", "_hub_operator", "_identity", "_image_inspection", "_maintenance_errors",
+    "_maintenance_publication", "_offline_migration", "_task_selection", "approved_submit", "bounded_capture",
+    "bounded_file", "doctor", "hub_instance", "hub_maintenance", "manifest", "mcp_events", "prepare",
+    "prepare_inputs", "private_workspace", "runtime", "server",
 }
 
 # Folders each folder may import from, besides itself. Lower folders never import higher ones or the root.
@@ -41,17 +40,17 @@ ALLOWED_IMPORTS = {
     "core._task_outcome": {"core.model_catalog"},
     "core._wire_rules": {"core._encoding"},
     "core._work_protocol": {"core._wire_rules"},
-    "_destination": {"core._node_protocol", "core.errors"},
-    "_dispatcher_contract": {
+    "dispatch._destination": {"core._node_protocol", "core.errors"},
+    "dispatch._dispatcher_contract": {
         "core._batch_admission", "core._delivery", "core._hub_status", "core._task_outcome",
-        "core.task_snapshot", "_destination",
+        "core.task_snapshot", "dispatch._destination",
     },
     "_maintenance_publication": {"_maintenance_errors"},
 }
 
 _ASSEMBLY = {"__main__", "runtime"}
 _LOCAL_HUB = {
-    "dispatcher", "_hub_nodes", "notify.doorbell", "queue.queue",
+    "dispatch.dispatcher", "_hub_nodes", "notify.doorbell", "queue.queue",
     "storage._hub_storage", "storage._storage",
 }
 
@@ -59,11 +58,11 @@ _LOCAL_HUB = {
 UNREACHABLE = {
     "core.config": {"storage._hub_storage", "storage._storage"},
     "core._hub_status": {"notify._notifications", "storage._storage"},
-    "core.task_snapshot": {*_LOCAL_HUB, "profiles", "remote"},
-    "_remote_dispatcher": {*_ASSEMBLY, *_LOCAL_HUB},
-    "remote": {*_ASSEMBLY, *_LOCAL_HUB, "_dispatch_target", "profiles"},
+    "core.task_snapshot": {*_LOCAL_HUB, "dispatch.profiles", "dispatch.remote"},
+    "dispatch._remote_dispatcher": {*_ASSEMBLY, *_LOCAL_HUB},
+    "dispatch.remote": {*_ASSEMBLY, *_LOCAL_HUB, "dispatch._dispatch_target", "dispatch.profiles"},
     "_hub_operator": {*_ASSEMBLY, "server", "queue.queue", "storage._storage"},
-    "server": {*_ASSEMBLY, "_remote_dispatcher", "dispatcher", "notify.doorbell"},
+    "server": {*_ASSEMBLY, "dispatch._remote_dispatcher", "dispatch.dispatcher", "notify.doorbell"},
     "_image_inspection": {*_ASSEMBLY, "server", "queue.queue"},
     "hub_maintenance": {*_ASSEMBLY, "server"},
     "notify.hub_delivery": {*_ASSEMBLY, "server"},

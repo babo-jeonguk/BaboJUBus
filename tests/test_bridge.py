@@ -24,7 +24,7 @@ from babojubus import bounded_capture, server as server_module
 from babojubus.core._encoding import encoded
 from babojubus.storage._storage import _Store
 from babojubus.core.config import Config
-from babojubus.dispatcher import Dispatcher
+from babojubus.dispatch.dispatcher import Dispatcher
 from babojubus.notify.doorbell import Doorbell
 from babojubus.mcp_events import EVENT, EventSubscriptions
 from babojubus.prepare import DIFF_ARTIFACT, prepare_task, prepare_tasks
