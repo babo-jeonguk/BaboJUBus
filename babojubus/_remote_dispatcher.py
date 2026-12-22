@@ -11,20 +11,15 @@ from pydantic import TypeAdapter
 
 from . import _work_protocol
 from . import remote as remote_client
+from ._batch_admission import AdmittedBatch, admit_submitted_tasks
 from ._destination import Destination, Remote as RemoteDestination, require_supplied_destination
-from ._hub_status import valid_text, validate_status
+from ._hub_status import BatchStatus, valid_text, validate_status
+from ._task_outcome import Instruction, TERMINAL_STATES
 from .config import Config, identifier
 from .dispatcher import BatchSubmission, ChangeDelivery
 from .doorbell import Channel, DeliveryReceipt
 from .errors import BridgeError, BridgeRejection, PublicBridgeError
-from .queue import (
-    TERMINAL_STATES,
-    AdmittedBatch,
-    BatchStatus,
-    Instruction,
-    Task,
-    admit_submitted_tasks,
-)
+from .task_snapshot import Task
 
 
 _instruction_adapter = TypeAdapter(Instruction)

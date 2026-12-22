@@ -20,7 +20,10 @@ from babojubus.doorbell import Channel, DeliveryReceipt
 from babojubus.errors import BridgeError, BridgeRejection
 from babojubus.manifest import create_manifest
 from babojubus._dispatch_target import standalone_destination
-from babojubus.queue import AdmittedBatch, BatchStatus, Instruction, Task, admit_batch
+from babojubus._batch_admission import AdmittedBatch, admit_batch
+from babojubus._hub_status import BatchStatus
+from babojubus._task_outcome import Instruction
+from babojubus.task_snapshot import Task
 
 
 @unittest.skipUnless(os.name == "posix", "Protected outputs require POSIX permissions")

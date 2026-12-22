@@ -29,14 +29,11 @@ from babojubus.doorbell import Doorbell
 from babojubus.errors import PublicBridgeError
 from babojubus.hub_delivery import HubDelivery
 from babojubus.manifest import create_manifest
-from babojubus.queue import (
-    HUB_STATUS_ATTEMPT_LIMIT,
-    HUB_STATUS_NOTIFICATION_LIMIT,
-    Queue,
-    Result,
-    Task,
-    admit_batch,
-)
+from babojubus.queue import Queue
+from babojubus._batch_admission import admit_batch
+from babojubus._hub_status import HUB_STATUS_ATTEMPT_LIMIT, HUB_STATUS_NOTIFICATION_LIMIT
+from babojubus._task_outcome import Result
+from babojubus.task_snapshot import Task
 from babojubus.remote import RemoteOutcomeUnknown
 
 

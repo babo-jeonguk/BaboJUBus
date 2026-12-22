@@ -16,6 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from babojubus import _notifications
 from babojubus.__main__ import dispatch, main
 from babojubus._storage import _Store
 from babojubus._subscriptions import EventSubscriptions
@@ -25,8 +26,10 @@ from babojubus.doorbell import Doorbell
 from babojubus.manifest import MAX_TASK_BYTES
 from babojubus.model_catalog import parse_model_catalog
 from babojubus.prepare import DIFF_ARTIFACT, prepare_task, save_workspace
-from babojubus.queue import Queue, Task, _notifications
-from babojubus.task_snapshot import encoded, task_wire_payload
+from babojubus.queue import Queue
+from babojubus.task_snapshot import Task
+from babojubus.task_snapshot import task_wire_payload
+from babojubus._encoding import encoded
 from babojubus.server import OAuthVerifier
 from tests.test_skill_bundle import _init_tiny_repo, _isolated_git_env
 

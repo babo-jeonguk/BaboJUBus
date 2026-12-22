@@ -6,6 +6,7 @@ from typing import Any, Final, TypedDict, get_args
 from pydantic import TypeAdapter
 
 from . import _notifications
+from ._batch_admission import MAX_BATCH_TASKS
 from ._encoding import bounded_utf8
 from ._notifications import NotificationStatus
 from ._task_outcome import Instruction, Result, TERMINAL_STATES, TaskState, TerminalOutcome
@@ -17,7 +18,6 @@ from ._wire_rules import (
 )
 
 
-MAX_BATCH_TASKS: Final = 6
 HUB_STATUS_NOTIFICATION_LIMIT: Final = 100
 HUB_STATUS_ATTEMPT_LIMIT: Final = 20
 

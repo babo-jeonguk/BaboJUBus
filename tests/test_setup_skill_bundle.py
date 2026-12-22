@@ -9,7 +9,7 @@ import textwrap
 import unittest
 
 from babojubus.config import Config
-from babojubus.queue import Parallelism
+from babojubus._claim_leases import MAX_ACTIVE_CLAIMS
 from tests.test_skill_bundle import (
     REPO_ROOT,
     _copy_skill,
@@ -48,7 +48,7 @@ class SetupSkillBundleTests(unittest.TestCase):
             "body", "run_reference", "completed", "unverified", "blocked",
         }
         self.assertFalse(required - identifiers, f"Missing from Dot prompt: {required - identifiers}")
-        self.assertIn(f"at most {Parallelism} active claims per worker", quoted)
+        self.assertIn(f"at most {MAX_ACTIVE_CLAIMS} active claims per worker", quoted)
         self.assertIn("direct batch request", quoted)
 
     def test_checkout_paths_confined_to_source_lane(self):

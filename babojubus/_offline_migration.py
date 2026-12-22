@@ -20,6 +20,8 @@ from typing import Any
 from pydantic import TypeAdapter
 
 from . import _notifications
+from ._batch_admission import MAX_BATCH_TASKS
+from ._encoding import encoded
 from ._maintenance_errors import MaintenanceError, _fail
 from ._storage import (
     StoreMode,
@@ -28,17 +30,11 @@ from ._storage import (
     _open_sqlite_readonly,
 )
 from ._subscriptions import EVENT as SUBSCRIPTION_EVENT, VERIFY_CACHE_SECONDS
+from ._task_outcome import Instruction, Result
 from ._webhook import _callback_url
 from .config import Config, identifier
 from .errors import BridgeRejection
-from .queue import (
-    Instruction,
-    Parallelism,
-    Result,
-    encoded as queue_encoded,
-    parse_task_json,
-    task_wire_payload,
-)
+from .task_snapshot import parse_task_json, task_wire_payload
 
 
 _instruction_adapter = TypeAdapter(Instruction)
@@ -249,7 +245,7 @@ class _PlanBuilder:
             if isinstance(batch_row["created_at"], bool) or not isinstance(batch_row["created_at"], int):
                 raise _fail("MAINTENANCE_SOURCE_INVALID", "A standalone batch timestamp is unsupported.")
             batch_tasks = tasks_by_batch.get(batch_id, [])
-            if not 1 <= len(batch_tasks) <= Parallelism:
+            if not 1 <= len(batch_tasks) <= MAX_BATCH_TASKS:
                 raise _fail("MAINTENANCE_SOURCE_INVALID", "A standalone batch has an unsupported task count.")
             parsed_tasks = []
             for row in batch_tasks:
@@ -272,7 +268,7 @@ class _PlanBuilder:
                     parsed = parse_task_json(row["payload"])
                 except (ValueError, UnicodeError, RecursionError):
                     raise _fail("MAINTENANCE_SOURCE_INVALID", "A standalone task payload is invalid.") from None
-                if parsed.task_version != 2 or queue_encoded(task_wire_payload(parsed)) != row["payload"]:
+                if parsed.task_version != 2 or encoded(task_wire_payload(parsed)) != row["payload"]:
                     raise _fail("MAINTENANCE_SOURCE_INVALID", "A standalone task payload is unsupported.")
                 payloads.append(row["payload"])
             new_reservations = [

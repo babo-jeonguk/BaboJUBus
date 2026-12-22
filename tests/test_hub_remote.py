@@ -36,7 +36,10 @@ from babojubus.hub_delivery import HubDelivery, _NotificationLane
 from babojubus.manifest import MANIFEST_NAME, create_manifest, load_approved_manifest
 from babojubus._destination import Remote
 from babojubus.mcp_events import EventSubscriptions
-from babojubus.queue import HubQueue, Queue, Result, Task, admit_batch
+from babojubus.queue import HubQueue, Queue
+from babojubus._batch_admission import admit_batch
+from babojubus._task_outcome import Result
+from babojubus.task_snapshot import Task
 from babojubus.residual_reminder import RESIDUAL_REMINDER_IDLE_SECONDS
 
 from test_hub_nodes import (
@@ -773,7 +776,7 @@ class WorkProtocolFixtureTests(unittest.TestCase):
             "channel": "none", "tasks": [raw_task],
         }).encode("utf-8")
         with patch(
-            "babojubus.queue.freeze_task",
+            "babojubus._batch_admission.freeze_task",
             side_effect=BridgeRejection("Task payload exceeds the 2 MiB serialized limit."),
         ):
             response = asyncio.run(routes[path](self._request(path, body)))
@@ -2002,7 +2005,7 @@ class RemoteWorkClientTests(unittest.TestCase):
                 sleep.assert_not_called()
 
     def test_status_projection_enforces_hub_cardinality_limits(self):
-        from babojubus.queue import HUB_STATUS_ATTEMPT_LIMIT, HUB_STATUS_NOTIFICATION_LIMIT
+        from babojubus._hub_status import HUB_STATUS_ATTEMPT_LIMIT, HUB_STATUS_NOTIFICATION_LIMIT
 
         dispatcher = RemoteDispatcher(self.config, self.config_path, self.destination)
 
@@ -2182,7 +2185,7 @@ class RemoteWorkClientTests(unittest.TestCase):
                 sleep.assert_not_called()
 
     def test_bounded_status_fits_worst_case_valid_projection(self):
-        from babojubus.queue import HUB_STATUS_ATTEMPT_LIMIT, HUB_STATUS_NOTIFICATION_LIMIT
+        from babojubus._hub_status import HUB_STATUS_ATTEMPT_LIMIT, HUB_STATUS_NOTIFICATION_LIMIT
 
         text = "\U0001f600" * 256
         detail = "\U0001f600" * 1024

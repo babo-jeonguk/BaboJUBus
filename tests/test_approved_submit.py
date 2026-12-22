@@ -16,7 +16,7 @@ from babojubus.config import Config
 from babojubus.errors import BridgeError
 from babojubus.manifest import create_manifest
 from babojubus._dispatch_target import standalone_destination
-from babojubus.queue import Task
+from babojubus.task_snapshot import Task
 
 
 def _task(index: int, **overrides) -> Task:

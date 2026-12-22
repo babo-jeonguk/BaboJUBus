@@ -9,10 +9,11 @@ from pathlib import Path
 PACKAGE = Path(__file__).resolve().parent.parent / "babojubus"
 
 # Existing cycle, removed step by step. Never add a member.
-KNOWN_CYCLE = frozenset({"_hub_replay", "_hub_status", "_notifications", "_storage", "queue"})
+KNOWN_CYCLE = frozenset({"_notifications", "_storage"})
 
 # Contracts shared by several modules. Each may import only what is listed.
 CONTRACT_IMPORTS = {
+    "_batch_admission": {"config", "errors", "task_snapshot"},
     "_destination": {"_node_protocol", "errors"},
     "_node_protocol": set(),
     "_profile_contract": set(),
@@ -21,7 +22,10 @@ CONTRACT_IMPORTS = {
 
 # Modules that must not reach another one, directly or through any chain.
 UNREACHABLE = {
+    "_hub_replay": {"queue"},
+    "_storage": {"queue"},
     "config": {"_hub_storage", "_storage"},
+    "prepare": {"_storage", "queue"},
     "remote": {"_dispatch_target", "_hub_nodes", "_hub_storage", "_storage", "profiles", "queue"},
     "task_snapshot": {"_storage", "profiles", "queue", "remote"},
 }

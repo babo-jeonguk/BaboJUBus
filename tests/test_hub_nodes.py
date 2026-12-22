@@ -39,7 +39,9 @@ from babojubus._hub_storage import HubStorageError, generate_hub_key
 from babojubus._storage import _Store, open_hub
 from babojubus.config import Config
 from babojubus.errors import BridgeError, BridgeRejection
-from babojubus.queue import HubQueue, Queue, Result, Task
+from babojubus.queue import HubQueue, Queue
+from babojubus._task_outcome import Result
+from babojubus.task_snapshot import Task
 
 
 ROOT = Path(__file__).resolve().parents[1]

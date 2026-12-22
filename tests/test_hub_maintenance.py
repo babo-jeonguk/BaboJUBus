@@ -24,7 +24,9 @@ from babojubus.doorbell import Doorbell
 from babojubus.errors import BridgeError, PublicBridgeError
 from babojubus._delivery import Notice
 from babojubus.hub_delivery import HubDelivery
-from babojubus.queue import HubQueue, Queue, Result, Task
+from babojubus.queue import HubQueue, Queue
+from babojubus._task_outcome import Result
+from babojubus.task_snapshot import Task
 
 
 ORIGIN = "https://hub.example.test"

@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import json
+import re
 import sqlite3
 import tempfile
 import threading
@@ -15,15 +16,10 @@ from babojubus._encoding import encoded
 from babojubus._storage import _Store
 from babojubus.errors import BridgeRejection
 from babojubus.prepare_inputs import TaskSpec
-from babojubus.queue import (
-    Queue,
-    Result,
-    TaskAdmissionError,
-    _stored_task,
-    admit_submitted_tasks,
-    admit_task_documents,
-)
-from babojubus.task_snapshot import DIFF_ARTIFACT, Task, build_task, parse_task_json, task_wire_payload
+from babojubus.queue import Queue, _stored_task
+from babojubus._batch_admission import TaskAdmissionError, admit_submitted_tasks, admit_task_documents
+from babojubus._task_outcome import Result
+from babojubus.task_snapshot import DIFF_ARTIFACT, LEGACY_TASK_ERROR, Task, build_task, parse_task_json, task_wire_payload
 from test_doorbell import TASK
 
 
@@ -925,11 +921,11 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
         clock.assert_called_once_with()
 
     def test_claim_and_batch_limits_are_independent_in_both_directions(self):
-        with patch("babojubus.queue.Parallelism", 4):
+        with patch("babojubus._batch_admission.MAX_BATCH_TASKS", 4):
             for index in range(6):
                 self.queue.enqueue(f"small-{index}", "low", [TASK], "none")
             self.assertEqual(len(self.queue.claim("low", 6)), 6)
-        with patch("babojubus.queue.Parallelism", 8):
+        with patch("babojubus._batch_admission.MAX_BATCH_TASKS", 8):
             self.queue.enqueue("wide", "high", [TASK] * 7, "none")
             with self.assertRaisesRegex(ValueError, r"^Claim 1–6 tasks at a time\.$"):
                 self.queue.claim("high", 7, "wide")
@@ -999,7 +995,7 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsInstance(caught.exception.cause, (ValueError, UnicodeError))
 
         with patch(
-            "babojubus.queue.freeze_task",
+            "babojubus._batch_admission.freeze_task",
             side_effect=BridgeRejection("Task payload exceeds the 2 MiB serialized limit."),
         ):
             with self.assertRaises(TaskAdmissionError) as caught:
@@ -1007,6 +1003,25 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(caught.exception.stage, "freeze")
         self.assertIsInstance(caught.exception.cause, BridgeRejection)
         self.assertIn("2 MiB serialized", str(caught.exception))
+
+    def test_admission_reports_type_then_version_then_identity_faults(self):
+        legacy = TASK.model_copy(update={"task_version": 1})
+        for tasks, message in (
+            ([legacy, "not a task"], "Expected Task instances."),
+            ([TASK, legacy], LEGACY_TASK_ERROR),
+            ([TASK] * 7, "Use 1–80"),
+        ):
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, f"^{re.escape(message)}"):
+                admit_submitted_tasks("bad id", tasks)
+
+    def test_document_source_failure_is_not_a_parse_rejection(self):
+        def documents():
+            yield TASK.model_dump_json()
+            raise ValueError("source closed")
+
+        with self.assertRaisesRegex(ValueError, "^source closed$") as caught:
+            admit_task_documents("batch", documents())
+        self.assertNotIsInstance(caught.exception, TaskAdmissionError)
 
     def test_frozen_admission_isolates_payloads_and_revalidates_mutated_tasks(self):
         task = Task(

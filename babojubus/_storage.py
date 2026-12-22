@@ -886,7 +886,8 @@ def _validate_hub_invariants(view: _Store, db: sqlite3.Connection) -> dict[str, 
     """Validate Hub relational/state invariants and return redacted inventories."""
     from . import _notifications
     from .config import identifier
-    from .queue import Result, parse_task_json
+    from ._task_outcome import Result
+    from .task_snapshot import parse_task_json
 
     accessor = view.accessor(db)
     task_states = {"queued", "claimed", "completed", "unverified", "blocked", "expired"}

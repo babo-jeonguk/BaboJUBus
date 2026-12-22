@@ -26,7 +26,7 @@ from babojubus.manifest import (
     load_approved_manifest,
 )
 from babojubus._dispatch_target import standalone_destination
-from babojubus.queue import Task
+from babojubus.task_snapshot import Task
 from babojubus.server import dispatcher_server
 
 
