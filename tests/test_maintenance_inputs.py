@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import shutil
@@ -81,12 +82,12 @@ class MaintenanceInputTests(unittest.TestCase):
         self.assertEqual(calls, [config_path])
         expected_binding = hub_maintenance._config_binding_sha256(Config.load_verified(config_path))
         self.assertEqual(config_copy.read_bytes(), changed)
-        self.assertEqual(report["config_sha256"], hub_maintenance._sha256_bytes(changed))
+        self.assertEqual(report["config_sha256"], hashlib.sha256(changed).hexdigest())
         self.assertEqual(report["config_binding_sha256"], expected_binding)
         manifest = json.loads((backup_dir / "manifest.json").read_text())
-        self.assertEqual(manifest["config_sha256"], hub_maintenance._sha256_bytes(changed))
+        self.assertEqual(manifest["config_sha256"], hashlib.sha256(changed).hexdigest())
         self.assertEqual(manifest["config_binding_sha256"], expected_binding)
-        self.assertEqual(manifest["config_backup"]["sha256"], hub_maintenance._sha256_bytes(changed))
+        self.assertEqual(manifest["config_backup"]["sha256"], hashlib.sha256(changed).hexdigest())
 
         # Restore validates the snapshot against the same single config buffer it parsed.
         write_private(config_path, original)

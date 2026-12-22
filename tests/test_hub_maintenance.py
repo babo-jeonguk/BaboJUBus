@@ -631,7 +631,7 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
         def fail_publish(temp_dir, final):
             raise hub_maintenance.MaintenanceError("MAINTENANCE_IO", "simulated publication failure")
 
-        with patch("babojubus.hub_maintenance._publish_no_clobber", side_effect=fail_publish):
+        with patch("babojubus._maintenance_publication.publish_no_clobber", side_effect=fail_publish):
             with self.assertRaises(BridgeError):
                 hub_maintenance.stage_migration(
                     hub_cfg, source_cfg, owners, stage, stopped=True, clock=self.clock,

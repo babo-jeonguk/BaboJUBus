@@ -29,6 +29,7 @@ UNREACHABLE = {
     "_hub_status": {"_notifications", "_storage"},
     "hub_delivery": {"runtime", "server"},
     "hub_maintenance": {"runtime", "server"},
+    "_maintenance_publication": {"_storage", "config", "hub_instance", "hub_maintenance", "remote"},
     "_remote_dispatcher": {"_storage", "dispatcher", "doorbell", "queue"},
     "_storage": {
         "_image_inspection", "_notifications", "_offline_migration", "config", "hub_maintenance",

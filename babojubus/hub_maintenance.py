@@ -9,8 +9,6 @@ returned to callers are redacted inventories.
 
 from __future__ import annotations
 
-import ctypes
-import errno
 import hashlib
 import hmac
 import json
@@ -26,6 +24,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
+from . import _maintenance_publication as publication
 from . import hub_instance
 from ._encoding import DuplicateJsonKeyError, encoded, load_unique_json
 from ._hub_operator import require_hub_operator
@@ -335,7 +334,7 @@ def _ensure_parent(output: Path, *, create: bool) -> Path:
                     )
                 if not stat.S_ISDIR(info.st_mode):
                     raise _fail("MAINTENANCE_IO", "Output parent directory is unavailable.")
-                _fsync_path(directory.parent, directory=True)
+                publication.sync_path(directory.parent, directory=True)
         except BaseException:
             for directory in reversed(created):
                 try:
@@ -398,68 +397,6 @@ def _bounded_json_bytes(document: Any, label: str) -> bytes:
     if len(raw) > MAX_MANIFEST_BYTES:
         raise _fail("MAINTENANCE_INVALID", f"{label} exceeds the allowed size.")
     return raw
-
-
-def _fsync_path(path: Path, *, directory: bool = False) -> None:
-    flags = os.O_RDONLY | (getattr(os, "O_DIRECTORY", 0) if directory else 0)
-    descriptor = -1
-    try:
-        descriptor = os.open(path, flags)
-        os.fsync(descriptor)
-    except OSError:
-        raise _fail("MAINTENANCE_IO", "Maintenance output could not be made durable.") from None
-    finally:
-        if descriptor >= 0:
-            os.close(descriptor)
-
-
-def _rename_no_replace(source: Path, destination: Path) -> None:
-    renameat2 = None
-    try:
-        libc = ctypes.CDLL(None, use_errno=True)
-        renameat2 = libc.renameat2
-        renameat2.argtypes = [
-            ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint,
-        ]
-        renameat2.restype = ctypes.c_int
-    except (AttributeError, OSError):
-        renameat2 = None
-    if renameat2 is not None:
-        at_fdcwd = -100
-        rename_noreplace = 1
-        if renameat2(
-            at_fdcwd, os.fsencode(source), at_fdcwd, os.fsencode(destination), rename_noreplace,
-        ) == 0:
-            return
-        error = ctypes.get_errno()
-        if error not in (errno.ENOSYS, errno.EINVAL):
-            if error in (errno.EEXIST, errno.ENOTEMPTY):
-                raise FileExistsError(error, os.strerror(error), str(destination))
-            raise OSError(error, os.strerror(error), str(destination))
-    # A check followed by POSIX rename can overwrite a concurrently created target.
-    if os.name == "nt":
-        os.rename(source, destination)
-        return
-    raise OSError(errno.ENOTSUP, "Atomic no-replace publication is unavailable.")
-
-
-def _publish_no_clobber(staged: Path, final: Path) -> None:
-    """Publish a synced file or a complete directory in its final parent."""
-    _fsync_path(staged, directory=staged.is_dir())
-    try:
-        _rename_no_replace(staged, final)
-    except FileExistsError:
-        raise _fail("MAINTENANCE_CONFLICT", "Publication target already exists; refusing to overwrite it.") from None
-    except OSError:
-        raise _fail("MAINTENANCE_IO", "Maintenance output could not be published.") from None
-    try:
-        _fsync_path(final.parent, directory=True)
-    except MaintenanceError:
-        try:
-            _rename_no_replace(final, staged)
-        except OSError:
-            pass
-        raise
 
 
 def _remove_tree(path: Path) -> None:
@@ -600,7 +537,7 @@ def _backup_sqlite(source: Path, destination: Path) -> None:
         raise _fail("MAINTENANCE_IO", "Consistent SQLite snapshot could not be created.") from None
     finally:
         source_uri.close()
-    _fsync_path(destination)
+    publication.sync_path(destination)
 
 
 def _copy_verified_snapshot_image(
@@ -682,7 +619,7 @@ def _finalize_single_file(database: Path) -> None:
                 sidecar.unlink()
             except OSError:
                 pass
-    _fsync_path(database)
+    publication.sync_path(database)
 
 
 def _validate_hub_snapshot_image(
@@ -873,9 +810,9 @@ class _Stage:
                     _bounded_json_bytes(_sign_receipt(receipt, key_path), "Maintenance receipt"),
                 )
                 os.chmod(temp_db, 0o600)
-                _fsync_path(temp_db)
-                _fsync_path(temp_receipt)
-                _publish_no_clobber(work, self.root)
+                publication.sync_path(temp_db)
+                publication.sync_path(temp_receipt)
+                publication.publish_no_clobber(work, self.root)
             return report
         finally:
             try:
@@ -1020,14 +957,14 @@ def backup(
                 _bounded_json_bytes(manifest, "Snapshot manifest"),
             )
             os.chmod(temp_db, 0o600)
-            _fsync_path(temp_db)
-            _fsync_path(temp_manifest)
+            publication.sync_path(temp_db)
+            publication.sync_path(temp_manifest)
         config_published = False
         if config_out_path is not None and temp_config is not None:
-            _publish_no_clobber(temp_config, config_out_path)
+            publication.publish_no_clobber(temp_config, config_out_path)
             config_published = True
         try:
-            _publish_no_clobber(work, out_path)
+            publication.publish_no_clobber(work, out_path)
         except BridgeError:
             if not config_published:
                 raise

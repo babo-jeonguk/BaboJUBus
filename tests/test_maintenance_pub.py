@@ -5,9 +5,11 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
+from babojubus import _maintenance_publication as publication
 from babojubus import hub_maintenance
 from babojubus._hub_nodes import HubNodes
 from babojubus._hub_storage import generate_hub_key
@@ -23,6 +25,78 @@ from test_hub_maintenance import (
     task,
     write_private,
 )
+
+
+@contextmanager
+def failing_sync(directory: Path, *, when=lambda: True):
+    """Make the operating system refuse to sync one directory while a condition holds."""
+    real_fsync = os.fsync
+
+    def fsync(descriptor):
+        if os.path.samestat(os.fstat(descriptor), directory.stat()) and when():
+            raise OSError(errno.EIO, "simulated sync failure")
+        return real_fsync(descriptor)
+
+    with patch.object(os, "fsync", fsync):
+        yield
+
+
+class PublishNoClobberTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.staged = self.root / "staged"
+        self.staged.mkdir()
+        (self.staged / "hub.sqlite3").write_bytes(b"new")
+        self.final = self.root / "final"
+
+    def assert_refused(self, code):
+        with self.assertRaises(BridgeError) as caught:
+            publication.publish_no_clobber(self.staged, self.final)
+        self.assertEqual(caught.exception.code, code)
+        self.assertEqual((self.staged / "hub.sqlite3").read_bytes(), b"new")
+
+    def test_moves_a_finished_directory_or_file(self):
+        publication.publish_no_clobber(self.staged, self.final)
+        self.assertEqual((self.final / "hub.sqlite3").read_bytes(), b"new")
+        self.assertFalse(self.staged.exists())
+        publication.publish_no_clobber(self.final / "hub.sqlite3", self.root / "copy")
+        self.assertEqual((self.root / "copy").read_bytes(), b"new")
+
+    def test_keeps_an_existing_target_of_any_kind(self):
+        self.final.mkdir()
+        self.assert_refused("MAINTENANCE_CONFLICT")
+        self.assertEqual(list(self.final.iterdir()), [])
+        (self.final / "other").write_bytes(b"competitor")
+        self.assert_refused("MAINTENANCE_CONFLICT")
+        self.assertEqual((self.final / "other").read_bytes(), b"competitor")
+
+        staged = self.staged / "hub.sqlite3"
+        target = self.final / "other"
+        with self.assertRaises(BridgeError) as caught:
+            publication.publish_no_clobber(staged, target)
+        self.assertEqual(caught.exception.code, "MAINTENANCE_CONFLICT")
+        self.assertEqual((staged.read_bytes(), target.read_bytes()), (b"new", b"competitor"))
+
+    def test_moves_the_output_back_when_its_parent_cannot_be_synced(self):
+        with failing_sync(self.root):
+            self.assert_refused("MAINTENANCE_IO")
+        self.assertFalse(self.final.exists())
+
+    def test_publishes_nothing_that_was_not_synced_first(self):
+        with failing_sync(self.staged):
+            self.assert_refused("MAINTENANCE_IO")
+        self.assertFalse(self.final.exists())
+
+    def test_reports_a_failed_move(self):
+        with patch.object(publication, "_rename_no_replace", side_effect=OSError(errno.EIO, "rename")):
+            self.assert_refused("MAINTENANCE_IO")
+        self.assertFalse(self.final.exists())
+
+    @unittest.skipUnless(os.name == "posix", "Windows rename already refuses an existing target")
+    def test_refuses_a_platform_without_an_atomic_no_replace_move(self):
+        with patch.object(publication.ctypes, "CDLL", side_effect=OSError):
+            self.assert_refused("MAINTENANCE_IO")
+        self.assertFalse(self.final.exists())
 
 
 class MaintenancePublicationTests(unittest.TestCase):
@@ -50,7 +124,7 @@ class MaintenancePublicationTests(unittest.TestCase):
     def assert_no_hidden_publications(self):
         self.assertEqual([path.name for path in self.root.iterdir() if path.name.startswith(".")], [])
 
-    def test_directory_only_outputs_and_atomic_no_clobber(self):
+    def test_backup_and_restore_publish_directories_only(self):
         config_path, database, store, enrollment = self.make_hub("pubhub")
         queue = HubQueue(store, 1800, enrollment.node_id, clock=self.clock)
         queue.enqueue("pubbatch", "dot", [task()], "none")
@@ -88,47 +162,20 @@ class MaintenancePublicationTests(unittest.TestCase):
             )
         self.assertFalse(rejected.exists())
 
-        # No-replace publication must not replace an existing empty directory even when a
-        # pre-publication existence check is raced or bypassed.
-        temp_dir = self.root / "temp-generation"
-        temp_dir.mkdir(mode=0o700)
-        write_private(temp_dir / "hub.sqlite3", b"new")
-        existing = self.root / "existing-empty"
-        existing.mkdir(mode=0o700)
-        with patch("babojubus.hub_maintenance.os.path.lexists", return_value=False):
-            with self.assertRaises(BridgeError) as caught:
-                hub_maintenance._publish_no_clobber(temp_dir, existing)
-        self.assertEqual(caught.exception.code, "MAINTENANCE_CONFLICT")
-        self.assertTrue(existing.is_dir())
-        self.assertEqual(list(existing.iterdir()), [])
-        self.assertTrue((temp_dir / "hub.sqlite3").exists())
         self.assert_no_hidden_publications()
 
-    def test_durable_errors_propagate_and_rollback_publication_failure(self):
+    def test_backup_leaves_nothing_when_its_parent_cannot_be_synced(self):
         config_path, _database, store, enrollment = self.make_hub("durablehub")
         HubQueue(store, 1800, enrollment.node_id, clock=self.clock).enqueue(
             "durablebatch", "dot", [task()], "none",
         )
-        real_fsync_path = hub_maintenance._fsync_path
-
-        def fail_parent_fsync(path, *, directory=False):
-            if Path(path) == self.root and directory:
-                raise hub_maintenance.MaintenanceError("MAINTENANCE_IO", "simulated fsync failure")
-            return real_fsync_path(path, directory=directory)
-
         output = self.root / "durable-backup"
-        with patch("babojubus.hub_maintenance._fsync_path", side_effect=fail_parent_fsync):
+        with failing_sync(self.root):
             with self.assertRaises(BridgeError) as caught:
                 hub_maintenance.backup(config_path, output, stopped=True, clock=self.clock)
         self.assertEqual(caught.exception.code, "MAINTENANCE_IO")
         self.assertFalse(output.exists())
         self.assert_no_hidden_publications()
-
-        # The lower-level durability helper must not swallow fsync errors.
-        with patch("babojubus.hub_maintenance.os.fsync", side_effect=OSError("simulated")):
-            with self.assertRaises(BridgeError) as caught:
-                hub_maintenance._fsync_path(self.root, directory=True)
-        self.assertEqual(caught.exception.code, "MAINTENANCE_IO")
 
     def test_oversized_migration_receipt_is_rejected_before_publication(self):
         hub_cfg, _hub_db, _hub_store, node = self.make_hub("receipthub")
@@ -165,8 +212,7 @@ class MaintenancePublicationTests(unittest.TestCase):
                 config, source_config, owners, stage, stopped=True, clock=self.clock,
             )
 
-        real_rename = hub_maintenance._rename_no_replace
-        real_fsync = hub_maintenance._fsync_path
+        real_publish = publication.publish_no_clobber
         for publish in (restore, migrate):
             with self.subTest(operation=publish.__name__):
                 stage = self.root / publish.__name__
@@ -184,13 +230,13 @@ class MaintenancePublicationTests(unittest.TestCase):
 
                 race = self.root / f"{publish.__name__}-race"
 
-                def competing_rename(source, target):
-                    self.assertEqual(target, race)
-                    target.mkdir()
-                    (target / "other").write_text("competing stage")
-                    return real_rename(source, target)
+                def publish_after_competitor(staged, final):
+                    self.assertEqual(final, race)
+                    final.mkdir()
+                    (final / "other").write_text("competing stage")
+                    return real_publish(staged, final)
 
-                with patch.object(hub_maintenance, "_rename_no_replace", side_effect=competing_rename):
+                with patch.object(publication, "publish_no_clobber", side_effect=publish_after_competitor):
                     with self.assertRaises(BridgeError) as caught:
                         publish(race)
                 self.assertEqual(caught.exception.code, "MAINTENANCE_CONFLICT")
@@ -198,19 +244,7 @@ class MaintenancePublicationTests(unittest.TestCase):
                 self.assert_no_hidden_publications()
 
                 failed = self.root / f"{publish.__name__}-failed"
-                with patch.object(hub_maintenance, "_rename_no_replace", side_effect=OSError(errno.EIO, "rename")):
-                    with self.assertRaises(BridgeError) as caught:
-                        publish(failed)
-                self.assertEqual(caught.exception.code, "MAINTENANCE_IO")
-                self.assertFalse(failed.exists())
-                self.assert_no_hidden_publications()
-
-                def failed_parent_sync(path, *, directory=False):
-                    if failed.exists() and path == self.root and directory:
-                        raise hub_maintenance.MaintenanceError("MAINTENANCE_IO", "parent sync failed")
-                    return real_fsync(path, directory=directory)
-
-                with patch.object(hub_maintenance, "_fsync_path", side_effect=failed_parent_sync):
+                with failing_sync(self.root, when=failed.exists):
                     with self.assertRaises(BridgeError) as caught:
                         publish(failed)
                 self.assertEqual(caught.exception.code, "MAINTENANCE_IO")
@@ -219,7 +253,8 @@ class MaintenancePublicationTests(unittest.TestCase):
                 self.assertEqual([item.read_bytes() for item in inputs], originals)
 
                 # Cleanup errors preserve the publication error and leave the competitor alone.
-                with patch.object(hub_maintenance, "_rename_no_replace", side_effect=FileExistsError), \
+                conflict = publication.MaintenanceError("MAINTENANCE_CONFLICT", "competitor")
+                with patch.object(publication, "publish_no_clobber", side_effect=conflict), \
                         patch.object(hub_maintenance.shutil, "rmtree", side_effect=OSError("cleanup failed")):
                     with self.assertRaises(BridgeError) as caught:
                         publish(failed)
