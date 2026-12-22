@@ -11,21 +11,22 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
-from babojubus import hub_instance, hub_maintenance
-from babojubus._hub_nodes import HubNodes
-from babojubus._hub_storage import generate_hub_key
-from babojubus._retention_policy import DEFAULT_COMPLETED_RETENTION, DISABLED_COMPLETED_RETENTION
-from babojubus._storage import open_hub
-from babojubus._subscriptions import EventSubscriptions
-from babojubus._webhook import PreparedEvent
-from babojubus.config import Config
-from babojubus.doorbell import Doorbell
-from babojubus.errors import BridgeError, PublicBridgeError
-from babojubus._delivery import Notice
-from babojubus.hub_delivery import HubDelivery
-from babojubus.queue import HubQueue, Queue
-from babojubus._task_outcome import Result
-from babojubus.task_snapshot import Task
+from babojubus.hub import hub_instance
+from babojubus.maintenance import hub_maintenance
+from babojubus.hub._hub_nodes import HubNodes
+from babojubus.storage._hub_storage import generate_hub_key
+from babojubus.core._retention_policy import DEFAULT_COMPLETED_RETENTION, DISABLED_COMPLETED_RETENTION
+from babojubus.storage._storage import open_hub
+from babojubus.notify._subscriptions import EventSubscriptions
+from babojubus.notify._webhook import PreparedEvent
+from babojubus.core.config import Config
+from babojubus.notify.doorbell import Doorbell
+from babojubus.core.errors import BridgeError, PublicBridgeError
+from babojubus.core._delivery import Notice
+from babojubus.notify.hub_delivery import HubDelivery
+from babojubus.queue.queue import HubQueue, Queue
+from babojubus.core._task_outcome import Result
+from babojubus.core.task_snapshot import Task
 
 
 ORIGIN = "https://hub.example.test"
@@ -134,7 +135,7 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
         return config_path, database, store, nodes, enrollment
 
     def standalone_store(self, database):
-        from babojubus._storage import _Store
+        from babojubus.storage._storage import _Store
         return _Store(str(database), clock=self.clock)
 
     def assert_no_marker(self, marker: str | bytes, paths):
@@ -484,7 +485,7 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
             migrated_store, hub_config, clock=self.clock, events=migrated_events,
         )
         delivery = HubDelivery(migrated_store, doorbell, hub_config, clock=self.clock)
-        with patch("babojubus.hub_delivery._HUB_DRAIN_INTERVAL", 0.01):
+        with patch("babojubus.notify.hub_delivery._HUB_DRAIN_INTERVAL", 0.01):
             async with delivery.running():
                 deadline = asyncio.get_running_loop().time() + 2
                 while True:
@@ -631,7 +632,7 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
         def fail_publish(temp_dir, final):
             raise hub_maintenance.MaintenanceError("MAINTENANCE_IO", "simulated publication failure")
 
-        with patch("babojubus._maintenance_publication.publish_no_clobber", side_effect=fail_publish):
+        with patch("babojubus.maintenance._maintenance_publication.publish_no_clobber", side_effect=fail_publish):
             with self.assertRaises(BridgeError):
                 hub_maintenance.stage_migration(
                     hub_cfg, source_cfg, owners, stage, stopped=True, clock=self.clock,

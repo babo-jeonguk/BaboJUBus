@@ -4,8 +4,8 @@ import stat
 from pathlib import Path
 from typing import Literal, NotRequired, TypedDict
 
-from .config import Config, oauth_workers, resolve_config_path, smtp_facts
-from .profiles import load_catalog, resolve_profiles_path
+from .core.config import Config, oauth_workers, resolve_config_path, smtp_facts
+from .dispatch.profiles import load_catalog, resolve_profiles_path
 
 
 class _Check(TypedDict):

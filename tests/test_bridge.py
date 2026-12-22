@@ -20,19 +20,20 @@ from mcp.server.auth.provider import AccessToken
 from mcp.types import ToolAnnotations
 from mcp.types.version import LATEST_MODERN_VERSION
 
-from babojubus import bounded_capture, server as server_module
-from babojubus._encoding import encoded
-from babojubus._storage import _Store
-from babojubus.config import Config
-from babojubus.dispatcher import Dispatcher
-from babojubus.doorbell import Doorbell
-from babojubus.mcp_events import EVENT, EventSubscriptions
-from babojubus.prepare import DIFF_ARTIFACT, prepare_task, prepare_tasks
-from babojubus.prepare_inputs import TaskSpec, git_source
-from babojubus.queue import Queue
-from babojubus._task_outcome import Result
-from babojubus.task_snapshot import Task, task_wire_payload
-from babojubus.server import OAuthVerifier, _classify_bind_host, worker_server
+from babojubus.prepare import bounded_capture
+from babojubus.hub import server as server_module
+from babojubus.core._encoding import encoded
+from babojubus.storage._storage import _Store
+from babojubus.core.config import Config
+from babojubus.dispatch.dispatcher import Dispatcher
+from babojubus.notify.doorbell import Doorbell
+from babojubus.hub.mcp_events import EVENT, EventSubscriptions
+from babojubus.prepare.prepare import DIFF_ARTIFACT, prepare_task, prepare_tasks
+from babojubus.prepare.prepare_inputs import TaskSpec, git_source
+from babojubus.queue.queue import Queue
+from babojubus.core._task_outcome import Result
+from babojubus.core.task_snapshot import Task, task_wire_payload
+from babojubus.hub.server import OAuthVerifier, _classify_bind_host, worker_server
 from test_mcp_events import KEY, ScriptedCallback, during_reserved_write, params
 
 TOKEN = "a" * 40
@@ -874,13 +875,13 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         )
         total = sum(len(value.encode("utf-8")) for value in task.artifacts.values())
         self.assertGreater(len(task.artifacts[DIFF_ARTIFACT].encode("utf-8")), 80)
-        with patch("babojubus.task_snapshot.MAX_ARTIFACT_BYTES", total):
+        with patch("babojubus.core.task_snapshot.MAX_ARTIFACT_BYTES", total):
             exact = prepare_task(
                 self.root, "Example", request, ["main.py"], model="gpt-6.3-astra",
                 base="HEAD~1", head="HEAD",
             )
         self.assertIsNone(exact.indexed)
-        with patch("babojubus.task_snapshot.MAX_ARTIFACT_BYTES", total - 1):
+        with patch("babojubus.core.task_snapshot.MAX_ARTIFACT_BYTES", total - 1):
             over = prepare_task(
                 self.root, "Example", request, ["main.py"], model="gpt-6.3-astra",
                 base="HEAD~1", head="HEAD",
@@ -902,7 +903,7 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
             calls.append(list(command))
             return real_run(command, **kwargs)
 
-        with patch("babojubus.prepare.bounded_capture.run", side_effect=record_run):
+        with patch("babojubus.prepare.prepare.bounded_capture.run", side_effect=record_run):
             task = prepare_task(
                 self.root, "Example", request, ["a.txt", "b.txt"],
                 model="gpt-6.3-astra", base="HEAD", head="HEAD",
@@ -911,7 +912,7 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         blob_calls = [call for call in calls if "cat-file" in call]
         self.assertEqual(len(blob_calls), 1)
         self.assertEqual(set(task.artifacts), {"a.txt", "b.txt", DIFF_ARTIFACT})
-        with patch("babojubus.task_snapshot.MAX_ARTIFACT_BYTES", total - 1):
+        with patch("babojubus.core.task_snapshot.MAX_ARTIFACT_BYTES", total - 1):
             prepared = prepare_task(
                 self.root, "Example", request, ["a.txt", "b.txt"],
                 model="gpt-6.3-astra", base="HEAD", head="HEAD",
@@ -948,7 +949,7 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
                 "artifacts": [{"path": "extra.txt", "file": attachment}],
             }),
         )
-        with patch("babojubus.task_snapshot.MAX_ARTIFACT_BYTES", baseline_bytes + 1):
+        with patch("babojubus.core.task_snapshot.MAX_ARTIFACT_BYTES", baseline_bytes + 1):
             tasks = prepare_tasks(
                 git_source(self.root, at="HEAD", base=None, head=None), specs,
             )
@@ -978,8 +979,8 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
             "model": "gpt-6.3-astra", "base": "HEAD", "head": "HEAD",
             "attachments": [f"notes.txt={attachment}"],
         }
-        with patch("babojubus.task_snapshot.MAX_TASK_BYTES", cap), \
-                patch("babojubus.task_snapshot.MAX_ARTIFACT_BYTES", 100):
+        with patch("babojubus.core.task_snapshot.MAX_TASK_BYTES", cap), \
+                patch("babojubus.core.task_snapshot.MAX_ARTIFACT_BYTES", 100):
             baseline = prepare_task(*arguments, **options)
             baseline_size = len(encoded(task_wire_payload(baseline)).encode("utf-8"))
             room = cap - baseline_size
@@ -1217,7 +1218,7 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         self.git("commit", "-qam", "head")
         request = self.root / "request.md"
         request.write_text("Review.")
-        from babojubus import bounded_capture
+        from babojubus.prepare import bounded_capture
 
         run_git = bounded_capture.run
         for corruption in ("prefix", "mode", "id", "status", "duplicate", "missing", "framing"):
@@ -1243,7 +1244,7 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
                         stdout = b"" if corruption == "missing" else record + boundary + b"\0" + patch
                     return code, stdout, stderr
 
-                with patch("babojubus.bounded_capture.run", side_effect=run):
+                with patch("babojubus.prepare.bounded_capture.run", side_effect=run):
                     with self.assertRaisesRegex(ValueError, "^Git diff did not match the selected regular files\\.$"):
                         prepare_task(
                             self.root, "Example", request, ["selected"], model="gpt-6.3-astra",

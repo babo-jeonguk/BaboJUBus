@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from unittest.mock import patch
 
-from babojubus import config
+from babojubus.core import config
 
 
 OVERRIDE_HINT = "Pass --config PATH or set BABOJUBUS_CONFIG."

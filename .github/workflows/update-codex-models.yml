@@ -152,7 +152,7 @@ jobs:
           fi
           python - <<'PY'
           from pathlib import Path
-          from babojubus.model_catalog import (
+          from babojubus.core.model_catalog import (
               load_bundled_catalog,
               parse_model_catalog,
               read_bounded_file,

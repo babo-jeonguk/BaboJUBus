@@ -16,21 +16,21 @@ import uvicorn
 from starlette.applications import Starlette
 from starlette.routing import Mount
 
-from . import hub_instance
-from ._destination import Remote, Standalone
-from ._dispatch_target import bind_dispatch_target, require_standalone
-from ._dispatcher_contract import DispatcherOperations
-from ._hub_nodes import HubNodes
-from ._hub_operator import require_hub_operator
-from ._storage import _Store, open_hub
-from ._subscriptions import EventSubscriptions
-from .config import Config
-from .dispatcher import Dispatcher
-from .doorbell import Doorbell
-from .errors import BridgeError, BridgeRejection
-from .hub_delivery import HubDelivery
-from .queue import Queue
-from .server import HubASGIErrorShield, hub_node_routes, hub_work_routes, worker_server
+from .hub import hub_instance
+from .dispatch._destination import Remote, Standalone
+from .dispatch._dispatch_target import bind_dispatch_target, require_standalone
+from .dispatch._dispatcher_contract import DispatcherOperations
+from .hub._hub_nodes import HubNodes
+from .hub._hub_operator import require_hub_operator
+from .storage._storage import _Store, open_hub
+from .notify._subscriptions import EventSubscriptions
+from .core.config import Config
+from .dispatch.dispatcher import Dispatcher
+from .notify.doorbell import Doorbell
+from .core.errors import BridgeError, BridgeRejection
+from .notify.hub_delivery import HubDelivery
+from .queue.queue import Queue
+from .hub.server import HubASGIErrorShield, hub_node_routes, hub_work_routes, worker_server
 
 
 def _local_parts(config: Config, *, database: str | None = None):
@@ -48,7 +48,7 @@ def select_dispatcher(
     """Select once: pinned remote HTTPS client or the local standalone adapter."""
     target = bind_dispatch_target(config, config_path, expected_destination)
     if isinstance(target, Remote):
-        from ._remote_dispatcher import RemoteDispatcher
+        from .dispatch._remote_dispatcher import RemoteDispatcher
         return RemoteDispatcher(config, config_path, target)
     store, queue, events, clock = _local_parts(config, database=target.database)
     doorbell = Doorbell(store, config, clock=clock, events=events)

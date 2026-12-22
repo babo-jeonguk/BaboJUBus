@@ -23,18 +23,20 @@ from mcp.server.auth.provider import AccessToken
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 
-from babojubus._delivery import Notice, Outcome
-from babojubus._identity import authenticated_worker
-from babojubus._storage import STORAGE_APPLICATION_ID, _Store
-from babojubus.config import Config
-from babojubus.errors import BridgeRejection
-from babojubus.mcp_events import (
+from babojubus.core._delivery import Notice, Outcome
+from babojubus.hub import mcp_events
+from babojubus.hub._identity import authenticated_worker
+from babojubus.notify import _subscriptions
+from babojubus.storage._storage import STORAGE_APPLICATION_ID, _Store
+from babojubus.core.config import Config
+from babojubus.core.errors import BridgeRejection
+from babojubus.hub.mcp_events import (
     EVENT, EVENT_DEFINITION, CallbackError, EventRequests, EventSubscriptions, EventsMCPServer, PreparedEvent,
     PublicHTTPSConnection, Subscription, event_time, post_callback,
 )
-from babojubus.queue import Queue
-from babojubus._encoding import encoded
-from babojubus.server import worker_server
+from babojubus.queue.queue import Queue
+from babojubus.core._encoding import encoded
+from babojubus.hub.server import worker_server
 
 
 URL = "https://receiver.example.com/callback"
@@ -114,6 +116,12 @@ async def during_reserved_write(database, operation, *, writes):
         release.set()
         if not await holder:
             raise AssertionError("The writer released on its external safety timeout")
+
+
+class LogChannelTests(unittest.TestCase):
+    def test_log_names_do_not_follow_the_folders(self):
+        self.assertEqual(mcp_events.logger.name, "babojubus.mcp_events")
+        self.assertEqual(_subscriptions.logger.name, "babojubus._subscriptions")
 
 
 class EventSubscriptionsTests(unittest.IsolatedAsyncioTestCase):
@@ -741,9 +749,9 @@ class EventSubscriptionsTests(unittest.IsolatedAsyncioTestCase):
                     closing(peer_a), closing(peer_b),
                     closing(Candidate(fileno=client_a.detach())) as a,
                     closing(Candidate(fileno=client_b.detach())) as b,
-                    patch("babojubus._webhook.time") as clock,
-                    patch("babojubus._webhook.socket.getaddrinfo", side_effect=resolve) as dns,
-                    patch("babojubus._webhook.socket.socket", side_effect=[
+                    patch("babojubus.notify._webhook.time") as clock,
+                    patch("babojubus.notify._webhook.socket.getaddrinfo", side_effect=resolve) as dns,
+                    patch("babojubus.notify._webhook.socket.socket", side_effect=[
                         OSError(errno.EAFNOSUPPORT, "unsupported family"), raw_failure, a, b,
                     ]) as create,
                     patch.object(ssl.SSLContext, "_wrap_socket", new=lambda ctx, *args, **kw: wrap(*args, **kw)),
@@ -810,8 +818,8 @@ class EventSubscriptionsTests(unittest.IsolatedAsyncioTestCase):
         with (
             closing(peer),
             closing(Candidate(fileno=client.detach())) as sock,
-            patch("babojubus._webhook.socket.getaddrinfo", return_value=[ipv6]) as dns,
-            patch("babojubus._webhook.socket.socket", return_value=sock),
+            patch("babojubus.notify._webhook.socket.getaddrinfo", return_value=[ipv6]) as dns,
+            patch("babojubus.notify._webhook.socket.socket", return_value=sock),
             patch.object(ssl.SSLContext, "_wrap_socket", new=lambda ctx, *args, **kw: wrap(*args, **kw)),
         ):
             status, body = post_callback(
@@ -828,16 +836,16 @@ class EventSubscriptionsTests(unittest.IsolatedAsyncioTestCase):
         for ip in ("127.0.0.1", "224.0.0.1", "240.0.0.1"):
             private = (*public[:4], (ip, 443))
             with (
-                patch("babojubus._webhook.socket.getaddrinfo", return_value=[public, private]),
-                patch("babojubus._webhook.socket.socket") as create_socket,
+                patch("babojubus.notify._webhook.socket.getaddrinfo", return_value=[public, private]),
+                patch("babojubus.notify._webhook.socket.socket") as create_socket,
                 self.assertRaisesRegex(ValueError, "public IP"),
             ):
                 post_callback(URL, "sub", "event", {}, (KEY,))
             create_socket.assert_not_called()
         with (
-            patch("babojubus._webhook.socket.getaddrinfo", return_value=[public]),
-            patch("babojubus._webhook.socket.socket") as create_socket,
-            patch("babojubus._webhook.time") as clock,
+            patch("babojubus.notify._webhook.socket.getaddrinfo", return_value=[public]),
+            patch("babojubus.notify._webhook.socket.socket") as create_socket,
+            patch("babojubus.notify._webhook.time") as clock,
         ):
             clock.monotonic.side_effect = [10, 10.1, 15.1]
             with self.assertRaises(TimeoutError):
@@ -1066,8 +1074,8 @@ class EventSubscriptionsTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(PublicHTTPSConnection, "request", new=request),
             patch.object(PublicHTTPSConnection, "getresponse", return_value=response),
-            patch("babojubus._webhook.socket.getaddrinfo", return_value=[public]) as resolve,
-            patch("babojubus._webhook.socket.socket") as create_socket,
+            patch("babojubus.notify._webhook.socket.getaddrinfo", return_value=[public]) as resolve,
+            patch("babojubus.notify._webhook.socket.socket") as create_socket,
             patch.object(ssl.SSLContext, "wrap_socket"),
         ):
             response.read.side_effect = challenge
@@ -1213,7 +1221,7 @@ class EventSubscriptionsTests(unittest.IsolatedAsyncioTestCase):
             None,
             AccessToken(token="token", client_id="dot", subject=None, scopes=[]),
         ):
-            with self.subTest(token=token), patch("babojubus._identity.get_access_token", return_value=token), \
+            with self.subTest(token=token), patch("babojubus.hub._identity.get_access_token", return_value=token), \
                     self.assertRaisesRegex(BridgeRejection, "Worker authentication required."):
                 authenticated_worker()
 
@@ -1244,7 +1252,7 @@ class EventSubscriptionsTests(unittest.IsolatedAsyncioTestCase):
             })
 
             with patch(
-                "babojubus.mcp_events.authenticated_worker",
+                "babojubus.hub.mcp_events.authenticated_worker",
                 side_effect=BridgeRejection("Worker authentication required."),
             ), patch.object(self.events, "subscribe") as subscribe:
                 unauthenticated = await http.post("/mcp", headers=headers, json=payload)

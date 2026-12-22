@@ -20,6 +20,8 @@ Keep each rule in one public guide and link to it from the others. Split long ex
 
 ## Module dependencies
 
+Put each module in the folder that owns its job. From the bottom up they are `core` (shared contracts), `storage`, `notify`, `queue`, `dispatch` (destinations, profiles and Dispatchers), `prepare`, `hub` (servers and node access) and `maintenance`. Besides its own modules, a folder imports only the lower folders listed for it in `FOLDER_IMPORTS`. The package root keeps the modules that assemble and start the product.
+
 Imports inside `babojubus` form no cycles, and lower modules never reach the ones that assemble them. `tests/test_import_boundaries.py` checks imports in every scope, including local and type-only ones, and rejects dynamic imports. From `importlib` take only `resources` or `metadata`, as in `from importlib import resources` or `from importlib.resources import files`. Keep `__init__.py` empty apart from comments and a docstring, and import each name from the module that owns it. When it fails, move the shared rule to the module that owns it. Change a listed rule only for a real second user, and say why in the commit.
 
 Test through a module's interface. Pass a scripted work call to `RemoteDispatcher` for decoded Hub replies, and keep the HTTPS tests for identity, TLS and transport failures.

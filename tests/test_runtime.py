@@ -13,18 +13,18 @@ from mcp import Client, StdioServerParameters
 
 from babojubus import runtime
 from babojubus.__main__ import main
-from babojubus._storage import _Store
-from babojubus.config import Config
-from babojubus._dispatcher_contract import BatchSubmission, ChangeDelivery
-from babojubus._delivery import Channel, DeliveryReceipt
-from babojubus.errors import BridgeError, BridgeRejection
-from babojubus.manifest import create_manifest
-from babojubus._dispatch_target import standalone_destination
-from babojubus._batch_admission import AdmittedBatch, admit_batch
-from babojubus._hub_operator import write_protected_output
-from babojubus._hub_status import BatchStatus
-from babojubus._task_outcome import Instruction
-from babojubus.task_snapshot import Task
+from babojubus.storage._storage import _Store
+from babojubus.core.config import Config
+from babojubus.dispatch._dispatcher_contract import BatchSubmission, ChangeDelivery
+from babojubus.core._delivery import Channel, DeliveryReceipt
+from babojubus.core.errors import BridgeError, BridgeRejection
+from babojubus.prepare.manifest import create_manifest
+from babojubus.dispatch._dispatch_target import standalone_destination
+from babojubus.core._batch_admission import AdmittedBatch, admit_batch
+from babojubus.hub._hub_operator import write_protected_output
+from babojubus.core._hub_status import BatchStatus
+from babojubus.core._task_outcome import Instruction
+from babojubus.core.task_snapshot import Task
 
 
 @unittest.skipUnless(os.name == "posix", "Protected outputs require POSIX permissions")
@@ -270,7 +270,7 @@ class RuntimeSelectionTests(RuntimeFixture, unittest.TestCase):
         config = Config.load(config_path)
         expected = standalone_destination(str(config_path), config)
         with patch(
-            "babojubus.dispatcher.standalone_destination",
+            "babojubus.dispatch.dispatcher.standalone_destination",
             side_effect=AssertionError("re-resolved standalone destination"),
         ):
             dispatcher = runtime.select_dispatcher(

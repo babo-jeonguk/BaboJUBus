@@ -1,18 +1,22 @@
+import ast
 import hashlib
+import importlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from pydantic import ValidationError
 
-from babojubus import model_catalog
-from babojubus.model_catalog import (
+from babojubus.core import model_catalog
+from babojubus.core.model_catalog import (
     MAX_CATALOG_BYTES,
     CatalogSource,
     ModelCatalog,
@@ -33,6 +37,7 @@ from babojubus.model_catalog import (
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = REPO_ROOT / "scripts" / "update_codex_models.py"
+UPDATE_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "update-codex-models.yml"
 UPSTREAM_FIXTURE = REPO_ROOT / "tests" / "fixtures" / "codex_models_upstream_fixture.json"
 
 
@@ -179,7 +184,7 @@ class ModelCatalogTests(unittest.TestCase):
         ):
             with self.subTest(data=data), self.assertRaisesRegex(ValueError, message):
                 parse_model_catalog(data)
-        with patch("babojubus.model_catalog.MAX_CATALOG_BYTES", 10), \
+        with patch("babojubus.core.model_catalog.MAX_CATALOG_BYTES", 10), \
                 self.assertRaisesRegex(ValueError, "allowed size"):
             parse_model_catalog(b"x" * 11)
         with self.assertRaisesRegex(ValueError, "duplicate JSON key"):
@@ -224,10 +229,10 @@ class ModelCatalogTests(unittest.TestCase):
                 normalize_codex_catalog(bad, codex_version="9.9.9")
 
         with self.assertRaisesRegex(ValueError, "missing or unreadable"):
-            with patch("babojubus.model_catalog._bundled_catalog_bytes", side_effect=OSError):
+            with patch("babojubus.core.model_catalog._bundled_catalog_bytes", side_effect=OSError):
                 load_bundled_catalog()
         with self.assertRaisesRegex(ValueError, "bundled Codex model catalog is invalid"):
-            with patch("babojubus.model_catalog._bundled_catalog_bytes", return_value=b"not json"):
+            with patch("babojubus.core.model_catalog._bundled_catalog_bytes", return_value=b"not json"):
                 load_bundled_catalog()
         class Resource:
             def joinpath(self, name):
@@ -239,8 +244,8 @@ class ModelCatalogTests(unittest.TestCase):
                 return io.BytesIO(b"x" * 11)
 
         resource = Resource()
-        with patch("babojubus.model_catalog.files", return_value=resource), \
-                patch("babojubus.model_catalog.MAX_CATALOG_BYTES", 10), \
+        with patch("babojubus.core.model_catalog.files", return_value=resource), \
+                patch("babojubus.core.model_catalog.MAX_CATALOG_BYTES", 10), \
                 self.assertRaisesRegex(ValueError, "allowed size of 10 bytes"):
             load_bundled_catalog()
         self.assertEqual(resource.mode, "rb")
@@ -313,7 +318,7 @@ class ModelCatalogTests(unittest.TestCase):
             path.write_bytes(b"x" * 100)
             with self.assertRaisesRegex(ValueError, "allowed size of 10 bytes"):
                 read_bounded_file(path, limit=10)
-        with patch("babojubus.model_catalog.MAX_CATALOG_BYTES", 10), \
+        with patch("babojubus.core.model_catalog.MAX_CATALOG_BYTES", 10), \
                 self.assertRaisesRegex(ValueError, "allowed size of 10 bytes"):
             read_bounded_stream(TrackingStream(b"x" * 11))
         self.assertGreater(MAX_CATALOG_BYTES, 10)
@@ -377,6 +382,22 @@ class ModelCatalogTests(unittest.TestCase):
             )
             self.assertEqual(bad_input.returncode, 2)
             self.assertEqual(out_path.read_bytes(), initial)
+
+    def test_update_workflow_imports_names_that_exist(self):
+        # Pull requests do not run this workflow, so a stale import would only fail after merging.
+        _, publish = UPDATE_WORKFLOW.read_text(encoding="utf-8").split("\n  publish:\n")
+        script, = re.findall(r"^ *python - <<'PY'\n(.*?)\n *PY$", publish, re.S | re.M)
+        imported = set()
+        for node in ast.walk(ast.parse(textwrap.dedent(script))):
+            if isinstance(node, ast.Import):
+                imported.update((alias.name, None) for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                imported.update((node.module, alias.name) for alias in node.names)
+        self.assertIn(("babojubus.core.model_catalog", "parse_model_catalog"), imported)
+        for module, name in imported:
+            with self.subTest(module=module, name=name):
+                loaded = importlib.import_module(module)
+                self.assertTrue(name is None or hasattr(loaded, name))
 
     def test_profile_catalog_effort_tokens_are_bounded_not_enums(self):
         self.assertEqual(

@@ -16,19 +16,19 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from mcp import Client, StdioServerParameters
 
-from babojubus import _notifications
-from babojubus._storage import _Store
-from babojubus.config import Config
-from babojubus.dispatcher import Dispatcher
-from babojubus.doorbell import Doorbell
-from babojubus.errors import BridgeError, BridgeRejection, PublicBridgeError
-from babojubus.mcp_events import EventSubscriptions
-from babojubus.queue import Queue
-from babojubus._batch_admission import validate_batch_submission
-from babojubus._task_outcome import Result
-from babojubus.task_snapshot import LEGACY_TASK_ERROR, Task
+from babojubus.notify import _notifications
+from babojubus.storage._storage import _Store
+from babojubus.core.config import Config
+from babojubus.dispatch.dispatcher import Dispatcher
+from babojubus.notify.doorbell import Doorbell
+from babojubus.core.errors import BridgeError, BridgeRejection, PublicBridgeError
+from babojubus.hub.mcp_events import EventSubscriptions
+from babojubus.queue.queue import Queue
+from babojubus.core._batch_admission import validate_batch_submission
+from babojubus.core._task_outcome import Result
+from babojubus.core.task_snapshot import LEGACY_TASK_ERROR, Task
 from test_doorbell import INBOX, PASSWORD_ENV, SENDER, TASK, ScriptedSMTPFactory
-from babojubus.server import bridge_call, dispatcher_server
+from babojubus.hub.server import bridge_call, dispatcher_server
 from test_mcp_events import URL, ScriptedCallback, during_reserved_write, signing_secret
 
 
@@ -177,7 +177,7 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
             await self.dispatcher.ring_doorbell("batch", "dot", "ring")
 
     async def test_task_and_admitted_submission_reject_destination_before_storage(self):
-        from babojubus._batch_admission import admit_batch
+        from babojubus.core._batch_admission import admit_batch
 
         admitted = admit_batch("batch", [TASK])
         with patch.object(self.store, "transaction", wraps=self.store.transaction) as transaction, \
@@ -201,7 +201,7 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(db.execute(f"SELECT COUNT(*) FROM {table}").fetchone(), (0,))
 
     async def test_concurrent_task_and_admitted_submissions_reuse_pending_notification(self):
-        from babojubus._batch_admission import admit_batch
+        from babojubus.core._batch_admission import admit_batch
 
         admitted = admit_batch("batch", [TASK])
         with patch.object(self.dispatcher.doorbell, "deliver", new_callable=AsyncMock) as deliver:
@@ -617,7 +617,7 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
             now += seconds
 
         fake_time = SimpleNamespace(monotonic=lambda: now, sleep=Mock(side_effect=sleep))
-        with patch("babojubus.dispatcher.time", fake_time):
+        with patch("babojubus.dispatch.dispatcher.time", fake_time):
             queued = self.dispatcher.batch_status("batch")
             fake_time.sleep.assert_not_called()
             self.assertEqual(self.dispatcher.batch_status("batch", wait=5), queued)
@@ -651,7 +651,7 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
             self.queue.submit("dot", claim["task_id"], claim["claim_token"], claim["revision"], BLOCKED)
 
         fake_time = SimpleNamespace(monotonic=Mock(side_effect=[0, 0, 2]), sleep=Mock(side_effect=finish))
-        with patch("babojubus.dispatcher.time", fake_time):
+        with patch("babojubus.dispatch.dispatcher.time", fake_time):
             status = self.dispatcher.batch_status("batch", wait=10)
             fake_time.sleep.assert_called_once_with(2)
             self.assertEqual([task["state"] for task in status["tasks"]], ["completed", "unverified", "blocked"])

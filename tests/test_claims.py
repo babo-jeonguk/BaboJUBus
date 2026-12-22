@@ -12,14 +12,14 @@ from unittest.mock import Mock, patch
 
 from pydantic import ValidationError
 
-from babojubus._encoding import encoded
-from babojubus._storage import _Store
-from babojubus.errors import BridgeRejection
-from babojubus.prepare_inputs import TaskSpec
-from babojubus.queue import Queue, _stored_task
-from babojubus._batch_admission import TaskAdmissionError, admit_submitted_tasks, admit_task_documents
-from babojubus._task_outcome import Result
-from babojubus.task_snapshot import DIFF_ARTIFACT, LEGACY_TASK_ERROR, Task, build_task, parse_task_json, task_wire_payload
+from babojubus.core._encoding import encoded
+from babojubus.storage._storage import _Store
+from babojubus.core.errors import BridgeRejection
+from babojubus.prepare.prepare_inputs import TaskSpec
+from babojubus.queue.queue import Queue, _stored_task
+from babojubus.core._batch_admission import TaskAdmissionError, admit_submitted_tasks, admit_task_documents
+from babojubus.core._task_outcome import Result
+from babojubus.core.task_snapshot import DIFF_ARTIFACT, LEGACY_TASK_ERROR, Task, build_task, parse_task_json, task_wire_payload
 from test_doorbell import TASK
 
 
@@ -165,7 +165,7 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(after["progress"])
 
     def test_task_artifact_budget_checks_incremental_utf8_bytes(self):
-        with patch("babojubus.task_snapshot.MAX_ARTIFACT_BYTES", 10):
+        with patch("babojubus.core.task_snapshot.MAX_ARTIFACT_BYTES", 10):
             with self.assertRaisesRegex(ValueError, "within 512 KiB"):
                 Task(task_version=2, project="Example", instruction="Review.", model="m",
                      effort="high", allowed_paths=["a"], artifacts={"a": "é" * 6})
@@ -210,7 +210,7 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
         task = TASK.model_copy(update={"indexed": True})
         claim = self.claim_one(task=task)
         task_id, token = claim["task_id"], claim["claim_token"]
-        with patch("babojubus.queue._stored_task", wraps=_stored_task) as stored:
+        with patch("babojubus.queue.queue._stored_task", wraps=_stored_task) as stored:
             self.queue.get_task("dot", task_id, token)
             self.assertEqual(stored.call_count, 1)
             stored.reset_mock()
@@ -228,8 +228,8 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
             task_version=2, project="Example", instruction="Review.", model="m", effort="high",
             allowed_paths=["a.txt"], artifacts={"a.txt": "hé😀"}, indexed=True,
         )
-        with patch("babojubus.task_snapshot.task_wire_payload", wraps=task_wire_payload) as serialize, \
-                patch("babojubus.task_snapshot.encoded", wraps=encoded) as encode:
+        with patch("babojubus.core.task_snapshot.task_wire_payload", wraps=task_wire_payload) as serialize, \
+                patch("babojubus.core.task_snapshot.encoded", wraps=encoded) as encode:
             self.queue.enqueue("indexed-count", "dot", [task], "none")
             self.assertEqual((serialize.call_count, encode.call_count), (1, 1))
             serialize.reset_mock()
@@ -252,8 +252,8 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
             "effort": "high", "allowed_paths": ["a.txt"], "artifacts": {"a.txt": "hé😀"},
             "indexed": True,
         }
-        with patch("babojubus.task_snapshot.task_wire_payload", wraps=task_wire_payload) as serialize, \
-                patch("babojubus.task_snapshot.encoded", wraps=encoded) as encode:
+        with patch("babojubus.core.task_snapshot.task_wire_payload", wraps=task_wire_payload) as serialize, \
+                patch("babojubus.core.task_snapshot.encoded", wraps=encoded) as encode:
             task = Task(**fields)
             self.assertEqual((serialize.call_count, encode.call_count), (1, 1))
             serialize.reset_mock()
@@ -274,9 +274,9 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
             "effort": "high", "allowed_paths": ["a"],
         }
         oversized = {"a": "x" * 11}
-        with patch("babojubus.task_snapshot.MAX_TASK_BYTES", 10), \
-                patch("babojubus.task_snapshot.task_wire_payload", wraps=task_wire_payload) as serialize, \
-                patch("babojubus.task_snapshot.encoded", wraps=encoded) as encode:
+        with patch("babojubus.core.task_snapshot.MAX_TASK_BYTES", 10), \
+                patch("babojubus.core.task_snapshot.task_wire_payload", wraps=task_wire_payload) as serialize, \
+                patch("babojubus.core.task_snapshot.encoded", wraps=encoded) as encode:
             with self.assertRaisesRegex(ValueError, "Task exceeds the 2 MiB serialized limit."):
                 Task(**fields, artifacts=oversized, indexed=True)
             self.assertEqual((serialize.call_count, encode.call_count), (0, 0))
@@ -287,9 +287,9 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
 
         minimal = Task(**fields, artifacts={"a": "x"}, indexed=True)
         metadata_cap = len(encoded(task_wire_payload(minimal)).encode("utf-8")) - 1
-        with patch("babojubus.task_snapshot.MAX_TASK_BYTES", metadata_cap), \
-                patch("babojubus.task_snapshot.task_wire_payload", wraps=task_wire_payload) as serialize, \
-                patch("babojubus.task_snapshot.encoded", wraps=encoded) as encode:
+        with patch("babojubus.core.task_snapshot.MAX_TASK_BYTES", metadata_cap), \
+                patch("babojubus.core.task_snapshot.task_wire_payload", wraps=task_wire_payload) as serialize, \
+                patch("babojubus.core.task_snapshot.encoded", wraps=encoded) as encode:
             with self.assertRaisesRegex(ValueError, "Task exceeds the 2 MiB serialized limit."):
                 Task(**fields, artifacts={"a": "x"}, indexed=True)
             self.assertEqual((serialize.call_count, encode.call_count), (1, 1))
@@ -297,9 +297,9 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
         baseline = Task(**fields, artifacts={"a": "x" * 20}, indexed=True)
         escaping_cap = len(encoded(task_wire_payload(baseline)).encode("utf-8"))
         self.assertLess(len(b"\x00" * 20), escaping_cap)
-        with patch("babojubus.task_snapshot.MAX_TASK_BYTES", escaping_cap), \
-                patch("babojubus.task_snapshot.task_wire_payload", wraps=task_wire_payload) as serialize, \
-                patch("babojubus.task_snapshot.encoded", wraps=encoded) as encode:
+        with patch("babojubus.core.task_snapshot.MAX_TASK_BYTES", escaping_cap), \
+                patch("babojubus.core.task_snapshot.task_wire_payload", wraps=task_wire_payload) as serialize, \
+                patch("babojubus.core.task_snapshot.encoded", wraps=encoded) as encode:
             with self.assertRaisesRegex(ValueError, "Task exceeds the 2 MiB serialized limit."):
                 Task(**fields, artifacts={"a": "\x00" * 20}, indexed=True)
             self.assertEqual((serialize.call_count, encode.call_count), (1, 1))
@@ -316,8 +316,8 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
         ):
             batch = f"mutated-indexed-{name}"
             with self.subTest(name=name), \
-                    patch("babojubus.task_snapshot.task_wire_payload", wraps=task_wire_payload) as serialize, \
-                    patch("babojubus.task_snapshot.encoded", wraps=encoded) as encode:
+                    patch("babojubus.core.task_snapshot.task_wire_payload", wraps=task_wire_payload) as serialize, \
+                    patch("babojubus.core.task_snapshot.encoded", wraps=encoded) as encode:
                 with self.assertRaisesRegex(ValueError, message):
                     self.queue.enqueue(batch, "dot", [mutated], "none")
                 self.assertEqual((serialize.call_count, encode.call_count), (1, 1))
@@ -325,9 +325,9 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
                 self.queue.status(batch)
         baseline_size = len(encoded(task_wire_payload(base)).encode("utf-8"))
         over_cap = base.model_copy(update={"artifacts": {"a": "\x00" * 2}})
-        with patch("babojubus.task_snapshot.MAX_TASK_BYTES", baseline_size), \
-                patch("babojubus.task_snapshot.task_wire_payload", wraps=task_wire_payload) as serialize, \
-                patch("babojubus.task_snapshot.encoded", wraps=encoded) as encode:
+        with patch("babojubus.core.task_snapshot.MAX_TASK_BYTES", baseline_size), \
+                patch("babojubus.core.task_snapshot.task_wire_payload", wraps=task_wire_payload) as serialize, \
+                patch("babojubus.core.task_snapshot.encoded", wraps=encoded) as encode:
             with self.assertRaisesRegex(ValueError, "2 MiB serialized"):
                 self.queue.enqueue("mutated-indexed-over-cap", "dot", [over_cap], "none")
             self.assertEqual((serialize.call_count, encode.call_count), (1, 1))
@@ -378,7 +378,7 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
             "project": "Example", "instruction": "Review.", "model": "m", "effort": "high",
             "allowed_paths": ["a"],
         }
-        with patch("babojubus.task_snapshot.MAX_ARTIFACT_BYTES", 10):
+        with patch("babojubus.core.task_snapshot.MAX_ARTIFACT_BYTES", 10):
             exact = build_task(**base, artifacts={"a": "é" * 5})
             self.assertIsNone(exact.indexed)
             over = build_task(**base, artifacts={"a": "é" * 6})
@@ -387,7 +387,7 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(forced.indexed, True)
         baseline = build_task(**base, artifacts={"a": "x" * 20}, force_indexed=True)
         cap = len(encoded(task_wire_payload(baseline)).encode("utf-8"))
-        with patch("babojubus.task_snapshot.MAX_TASK_BYTES", cap):
+        with patch("babojubus.core.task_snapshot.MAX_TASK_BYTES", cap):
             exact_cap = build_task(**base, artifacts={"a": "x" * 20}, force_indexed=True)
             self.assertEqual(len(encoded(task_wire_payload(exact_cap)).encode("utf-8")), cap)
             with self.assertRaisesRegex(ValueError, "2 MiB serialized"):
@@ -474,7 +474,7 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.queue.get_task("dot", task_id, token)["lease_until"], 1060)
 
     def test_legacy_nonindexed_reads_survive_above_wire_cap_but_indexed_admission_does_not(self):
-        with patch("babojubus.task_snapshot.MAX_TASK_BYTES", 1000):
+        with patch("babojubus.core.task_snapshot.MAX_TASK_BYTES", 1000):
             legacy = Task(
                 task_version=2, project="Example", instruction="Review.", model="m", effort="high",
                 allowed_paths=["a"], artifacts={"a": "\x00" * 200},
@@ -921,18 +921,18 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
         clock.assert_called_once_with()
 
     def test_claim_and_batch_limits_are_independent_in_both_directions(self):
-        with patch("babojubus._batch_admission.MAX_BATCH_TASKS", 4):
+        with patch("babojubus.core._batch_admission.MAX_BATCH_TASKS", 4):
             for index in range(6):
                 self.queue.enqueue(f"small-{index}", "low", [TASK], "none")
             self.assertEqual(len(self.queue.claim("low", 6)), 6)
-        with patch("babojubus._batch_admission.MAX_BATCH_TASKS", 8):
+        with patch("babojubus.core._batch_admission.MAX_BATCH_TASKS", 8):
             self.queue.enqueue("wide", "high", [TASK] * 7, "none")
             with self.assertRaisesRegex(ValueError, r"^Claim 1–6 tasks at a time\.$"):
                 self.queue.claim("high", 7, "wide")
             self.assertEqual(len(self.queue.claim("high", 6, "wide")), 6)
 
     def test_read_only_lease_observation_leaves_expired_claim_untouched(self):
-        from babojubus._claim_leases import ClaimLeases
+        from babojubus.storage._claim_leases import ClaimLeases
 
         claim = self.claim_one()
         self.now = claim["lease_until"]
@@ -995,7 +995,7 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsInstance(caught.exception.cause, (ValueError, UnicodeError))
 
         with patch(
-            "babojubus._batch_admission.freeze_task",
+            "babojubus.core._batch_admission.freeze_task",
             side_effect=BridgeRejection("Task payload exceeds the 2 MiB serialized limit."),
         ):
             with self.assertRaises(TaskAdmissionError) as caught:

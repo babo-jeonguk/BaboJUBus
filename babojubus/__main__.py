@@ -7,30 +7,31 @@ import sys
 from pathlib import Path
 from typing import get_args
 
-from . import _hub_operator, approved_submit
-from . import remote as remote_client
+from .hub import _hub_operator
+from . import approved_submit
+from .dispatch import remote as remote_client
 from . import runtime
-from ._batch_admission import (
+from .core._batch_admission import (
     AdmittedBatch,
     TaskAdmissionError,
     admit_batch,
     admit_task_documents,
     validate_batch_identity,
 )
-from ._delivery import Channel
-from ._dispatch_target import cli_expected_destination
-from ._dispatcher_contract import DispatcherOperations
-from ._encoding import MAX_TASK_BYTES
-from .config import Config, resolve_config_path
+from .core._delivery import Channel
+from .dispatch._dispatch_target import cli_expected_destination
+from .dispatch._dispatcher_contract import DispatcherOperations
+from .core._encoding import MAX_TASK_BYTES
+from .core.config import Config, resolve_config_path
 from .doctor import diagnose, render_text
-from .errors import BridgeError
-from .manifest import create_manifest
-from .model_catalog import load_bundled_catalog, visible_models
-from .prepare import prepare_tasks, require_private_workspace, save_workspace
-from .prepare_inputs import git_source, load_task_specs, selector_fields, single_spec
-from .profiles import resolve_profiles
-from .server import dispatcher_server
-from .task_snapshot import Task, parse_task_json
+from .core.errors import BridgeError
+from .prepare.manifest import create_manifest
+from .core.model_catalog import load_bundled_catalog, visible_models
+from .prepare.prepare import prepare_tasks, require_private_workspace, save_workspace
+from .prepare.prepare_inputs import git_source, load_task_specs, selector_fields, single_spec
+from .dispatch.profiles import resolve_profiles
+from .hub.server import dispatcher_server
+from .core.task_snapshot import Task, parse_task_json
 
 
 _WIRE_CHUNK_BYTES = 64 * 1024
@@ -292,7 +293,7 @@ def main():
         if args.command == "hub":
             config_path = Path(resolve_config_path(args.config))
             if args.hub_command in ("backup", "restore", "migrate-standalone"):
-                from . import hub_maintenance
+                from .maintenance import hub_maintenance
                 if args.hub_command == "backup":
                     report = hub_maintenance.backup(
                         config_path, args.out, config_out=args.config_out, stopped=args.stopped,

@@ -10,13 +10,14 @@ from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
 from babojubus import __main__ as cli
-from babojubus import approved_submit, remote, runtime
-from babojubus._node_protocol import PROTOCOL_VERSION
-from babojubus.config import Config
-from babojubus.errors import BridgeError
-from babojubus.manifest import create_manifest
-from babojubus._dispatch_target import standalone_destination
-from babojubus.task_snapshot import Task
+from babojubus import approved_submit, runtime
+from babojubus.dispatch import remote
+from babojubus.core._node_protocol import PROTOCOL_VERSION
+from babojubus.core.config import Config
+from babojubus.core.errors import BridgeError
+from babojubus.prepare.manifest import create_manifest
+from babojubus.dispatch._dispatch_target import standalone_destination
+from babojubus.core.task_snapshot import Task
 
 
 def _task(index: int, **overrides) -> Task:
@@ -164,7 +165,7 @@ class ApprovedSubmitTests(unittest.TestCase):
                 patch.object(runtime, "Doorbell", side_effect=AssertionError("Built doorbell")), \
                 patch.object(cli.Config, "load", side_effect=AssertionError("Used unverified config read")), \
                 patch.object(remote, "work_call", side_effect=AssertionError("Called Hub")), \
-                patch("babojubus.remote.httpx.Client", side_effect=AssertionError("Opened HTTP client")):
+                patch("babojubus.dispatch.remote.httpx.Client", side_effect=AssertionError("Opened HTTP client")):
             code, out, err = self.run_cli(
                 "submit", "batch", "--worker", "dot", "--channel", "none",
                 "--cli", self.cli_path, "--work", self.work,
@@ -352,7 +353,7 @@ class ApprovedSubmitTests(unittest.TestCase):
         )
         with patch.object(remote, "work_call", side_effect=AssertionError("Contacted Hub")), \
                 patch.object(runtime, "_Store", side_effect=AssertionError("Opened queue")), \
-                patch("babojubus.remote.httpx.Client", side_effect=AssertionError("Opened HTTP client")):
+                patch("babojubus.dispatch.remote.httpx.Client", side_effect=AssertionError("Opened HTTP client")):
             with self.assertRaises(BridgeError) as error:
                 asyncio.run(verified.send())
         self.assertEqual(error.exception.code, "REMOTE_DESTINATION_MISMATCH")
@@ -376,7 +377,7 @@ class ApprovedSubmitTests(unittest.TestCase):
         created = self.create()
         verified = self.verify(created["sha256"])
         batch_send = AsyncMock(return_value={"batch_id": "batch"})
-        with patch("babojubus._remote_dispatcher.RemoteDispatcher.batch_send", batch_send), \
+        with patch("babojubus.dispatch._remote_dispatcher.RemoteDispatcher.batch_send", batch_send), \
                 patch.object(runtime, "_Store", side_effect=AssertionError("Opened queue")), \
                 patch.object(remote, "work_call", side_effect=AssertionError("Contacted Hub")):
             result = asyncio.run(verified.send())

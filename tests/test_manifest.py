@@ -16,18 +16,18 @@ from mcp import Client
 
 from babojubus import __main__ as cli
 from babojubus import runtime
-from babojubus.config import MAX_CONFIG_BYTES, Config
-from babojubus.dispatcher import Dispatcher
-from babojubus.manifest import (
+from babojubus.core.config import MAX_CONFIG_BYTES, Config
+from babojubus.dispatch.dispatcher import Dispatcher
+from babojubus.prepare.manifest import (
     MANIFEST_NAME,
     MAX_MANIFEST_BYTES,
     MAX_TASK_BYTES,
     create_manifest,
     load_approved_manifest,
 )
-from babojubus._dispatch_target import standalone_destination
-from babojubus.task_snapshot import Task
-from babojubus.server import dispatcher_server
+from babojubus.dispatch._dispatch_target import standalone_destination
+from babojubus.core.task_snapshot import Task
+from babojubus.hub.server import dispatcher_server
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -167,8 +167,8 @@ class ManifestTests(unittest.TestCase):
             fields[stat.ST_UID] = os.geteuid() + 1
             return os.stat_result(fields)
 
-        with patch("babojubus.private_workspace.os.fstat", side_effect=different_opened_owner), \
-                patch("babojubus.private_workspace.os.read", side_effect=AssertionError("Read unowned task bytes")):
+        with patch("babojubus.prepare.private_workspace.os.fstat", side_effect=different_opened_owner), \
+                patch("babojubus.prepare.private_workspace.os.read", side_effect=AssertionError("Read unowned task bytes")):
             with self.assertRaisesRegex(ValueError, "Task file must be owned by the current user"):
                 self.create()
         descriptor, = descriptors
@@ -188,7 +188,7 @@ class ManifestTests(unittest.TestCase):
             descriptors.append(descriptor)
             raise OSError("manifest chmod failed")
 
-        with patch("babojubus.private_workspace.os.fchmod", side_effect=fail_chmod):
+        with patch("babojubus.prepare.private_workspace.os.fchmod", side_effect=fail_chmod):
             with self.assertRaisesRegex(OSError, "manifest chmod failed"):
                 self.create()
         descriptor, = descriptors
@@ -213,7 +213,7 @@ class ManifestTests(unittest.TestCase):
                 link, cli=str(self.cli), config=str(self.config), batch_id="batch-2",
                 worker="personal-dot", channel="none", tasks=self.task_paths,
             )
-        with patch("babojubus.manifest.POSIX", False):
+        with patch("babojubus.prepare.manifest.POSIX", False):
             with self.assertRaisesRegex(ValueError, "only supported on POSIX"):
                 self.load(created["sha256"])
 
@@ -366,7 +366,7 @@ class ManifestTests(unittest.TestCase):
         stderr = io.StringIO()
         with patch.object(sys, "argv", argv), redirect_stdout(io.StringIO()), \
                 redirect_stderr(stderr), \
-                patch("babojubus.manifest.load_approved_manifest", side_effect=approve_then_corrupt), \
+                patch("babojubus.prepare.manifest.load_approved_manifest", side_effect=approve_then_corrupt), \
                 patch.object(runtime, "select_dispatcher", side_effect=AssertionError("Selected dispatcher")), \
                 patch.object(runtime, "_Store", side_effect=AssertionError("Opened queue")):
             with self.assertRaises(SystemExit) as exited:
@@ -459,7 +459,7 @@ class ManifestTests(unittest.TestCase):
 
         stdout, stderr = io.StringIO(), io.StringIO()
         with patch.object(sys, "argv", argv), redirect_stdout(stdout), redirect_stderr(stderr), \
-                patch("babojubus.manifest.load_approved_manifest", side_effect=load_then_retarget), \
+                patch("babojubus.prepare.manifest.load_approved_manifest", side_effect=load_then_retarget), \
                 patch.object(runtime, "_Store", side_effect=AssertionError("Opened an unapproved queue")):
             with self.assertRaises(SystemExit) as caught:
                 cli.main()
@@ -751,7 +751,7 @@ class NonPosixManifestTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp) / "work"
             work.mkdir()
-            with patch("babojubus.manifest.POSIX", False):
+            with patch("babojubus.prepare.manifest.POSIX", False):
                 with self.assertRaisesRegex(ValueError, "only supported on POSIX"):
                     create_manifest(
                         work, cli="/missing/cli", config="/missing/config.json",

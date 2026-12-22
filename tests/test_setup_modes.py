@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import patch
 
 from babojubus.__main__ import main
-from babojubus.config import Config
+from babojubus.core.config import Config
 from babojubus.runtime import open_hub_nodes
 
 from tests.test_setup_skill_bundle import JSON_BLOCK_PATTERN, SH_BLOCK_PATTERN

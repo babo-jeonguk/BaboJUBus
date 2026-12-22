@@ -11,8 +11,8 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from babojubus import __main__ as cli
 from babojubus import runtime
-from babojubus.config import resolve_config_path
-from babojubus.task_snapshot import Task
+from babojubus.core.config import resolve_config_path
+from babojubus.core.task_snapshot import Task
 
 
 OVERRIDE_HINT = "Pass --config PATH or set BABOJUBUS_CONFIG."
