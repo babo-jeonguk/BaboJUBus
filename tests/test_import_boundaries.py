@@ -10,44 +10,73 @@ PACKAGE = Path(__file__).resolve().parent.parent / "babojubus"
 _LOADERS = {"importlib", "pkgutil", "runpy"}
 _DATA_MODULES = {"importlib.metadata", "importlib.resources"}  # these only read package data
 
+# Modules at the package root. The ones that belong in a folder leave this list as they move.
+ROOT_MODULES = {
+    "__main__", "_batch_admission", "_claim_leases", "_delivery", "_destination", "_dispatch_target",
+    "_dispatcher_contract", "_encoding", "_hub_nodes", "_hub_operator", "_hub_replay", "_hub_status",
+    "_hub_storage", "_identity", "_image_inspection", "_maintenance_errors", "_maintenance_publication",
+    "_node_protocol", "_notifications", "_offline_migration", "_profile_contract", "_remote_dispatcher",
+    "_retention_policy", "_storage", "_subscriptions", "_task_outcome", "_task_selection", "_webhook",
+    "_wire_rules", "_work_protocol", "approved_submit", "bounded_capture", "bounded_file", "config",
+    "dispatcher", "doctor", "doorbell", "errors", "hub_delivery", "hub_instance", "hub_maintenance",
+    "manifest", "mcp_events", "model_catalog", "prepare", "prepare_inputs", "private_workspace", "profiles",
+    "queue", "remote", "residual_reminder", "runtime", "server", "task_snapshot",
+}
+
+# Folders each folder may import from, besides itself. Lower folders never import higher ones or the root.
+FOLDER_IMPORTS = {
+    "core": set(),
+    "storage": {"core"},
+    "notify": {"core", "storage"},
+    "queue": {"core", "notify", "storage"},
+    "dispatch": {"core", "notify", "queue"},
+    "prepare": {"core", "dispatch"},
+    "hub": {"core", "dispatch", "notify", "queue", "storage"},
+    "maintenance": {"core", "hub", "notify", "storage"},
+}
+
 # Contracts and owners shared by several modules. Each may import only what is listed.
 ALLOWED_IMPORTS = {
     "_batch_admission": {"config", "errors", "task_snapshot"},
     "_delivery": {"_wire_rules"},
-    "_destination": {"_node_protocol", "errors"},
-    "_dispatcher_contract": {
-        "_batch_admission", "_delivery", "_destination", "_hub_status", "_task_outcome", "task_snapshot",
-    },
-    "_maintenance_publication": {"_maintenance_errors"},
     "_node_protocol": set(),
     "_profile_contract": set(),
     "_retention_policy": set(),
     "_task_outcome": {"model_catalog"},
     "_wire_rules": {"_encoding"},
     "_work_protocol": {"_wire_rules"},
+    "_destination": {"_node_protocol", "errors"},
+    "_dispatcher_contract": {
+        "_batch_admission", "_delivery", "_hub_status", "_task_outcome",
+        "task_snapshot", "_destination",
+    },
+    "_maintenance_publication": {"_maintenance_errors"},
 }
 
 _ASSEMBLY = {"__main__", "runtime"}
-_LOCAL_HUB = {"_hub_nodes", "_hub_storage", "_storage", "dispatcher", "doorbell", "queue"}
+_LOCAL_HUB = {
+    "dispatcher", "_hub_nodes", "doorbell", "queue",
+    "_hub_storage", "_storage",
+}
 
 # Modules that must not reach another one, directly or through any chain.
 UNREACHABLE = {
-    "_hub_operator": {*_ASSEMBLY, "_storage", "queue", "server"},
-    "_hub_replay": {"queue"},
-    "_hub_status": {"_notifications", "_storage"},
-    "_image_inspection": {*_ASSEMBLY, "queue", "server"},
-    "_remote_dispatcher": {*_ASSEMBLY, *_LOCAL_HUB},
-    "_storage": {
-        *_ASSEMBLY, "_image_inspection", "_notifications", "_offline_migration", "config",
-        "hub_maintenance", "queue", "server", "task_snapshot",
-    },
     "config": {"_hub_storage", "_storage"},
-    "hub_delivery": {*_ASSEMBLY, "server"},
-    "hub_maintenance": {*_ASSEMBLY, "server"},
-    "prepare": _LOCAL_HUB,
-    "remote": {*_ASSEMBLY, *_LOCAL_HUB, "_dispatch_target", "profiles"},
-    "server": {*_ASSEMBLY, "_remote_dispatcher", "dispatcher", "doorbell"},
+    "_hub_status": {"_notifications", "_storage"},
     "task_snapshot": {*_LOCAL_HUB, "profiles", "remote"},
+    "_remote_dispatcher": {*_ASSEMBLY, *_LOCAL_HUB},
+    "remote": {*_ASSEMBLY, *_LOCAL_HUB, "_dispatch_target", "profiles"},
+    "_hub_operator": {*_ASSEMBLY, "server", "queue", "_storage"},
+    "server": {*_ASSEMBLY, "_remote_dispatcher", "dispatcher", "doorbell"},
+    "_image_inspection": {*_ASSEMBLY, "server", "queue"},
+    "hub_maintenance": {*_ASSEMBLY, "server"},
+    "hub_delivery": {*_ASSEMBLY, "server"},
+    "prepare": _LOCAL_HUB,
+    "_hub_replay": {"queue"},
+    "_storage": {
+        *_ASSEMBLY, "config", "task_snapshot", "server", "_image_inspection",
+        "_offline_migration", "hub_maintenance", "_notifications", "queue",
+    },
 }
 
 
@@ -92,6 +121,8 @@ def package_edges(root: Path) -> dict[str, set[str]]:
                 base = node.module or ""
                 if node.level:
                     parents = package.split(".")
+                    if node.level > len(parents):
+                        raise AssertionError(f"{path.name}:{node.lineno} imports from outside the package.")
                     anchor = ".".join(parents[:len(parents) - node.level + 1])
                     base = f"{anchor}.{base}" if base else anchor
                 names = [f"{base}.{alias.name}" for alias in node.names]
@@ -128,7 +159,7 @@ def reachable(edges: dict[str, set[str]], start: str) -> set[str]:
     found: set[str] = set()
     pending = [start]
     while pending:
-        for target in edges[pending.pop()]:
+        for target in edges.get(pending.pop(), ()):
             if target not in found:
                 found.add(target)
                 pending.append(target)
@@ -144,13 +175,47 @@ def cyclic_components(edges: dict[str, set[str]]) -> set[frozenset[str]]:
     }
 
 
+def split_packages(root: Path) -> tuple[dict[str, set[str]], set[str]]:
+    """Return the edges between modules and the packages, all named relative to the root package."""
+    def local(name: str) -> str:
+        return name.removeprefix(f"{root.name}.")
+
+    packages = {local(_module_name(root, path)) for path in root.rglob("__init__.py")}
+    edges = {local(module): {local(target) for target in targets} for module, targets in package_edges(root).items()}
+    return {module: targets for module, targets in edges.items() if module not in packages}, packages
+
+
+def misplaced_imports(
+    edges: dict[str, set[str]], packages: set[str], folders: dict[str, set[str]], root_modules: set[str],
+) -> list[str]:
+    """List modules outside a known folder and imports that a folder does not allow."""
+    problems = []
+    for module, targets in sorted(edges.items()):
+        folder = module.rpartition(".")[0]
+        if folder not in folders and module not in root_modules:
+            problems.append(f"{module} belongs in a listed folder")
+            continue
+        for target in sorted(targets):
+            target_folder = target.rpartition(".")[0]
+            if target in packages:
+                # An empty package provides no name, so this import is stale or misspelt.
+                problems.append(f"{module} imports only the package {target}")
+            elif folder and target_folder != folder and target_folder not in folders[folder]:
+                problems.append(f"{module} may not import {target}")
+    return problems
+
+
 class CollectorTests(unittest.TestCase):
-    def edges(self, **sources):
+    def package(self, **sources):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())) / "pkg"
         for name, source in {"__init__": "", **sources}.items():
             path = root / f"{name.replace('__in__', '/')}.py"
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(source, encoding="utf-8")
+        return root
+
+    def edges(self, **sources):
+        root = self.package(**sources)
         return {
             module.removeprefix("pkg."): {target.removeprefix("pkg.") for target in targets}
             for module, targets in package_edges(root).items()
@@ -238,27 +303,83 @@ class CollectorTests(unittest.TestCase):
                 self.assertEqual(self.edges(a=source, b="")["a"], set())
 
 
+    def misplaced(self, **sources):
+        folders = {"low": set(), "mid": {"low"}, "high": {"low", "mid"}}
+        packages = {f"{folder}__in____init__": "" for folder in folders}
+        return misplaced_imports(*split_packages(self.package(**packages, **sources)), folders, {"main"})
+
+    def test_folders_import_only_the_folders_listed_for_them(self):
+        self.assertEqual(self.misplaced(
+            main="from .high import top\nfrom .low.mid import name",
+            high__in__top="from . import peer\nfrom ..mid.mid import name\nfrom pkg.low import mid as other",
+            high__in__peer="", mid__in__mid="from ..low import mid", low__in__mid="",
+        ), [])
+        for label, source in {
+            "upper": "from ..high.top import name",
+            "root": "from ..main import name",
+            "local": "def load():\n    from ..high import top",
+            "typing": "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from pkg.high.top import Name",
+        }.items():
+            with self.subTest(form=label):
+                problems = self.misplaced(main="", high__in__top="", mid__in__mid=source)
+                self.assertEqual(problems, [f"mid.mid may not import {'main' if label == 'root' else 'high.top'}"])
+
+    def test_every_module_lives_in_a_listed_folder(self):
+        self.assertEqual(
+            self.misplaced(main="", stray="", new__in____init__="", new__in__leaf=""),
+            ["new.leaf belongs in a listed folder", "stray belongs in a listed folder"],
+        )
+
+    def test_an_import_must_name_a_module_not_only_its_package(self):
+        # An old flat path such as pkg.mid still imports, but resolves to the empty folder.
+        for source in ("from ..low import missing", "from pkg.low import Name", "import pkg.low"):
+            with self.subTest(source=source):
+                self.assertEqual(
+                    self.misplaced(mid__in__mid=source, low__in__mid=""), ["mid.mid imports only the package low"],
+                )
+        for source in ("from ..gone import name", "from pkg.gone.leaf import name"):
+            with self.subTest(source=source):
+                self.assertEqual(self.misplaced(mid__in__mid=source), ["mid.mid imports only the package pkg"])
+
+    def test_a_relative_import_may_not_leave_the_package(self):
+        for name, source in {"a": "from ..b import name", "sub__in__leaf": "from ... import b"}.items():
+            with self.subTest(module=name), self.assertRaisesRegex(AssertionError, "outside the package"):
+                self.edges(**{"sub__in____init__": "", "b": "", name: source})
+
+
 class PackageBoundaryTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.graph = {
-            module.removeprefix("babojubus."): {target.removeprefix("babojubus.") for target in targets}
-            for module, targets in package_edges(PACKAGE).items()
-        }
+        cls.graph, cls.packages = split_packages(PACKAGE)
+
+    def assert_modules(self, names):
+        self.assertLessEqual(names, set(self.graph), "Update the rule for a renamed module.")
 
     def test_there_are_no_import_cycles(self):
         self.assertEqual([sorted(component) for component in cyclic_components(self.graph)], [])
 
+    def test_modules_live_and_import_where_their_folder_allows(self):
+        self.assert_modules(ROOT_MODULES)
+        self.assertEqual(misplaced_imports(self.graph, self.packages, FOLDER_IMPORTS, ROOT_MODULES), [])
+
     def test_shared_owners_import_only_what_is_listed(self):
         for module, allowed in ALLOWED_IMPORTS.items():
             with self.subTest(module=module):
+                self.assert_modules({module, *allowed})
                 self.assertLessEqual(self.graph[module], allowed)
 
     def test_lower_modules_cannot_reach_upper_ones(self):
         for module, forbidden in UNREACHABLE.items():
             with self.subTest(module=module):
-                self.assertLessEqual(forbidden, set(self.graph), "Update the rule for a renamed module.")
+                self.assert_modules({module, *forbidden})
                 self.assertEqual(reachable(self.graph, module) & forbidden, set())
+
+    def test_preparation_never_reaches_the_local_queue(self):
+        # The folder may import dispatch for destinations and profiles, but not its local Dispatcher.
+        for module in self.graph:
+            if module.startswith("prepare."):
+                with self.subTest(module=module):
+                    self.assertEqual(reachable(self.graph, module) & _LOCAL_HUB, set())
 
 
 if __name__ == "__main__":
