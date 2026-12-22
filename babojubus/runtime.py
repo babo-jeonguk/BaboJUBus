@@ -16,12 +16,12 @@ import uvicorn
 from starlette.applications import Starlette
 from starlette.routing import Mount
 
-from . import hub_instance
+from .hub import hub_instance
 from .dispatch._destination import Remote, Standalone
 from .dispatch._dispatch_target import bind_dispatch_target, require_standalone
 from .dispatch._dispatcher_contract import DispatcherOperations
-from ._hub_nodes import HubNodes
-from ._hub_operator import require_hub_operator
+from .hub._hub_nodes import HubNodes
+from .hub._hub_operator import require_hub_operator
 from .storage._storage import _Store, open_hub
 from .notify._subscriptions import EventSubscriptions
 from .core.config import Config
@@ -30,7 +30,7 @@ from .notify.doorbell import Doorbell
 from .core.errors import BridgeError, BridgeRejection
 from .notify.hub_delivery import HubDelivery
 from .queue.queue import Queue
-from .server import HubASGIErrorShield, hub_node_routes, hub_work_routes, worker_server
+from .hub.server import HubASGIErrorShield, hub_node_routes, hub_work_routes, worker_server
 
 
 def _local_parts(config: Config, *, database: str | None = None):

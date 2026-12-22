@@ -9,9 +9,9 @@ from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
-from babojubus import _maintenance_publication as publication
-from babojubus import hub_maintenance
-from babojubus._hub_nodes import HubNodes
+from babojubus.maintenance import _maintenance_publication as publication
+from babojubus.maintenance import hub_maintenance
+from babojubus.hub._hub_nodes import HubNodes
 from babojubus.storage._hub_storage import generate_hub_key
 from babojubus.core._retention_policy import DEFAULT_COMPLETED_RETENTION
 from babojubus.storage._storage import _Store, open_hub

@@ -9,8 +9,8 @@ from unittest.mock import patch
 
 from test_hub_maintenance import ORIGIN, NOW, standalone_config, task, write_private
 
-from babojubus import hub_maintenance
-from babojubus._hub_nodes import HubNodes
+from babojubus.maintenance import hub_maintenance
+from babojubus.hub._hub_nodes import HubNodes
 from babojubus.storage._hub_storage import generate_hub_key
 from babojubus.core._retention_policy import DEFAULT_COMPLETED_RETENTION
 from babojubus.storage._storage import _Store, open_hub
@@ -75,7 +75,7 @@ class MaintenanceInputTests(unittest.TestCase):
 
         backup_dir = self.root / "backup-config-race"
         config_copy = self.root / "config-copy-race.json"
-        with patch("babojubus.hub_maintenance._read_bounded", side_effect=racing_read):
+        with patch("babojubus.maintenance.hub_maintenance._read_bounded", side_effect=racing_read):
             report = hub_maintenance.backup(
                 config_path, backup_dir, config_out=config_copy, stopped=True, clock=self.clock,
             )
@@ -101,7 +101,7 @@ class MaintenanceInputTests(unittest.TestCase):
             return real_read(path, label, limit)
 
         stage = self.root / "restore-config-race"
-        with patch("babojubus.hub_maintenance._read_bounded", side_effect=racing_restore_read):
+        with patch("babojubus.maintenance.hub_maintenance._read_bounded", side_effect=racing_restore_read):
             with self.assertRaises(BridgeError) as caught:
                 hub_maintenance.stage_restore(config_path, clean_backup, stage, clock=self.clock)
         self.assertEqual(caught.exception.code, "MAINTENANCE_CONFIG_MISMATCH")
@@ -194,7 +194,7 @@ class MaintenanceInputTests(unittest.TestCase):
 
         stage = self.root / "restored-image-race"
         with patch(
-            "babojubus.hub_maintenance._validate_hub_snapshot_image",
+            "babojubus.maintenance.hub_maintenance._validate_hub_snapshot_image",
             side_effect=racing_validate,
         ):
             report = hub_maintenance.stage_restore(config_path, backup_a, stage, clock=self.clock)

@@ -24,17 +24,17 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 
 from babojubus.core._delivery import Notice, Outcome
-from babojubus._identity import authenticated_worker
+from babojubus.hub._identity import authenticated_worker
 from babojubus.storage._storage import STORAGE_APPLICATION_ID, _Store
 from babojubus.core.config import Config
 from babojubus.core.errors import BridgeRejection
-from babojubus.mcp_events import (
+from babojubus.hub.mcp_events import (
     EVENT, EVENT_DEFINITION, CallbackError, EventRequests, EventSubscriptions, EventsMCPServer, PreparedEvent,
     PublicHTTPSConnection, Subscription, event_time, post_callback,
 )
 from babojubus.queue.queue import Queue
 from babojubus.core._encoding import encoded
-from babojubus.server import worker_server
+from babojubus.hub.server import worker_server
 
 
 URL = "https://receiver.example.com/callback"
@@ -1213,7 +1213,7 @@ class EventSubscriptionsTests(unittest.IsolatedAsyncioTestCase):
             None,
             AccessToken(token="token", client_id="dot", subject=None, scopes=[]),
         ):
-            with self.subTest(token=token), patch("babojubus._identity.get_access_token", return_value=token), \
+            with self.subTest(token=token), patch("babojubus.hub._identity.get_access_token", return_value=token), \
                     self.assertRaisesRegex(BridgeRejection, "Worker authentication required."):
                 authenticated_worker()
 
@@ -1244,7 +1244,7 @@ class EventSubscriptionsTests(unittest.IsolatedAsyncioTestCase):
             })
 
             with patch(
-                "babojubus.mcp_events.authenticated_worker",
+                "babojubus.hub.mcp_events.authenticated_worker",
                 side_effect=BridgeRejection("Worker authentication required."),
             ), patch.object(self.events, "subscribe") as subscribe:
                 unauthenticated = await http.post("/mcp", headers=headers, json=payload)

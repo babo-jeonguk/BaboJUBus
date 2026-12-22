@@ -15,7 +15,7 @@ from babojubus.core.config import Config
 from babojubus.dispatch.dispatcher import Dispatcher
 from babojubus.notify.doorbell import Doorbell
 from babojubus.core.errors import BridgeRejection, PublicBridgeError
-from babojubus.mcp_events import EventSubscriptions
+from babojubus.hub.mcp_events import EventSubscriptions
 from babojubus.queue.queue import HubQueue, Queue
 from babojubus.core._task_outcome import Result
 from test_doorbell import TASK

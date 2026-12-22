@@ -21,13 +21,13 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from .core import _work_protocol
-from .core._batch_admission import MAX_BATCH_TASKS
-from .core._batch_admission import TaskAdmissionError, admit_task_documents
-from .core._delivery import Channel, DeliveryReceipt
-from .dispatch._destination import Destination
-from .dispatch._dispatcher_contract import DispatcherOperations
-from .core._encoding import (
+from ..core import _work_protocol
+from ..core._batch_admission import MAX_BATCH_TASKS
+from ..core._batch_admission import TaskAdmissionError, admit_task_documents
+from ..core._delivery import Channel, DeliveryReceipt
+from ..dispatch._destination import Destination
+from ..dispatch._dispatcher_contract import DispatcherOperations
+from ..core._encoding import (
     MAX_TASK_BYTES,
     MAX_WORK_ERROR_BYTES,
     MAX_WORK_REQUEST_BYTES,
@@ -35,17 +35,17 @@ from .core._encoding import (
     load_unique_json,
 )
 from ._hub_nodes import HubNodes, NodeAuthenticationError
-from .core._hub_status import validate_status
+from ..core._hub_status import validate_status
 from ._identity import authenticated_worker
-from .core._node_protocol import ENROLL_PATH, WHOAMI_PATH
-from .notify._subscriptions import EventSubscriptions
-from .core._task_outcome import Instruction, Result
-from .core.config import Config, identifier, oauth_workers, worker_tokens
-from .core.errors import BridgeRejection, PublicBridgeError
+from ..core._node_protocol import ENROLL_PATH, WHOAMI_PATH
+from ..notify._subscriptions import EventSubscriptions
+from ..core._task_outcome import Instruction, Result
+from ..core.config import Config, identifier, oauth_workers, worker_tokens
+from ..core.errors import BridgeRejection, PublicBridgeError
 from .mcp_events import EventsMCPServer
-from .dispatch.profiles import shared_document
-from .queue.queue import Queue
-from .core.task_snapshot import (
+from ..dispatch.profiles import shared_document
+from ..queue.queue import Queue
+from ..core.task_snapshot import (
     MAX_ARTIFACT_READ_BYTES,
     Task,
 )

@@ -13,12 +13,12 @@ from babojubus.core.config import Config
 from babojubus.dispatch.dispatcher import Dispatcher
 from babojubus.notify.doorbell import Doorbell
 from babojubus.core.errors import BridgeRejection, PublicBridgeError
-from babojubus.mcp_events import EventSubscriptions
+from babojubus.hub.mcp_events import EventSubscriptions
 from babojubus.queue.queue import HubQueue, Queue
 from babojubus.core._batch_admission import admit_batch
 from babojubus.core._task_outcome import Result
 from babojubus.core.task_snapshot import Task
-from babojubus.server import worker_server
+from babojubus.hub.server import worker_server
 from test_bridge import OTHER, TOKEN, sdk_http_client
 from test_doorbell import INBOX, PASSWORD_ENV, SENDER, TASK, ScriptedSMTPFactory
 from test_mcp_events import URL, ScriptedCallback, signing_secret

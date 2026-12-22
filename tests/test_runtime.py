@@ -21,7 +21,7 @@ from babojubus.core.errors import BridgeError, BridgeRejection
 from babojubus.prepare.manifest import create_manifest
 from babojubus.dispatch._dispatch_target import standalone_destination
 from babojubus.core._batch_admission import AdmittedBatch, admit_batch
-from babojubus._hub_operator import write_protected_output
+from babojubus.hub._hub_operator import write_protected_output
 from babojubus.core._hub_status import BatchStatus
 from babojubus.core._task_outcome import Instruction
 from babojubus.core.task_snapshot import Task

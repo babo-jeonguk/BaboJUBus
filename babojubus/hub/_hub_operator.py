@@ -7,9 +7,9 @@ import stat
 from pathlib import Path
 
 from . import hub_instance
-from .storage._hub_storage import generate_hub_key
-from .core.config import Config
-from .core.errors import BridgeError
+from ..storage._hub_storage import generate_hub_key
+from ..core.config import Config
+from ..core.errors import BridgeError
 
 
 def require_hub_operator(config: Config) -> None:

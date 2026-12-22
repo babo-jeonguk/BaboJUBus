@@ -10,12 +10,8 @@ PACKAGE = Path(__file__).resolve().parent.parent / "babojubus"
 _LOADERS = {"importlib", "pkgutil", "runpy"}
 _DATA_MODULES = {"importlib.metadata", "importlib.resources"}  # these only read package data
 
-# Modules at the package root. The ones that belong in a folder leave this list as they move.
-ROOT_MODULES = {
-    "__main__", "_hub_nodes", "_hub_operator", "_identity", "_image_inspection", "_maintenance_errors",
-    "_maintenance_publication", "_offline_migration", "approved_submit", "doctor", "hub_instance",
-    "hub_maintenance", "mcp_events", "runtime", "server",
-}
+# The modules that assemble and start the product. Every other module lives in a folder.
+ROOT_MODULES = {"__main__", "approved_submit", "doctor", "runtime"}
 
 # Folders each folder may import from, besides itself. Lower folders never import higher ones or the root.
 FOLDER_IMPORTS = {
@@ -44,12 +40,12 @@ ALLOWED_IMPORTS = {
         "core._batch_admission", "core._delivery", "core._hub_status", "core._task_outcome",
         "core.task_snapshot", "dispatch._destination",
     },
-    "_maintenance_publication": {"_maintenance_errors"},
+    "maintenance._maintenance_publication": {"maintenance._maintenance_errors"},
 }
 
 _ASSEMBLY = {"__main__", "runtime"}
 _LOCAL_HUB = {
-    "dispatch.dispatcher", "_hub_nodes", "notify.doorbell", "queue.queue",
+    "dispatch.dispatcher", "hub._hub_nodes", "notify.doorbell", "queue.queue",
     "storage._hub_storage", "storage._storage",
 }
 
@@ -60,16 +56,16 @@ UNREACHABLE = {
     "core.task_snapshot": {*_LOCAL_HUB, "dispatch.profiles", "dispatch.remote"},
     "dispatch._remote_dispatcher": {*_ASSEMBLY, *_LOCAL_HUB},
     "dispatch.remote": {*_ASSEMBLY, *_LOCAL_HUB, "dispatch._dispatch_target", "dispatch.profiles"},
-    "_hub_operator": {*_ASSEMBLY, "server", "queue.queue", "storage._storage"},
-    "server": {*_ASSEMBLY, "dispatch._remote_dispatcher", "dispatch.dispatcher", "notify.doorbell"},
-    "_image_inspection": {*_ASSEMBLY, "server", "queue.queue"},
-    "hub_maintenance": {*_ASSEMBLY, "server"},
-    "notify.hub_delivery": {*_ASSEMBLY, "server"},
+    "hub._hub_operator": {*_ASSEMBLY, "hub.server", "queue.queue", "storage._storage"},
+    "hub.server": {*_ASSEMBLY, "dispatch._remote_dispatcher", "dispatch.dispatcher", "notify.doorbell"},
+    "maintenance._image_inspection": {*_ASSEMBLY, "hub.server", "queue.queue"},
+    "maintenance.hub_maintenance": {*_ASSEMBLY, "hub.server"},
+    "notify.hub_delivery": {*_ASSEMBLY, "hub.server"},
     "prepare.prepare": _LOCAL_HUB,
     "queue._hub_replay": {"queue.queue"},
     "storage._storage": {
-        *_ASSEMBLY, "core.config", "core.task_snapshot", "server", "_image_inspection",
-        "_offline_migration", "hub_maintenance", "notify._notifications", "queue.queue",
+        *_ASSEMBLY, "core.config", "core.task_snapshot", "hub.server", "maintenance._image_inspection",
+        "maintenance._offline_migration", "maintenance.hub_maintenance", "notify._notifications", "queue.queue",
     },
 }
 

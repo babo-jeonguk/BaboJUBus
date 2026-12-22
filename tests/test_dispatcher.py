@@ -22,13 +22,13 @@ from babojubus.core.config import Config
 from babojubus.dispatch.dispatcher import Dispatcher
 from babojubus.notify.doorbell import Doorbell
 from babojubus.core.errors import BridgeError, BridgeRejection, PublicBridgeError
-from babojubus.mcp_events import EventSubscriptions
+from babojubus.hub.mcp_events import EventSubscriptions
 from babojubus.queue.queue import Queue
 from babojubus.core._batch_admission import validate_batch_submission
 from babojubus.core._task_outcome import Result
 from babojubus.core.task_snapshot import LEGACY_TASK_ERROR, Task
 from test_doorbell import INBOX, PASSWORD_ENV, SENDER, TASK, ScriptedSMTPFactory
-from babojubus.server import bridge_call, dispatcher_server
+from babojubus.hub.server import bridge_call, dispatcher_server
 from test_mcp_events import URL, ScriptedCallback, during_reserved_write, signing_secret
 
 

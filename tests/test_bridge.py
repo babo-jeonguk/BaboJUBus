@@ -21,19 +21,19 @@ from mcp.types import ToolAnnotations
 from mcp.types.version import LATEST_MODERN_VERSION
 
 from babojubus.prepare import bounded_capture
-from babojubus import server as server_module
+from babojubus.hub import server as server_module
 from babojubus.core._encoding import encoded
 from babojubus.storage._storage import _Store
 from babojubus.core.config import Config
 from babojubus.dispatch.dispatcher import Dispatcher
 from babojubus.notify.doorbell import Doorbell
-from babojubus.mcp_events import EVENT, EventSubscriptions
+from babojubus.hub.mcp_events import EVENT, EventSubscriptions
 from babojubus.prepare.prepare import DIFF_ARTIFACT, prepare_task, prepare_tasks
 from babojubus.prepare.prepare_inputs import TaskSpec, git_source
 from babojubus.queue.queue import Queue
 from babojubus.core._task_outcome import Result
 from babojubus.core.task_snapshot import Task, task_wire_payload
-from babojubus.server import OAuthVerifier, _classify_bind_host, worker_server
+from babojubus.hub.server import OAuthVerifier, _classify_bind_host, worker_server
 from test_mcp_events import KEY, ScriptedCallback, during_reserved_write, params
 
 TOKEN = "a" * 40

@@ -30,7 +30,7 @@ from babojubus.queue.queue import Queue
 from babojubus.core.task_snapshot import Task
 from babojubus.core.task_snapshot import task_wire_payload
 from babojubus.core._encoding import encoded
-from babojubus.server import OAuthVerifier
+from babojubus.hub.server import OAuthVerifier
 from tests.test_skill_bundle import _init_tiny_repo, _isolated_git_env
 
 

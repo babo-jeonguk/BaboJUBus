@@ -21,24 +21,24 @@ from mcp.types.version import MODERN_PROTOCOL_VERSIONS
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from .core._delivery import EventOutcome as EventOutcome
-from .core._encoding import encoded
+from ..core._delivery import EventOutcome as EventOutcome
+from ..core._encoding import encoded
 from ._identity import authenticated_worker
-from .notify._subscriptions import (
+from ..notify._subscriptions import (
     EVENT as EVENT,
     CallbackError as CallbackError,
     EventSubscriptions as EventSubscriptions,
     Subscription as Subscription,
     event_time as event_time,
 )
-from .notify._webhook import (
+from ..notify._webhook import (
     Callback as Callback,
     PreparedEvent as PreparedEvent,
     PublicHTTPSConnection as PublicHTTPSConnection,
     SendEvent as SendEvent,
     post_callback as post_callback,
 )
-from .core.errors import BridgeRejection
+from ..core.errors import BridgeRejection
 
 
 EVENT_DEFINITION = {
@@ -53,7 +53,7 @@ EVENT_DEFINITION = {
         "additionalProperties": False,
     },
 }
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("babojubus.mcp_events")
 
 EventMethod = Literal["events/list", "events/subscribe", "events/unsubscribe"]
 

@@ -7,7 +7,8 @@ import sys
 from pathlib import Path
 from typing import get_args
 
-from . import _hub_operator, approved_submit
+from .hub import _hub_operator
+from . import approved_submit
 from .dispatch import remote as remote_client
 from . import runtime
 from .core._batch_admission import (
@@ -29,7 +30,7 @@ from .core.model_catalog import load_bundled_catalog, visible_models
 from .prepare.prepare import prepare_tasks, require_private_workspace, save_workspace
 from .prepare.prepare_inputs import git_source, load_task_specs, selector_fields, single_spec
 from .dispatch.profiles import resolve_profiles
-from .server import dispatcher_server
+from .hub.server import dispatcher_server
 from .core.task_snapshot import Task, parse_task_json
 
 
@@ -292,7 +293,7 @@ def main():
         if args.command == "hub":
             config_path = Path(resolve_config_path(args.config))
             if args.hub_command in ("backup", "restore", "migrate-standalone"):
-                from . import hub_maintenance
+                from .maintenance import hub_maintenance
                 if args.hub_command == "backup":
                     report = hub_maintenance.backup(
                         config_path, args.out, config_out=args.config_out, stopped=args.stopped,

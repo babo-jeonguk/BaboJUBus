@@ -32,11 +32,12 @@ from cryptography.x509.oid import NameOID
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 
-from babojubus import hub_instance, runtime
+from babojubus.hub import hub_instance
+from babojubus import runtime
 from babojubus.dispatch import remote
-from babojubus._hub_nodes import HubNodes
+from babojubus.hub._hub_nodes import HubNodes
 from babojubus.core._node_protocol import PROTOCOL_VERSION
-from babojubus._hub_operator import require_hub_operator
+from babojubus.hub._hub_operator import require_hub_operator
 from babojubus.storage._hub_storage import HubStorageError, generate_hub_key
 from babojubus.storage._storage import _Store, open_hub
 from babojubus.core.config import Config
@@ -246,7 +247,7 @@ class HubNodeLifecycleTests(unittest.TestCase):
         self.assertEqual(states[enrollment.node_id], "active")
 
         # Forged principals cannot reach the node-to-queue seam.
-        from babojubus._hub_nodes import NodePrincipal
+        from babojubus.hub._hub_nodes import NodePrincipal
         with self.assertRaises(TypeError):
             NodePrincipal("hub", self.origin, target, 1)
         self.assertEqual(reopened.queue_for(

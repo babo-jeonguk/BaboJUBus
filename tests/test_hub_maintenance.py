@@ -11,8 +11,9 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
-from babojubus import hub_instance, hub_maintenance
-from babojubus._hub_nodes import HubNodes
+from babojubus.hub import hub_instance
+from babojubus.maintenance import hub_maintenance
+from babojubus.hub._hub_nodes import HubNodes
 from babojubus.storage._hub_storage import generate_hub_key
 from babojubus.core._retention_policy import DEFAULT_COMPLETED_RETENTION, DISABLED_COMPLETED_RETENTION
 from babojubus.storage._storage import open_hub
@@ -631,7 +632,7 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
         def fail_publish(temp_dir, final):
             raise hub_maintenance.MaintenanceError("MAINTENANCE_IO", "simulated publication failure")
 
-        with patch("babojubus._maintenance_publication.publish_no_clobber", side_effect=fail_publish):
+        with patch("babojubus.maintenance._maintenance_publication.publish_no_clobber", side_effect=fail_publish):
             with self.assertRaises(BridgeError):
                 hub_maintenance.stage_migration(
                     hub_cfg, source_cfg, owners, stage, stopped=True, clock=self.clock,

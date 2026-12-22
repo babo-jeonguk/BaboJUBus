@@ -25,7 +25,7 @@ from babojubus.notify import _notifications
 from babojubus.dispatch import remote
 from babojubus import runtime
 from babojubus.core._encoding import MAX_WORK_RESPONSE_BYTES, bounded_utf8, load_unique_json
-from babojubus._hub_nodes import HubNodes
+from babojubus.hub._hub_nodes import HubNodes
 from babojubus.core._node_protocol import PROTOCOL_VERSION
 from babojubus.storage._hub_storage import generate_hub_key
 from babojubus.dispatch._remote_dispatcher import RemoteDispatcher
@@ -37,7 +37,7 @@ from babojubus.core.errors import BridgeError, BridgeRejection, PublicBridgeErro
 from babojubus.notify.hub_delivery import HubDelivery, _NotificationLane
 from babojubus.prepare.manifest import MANIFEST_NAME, create_manifest, load_approved_manifest
 from babojubus.dispatch._destination import Remote
-from babojubus.mcp_events import EventSubscriptions
+from babojubus.hub.mcp_events import EventSubscriptions
 from babojubus.queue.queue import HubQueue, Queue
 from babojubus.core._batch_admission import admit_batch
 from babojubus.core._task_outcome import Result
@@ -317,7 +317,7 @@ class HubWorkRequestTests(unittest.TestCase):
         }, receive)
 
     def _routes(self, nodes):
-        from babojubus.server import hub_work_routes
+        from babojubus.hub.server import hub_work_routes
 
         def unexpected_receipt(notification_id):
             raise AssertionError("A rejected request must not read a receipt.")
@@ -506,7 +506,7 @@ class WorkProtocolFixtureTests(unittest.TestCase):
             return self.queue
 
     def _build(self, *, with_workspace=True):
-        from babojubus.server import hub_work_routes
+        from babojubus.hub.server import hub_work_routes
 
         queue = self.Queue()
         nodes = self.Nodes(queue)
@@ -731,14 +731,14 @@ class WorkProtocolFixtureTests(unittest.TestCase):
         async def post(raw):
             return await routes[path](self._request(path, raw))
 
-        with patch("babojubus.server.MAX_WORK_REQUEST_BYTES", len(body)):
+        with patch("babojubus.hub.server.MAX_WORK_REQUEST_BYTES", len(body)):
             response = asyncio.run(post(body))
             self.assertEqual(response.status_code, 200, response.body)
-        with patch("babojubus.server.MAX_WORK_REQUEST_BYTES", len(body) - 1):
+        with patch("babojubus.hub.server.MAX_WORK_REQUEST_BYTES", len(body) - 1):
             response = asyncio.run(post(body))
             self.assertEqual(response.status_code, 413)
             self.assertEqual(self._json(response)["error"]["code"], "REQUEST_TOO_LARGE")
-        with patch("babojubus.server.MAX_WORK_REQUEST_BYTES", len(body)):
+        with patch("babojubus.hub.server.MAX_WORK_REQUEST_BYTES", len(body)):
             response = asyncio.run(routes[path](
                 self._request(path, body, content_length=len(body) + 1),
             ))
@@ -747,10 +747,10 @@ class WorkProtocolFixtureTests(unittest.TestCase):
 
         raw_task_bytes = raw_task.encode("utf-8")
         queue.calls.clear()
-        with patch("babojubus.server.MAX_TASK_BYTES", len(raw_task_bytes)):
+        with patch("babojubus.hub.server.MAX_TASK_BYTES", len(raw_task_bytes)):
             response = asyncio.run(post(body))
             self.assertEqual(response.status_code, 200, response.body)
-        with patch("babojubus.server.MAX_TASK_BYTES", len(raw_task_bytes) - 1):
+        with patch("babojubus.hub.server.MAX_TASK_BYTES", len(raw_task_bytes) - 1):
             response = asyncio.run(post(body))
             self.assertEqual(response.status_code, 400)
             self.assertEqual(self._json(response)["error"]["code"], "INVALID_TASK")
@@ -769,8 +769,8 @@ class WorkProtocolFixtureTests(unittest.TestCase):
                 checked_tasks.append(value)
             return bounded_utf8(value, max_bytes=max_bytes)
 
-        with patch("babojubus.server.MAX_TASK_BYTES", 32), patch(
-            "babojubus.server.bounded_utf8", side_effect=observe_task_bound,
+        with patch("babojubus.hub.server.MAX_TASK_BYTES", 32), patch(
+            "babojubus.hub.server.bounded_utf8", side_effect=observe_task_bound,
         ):
             response = asyncio.run(post(lazy_body))
             self.assertEqual(response.status_code, 400)
@@ -1754,7 +1754,7 @@ class RemoteWorkClientTests(unittest.TestCase):
         self.assertEqual([request[0] for request in self.server.requests], ["GET", "POST"])
 
     def test_remote_mcp_batch_send_schema_and_destination_check(self):
-        from babojubus.server import dispatcher_server
+        from babojubus.hub.server import dispatcher_server
 
         dispatcher = RemoteDispatcher(self.config, self.config_path, self.destination)
         task = make_task("client")
@@ -1785,7 +1785,7 @@ class RemoteWorkClientTests(unittest.TestCase):
         asyncio.run(exercise())
 
     def test_standalone_approved_handoff_is_rejected_by_remote_tool_before_transport(self):
-        from babojubus.server import dispatcher_server
+        from babojubus.hub.server import dispatcher_server
 
         standalone_dir = self.root / "handoff"
         standalone_dir.mkdir(mode=0o700)

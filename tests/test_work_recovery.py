@@ -20,7 +20,7 @@ from babojubus.notify import _notifications
 from babojubus.dispatch import remote
 from babojubus import runtime
 from babojubus.core._encoding import MAX_WORK_RESPONSE_BYTES
-from babojubus._hub_nodes import HubNodes, NodeAuthenticationError
+from babojubus.hub._hub_nodes import HubNodes, NodeAuthenticationError
 from babojubus.core._node_protocol import PROTOCOL_VERSION
 from babojubus.storage._hub_storage import generate_hub_key
 from babojubus.dispatch._remote_dispatcher import RemoteDispatcher
@@ -631,7 +631,7 @@ class WorkRecoveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_hub_ack_reads_receipts_before_wake_and_survives_lookup_or_wake_failure(self):
         from starlette.requests import Request
 
-        from babojubus.server import hub_work_routes
+        from babojubus.hub.server import hub_work_routes
 
         enrollment = self.parts.nodes.redeem(self.parts.nodes.issue_invite(ttl=3600).invitation)
         credential = enrollment.credential

@@ -27,7 +27,7 @@ from babojubus.prepare.manifest import (
 )
 from babojubus.dispatch._dispatch_target import standalone_destination
 from babojubus.core.task_snapshot import Task
-from babojubus.server import dispatcher_server
+from babojubus.hub.server import dispatcher_server
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
