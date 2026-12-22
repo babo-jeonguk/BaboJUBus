@@ -385,17 +385,19 @@ class ModelCatalogTests(unittest.TestCase):
 
     def test_update_workflow_imports_names_that_exist(self):
         # Pull requests do not run this workflow, so a stale import would only fail after merging.
-        scripts = re.findall(r"<<'PY'\n(.*?)\n *PY$", UPDATE_WORKFLOW.read_text(encoding="utf-8"), re.S | re.M)
-        imports = [
-            node for script in scripts for node in ast.walk(ast.parse(textwrap.dedent(script)))
-            if isinstance(node, ast.ImportFrom) and node.module.startswith("babojubus")
-        ]
-        self.assertTrue(imports)
-        for node in imports:
-            module = importlib.import_module(node.module)
-            for alias in node.names:
-                with self.subTest(module=node.module, name=alias.name):
-                    self.assertTrue(hasattr(module, alias.name))
+        _, publish = UPDATE_WORKFLOW.read_text(encoding="utf-8").split("\n  publish:\n")
+        script, = re.findall(r"^ *python - <<'PY'\n(.*?)\n *PY$", publish, re.S | re.M)
+        imported = set()
+        for node in ast.walk(ast.parse(textwrap.dedent(script))):
+            if isinstance(node, ast.Import):
+                imported.update((alias.name, None) for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                imported.update((node.module, alias.name) for alias in node.names)
+        self.assertIn(("babojubus.core.model_catalog", "parse_model_catalog"), imported)
+        for module, name in imported:
+            with self.subTest(module=module, name=name):
+                loaded = importlib.import_module(module)
+                self.assertTrue(name is None or hasattr(loaded, name))
 
     def test_profile_catalog_effort_tokens_are_bounded_not_enums(self):
         self.assertEqual(

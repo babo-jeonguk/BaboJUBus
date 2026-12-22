@@ -77,15 +77,6 @@ def _module_name(root: Path, path: Path) -> str:
     return ".".join(parts)
 
 
-def _resolve(name: str, modules: set[str]) -> str | None:
-    """Return the nearest package module that provides a dotted name."""
-    while name:
-        if name in modules:
-            return name
-        name = name.rpartition(".")[0]
-    return None
-
-
 def package_edges(root: Path) -> dict[str, set[str]]:
     """Collect every explicit internal import, in any scope, without running the package."""
     paths: dict[str, Path] = {}
@@ -106,7 +97,7 @@ def package_edges(root: Path) -> dict[str, set[str]]:
             raise AssertionError(f"{path} must stay empty; import from the module that owns the name.")
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
-                names = [alias.name for alias in node.names]
+                named, members = [alias.name for alias in node.names], []
             elif isinstance(node, ast.ImportFrom):
                 base = node.module or ""
                 if node.level:
@@ -115,10 +106,14 @@ def package_edges(root: Path) -> dict[str, set[str]]:
                         raise AssertionError(f"{path.name}:{node.lineno} imports from outside the package.")
                     anchor = ".".join(parents[:len(parents) - node.level + 1])
                     base = f"{anchor}.{base}" if base else anchor
-                names = [f"{base}.{alias.name}" for alias in node.names]
+                named, members = [base], [f"{base}.{alias.name}" for alias in node.names]
             else:
                 continue
-            targets.update(target for name in names if (target := _resolve(name, modules)) is not None)
+            named = [name for name in named if name.partition(".")[0] == root.name]
+            if missing := set(named) - modules:
+                raise AssertionError(f"{path.name}:{node.lineno} imports {min(missing)}, which is no module.")
+            # A member is a module of its own or a name that the module before "import" provides.
+            targets.update(member if member in modules else name for name in named for member in members or [name])
         edges[module] = targets
     return edges
 
@@ -193,6 +188,13 @@ def misplaced_imports(
             elif folder and target_folder != folder and target_folder not in folders[folder]:
                 problems.append(f"{module} may not import {target}")
     return problems
+
+
+def modules_reaching(edges: dict[str, set[str]], folder: str, forbidden: set[str]) -> list[str]:
+    """List the folder's modules that reach a forbidden one, directly or through any chain."""
+    return sorted(
+        module for module in edges if module.startswith(f"{folder}.") and reachable(edges, module) & forbidden
+    )
 
 
 class CollectorTests(unittest.TestCase):
@@ -327,9 +329,24 @@ class CollectorTests(unittest.TestCase):
                 self.assertEqual(
                     self.misplaced(mid__in__mid=source, low__in__mid=""), ["mid.mid imports only the package low"],
                 )
-        for source in ("from ..gone import name", "from pkg.gone.leaf import name"):
-            with self.subTest(source=source):
-                self.assertEqual(self.misplaced(mid__in__mid=source), ["mid.mid imports only the package pkg"])
+
+    def test_an_import_must_spell_an_existing_module(self):
+        # None of these run, so only the collector can notice them.
+        for source in (
+            "from .gone import name", "from pkg.gone.leaf import name", "import pkg.gone",
+            "import pkg.b.missing", "from pkg.b.missing import name", "from .b.missing import name",
+        ):
+            with self.subTest(source=source), self.assertRaisesRegex(AssertionError, "which is no module"):
+                self.edges(a=f"def load():\n    {source}", b="")
+
+    def test_a_forbidden_module_is_found_through_allowed_folders(self):
+        edges = {
+            "prepare.some": {"dispatch.middle"}, "prepare.other": {"dispatch.profiles"},
+            "dispatch.middle": {"queue.queue"}, "dispatch.profiles": {"dispatch.remote"},
+            "dispatch.remote": set(), "queue.queue": set(),
+        }
+        self.assertEqual(misplaced_imports(edges, set(), FOLDER_IMPORTS, ROOT_MODULES), [])
+        self.assertEqual(modules_reaching(edges, "prepare", _LOCAL_HUB), ["prepare.some"])
 
     def test_a_relative_import_may_not_leave_the_package(self):
         for name, source in {"a": "from ..b import name", "sub__in__leaf": "from ... import b"}.items():
@@ -350,6 +367,7 @@ class PackageBoundaryTests(unittest.TestCase):
 
     def test_modules_live_and_import_where_their_folder_allows(self):
         self.assert_modules(ROOT_MODULES)
+        self.assertEqual(self.packages, {PACKAGE.name, *FOLDER_IMPORTS}, "Every folder needs an __init__.py.")
         self.assertEqual(misplaced_imports(self.graph, self.packages, FOLDER_IMPORTS, ROOT_MODULES), [])
 
     def test_shared_owners_import_only_what_is_listed(self):
@@ -366,10 +384,7 @@ class PackageBoundaryTests(unittest.TestCase):
 
     def test_preparation_never_reaches_the_local_queue(self):
         # The folder may import dispatch for destinations and profiles, but not its local Dispatcher.
-        for module in self.graph:
-            if module.startswith("prepare."):
-                with self.subTest(module=module):
-                    self.assertEqual(reachable(self.graph, module) & _LOCAL_HUB, set())
+        self.assertEqual(modules_reaching(self.graph, "prepare", _LOCAL_HUB), [])
 
 
 if __name__ == "__main__":

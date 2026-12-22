@@ -75,17 +75,12 @@ jobs:
           python -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/python" -m pip install "$RUNNER_TEMP"/wheel/*.whl
           "$RUNNER_TEMP/venv/bin/python" -m pip check
-          diff <(git ls-files babojubus | sort) <(unzip -Z1 "$RUNNER_TEMP"/wheel/*.whl 'babojubus/*' | sort)
+          mkdir "$RUNNER_TEMP/tracked"
+          git archive HEAD babojubus | tar -x -C "$RUNNER_TEMP/tracked"
           cd "$RUNNER_TEMP"
-          venv/bin/python -I - <<'PY'
-          import importlib
-          import pkgutil
-
-          import babojubus
-
-          for module in pkgutil.walk_packages(babojubus.__path__, "babojubus."):
-              if module.name != "babojubus.__main__":
-                  importlib.import_module(module.name)
-          PY
-          venv/bin/python -I -m babojubus models --json
+          diff -r --exclude=__pycache__ tracked/babojubus venv/lib/python3.11/site-packages/babojubus
+          (cd tracked && find babojubus -name '*.py' ! -name __main__.py) \
+            | sed -e 's/\.py$//' -e 's/\/__init__$//' -e 's/\//./g' \
+            | xargs venv/bin/python -I -c 'import importlib, sys; [importlib.import_module(name) for name in sys.argv[1:]]'
+          diff <(venv/bin/python -I -m babojubus models --json) <(venv/bin/babojubus models --json)
           venv/bin/babojubus --help
