@@ -72,14 +72,13 @@ def package_edges(root: Path) -> dict[str, set[str]]:
     modules = set(paths)
     edges: dict[str, set[str]] = {}
     for module, path in paths.items():
-        package = module if path.name == "__init__.py" else module.rpartition(".")[0]
+        package = module.rpartition(".")[0]
         targets: set[str] = set()
         tree = ast.parse(path.read_text(encoding="utf-8"), str(path))
         for line in _dynamic_imports(tree):
             raise AssertionError(f"{path.name}:{line} imports a module dynamically.")
-        if path.name == "__init__.py":
-            for hidden in sorted(_hidden_modules(tree, module, modules)):
-                raise AssertionError(f"{path} hides the module {hidden} behind another name.")
+        if path.name == "__init__.py" and len(tree.body) > (ast.get_docstring(tree) is not None):
+            raise AssertionError(f"{path} must stay empty; import from the module that owns the name.")
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 names = [alias.name for alias in node.names]
@@ -117,25 +116,6 @@ def _dynamic_imports(tree: ast.AST) -> list[int]:
         if found:
             lines.append(node.lineno)
     return lines
-
-
-def _hidden_modules(tree: ast.AST, package: str, modules: set[str]) -> set[str]:
-    """Find submodules whose name a package binds to something else, so imports are ambiguous."""
-    bound: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom):
-            for alias in node.names:
-                from_itself = (node.level, node.module) in ((1, None), (0, package))
-                if not from_itself or alias.asname not in (None, alias.name):
-                    bound.add(alias.asname or alias.name)
-        elif isinstance(node, ast.Import):
-            bound.update(alias.asname for alias in node.names if alias.asname)
-        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
-            bound.add(node.id)
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            bound.add(node.name)
-    children = {name for name in modules if name.rpartition(".")[0] == package}
-    return children if "*" in bound else {name for name in children if name.rpartition(".")[2] in bound}
 
 
 def reachable(edges: dict[str, set[str]], start: str) -> set[str]:
@@ -189,17 +169,17 @@ class CollectorTests(unittest.TestCase):
         edges = self.edges(a="import json\nfrom pathlib import Path", b="")
         self.assertEqual(edges, {"pkg": set(), "a": set(), "b": set()})
 
-    def test_a_name_taken_from_the_package_root_is_an_edge_to_the_root(self):
-        constant = self.edges(__init__="VERSION = 1", a="from . import VERSION", b="import pkg")
-        self.assertEqual(constant, {"pkg": set(), "a": {"pkg"}, "b": {"pkg"}})
-        self.assertEqual(cyclic_components(constant), set())
-
-        cycle = self.edges(__init__="from . import a\nVERSION = 1", a="from . import VERSION")
-        self.assertEqual(cycle["pkg"], {"a"})
-        self.assertEqual(cyclic_components(cycle), {frozenset({"pkg", "a"})})
-
-        exported = self.edges(__init__="from .upper import name", lower="from . import name", upper="")
-        self.assertIn("upper", reachable(exported, "lower"))
+    def test_a_package_initialiser_may_hold_only_a_docstring(self):
+        # Any name bound there could hide a module or re-export an upper one.
+        for source in (
+            "VERSION = 1", "import queue", "from . import a", "from .a import name",
+            "from .a import *", "def make_a():\n    a = []\n    return a",
+        ):
+            for package in ("__init__", "sub__in____init__"):
+                with self.subTest(source=source, package=package), \
+                        self.assertRaisesRegex(AssertionError, "must stay empty"):
+                    self.edges(**{package: source, "a": ""})
+        self.assertEqual(self.edges(__init__='"""Describe the package."""', a="import pkg")["a"], {"pkg"})
 
     def test_subpackage_imports_resolve_from_their_own_package(self):
         edges = self.edges(top="", sub__in____init__="", sub__in__leaf="from ..top import x\nfrom . import peer",
@@ -242,18 +222,6 @@ class CollectorTests(unittest.TestCase):
         ):
             with self.subTest(source=source):
                 self.assertEqual(self.edges(a=source, b="")["a"], set())
-
-    def test_a_package_may_not_hide_its_own_module_behind_another_name(self):
-        # "from . import item" would then return the package's value, not the module.
-        for source in (
-            "from .upper import item", "from .upper import other as item", "item = 1",
-            "def item(): pass", "class item: pass", "from .upper import *",
-        ):
-            with self.subTest(source=source), self.assertRaisesRegex(AssertionError, "hides"):
-                self.edges(__init__=source, upper="", item="")
-        for source in ("from . import item\nfrom .item import name", "from pkg import item"):
-            with self.subTest(source=source):
-                self.assertEqual(self.edges(__init__=source, item="")["pkg"], {"item"})
 
 
 class PackageBoundaryTests(unittest.TestCase):
