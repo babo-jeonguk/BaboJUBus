@@ -79,8 +79,10 @@ jobs:
           git archive HEAD babojubus | tar -x -C "$RUNNER_TEMP/tracked"
           cd "$RUNNER_TEMP"
           diff -r --exclude=__pycache__ tracked/babojubus venv/lib/python3.11/site-packages/babojubus
-          (cd tracked && find babojubus -name '*.py' ! -name __main__.py) \
+          (cd tracked && find babojubus -name '*.py' ! -path babojubus/__main__.py) \
             | sed -e 's/\.py$//' -e 's/\/__init__$//' -e 's/\//./g' \
             | xargs venv/bin/python -I -c 'import importlib, sys; [importlib.import_module(name) for name in sys.argv[1:]]'
-          diff <(venv/bin/python -I -m babojubus models --json) <(venv/bin/babojubus models --json)
+          venv/bin/python -I -m babojubus models --json > module-models.json
+          venv/bin/babojubus models --json > console-models.json
+          cmp module-models.json console-models.json
           venv/bin/babojubus --help
