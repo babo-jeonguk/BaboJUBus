@@ -7,7 +7,8 @@ from pathlib import Path
 
 
 PACKAGE = Path(__file__).resolve().parent.parent / "babojubus"
-_DATA_IMPORTLIB = {"metadata", "resources"}
+_LOADERS = {"importlib", "pkgutil", "runpy"}
+_DATA_IMPORTLIB = {"metadata", "resources"}  # importlib submodules that only read package data
 
 # Contracts and owners shared by several modules. Each may import only what is listed.
 ALLOWED_IMPORTS = {
@@ -68,7 +69,12 @@ def _resolve(name: str, modules: set[str]) -> str | None:
 
 def package_edges(root: Path) -> dict[str, set[str]]:
     """Collect every explicit internal import, in any scope, without running the package."""
-    paths = {_module_name(root, path): path for path in sorted(root.rglob("*.py"))}
+    paths: dict[str, Path] = {}
+    for path in sorted(root.rglob("*.py")):
+        name = _module_name(root, path)
+        if name in paths:
+            raise AssertionError(f"{paths[name]} and {path} share the name {name}.")
+        paths[name] = path
     modules = set(paths)
     edges: dict[str, set[str]] = {}
     for module, path in paths.items():
@@ -97,16 +103,16 @@ def package_edges(root: Path) -> dict[str, set[str]]:
 
 
 def _dynamic_imports(tree: ast.AST) -> list[int]:
-    """Find any way to reach __import__ or importlib beyond its data-only submodules."""
+    """Find __import__ and imports of the modules that load others by name."""
     lines = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            found = any(alias.name.partition(".")[0] == "importlib" for alias in node.names)
+            found = any(alias.name.partition(".")[0] in _LOADERS for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
             names = {alias.name for alias in node.names}
             top, _, rest = (node.module or "").partition(".")
             found = "__import__" in names or (
-                top == "importlib" and not node.level
+                top in _LOADERS and not node.level
                 and not ({rest.partition(".")[0]} if rest else names) <= _DATA_IMPORTLIB
             )
         elif isinstance(node, (ast.Name, ast.Attribute)):
@@ -181,6 +187,10 @@ class CollectorTests(unittest.TestCase):
                     self.edges(**{package: source, "a": ""})
         self.assertEqual(self.edges(__init__='"""Describe the package."""', a="import pkg")["a"], {"pkg"})
 
+    def test_a_module_and_a_package_may_not_share_a_name(self):
+        with self.assertRaisesRegex(AssertionError, "share the name pkg.sub"):
+            self.edges(sub="", sub__in____init__="import queue")
+
     def test_subpackage_imports_resolve_from_their_own_package(self):
         edges = self.edges(top="", sub__in____init__="", sub__in__leaf="from ..top import x\nfrom . import peer",
                            sub__in__peer="")
@@ -210,6 +220,8 @@ class CollectorTests(unittest.TestCase):
             "from importlib import util",
             "from importlib.util import find_spec",
             "from importlib import *",
+            "from pkgutil import resolve_name\nresolve_name('pkg.b')",
+            "import runpy",
         ):
             with self.subTest(source=source), self.assertRaisesRegex(AssertionError, "dynamically"):
                 self.edges(a=source, b="")
