@@ -6,12 +6,13 @@ from typing import Protocol, TypedDict, get_args
 from pydantic import TypeAdapter
 
 from ._batch_admission import AdmittedBatch, admit_submitted_tasks
+from ._delivery import Channel, DeliveryReceipt
 from ._destination import Destination, Standalone, require_supplied_destination
 from ._dispatch_target import standalone_destination
 from ._hub_status import BatchStatus
 from ._task_outcome import Instruction, TERMINAL_STATES
 from .config import Config
-from .doorbell import Channel, DeliveryReceipt, Doorbell
+from .doorbell import Doorbell
 from .errors import BridgeRejection
 from .queue import DispatcherQueue
 from .task_snapshot import Task

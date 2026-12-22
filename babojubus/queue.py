@@ -6,12 +6,17 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any, Literal, NotRequired, Protocol, TypedDict
 
-from . import _hub_status
+from . import _notifications
 from ._batch_admission import AdmittedBatch, admit_batch
 from ._claim_leases import MAX_ACTIVE_CLAIMS, ClaimLeases
 from ._encoding import encoded
 from ._hub_replay import DispatcherReplay, batch_ref
-from ._hub_status import BatchStatus, TaskStatus
+from ._hub_status import (
+    BatchStatus,
+    HUB_STATUS_ATTEMPT_LIMIT,
+    HUB_STATUS_NOTIFICATION_LIMIT,
+    TaskStatus,
+)
 from ._retention_policy import DEFAULT_COMPLETED_RETENTION
 from ._storage import _Store
 from ._task_outcome import Result, TERMINAL_STATES, TerminalOutcome
@@ -376,7 +381,13 @@ class _DispatcherCore:
         tasks = _Claims(db, now, self.lease_seconds, records).status(
             ref, expire_all=not self._store.is_hub,
         )
-        return _hub_status.project(db, batch, ref, tasks, bounded=self._store.is_hub)
+        bounded = self._store.is_hub
+        notifications = _notifications.project(
+            db, ref,
+            notification_limit=HUB_STATUS_NOTIFICATION_LIMIT if bounded else None,
+            attempt_limit=HUB_STATUS_ATTEMPT_LIMIT if bounded else None,
+        )
+        return BatchStatus(batch_id=batch, tasks=tasks, notifications=notifications)
 
 
 class Queue(_DispatcherCore):

@@ -9,9 +9,10 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 from urllib.parse import quote
 
+from ._delivery import CHANNELS, NOTICE_KINDS, TRANSPORTS, is_stored_detail
 from ._hub_storage import (
     FORMAT_VERSION,
     HubStorageError,
@@ -25,6 +26,10 @@ from ._hub_storage import (
     validate_retention,
 )
 from ._retention_policy import DEFAULT_COMPLETED_RETENTION
+from ._task_outcome import RESULT_STATES, Result, TASK_STATES, TerminalOutcome
+from ._wire_rules import DELIVERY_STATES, NOTIFICATION_STATES
+from .config import identifier
+from .task_snapshot import parse_task_json
 
 
 class StoreMode(str, Enum):
@@ -873,28 +878,9 @@ def _check_integrity_and_keys(db: sqlite3.Connection, *, label: str) -> None:
         raise ValueError(f"{label} database foreign key check failed.")
 
 
-def _safe_hub_detail(state: str, detail: Any) -> bool:
-    from . import _notifications
-    if detail is None:
-        return True
-    if not isinstance(detail, str):
-        return False
-    return _notifications._safe_detail(state, detail) == detail
-
-
 def _validate_hub_invariants(view: _Store, db: sqlite3.Connection) -> dict[str, Any]:
     """Validate Hub relational/state invariants and return redacted inventories."""
-    from . import _notifications
-    from .config import identifier
-    from ._task_outcome import Result
-    from .task_snapshot import parse_task_json
-
     accessor = view.accessor(db)
-    task_states = {"queued", "claimed", "completed", "unverified", "blocked", "expired"}
-    terminal_states = {"completed", "unverified", "blocked"}
-    notice_kinds = {"new", "manual", "update", "new_assignment", "revoked"}
-    channels = {"auto", "smtp", "events", "none"}
-    delivery_transports = {"smtp", "mcp-events"}
 
     batches = {}
     for row in db.execute("SELECT * FROM batches ORDER BY rowid"):
@@ -907,7 +893,7 @@ def _validate_hub_invariants(view: _Store, db: sqlite3.Connection) -> dict[str, 
     for row in db.execute("SELECT * FROM tasks ORDER BY rowid"):
         task_id = row["id"]
         state = row["state"]
-        if not isinstance(task_id, str) or not task_id or state not in task_states:
+        if not isinstance(task_id, str) or not task_id or state not in TASK_STATES:
             raise ValueError("Hub task record is invalid.")
         if row["batch"] not in batches or not isinstance(row["worker"], str) or not row["worker"]:
             raise ValueError("Hub task record is invalid.")
@@ -960,7 +946,7 @@ def _validate_hub_invariants(view: _Store, db: sqlite3.Connection) -> dict[str, 
                 raise ValueError("Hub task payload is invalid.")
         if row["progress"] is not None:
             accessor.open_task_progress(task_id, row["progress"])
-        if state in terminal_states:
+        if state in RESULT_STATES:
             raw_result = accessor.open_task_result(task_id, row["result"])
             try:
                 parsed_result = json.loads(raw_result)
@@ -972,7 +958,7 @@ def _validate_hub_invariants(view: _Store, db: sqlite3.Connection) -> dict[str, 
         elif state == "expired":
             if row["expired_at"] is None:
                 raise ValueError("Hub task record is invalid.")
-        if (state == "expired" or state in terminal_states) != (row["terminal_at"] is not None):
+        if (state == "expired" or state in RESULT_STATES) != (row["terminal_at"] is not None):
             raise ValueError("Hub task record is invalid.")
     task_revisions: dict[str, list[int]] = {}
     for row in db.execute("SELECT * FROM changes ORDER BY rowid"):
@@ -1012,9 +998,9 @@ def _validate_hub_invariants(view: _Store, db: sqlite3.Connection) -> dict[str, 
             or not isinstance(row["event"], str) or not row["event"]
             or row["batch"] not in batches
             or not isinstance(row["worker"], str) or not row["worker"]
-            or kind not in notice_kinds or channel not in channels
-            or state not in _notifications._NOTIFICATION_STATES
-            or not _safe_hub_detail(state, row["detail"])
+            or kind not in NOTICE_KINDS or channel not in CHANNELS
+            or state not in NOTIFICATION_STATES
+            or not is_stored_detail(state, row["detail"])
             or isinstance(row["updated_at"], bool) or not isinstance(row["updated_at"], int)
         ):
             raise ValueError("Hub notification record is invalid.")
@@ -1035,9 +1021,9 @@ def _validate_hub_invariants(view: _Store, db: sqlite3.Connection) -> dict[str, 
     for row in db.execute("SELECT * FROM deliveries ORDER BY rowid"):
         if (
             row["notification"] not in notices
-            or row["transport"] not in delivery_transports
-            or row["state"] not in _notifications._DELIVERY_STATES
-            or not _safe_hub_detail(row["state"], row["detail"])
+            or row["transport"] not in TRANSPORTS
+            or row["state"] not in DELIVERY_STATES
+            or not is_stored_detail(row["state"], row["detail"])
         ):
             raise ValueError("Hub delivery record is invalid.")
         if isinstance(row["sequence"], bool) or not isinstance(row["sequence"], int) or row["sequence"] < 1:
@@ -1100,13 +1086,13 @@ def _validate_hub_invariants(view: _Store, db: sqlite3.Connection) -> dict[str, 
 
     now = int(view._clock())
     retention = view._completed_retention
-    task_state_counts = {state: 0 for state in sorted(task_states)}
+    task_state_counts = {state: 0 for state in sorted(TASK_STATES)}
     for row in tasks.values():
         task_state_counts[row["state"]] += 1
-    notice_state_counts = {state: 0 for state in sorted(_notifications._NOTIFICATION_STATES)}
+    notice_state_counts = {state: 0 for state in sorted(NOTIFICATION_STATES)}
     for row in notices.values():
         notice_state_counts[row["state"]] += 1
-    delivery_state_counts = {state: 0 for state in sorted(_notifications._DELIVERY_STATES)}
+    delivery_state_counts = {state: 0 for state in sorted(DELIVERY_STATES)}
     for row in db.execute("SELECT state FROM deliveries"):
         delivery_state_counts[row["state"]] += 1
     node_state_rows = list(db.execute("SELECT id, record FROM hub_nodes ORDER BY id"))
@@ -1260,7 +1246,8 @@ def inspect_standalone_database(
         view._completed_retention = None
         objects = _Store._schema_objects(db)
         _Store._validate_v2_schema(view, db, objects)
-        task_states = ("queued", "claimed", "completed", "unverified", "blocked", "expired")
+        # Report order is part of the output; keep it explicit instead of iterating a set.
+        task_states = ("queued", "claimed", *get_args(TerminalOutcome), "expired")
         counts_rows = {
             "batches": int(db.execute("SELECT COUNT(*) FROM batches").fetchone()[0]),
             "tasks": int(db.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]),
@@ -1275,10 +1262,10 @@ def inspect_standalone_database(
         ).fetchone()[0]) for state in task_states}
         notifications_by_state = {state: int(db.execute(
             "SELECT COUNT(*) FROM notifications WHERE state = ?", (state,),
-        ).fetchone()[0]) for state in sorted(_notification_states())}
+        ).fetchone()[0]) for state in sorted(NOTIFICATION_STATES)}
         deliveries_by_state = {state: int(db.execute(
             "SELECT COUNT(*) FROM deliveries WHERE state = ?", (state,),
-        ).fetchone()[0]) for state in sorted(_delivery_states())}
+        ).fetchone()[0]) for state in sorted(DELIVERY_STATES)}
         counts_rows["tasks_by_state"] = tasks_by_state
         counts_rows["notifications_by_state"] = notifications_by_state
         counts_rows["deliveries_by_state"] = deliveries_by_state
@@ -1325,15 +1312,6 @@ def inspect_standalone_database(
     finally:
         db.close()
 
-
-def _notification_states():
-    from . import _notifications
-    return _notifications._NOTIFICATION_STATES
-
-
-def _delivery_states():
-    from . import _notifications
-    return _notifications._DELIVERY_STATES
 
 def open_hub(
     database: str, *, key_source: Any = None,

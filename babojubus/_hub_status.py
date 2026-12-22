@@ -1,15 +1,13 @@
-"""Batch status projection and the Hub's wire contract."""
+"""Batch status shape and the validator for a status received from the Hub."""
 
-import sqlite3
-from typing import Any, Final, TypedDict, get_args
+from typing import Any, Final, TypedDict
 
 from pydantic import TypeAdapter
 
-from . import _notifications
 from ._batch_admission import MAX_BATCH_TASKS
+from ._delivery import NotificationStatus
 from ._encoding import bounded_utf8
-from ._notifications import NotificationStatus
-from ._task_outcome import Instruction, Result, TERMINAL_STATES, TaskState, TerminalOutcome
+from ._task_outcome import Instruction, RESULT_STATES, Result, TASK_STATES, TaskState
 from ._wire_rules import (
     DELIVERY_STATES,
     NOTIFICATION_STATES,
@@ -40,10 +38,6 @@ class BatchStatus(TypedDict):
 
 
 _instruction_adapter = TypeAdapter(Instruction)
-_RESULT_STATES = get_args(TerminalOutcome)
-_TASK_STATES = frozenset({
-    "queued", "claimed", *TERMINAL_STATES,
-})
 
 
 def _valid_progress(value: Any) -> bool:
@@ -110,7 +104,7 @@ def _valid_task_status(value: Any) -> bool:
     result = value["result"]
     if not (
         valid_text(value["task_id"]) and valid_text(value["worker"])
-        and isinstance(state, str) and state in _TASK_STATES
+        and isinstance(state, str) and state in TASK_STATES
         and isinstance(value["revision"], int) and not isinstance(value["revision"], bool)
         and (value["claimed_at"] is None or (
             isinstance(value["claimed_at"], int) and not isinstance(value["claimed_at"], bool)
@@ -121,7 +115,7 @@ def _valid_task_status(value: Any) -> bool:
         and (value["progress"] is None or _valid_progress(value["progress"]))
     ):
         return False
-    if state in _RESULT_STATES:
+    if state in RESULT_STATES:
         if not isinstance(result, dict):
             return False
         try:
@@ -168,14 +162,3 @@ def validate_status(document: Any, batch_id: str) -> BatchStatus:
             raise ValueError("Invalid batch status.")
         notification_ids.add(notice["id"])
     return document
-
-
-def project(
-    db: sqlite3.Connection, batch_id: str, ref: str, tasks: list[TaskStatus], *, bounded: bool,
-) -> BatchStatus:
-    notifications = _notifications.project(
-        db, ref,
-        notification_limit=HUB_STATUS_NOTIFICATION_LIMIT if bounded else None,
-        attempt_limit=HUB_STATUS_ATTEMPT_LIMIT if bounded else None,
-    )
-    return BatchStatus(batch_id=batch_id, tasks=tasks, notifications=notifications)

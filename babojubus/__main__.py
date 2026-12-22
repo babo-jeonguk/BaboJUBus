@@ -17,12 +17,12 @@ from ._batch_admission import (
     admit_task_documents,
     validate_batch_identity,
 )
+from ._delivery import Channel
 from ._dispatch_target import cli_expected_destination
 from ._encoding import MAX_TASK_BYTES
 from .config import Config, resolve_config_path
 from .dispatcher import DispatcherOperations
 from .doctor import diagnose, render_text
-from .doorbell import Channel
 from .errors import BridgeError
 from .manifest import create_manifest
 from .model_catalog import load_bundled_catalog, visible_models

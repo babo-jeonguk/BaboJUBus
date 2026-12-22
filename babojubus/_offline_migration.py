@@ -19,8 +19,8 @@ from typing import Any
 
 from pydantic import TypeAdapter
 
-from . import _notifications
 from ._batch_admission import MAX_BATCH_TASKS
+from ._delivery import CHANNELS, NOTICE_KINDS, TRANSPORTS, is_stored_detail
 from ._encoding import encoded
 from ._maintenance_errors import MaintenanceError, _fail
 from ._storage import (
@@ -30,29 +30,17 @@ from ._storage import (
     _open_sqlite_readonly,
 )
 from ._subscriptions import EVENT as SUBSCRIPTION_EVENT, VERIFY_CACHE_SECONDS
-from ._task_outcome import Instruction, Result
+from ._task_outcome import ACTIVE_TASK_STATES, Instruction, RESULT_STATES, Result
 from ._webhook import _callback_url
+from ._wire_rules import DELIVERY_STATES, NOTIFICATION_STATES
 from .config import Config, identifier
 from .errors import BridgeRejection
 from .task_snapshot import parse_task_json, task_wire_payload
 
 
 _instruction_adapter = TypeAdapter(Instruction)
-_CHANNELS = frozenset({"auto", "smtp", "events", "none"})
-_NOTICE_KINDS = frozenset({"new", "manual", "update", "new_assignment", "revoked"})
-_NOTIFICATION_STATES = frozenset({"pending", "sending", "accepted", "failed", "uncertain", "disabled"})
-_DELIVERY_STATES = frozenset({"sending", "accepted", "failed", "uncertain", "disabled"})
-_TRANSPORTS = frozenset({"smtp", "mcp-events"})
-_TASK_STATES = frozenset({"queued", "claimed", "completed", "unverified", "blocked"})
-_TERMINAL_STATES = frozenset({"completed", "unverified", "blocked"})
-
-
-def _safe_detail_ok(state: str, detail: Any) -> bool:
-    if detail is None:
-        return True
-    if not isinstance(detail, str):
-        return False
-    return _notifications._safe_detail(state, detail) == detail
+# A standalone queue never expires work, so an expired source task is not importable.
+_SOURCE_TASK_STATES = ACTIVE_TASK_STATES | RESULT_STATES
 
 
 def _source_notification_event_plan(
@@ -285,7 +273,7 @@ class _PlanBuilder:
                 raise _fail("MAINTENANCE_UNSUPPORTED", "A standalone new-work reservation is invalid.")
             orig_worker = reservation["worker"]
             orig_channel = reservation["channel"]
-            if not isinstance(orig_worker, str) or not isinstance(orig_channel, str) or orig_channel not in _CHANNELS:
+            if not isinstance(orig_worker, str) or not isinstance(orig_channel, str) or orig_channel not in CHANNELS:
                 raise _fail("MAINTENANCE_UNSUPPORTED", "A standalone new-work reservation is invalid.")
             try:
                 identifier(orig_worker)
@@ -331,7 +319,7 @@ class _PlanBuilder:
         # Completion timestamp map must only reference terminal standalone tasks.
         terminal_ids = {
             task_id for task_id, task in task_plans_by_old.items()
-            if task["original_state"] in _TERMINAL_STATES
+            if task["original_state"] in RESULT_STATES
         }
         if not set(self.completed_at) <= terminal_ids:
             raise _fail(
@@ -424,9 +412,9 @@ class _PlanBuilder:
                 raise _fail("MAINTENANCE_SOURCE_INVALID", "A standalone delivery record is invalid.")
             if (
                 isinstance(row["sequence"], bool) or not isinstance(row["sequence"], int) or row["sequence"] < 1
-                or row["transport"] not in _TRANSPORTS
-                or row["state"] not in _DELIVERY_STATES
-                or not _safe_detail_ok(row["state"], row["detail"])
+                or row["transport"] not in TRANSPORTS
+                or row["state"] not in DELIVERY_STATES
+                or not is_stored_detail(row["state"], row["detail"])
                 or isinstance(row["updated_at"], bool) or not isinstance(row["updated_at"], int)
             ):
                 raise _fail("MAINTENANCE_UNSUPPORTED", "A standalone delivery record is unsupported.")
@@ -451,10 +439,10 @@ class _PlanBuilder:
             if batch_id not in batch_plans_by_old or not isinstance(notice_id, str) or not notice_id:
                 raise _fail("MAINTENANCE_SOURCE_INVALID", "A standalone notification record is invalid.")
             if (
-                row["kind"] not in _NOTICE_KINDS or row["channel"] not in _CHANNELS
-                or row["state"] not in _NOTIFICATION_STATES
+                row["kind"] not in NOTICE_KINDS or row["channel"] not in CHANNELS
+                or row["state"] not in NOTIFICATION_STATES
                 or not isinstance(row["worker"], str) or not row["worker"]
-                or not _safe_detail_ok(row["state"], row["detail"])
+                or not is_stored_detail(row["state"], row["detail"])
                 or isinstance(row["updated_at"], bool) or not isinstance(row["updated_at"], int)
             ):
                 raise _fail("MAINTENANCE_UNSUPPORTED", "A standalone notification record is unsupported.")
@@ -657,7 +645,7 @@ class _PlanBuilder:
         revision = row["revision"]
         if (
             not isinstance(worker, str) or not worker
-            or state not in _TASK_STATES
+            or state not in _SOURCE_TASK_STATES
             or isinstance(revision, bool) or not isinstance(revision, int) or revision < 1
         ):
             raise _fail("MAINTENANCE_SOURCE_INVALID", "A standalone task record is unsupported.")
@@ -709,7 +697,7 @@ class _PlanBuilder:
         elif state == "queued":
             if claim_token is not None or lease_until is not None or progress is not None or result is not None:
                 raise _fail("MAINTENANCE_SOURCE_INVALID", "A standalone queued task record is invalid.")
-        elif state in _TERMINAL_STATES:
+        elif state in RESULT_STATES:
             if (
                 not isinstance(result, str) or not result
                 or lease_until is not None
@@ -733,7 +721,7 @@ class _PlanBuilder:
         return task_plan
 
     def _apply_timestamp_policy(self, task_plan: dict[str, Any]) -> None:
-        if task_plan["original_state"] not in _TERMINAL_STATES:
+        if task_plan["original_state"] not in RESULT_STATES:
             return
         provided = self.completed_at.get(task_plan["old_task_id"])
         if provided is None:

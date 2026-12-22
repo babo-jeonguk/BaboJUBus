@@ -7,7 +7,8 @@ from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 
 from . import _notifications
-from ._notifications import DeliveryReceipt, DrainCursor, next_drain_ids
+from ._delivery import DeliveryReceipt
+from ._notifications import DrainCursor, next_drain_ids
 from .residual_reminder import RESIDUAL_REMINDER_SCAN_LIMIT, ResidualReminderScanner
 
 

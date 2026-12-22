@@ -413,6 +413,28 @@ class MigrationRegressionTests(unittest.IsolatedAsyncioTestCase):
             queue_b.status(status_a["tasks"][0]["task_id"].rsplit(":", 1)[0])
         self.assertEqual(denied.exception.code, "UNKNOWN_BATCH")
 
+    def test_expired_source_task_is_inventoried_in_order_but_not_imported(self):
+        hub_cfg, _hub_db, _hub_store, _nodes, (node,) = self.make_hub("hub-expired-source")
+        source_cfg, source_db, _store, queue = self.make_source("src-expired-source")
+        owners = self.write_json("owners-expired-source.json", {"b": node.node_id})
+        queue.enqueue("b", "dot", [task()], "none")
+        report = hub_maintenance.stage_migration(
+            hub_cfg, source_cfg, owners, self.root / "checked", check_only=True, stopped=True, clock=self.clock,
+        )
+        self.assertEqual(
+            list(report["source_inventory"]["counts"]["tasks_by_state"].items()),
+            [("queued", 1), ("claimed", 0), ("completed", 0), ("unverified", 0), ("blocked", 0), ("expired", 0)],
+        )
+        with closing(sqlite3.connect(str(source_db))) as db, db:
+            db.execute("UPDATE tasks SET state = 'expired'")
+        stage = self.root / "refused"
+        with self.assertRaises(BridgeError) as caught:
+            hub_maintenance.stage_migration(
+                hub_cfg, source_cfg, owners, stage, stopped=True, clock=self.clock,
+            )
+        self.assertEqual(caught.exception.code, "MAINTENANCE_SOURCE_INVALID")
+        self.assertFalse(stage.exists())
+
     def test_migration_boundary_table(self):
         def ready(tag, *, retention=DEFAULT_COMPLETED_RETENTION):
             hub_cfg, hub_db, hub_store, _nodes, (node,) = self.make_hub(

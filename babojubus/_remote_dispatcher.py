@@ -12,12 +12,13 @@ from pydantic import TypeAdapter
 from . import _work_protocol
 from . import remote as remote_client
 from ._batch_admission import AdmittedBatch, admit_submitted_tasks
+from ._delivery import Channel, DeliveryReceipt
 from ._destination import Destination, Remote as RemoteDestination, require_supplied_destination
-from ._hub_status import BatchStatus, valid_text, validate_status
+from ._hub_status import BatchStatus, validate_status
 from ._task_outcome import Instruction, TERMINAL_STATES
+from ._wire_rules import valid_text
 from .config import Config, identifier
 from .dispatcher import BatchSubmission, ChangeDelivery
-from .doorbell import Channel, DeliveryReceipt
 from .errors import BridgeError, BridgeRejection, PublicBridgeError
 from .task_snapshot import Task
 

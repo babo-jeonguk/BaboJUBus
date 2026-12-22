@@ -16,7 +16,7 @@ from babojubus.__main__ import main
 from babojubus._storage import _Store
 from babojubus.config import Config
 from babojubus.dispatcher import BatchSubmission, ChangeDelivery
-from babojubus.doorbell import Channel, DeliveryReceipt
+from babojubus._delivery import Channel, DeliveryReceipt
 from babojubus.errors import BridgeError, BridgeRejection
 from babojubus.manifest import create_manifest
 from babojubus._dispatch_target import standalone_destination

@@ -8,22 +8,24 @@ from pathlib import Path
 
 PACKAGE = Path(__file__).resolve().parent.parent / "babojubus"
 
-# Existing cycle, removed step by step. Never add a member.
-KNOWN_CYCLE = frozenset({"_notifications", "_storage"})
-
 # Contracts shared by several modules. Each may import only what is listed.
 CONTRACT_IMPORTS = {
     "_batch_admission": {"config", "errors", "task_snapshot"},
+    "_delivery": {"_wire_rules"},
     "_destination": {"_node_protocol", "errors"},
     "_node_protocol": set(),
     "_profile_contract": set(),
     "_retention_policy": set(),
+    "_task_outcome": {"model_catalog"},
+    "_wire_rules": {"_encoding"},
+    "_work_protocol": {"_wire_rules"},
 }
 
 # Modules that must not reach another one, directly or through any chain.
 UNREACHABLE = {
     "_hub_replay": {"queue"},
-    "_storage": {"queue"},
+    "_hub_status": {"_notifications", "_storage"},
+    "_storage": {"_notifications", "queue"},
     "config": {"_hub_storage", "_storage"},
     "prepare": {"_storage", "queue"},
     "remote": {"_dispatch_target", "_hub_nodes", "_hub_storage", "_storage", "profiles", "queue"},
@@ -165,9 +167,8 @@ class PackageBoundaryTests(unittest.TestCase):
             for module, targets in package_edges(PACKAGE).items()
         }
 
-    def test_no_new_import_cycles(self):
-        for component in cyclic_components(self.graph):
-            self.assertLessEqual(component, KNOWN_CYCLE, f"New import cycle: {sorted(component)}")
+    def test_there_are_no_import_cycles(self):
+        self.assertEqual([sorted(component) for component in cyclic_components(self.graph)], [])
 
     def test_shared_contracts_stay_at_the_bottom(self):
         for module, allowed in CONTRACT_IMPORTS.items():

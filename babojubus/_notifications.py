@@ -1,115 +1,48 @@
 import asyncio
 import hmac
-import re
 import sqlite3
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Literal, Protocol, TypedDict, TypeVar
+from typing import Literal, Protocol, TypeVar
 
 from ._claim_leases import MAX_ACTIVE_CLAIMS, ClaimLeases
-from ._delivery import Notice, Outcome
+from ._delivery import (
+    AttemptStatus,
+    DeliveryReceipt,
+    Notice,
+    NotificationStatus,
+    Outcome,
+    Transport,
+    safe_detail,
+    safe_state,
+    safe_transport,
+)
 from ._storage import _Store
 from ._task_outcome import TERMINAL_STATES
-from ._wire_rules import (
-    DELIVERY_STATES as _DELIVERY_STATES,
-    NOTIFICATION_STATES as _NOTIFICATION_STATES,
-)
 from .config import Worker
 from .errors import PublicBridgeError
 
 
-Transport = Literal["mcp-events", "smtp"]
 _OutcomeT = TypeVar("_OutcomeT", bound=Outcome)
 _RESIDUAL_REMINDER_NAMESPACE = "residual-reminder"
 RESIDUAL_REMINDER_IDLE_SECONDS = 300
 RESIDUAL_REMINDER_MAX_ACTIVE_CLAIMS = MAX_ACTIVE_CLAIMS
 _REMINDER_CHANNELS = ("auto", "smtp", "events")
 _REMINDER_TERMINAL_SQL = ", ".join(f"'{state}'" for state in sorted(TERMINAL_STATES))
-_SAFE_DETAILS = frozenset({
-    "Notification suppressed by channel=none.",
-    "SMTP notification is disabled.",
-    "No active MCP Events subscription.",
-    "SMTP is not configured for this worker and no MCP Events subscription is active.",
-    "No SMTP credential is configured for this Dot's ChatGPT owner address.",
-    "SMTP accepted the message. Check task claim status separately.",
-    "MCP event delivery was not acknowledged.",
-    "MCP event destination failed validation.",
-    "Notification delivery failed.",
-    "Worker is not registered; notification failed.",
-    "Residual reminder canceled because the batch state changed.",
-})
-_SAFE_EXCEPTION_NAMES = frozenset({
-    "OSError", "SSLError", "SMTPServerDisconnected", "SMTPDataError",
-    "SMTPRecipientsRefused", "SMTPSenderRefused", "TimeoutError",
-    "ConnectionError", "ConnectionResetError", "BrokenPipeError",
-    "RuntimeError", "TypeError", "ValueError",
-})
-_SAFE_DETAIL_PATTERNS = (
-    re.compile(r"^MCP event acknowledged \(HTTP (?:200|201|202|203|204|205|206)\)\.$"),
-    re.compile(r"^MCP event rejected \(HTTP [1-5][0-9]{2}\)\.$"),
-    re.compile(
-        r"^SMTP (?:rejected the message|did not confirm delivery) \((?:"
-        r"OSError|SSLError|SMTPServerDisconnected|SMTPDataError|SMTPRecipientsRefused|"
-        r"SMTPSenderRefused|TimeoutError|ConnectionError|ConnectionResetError|"
-        r"BrokenPipeError|RuntimeError|TypeError|ValueError)\)\.$"
-    ),
-)
-_TRANSPORTS = frozenset({"mcp-events", "smtp"})
 _MISSING_WORKER_DETAIL = "Worker is not registered; notification failed."
 _RESIDUAL_REMINDER_CANCELED_DETAIL = "Residual reminder canceled because the batch state changed."
 DRAIN_PAGE_SIZE = 100
 DRAIN_MAX_SENDS = 20
 
 
-def _safe_transport(transport: object) -> str:
-    return transport if isinstance(transport, str) and transport in _TRANSPORTS else "unknown"
-
-
-def _safe_state(state: object, *, delivery: bool) -> str:
-    allowed = _DELIVERY_STATES if delivery else _NOTIFICATION_STATES
-    return state if isinstance(state, str) and state in allowed else "failed"
-
-
-def _safe_detail(state: str, detail: object) -> str | None:
-    if detail is None:
-        return None
-    if isinstance(detail, str) and (
-        detail in _SAFE_DETAILS or detail in _SAFE_EXCEPTION_NAMES
-        or any(pattern.fullmatch(detail) for pattern in _SAFE_DETAIL_PATTERNS)
-    ):
-        return detail
-    return "Notification delivery failed."
-
-
 class Attempt(Protocol):
     async def __call__(self, transport: Transport, send_one: Callable[[], _OutcomeT]) -> _OutcomeT: ...
 
 
-class DeliveryReceipt(TypedDict):
-    id: str
-    state: str
-    detail: str | None
-
-
-class AttemptStatus(TypedDict):
-    transport: str
-    state: str
-    detail: str | None
-    updated_at: int
-
-
-class NotificationStatus(DeliveryReceipt):
-    worker: str
-    kind: str
-    task: str | None
-    updated_at: int
-    attempts: list[AttemptStatus]
-
-
 def _receipt(row: sqlite3.Row) -> DeliveryReceipt:
-    state = _safe_state(row["state"], delivery=False)
-    return {"id": row["id"], "state": state, "detail": _safe_detail(state, row["detail"])}
+    state = safe_state(row["state"], delivery=False)
+    return {"id": row["id"], "state": state, "detail": safe_detail(state, row["detail"])}
 
 
 def receipt(db: sqlite3.Connection, notification_id: str) -> DeliveryReceipt | None:
@@ -395,10 +328,10 @@ def project(
             )
         attempts = []
         for attempt in attempt_rows:
-            attempt_state = _safe_state(attempt["state"], delivery=True)
+            attempt_state = safe_state(attempt["state"], delivery=True)
             attempts.append(AttemptStatus(
-                transport=_safe_transport(attempt["transport"]), state=attempt_state,
-                detail=_safe_detail(attempt_state, attempt["detail"]),
+                transport=safe_transport(attempt["transport"]), state=attempt_state,
+                detail=safe_detail(attempt_state, attempt["detail"]),
                 updated_at=attempt["updated_at"],
             ))
         notifications.append(NotificationStatus(
@@ -523,7 +456,7 @@ class Delivery:
             db.execute(
                 """INSERT INTO deliveries(notification, sequence, transport, state, detail, updated_at)
                    VALUES (?, ?, ?, 'sending', NULL, ?)""",
-                (notification_id, sequence, _safe_transport(transport), now),
+                (notification_id, sequence, safe_transport(transport), now),
             )
             return sequence
 
@@ -531,8 +464,8 @@ class Delivery:
         with self._store.transaction() as db:
             now = int(self._clock())
             self._store.prune_completed_in(db, now, limit=20)
-            state = _safe_state(outcome.state, delivery=True)
-            detail = _safe_detail(state, outcome.detail)
+            state = safe_state(outcome.state, delivery=True)
+            detail = safe_detail(state, outcome.detail)
             update = db.execute(
                 """UPDATE deliveries SET state = ?, detail = ?, updated_at = ?
                    WHERE notification = ? AND sequence = ? AND state = 'sending'""",
@@ -545,11 +478,11 @@ class Delivery:
         with self._store.transaction() as db:
             now = int(self._clock())
             self._store.prune_completed_in(db, now, limit=20)
-            safe_state = _safe_state(state, delivery=False)
-            safe_detail = _safe_detail(safe_state, detail)
+            state = safe_state(state, delivery=False)
+            detail = safe_detail(state, detail)
             update = db.execute(
                 "UPDATE notifications SET state = ?, detail = ?, updated_at = ? WHERE id = ? AND state = 'sending'",
-                (safe_state, safe_detail, now, notification_id),
+                (state, detail, now, notification_id),
             )
             if update.rowcount != 1:
                 raise RuntimeError("Expected a sending notification.")
