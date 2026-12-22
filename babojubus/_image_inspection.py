@@ -13,7 +13,7 @@ from typing import Any, get_args
 from urllib.parse import quote
 
 from ._delivery import CHANNELS, NOTICE_KINDS, TRANSPORTS, is_stored_detail
-from ._hub_storage import FORMAT_VERSION, HubStorageError
+from ._hub_storage import FORMAT_VERSION, HubStorageError, RESULT_STATES_SQL
 from ._retention_policy import DEFAULT_COMPLETED_RETENTION
 from ._storage import (
     HUB_STORAGE_APPLICATION_ID,
@@ -324,7 +324,7 @@ def _validate_hub_invariants(view: _Store, db: sqlite3.Connection) -> dict[str, 
         cutoff = now - retention
         retention_due = [
             row["id"] for row in db.execute(
-                "SELECT id FROM tasks WHERE state IN ('completed', 'unverified', 'blocked') "
+                f"SELECT id FROM tasks WHERE state IN ({RESULT_STATES_SQL}) "
                 "AND terminal_at IS NOT NULL AND terminal_at <= ? ORDER BY rowid",
                 (cutoff,),
             )

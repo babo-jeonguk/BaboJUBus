@@ -25,6 +25,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from ._retention_policy import valid_completed_retention
+from ._task_outcome import RESULT_STATES
 
 
 HUB_KEY_BYTES = 32
@@ -32,6 +33,7 @@ NONCE_BYTES = 24
 FORMAT_VERSION = 1
 _ENVELOPE_PREFIX = "bjbhub1."
 _MAX_RETENTION_DELETE = 1000
+RESULT_STATES_SQL = ", ".join(f"'{state}'" for state in sorted(RESULT_STATES))
 
 
 class HubStorageError(ValueError):
@@ -454,7 +456,7 @@ def encoded_worker(value: str) -> str:
 def _authenticate_task(accessor: RecordAccessor, row: Any) -> None:
     task_id = row["id"]
     state = row["state"]
-    terminal = state in ("completed", "unverified", "blocked")
+    terminal = state in RESULT_STATES
     if (
         (row["payload"] is None) != (state == "expired")
         or (row["result"] is not None) != terminal
@@ -627,8 +629,8 @@ def prune_completed_in(store: Any, db: Any, now: int, limit: int, priority: str 
     now = int(now)
     cutoff = now - retention
     candidates = db.execute(
-        """SELECT id, batch FROM tasks
-           WHERE state IN ('completed', 'unverified', 'blocked')
+        f"""SELECT id, batch FROM tasks
+           WHERE state IN ({RESULT_STATES_SQL})
              AND terminal_at IS NOT NULL AND terminal_at <= ?
            ORDER BY (batch = ?) DESC, terminal_at, rowid LIMIT ?""",
         (cutoff, priority, limit),
