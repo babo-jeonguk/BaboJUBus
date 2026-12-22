@@ -1,10 +1,14 @@
+import ast
 import hashlib
+import importlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -33,6 +37,7 @@ from babojubus.core.model_catalog import (
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = REPO_ROOT / "scripts" / "update_codex_models.py"
+UPDATE_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "update-codex-models.yml"
 UPSTREAM_FIXTURE = REPO_ROOT / "tests" / "fixtures" / "codex_models_upstream_fixture.json"
 
 
@@ -377,6 +382,20 @@ class ModelCatalogTests(unittest.TestCase):
             )
             self.assertEqual(bad_input.returncode, 2)
             self.assertEqual(out_path.read_bytes(), initial)
+
+    def test_update_workflow_imports_names_that_exist(self):
+        # Pull requests do not run this workflow, so a stale import would only fail after merging.
+        scripts = re.findall(r"<<'PY'\n(.*?)\n *PY$", UPDATE_WORKFLOW.read_text(encoding="utf-8"), re.S | re.M)
+        imports = [
+            node for script in scripts for node in ast.walk(ast.parse(textwrap.dedent(script)))
+            if isinstance(node, ast.ImportFrom) and node.module.startswith("babojubus")
+        ]
+        self.assertTrue(imports)
+        for node in imports:
+            module = importlib.import_module(node.module)
+            for alias in node.names:
+                with self.subTest(module=node.module, name=alias.name):
+                    self.assertTrue(hasattr(module, alias.name))
 
     def test_profile_catalog_effort_tokens_are_bounded_not_enums(self):
         self.assertEqual(
