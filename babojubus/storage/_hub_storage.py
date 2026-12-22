@@ -24,8 +24,8 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-from .core._retention_policy import valid_completed_retention
-from .core._task_outcome import RESULT_STATES
+from ..core._retention_policy import valid_completed_retention
+from ..core._task_outcome import RESULT_STATES
 
 
 HUB_KEY_BYTES = 32

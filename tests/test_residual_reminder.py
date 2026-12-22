@@ -12,16 +12,16 @@ from unittest.mock import patch
 from pydantic import ValidationError
 
 from babojubus import runtime
-from babojubus._notifications import DrainCursor, next_drain_ids
-from babojubus._storage import _Store
-from babojubus._subscriptions import EventSubscriptions
+from babojubus.notify._notifications import DrainCursor, next_drain_ids
+from babojubus.storage._storage import _Store
+from babojubus.notify._subscriptions import EventSubscriptions
 from babojubus.core.config import Config
-from babojubus.doorbell import Doorbell
-from babojubus.hub_delivery import HubDelivery
-from babojubus.queue import HubQueue, Queue
+from babojubus.notify.doorbell import Doorbell
+from babojubus.notify.hub_delivery import HubDelivery
+from babojubus.queue.queue import HubQueue, Queue
 from babojubus.core._task_outcome import Result
 from babojubus.core.task_snapshot import Task
-from babojubus.residual_reminder import (
+from babojubus.notify.residual_reminder import (
     RESIDUAL_REMINDER_IDLE_SECONDS,
     ResidualReminderScanner,
     is_automatic_reminder,
@@ -499,7 +499,7 @@ class ResidualReminderTests(unittest.IsolatedAsyncioTestCase):
         await self.accepted_batch("no-completion", 2)
         self.now += RESIDUAL_REMINDER_IDLE_SECONDS
         with patch(
-            "babojubus._notifications.ClaimLeases.reminder_has_room",
+            "babojubus.notify._notifications.ClaimLeases.reminder_has_room",
             side_effect=AssertionError("worker capacity scan before terminal check"),
         ):
             self.assertEqual(await self.scanner.scan_once(), [])
@@ -718,7 +718,7 @@ class ResidualReminderTests(unittest.IsolatedAsyncioTestCase):
         self.complete_one(filler_ref, run_reference="run-filler")
 
         scanner = ResidualReminderScanner(self.store, self.doorbell, clock=self.clock)
-        with patch("babojubus.residual_reminder.RESIDUAL_REMINDER_SCAN_PAGE_SIZE", 1):
+        with patch("babojubus.notify.residual_reminder.RESIDUAL_REMINDER_SCAN_PAGE_SIZE", 1):
             first = await scanner.scan_once(limit=1)
             self.assertEqual(len(first), 1)
             fixed_max = scanner._cycle_max
@@ -757,7 +757,7 @@ class ResidualReminderTests(unittest.IsolatedAsyncioTestCase):
         await self.subscribe()
         await self.prepare_eligible("cursor-b")
         scanner = ResidualReminderScanner(self.store, self.doorbell, clock=self.clock)
-        with patch("babojubus.residual_reminder.RESIDUAL_REMINDER_SCAN_PAGE_SIZE", 1):
+        with patch("babojubus.notify.residual_reminder.RESIDUAL_REMINDER_SCAN_PAGE_SIZE", 1):
             first = await scanner.scan_once(limit=1)
             self.assertEqual(len(first), 1)
             self.assertGreater(scanner._cursor, 0)
@@ -1020,7 +1020,7 @@ class ResidualReminderTests(unittest.IsolatedAsyncioTestCase):
             return await real_deliver_automatic(notification_id)
 
         with patch.object(self.doorbell, "deliver_automatic", new=blocked_automatic), patch(
-            "babojubus.hub_delivery._HUB_DRAIN_INTERVAL", 0.01,
+            "babojubus.notify.hub_delivery._HUB_DRAIN_INTERVAL", 0.01,
         ):
             async with self.recovery().running():
                 try:
@@ -1048,7 +1048,7 @@ class ResidualReminderTests(unittest.IsolatedAsyncioTestCase):
             for index in range(25)
         ]
         delivery = self.recovery()
-        with patch("babojubus.hub_delivery._HUB_DRAIN_INTERVAL", 5.0):
+        with patch("babojubus.notify.hub_delivery._HUB_DRAIN_INTERVAL", 5.0):
             async with self.observe_recovery_passes(
                 delivery, lanes=("ordinary",),
             ) as wait_for_passes:
@@ -1093,7 +1093,7 @@ class ResidualReminderTests(unittest.IsolatedAsyncioTestCase):
             return await real_automatic_recover(limit)
 
         delivery._automatic.recover = gated_automatic_recover
-        with patch("babojubus.hub_delivery._HUB_DRAIN_INTERVAL", 0.01):
+        with patch("babojubus.notify.hub_delivery._HUB_DRAIN_INTERVAL", 0.01):
             async with self.observe_recovery_passes(
                 delivery, lanes=("automatic",),
             ) as wait_for_passes:
@@ -1153,9 +1153,9 @@ class ResidualReminderTests(unittest.IsolatedAsyncioTestCase):
                         loop.call_soon_threadsafe(first_scans.set)
             return selected
 
-        with patch("babojubus._notifications.DRAIN_PAGE_SIZE", 1), patch(
-            "babojubus.hub_delivery._HUB_DRAIN_INTERVAL", 5.0,
-        ), patch("babojubus.hub_delivery.next_drain_ids", new=observe_next_drain_ids):
+        with patch("babojubus.notify._notifications.DRAIN_PAGE_SIZE", 1), patch(
+            "babojubus.notify.hub_delivery._HUB_DRAIN_INTERVAL", 5.0,
+        ), patch("babojubus.notify.hub_delivery.next_drain_ids", new=observe_next_drain_ids):
             async with delivery.running():
                 await asyncio.wait_for(first_scans.wait(), 2)
                 # Both lanes have scanned their first page and fixed the cycle high-water mark at row 3.
@@ -1181,8 +1181,8 @@ class ResidualReminderTests(unittest.IsolatedAsyncioTestCase):
         auto_a, _ = await self.reserve_pending_auto("wrap-auto-a")
         self.callback.calls.clear()
         auto_delivery = self.recovery()
-        with patch("babojubus._notifications.DRAIN_PAGE_SIZE", 1), patch(
-            "babojubus.hub_delivery._HUB_DRAIN_INTERVAL", 0.01,
+        with patch("babojubus.notify._notifications.DRAIN_PAGE_SIZE", 1), patch(
+            "babojubus.notify.hub_delivery._HUB_DRAIN_INTERVAL", 0.01,
         ):
             async with auto_delivery.running():
                 await self.wait_for_state(self.doorbell, auto_a, "accepted")

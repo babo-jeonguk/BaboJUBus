@@ -8,11 +8,11 @@ from email.message import EmailMessage
 from typing import Protocol
 
 from . import _notifications
-from .core._delivery import DeliveryReceipt, EventOutcome, Notice, Outcome
-from ._storage import _Store
+from ..core._delivery import DeliveryReceipt, EventOutcome, Notice, Outcome
+from ..storage._storage import _Store
 from ._subscriptions import EventSubscriptions
 from ._webhook import Clock, PreparedEvent
-from .core.config import Config, SmtpFacts, Worker, smtp_facts
+from ..core.config import Config, SmtpFacts, Worker, smtp_facts
 
 
 class SMTPFactory(Protocol):

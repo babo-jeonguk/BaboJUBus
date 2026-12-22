@@ -13,7 +13,7 @@ from mcp import Client, StdioServerParameters
 
 from babojubus import runtime
 from babojubus.__main__ import main
-from babojubus._storage import _Store
+from babojubus.storage._storage import _Store
 from babojubus.core.config import Config
 from babojubus._dispatcher_contract import BatchSubmission, ChangeDelivery
 from babojubus.core._delivery import Channel, DeliveryReceipt

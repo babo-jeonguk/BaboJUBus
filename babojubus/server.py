@@ -38,13 +38,13 @@ from ._hub_nodes import HubNodes, NodeAuthenticationError
 from .core._hub_status import validate_status
 from ._identity import authenticated_worker
 from .core._node_protocol import ENROLL_PATH, WHOAMI_PATH
-from ._subscriptions import EventSubscriptions
+from .notify._subscriptions import EventSubscriptions
 from .core._task_outcome import Instruction, Result
 from .core.config import Config, identifier, oauth_workers, worker_tokens
 from .core.errors import BridgeRejection, PublicBridgeError
 from .mcp_events import EventsMCPServer
 from .profiles import shared_document
-from .queue import Queue
+from .queue.queue import Queue
 from .core.task_snapshot import (
     MAX_ARTIFACT_READ_BYTES,
     Task,

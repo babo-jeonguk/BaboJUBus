@@ -9,7 +9,7 @@ import textwrap
 import unittest
 
 from babojubus.core.config import Config
-from babojubus._claim_leases import MAX_ACTIVE_CLAIMS
+from babojubus.storage._claim_leases import MAX_ACTIVE_CLAIMS
 from tests.test_skill_bundle import (
     REPO_ROOT,
     _copy_skill,

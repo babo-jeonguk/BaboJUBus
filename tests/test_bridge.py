@@ -22,14 +22,14 @@ from mcp.types.version import LATEST_MODERN_VERSION
 
 from babojubus import bounded_capture, server as server_module
 from babojubus.core._encoding import encoded
-from babojubus._storage import _Store
+from babojubus.storage._storage import _Store
 from babojubus.core.config import Config
 from babojubus.dispatcher import Dispatcher
-from babojubus.doorbell import Doorbell
+from babojubus.notify.doorbell import Doorbell
 from babojubus.mcp_events import EVENT, EventSubscriptions
 from babojubus.prepare import DIFF_ARTIFACT, prepare_task, prepare_tasks
 from babojubus.prepare_inputs import TaskSpec, git_source
-from babojubus.queue import Queue
+from babojubus.queue.queue import Queue
 from babojubus.core._task_outcome import Result
 from babojubus.core.task_snapshot import Task, task_wire_payload
 from babojubus.server import OAuthVerifier, _classify_bind_host, worker_server

@@ -8,13 +8,13 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
-from babojubus._storage import HUB_STORAGE_APPLICATION_ID, HUB_STORAGE_VERSION, STORAGE_APPLICATION_ID, _Store
+from babojubus.storage._storage import HUB_STORAGE_APPLICATION_ID, HUB_STORAGE_VERSION, STORAGE_APPLICATION_ID, _Store
 from babojubus.core.config import Config
 from babojubus.dispatcher import Dispatcher
-from babojubus.doorbell import Doorbell
+from babojubus.notify.doorbell import Doorbell
 from babojubus.core.errors import BridgeRejection, PublicBridgeError
 from babojubus.mcp_events import EventSubscriptions
-from babojubus.queue import HubQueue, Queue
+from babojubus.queue.queue import HubQueue, Queue
 from babojubus.core._batch_admission import admit_batch
 from babojubus.core._task_outcome import Result
 from babojubus.core.task_snapshot import Task
@@ -422,7 +422,7 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(db.execute("SELECT COUNT(*) FROM hub_nodes").fetchone()[0], 0)
 
     async def test_generated_ref_collision_allocates_fresh_ref_and_notice_formatting(self):
-        with patch("babojubus._hub_replay._new_hub_ref", side_effect=["batch-collision", "batch-collision", "batch-fresh"]):
+        with patch("babojubus.queue._hub_replay._new_hub_ref", side_effect=["batch-collision", "batch-collision", "batch-fresh"]):
             first = await self.a.batch_send("first", "dot", [changed_task("First")], channel="none")
             second = await self.a.batch_send("second", "dot", [changed_task("Second")], channel="none")
             with self.assertRaisesRegex(ValueError, "different submission"):

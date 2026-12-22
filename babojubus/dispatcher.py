@@ -13,9 +13,9 @@ from ._dispatcher_contract import BatchSubmission, ChangeDelivery
 from .core._hub_status import BatchStatus
 from .core._task_outcome import Instruction, TERMINAL_STATES
 from .core.config import Config
-from .doorbell import Doorbell
+from .notify.doorbell import Doorbell
 from .core.errors import BridgeRejection
-from .queue import DispatcherQueue
+from .queue.queue import DispatcherQueue
 from .core.task_snapshot import Task
 
 

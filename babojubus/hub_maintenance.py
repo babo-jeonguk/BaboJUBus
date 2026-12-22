@@ -28,11 +28,11 @@ from . import _maintenance_publication as publication
 from . import hub_instance
 from .core._encoding import DuplicateJsonKeyError, encoded, load_unique_json
 from ._hub_operator import require_hub_operator
-from ._hub_storage import FORMAT_VERSION, HubStorageError, derive_keys, keyed_mac, load_hub_key
+from .storage._hub_storage import FORMAT_VERSION, HubStorageError, derive_keys, keyed_mac, load_hub_key
 from ._image_inspection import inspect_hub_database, inspect_standalone_database, open_sqlite_readonly
 from ._maintenance_errors import MaintenanceError, _fail
 from ._offline_migration import prepare_migration
-from ._storage import HUB_STORAGE_VERSION, StoreMode, _Store
+from .storage._storage import HUB_STORAGE_VERSION, StoreMode, _Store
 from .core.config import Config, canonical_https_origin
 from .core.errors import BridgeError
 

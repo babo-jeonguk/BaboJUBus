@@ -7,7 +7,7 @@ import stat
 from pathlib import Path
 
 from . import hub_instance
-from ._hub_storage import generate_hub_key
+from .storage._hub_storage import generate_hub_key
 from .core.config import Config
 from .core.errors import BridgeError
 

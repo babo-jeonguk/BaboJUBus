@@ -9,14 +9,14 @@ from pathlib import Path
 
 from babojubus import hub_maintenance
 from babojubus._hub_nodes import HubNodes
-from babojubus._hub_storage import generate_hub_key
+from babojubus.storage._hub_storage import generate_hub_key
 from babojubus.core._retention_policy import DISABLED_COMPLETED_RETENTION
-from babojubus._storage import _Store, open_hub
+from babojubus.storage._storage import _Store, open_hub
 from babojubus._image_inspection import inspect_hub_database
-from babojubus._subscriptions import EventSubscriptions
+from babojubus.notify._subscriptions import EventSubscriptions
 from babojubus.core.config import Config
-from babojubus.doorbell import Doorbell
-from babojubus.queue import HubQueue, Queue
+from babojubus.notify.doorbell import Doorbell
+from babojubus.queue.queue import HubQueue, Queue
 from test_hub_maintenance import (
     MARK,
     NOW,

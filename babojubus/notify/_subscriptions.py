@@ -14,10 +14,10 @@ from datetime import UTC, datetime
 from functools import partial
 from typing import Any, Literal, cast
 
-from .core._delivery import Notice, Outcome
-from .core._encoding import encoded
-from ._storage import _Store
-from .core.errors import BridgeRejection
+from ..core._delivery import Notice, Outcome
+from ..core._encoding import encoded
+from ..storage._storage import _Store
+from ..core.errors import BridgeRejection
 from ._webhook import Callback, Clock, PreparedEvent, SendEvent, _callback_url, post_callback
 
 
@@ -28,7 +28,7 @@ VERIFY_CACHE_SECONDS = 3600
 MAX_ACTIVE_SUBSCRIPTIONS_PER_WORKER = 8
 _QUOTA_ERROR = "Active webhook subscription limit reached for this worker."
 _OUTCOME_RANK = {"failed": 0, "uncertain": 1, "accepted": 2}
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("babojubus._subscriptions")
 
 Sleeper = Callable[[float], Awaitable[None]]
 

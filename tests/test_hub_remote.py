@@ -21,26 +21,27 @@ import httpx2
 from mcp import Client, StdioServerParameters
 from mcp.client.streamable_http import streamable_http_client
 
-from babojubus import _notifications, remote, runtime
+from babojubus.notify import _notifications
+from babojubus import remote, runtime
 from babojubus.core._encoding import MAX_WORK_RESPONSE_BYTES, bounded_utf8, load_unique_json
 from babojubus._hub_nodes import HubNodes
 from babojubus.core._node_protocol import PROTOCOL_VERSION
-from babojubus._hub_storage import generate_hub_key
+from babojubus.storage._hub_storage import generate_hub_key
 from babojubus._remote_dispatcher import RemoteDispatcher
-from babojubus._storage import open_hub
+from babojubus.storage._storage import open_hub
 from babojubus.core.config import Config
 from babojubus.dispatcher import Dispatcher
-from babojubus.doorbell import Doorbell
+from babojubus.notify.doorbell import Doorbell
 from babojubus.core.errors import BridgeError, BridgeRejection, PublicBridgeError
-from babojubus.hub_delivery import HubDelivery, _NotificationLane
+from babojubus.notify.hub_delivery import HubDelivery, _NotificationLane
 from babojubus.manifest import MANIFEST_NAME, create_manifest, load_approved_manifest
 from babojubus._destination import Remote
 from babojubus.mcp_events import EventSubscriptions
-from babojubus.queue import HubQueue, Queue
+from babojubus.queue.queue import HubQueue, Queue
 from babojubus.core._batch_admission import admit_batch
 from babojubus.core._task_outcome import Result
 from babojubus.core.task_snapshot import Task
-from babojubus.residual_reminder import RESIDUAL_REMINDER_IDLE_SECONDS
+from babojubus.notify.residual_reminder import RESIDUAL_REMINDER_IDLE_SECONDS
 
 from test_hub_nodes import (
     ROOT, WORKER_TOKEN, _certificates, _credential, _free_port, _run_cli,
@@ -2639,7 +2640,7 @@ class HubDeliveryAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         app = runtime.build_hub_app(config, parts=parts, clock=self.clock)
         loop = asyncio.get_running_loop()
         try:
-            with patch("babojubus.hub_delivery._HUB_DRAIN_INTERVAL", 5.0):
+            with patch("babojubus.notify.hub_delivery._HUB_DRAIN_INTERVAL", 5.0):
                 async with observe_recovery_passes(
                     lanes=("ordinary", "automatic"),
                 ) as wait_for_passes:
@@ -2888,7 +2889,7 @@ class HubLifespanDrainTests(unittest.IsolatedAsyncioTestCase):
             },
         })
         config = Config.load(config_path)
-        from babojubus._storage import open_hub as open_hub_store
+        from babojubus.storage._storage import open_hub as open_hub_store
         store = open_hub_store(database, key_source=root / "hub.key", clock=clock)
         queue = HubQueue(store, 1800, "node-a", clock=clock)
         notice = queue.enqueue_admitted(admit_batch("pending", [make_task("startup")]), "dot", "none")
@@ -2907,7 +2908,7 @@ class HubLifespanDrainTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(parts.doorbell.notification_receipt(notice)["state"], "disabled")
 
     async def test_hub_lifespan_yields_while_pending_delivery_is_blocked(self):
-        from babojubus._storage import open_hub as open_hub_store
+        from babojubus.storage._storage import open_hub as open_hub_store
 
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         os.chmod(root, 0o700)

@@ -8,11 +8,11 @@ import sqlite3
 from collections.abc import Callable
 from typing import Literal, TypeVar
 
-from . import _notifications
-from .core._batch_admission import AdmittedBatch
-from ._claim_leases import ClaimLeases
-from ._storage import _Store
-from .core.errors import BridgeRejection, PublicBridgeError
+from ..notify import _notifications
+from ..core._batch_admission import AdmittedBatch
+from ..storage._claim_leases import ClaimLeases
+from ..storage._storage import _Store
+from ..core.errors import BridgeRejection, PublicBridgeError
 
 
 _Receipt = TypeVar("_Receipt", str, list[str])

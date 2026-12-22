@@ -22,14 +22,14 @@ from ._dispatch_target import bind_dispatch_target, require_standalone
 from ._dispatcher_contract import DispatcherOperations
 from ._hub_nodes import HubNodes
 from ._hub_operator import require_hub_operator
-from ._storage import _Store, open_hub
-from ._subscriptions import EventSubscriptions
+from .storage._storage import _Store, open_hub
+from .notify._subscriptions import EventSubscriptions
 from .core.config import Config
 from .dispatcher import Dispatcher
-from .doorbell import Doorbell
+from .notify.doorbell import Doorbell
 from .core.errors import BridgeError, BridgeRejection
-from .hub_delivery import HubDelivery
-from .queue import Queue
+from .notify.hub_delivery import HubDelivery
+from .queue.queue import Queue
 from .server import HubASGIErrorShield, hub_node_routes, hub_work_routes, worker_server
 
 

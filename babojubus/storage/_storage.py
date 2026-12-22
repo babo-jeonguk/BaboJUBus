@@ -22,7 +22,7 @@ from ._hub_storage import (
     prune_completed_in as _prune_completed_in,
     validate_retention,
 )
-from .core._retention_policy import DEFAULT_COMPLETED_RETENTION
+from ..core._retention_policy import DEFAULT_COMPLETED_RETENTION
 
 
 class StoreMode(str, Enum):

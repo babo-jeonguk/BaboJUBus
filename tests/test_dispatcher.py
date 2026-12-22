@@ -16,14 +16,14 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from mcp import Client, StdioServerParameters
 
-from babojubus import _notifications
-from babojubus._storage import _Store
+from babojubus.notify import _notifications
+from babojubus.storage._storage import _Store
 from babojubus.core.config import Config
 from babojubus.dispatcher import Dispatcher
-from babojubus.doorbell import Doorbell
+from babojubus.notify.doorbell import Doorbell
 from babojubus.core.errors import BridgeError, BridgeRejection, PublicBridgeError
 from babojubus.mcp_events import EventSubscriptions
-from babojubus.queue import Queue
+from babojubus.queue.queue import Queue
 from babojubus.core._batch_admission import validate_batch_submission
 from babojubus.core._task_outcome import Result
 from babojubus.core.task_snapshot import LEGACY_TASK_ERROR, Task

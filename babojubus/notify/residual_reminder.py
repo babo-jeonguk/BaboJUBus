@@ -9,8 +9,8 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from . import _notifications
-from ._claim_leases import ClaimLeases
-from .core._delivery import DeliveryReceipt
+from ..storage._claim_leases import ClaimLeases
+from ..core._delivery import DeliveryReceipt
 from ._notifications import (
     RESIDUAL_REMINDER_IDLE_SECONDS,
     RESIDUAL_REMINDER_MAX_ACTIVE_CLAIMS,
@@ -18,7 +18,7 @@ from ._notifications import (
     is_automatic_reminder,
     reminder_event,
 )
-from ._storage import _Store
+from ..storage._storage import _Store
 
 if TYPE_CHECKING:
     from .doorbell import Doorbell

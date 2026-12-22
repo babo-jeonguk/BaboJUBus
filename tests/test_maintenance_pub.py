@@ -12,11 +12,11 @@ from unittest.mock import patch
 from babojubus import _maintenance_publication as publication
 from babojubus import hub_maintenance
 from babojubus._hub_nodes import HubNodes
-from babojubus._hub_storage import generate_hub_key
+from babojubus.storage._hub_storage import generate_hub_key
 from babojubus.core._retention_policy import DEFAULT_COMPLETED_RETENTION
-from babojubus._storage import _Store, open_hub
+from babojubus.storage._storage import _Store, open_hub
 from babojubus.core.errors import BridgeError
-from babojubus.queue import HubQueue, Queue
+from babojubus.queue.queue import HubQueue, Queue
 from test_hub_maintenance import (
     NOW,
     ORIGIN,

@@ -36,11 +36,11 @@ from babojubus import hub_instance, remote, runtime
 from babojubus._hub_nodes import HubNodes
 from babojubus.core._node_protocol import PROTOCOL_VERSION
 from babojubus._hub_operator import require_hub_operator
-from babojubus._hub_storage import HubStorageError, generate_hub_key
-from babojubus._storage import _Store, open_hub
+from babojubus.storage._hub_storage import HubStorageError, generate_hub_key
+from babojubus.storage._storage import _Store, open_hub
 from babojubus.core.config import Config
 from babojubus.core.errors import BridgeError, BridgeRejection
-from babojubus.queue import HubQueue, Queue
+from babojubus.queue.queue import HubQueue, Queue
 from babojubus.core._task_outcome import Result
 from babojubus.core.task_snapshot import Task
 

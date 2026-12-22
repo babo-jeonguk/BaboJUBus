@@ -13,9 +13,9 @@ from typing import Any, get_args
 from urllib.parse import quote
 
 from .core._delivery import CHANNELS, NOTICE_KINDS, TRANSPORTS, is_stored_detail
-from ._hub_storage import FORMAT_VERSION, HubStorageError, RESULT_STATES_SQL
+from .storage._hub_storage import FORMAT_VERSION, HubStorageError, RESULT_STATES_SQL
 from .core._retention_policy import DEFAULT_COMPLETED_RETENTION
-from ._storage import (
+from .storage._storage import (
     HUB_STORAGE_APPLICATION_ID,
     HUB_STORAGE_VERSION,
     STORAGE_APPLICATION_ID,

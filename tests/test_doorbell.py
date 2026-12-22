@@ -10,13 +10,13 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
-from babojubus._storage import _Store
+from babojubus.storage._storage import _Store
 from babojubus.core.config import Config
 from babojubus.dispatcher import Dispatcher
 from babojubus.doctor import diagnose
-from babojubus.doorbell import Doorbell
+from babojubus.notify.doorbell import Doorbell
 from babojubus.mcp_events import EventSubscriptions, event_time
-from babojubus.queue import Queue
+from babojubus.queue.queue import Queue
 from babojubus.core.task_snapshot import Task
 from test_mcp_events import KEY, NEW_KEY, URL, ScriptedCallback, signing_secret
 

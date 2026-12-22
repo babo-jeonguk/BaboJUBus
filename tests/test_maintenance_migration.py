@@ -10,7 +10,7 @@ from unittest.mock import patch
 from babojubus import hub_instance, hub_maintenance
 from babojubus._hub_nodes import HubNodes
 from babojubus._maintenance_errors import MaintenanceError as LeafMaintenanceError
-from babojubus._hub_storage import generate_hub_key
+from babojubus.storage._hub_storage import generate_hub_key
 from babojubus.core._retention_policy import DEFAULT_COMPLETED_RETENTION, DISABLED_COMPLETED_RETENTION
 from babojubus._offline_migration import (
     AppliedMigration,
@@ -18,11 +18,11 @@ from babojubus._offline_migration import (
     VerifiedImport,
     prepare_migration,
 )
-from babojubus._storage import _Store, open_hub
-from babojubus._subscriptions import EventSubscriptions, VERIFY_CACHE_SECONDS
+from babojubus.storage._storage import _Store, open_hub
+from babojubus.notify._subscriptions import EventSubscriptions, VERIFY_CACHE_SECONDS
 from babojubus.core.config import Config
 from babojubus.core.errors import BridgeError, PublicBridgeError
-from babojubus.queue import HubQueue, Queue
+from babojubus.queue.queue import HubQueue, Queue
 from test_hub_maintenance import (
     MARK,
     NOW,
@@ -734,7 +734,7 @@ class MigrationRegressionTests(unittest.IsolatedAsyncioTestCase):
                 source_before = file_state(source_db)
                 hub_before = file_state(hub_db)
                 with patch(
-                    "babojubus._hub_storage.RecordAccessor.seal_task_payload",
+                    "babojubus.storage._hub_storage.RecordAccessor.seal_task_payload",
                     side_effect=failure,
                 ):
                     with self.assertRaises(BridgeError) as caught:

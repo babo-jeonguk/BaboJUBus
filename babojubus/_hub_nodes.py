@@ -14,9 +14,9 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from ._hub_storage import HubStorageError, RecordAccessor
+from .storage._hub_storage import HubStorageError, RecordAccessor
 from .core._node_protocol import CREDENTIAL_PATTERN, PROTOCOL_VERSION
-from ._storage import _Store
+from .storage._storage import _Store
 from .core.config import canonical_https_origin
 from .core.errors import BridgeRejection
 
@@ -521,7 +521,7 @@ class HubNodes:
             or principal.protocol_version != PROTOCOL_VERSION
         ):
             raise BridgeRejection("Node principal does not belong to this Hub.")
-        from .queue import HubQueue
+        from .queue.queue import HubQueue
         return HubQueue(
             self._store, lease_seconds, principal.node_id, clock=clock,
             authorize=lambda db: self.authorize_principal_in(db, principal),

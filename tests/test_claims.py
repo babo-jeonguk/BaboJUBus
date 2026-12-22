@@ -13,10 +13,10 @@ from unittest.mock import Mock, patch
 from pydantic import ValidationError
 
 from babojubus.core._encoding import encoded
-from babojubus._storage import _Store
+from babojubus.storage._storage import _Store
 from babojubus.core.errors import BridgeRejection
 from babojubus.prepare_inputs import TaskSpec
-from babojubus.queue import Queue, _stored_task
+from babojubus.queue.queue import Queue, _stored_task
 from babojubus.core._batch_admission import TaskAdmissionError, admit_submitted_tasks, admit_task_documents
 from babojubus.core._task_outcome import Result
 from babojubus.core.task_snapshot import DIFF_ARTIFACT, LEGACY_TASK_ERROR, Task, build_task, parse_task_json, task_wire_payload
@@ -210,7 +210,7 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
         task = TASK.model_copy(update={"indexed": True})
         claim = self.claim_one(task=task)
         task_id, token = claim["task_id"], claim["claim_token"]
-        with patch("babojubus.queue._stored_task", wraps=_stored_task) as stored:
+        with patch("babojubus.queue.queue._stored_task", wraps=_stored_task) as stored:
             self.queue.get_task("dot", task_id, token)
             self.assertEqual(stored.call_count, 1)
             stored.reset_mock()
@@ -932,7 +932,7 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(self.queue.claim("high", 6, "wide")), 6)
 
     def test_read_only_lease_observation_leaves_expired_claim_untouched(self):
-        from babojubus._claim_leases import ClaimLeases
+        from babojubus.storage._claim_leases import ClaimLeases
 
         claim = self.claim_one()
         self.now = claim["lease_until"]

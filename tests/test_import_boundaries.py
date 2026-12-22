@@ -12,13 +12,11 @@ _DATA_MODULES = {"importlib.metadata", "importlib.resources"}  # these only read
 
 # Modules at the package root. The ones that belong in a folder leave this list as they move.
 ROOT_MODULES = {
-    "__main__", "_claim_leases", "_destination", "_dispatch_target", "_dispatcher_contract", "_hub_nodes",
-    "_hub_operator", "_hub_replay", "_hub_storage", "_identity", "_image_inspection", "_maintenance_errors",
-    "_maintenance_publication", "_notifications", "_offline_migration", "_remote_dispatcher", "_storage",
-    "_subscriptions", "_task_selection", "_webhook", "approved_submit", "bounded_capture", "bounded_file",
-    "dispatcher", "doctor", "doorbell", "hub_delivery", "hub_instance", "hub_maintenance", "manifest",
-    "mcp_events", "prepare", "prepare_inputs", "private_workspace", "profiles", "queue", "remote",
-    "residual_reminder", "runtime", "server",
+    "__main__", "_destination", "_dispatch_target", "_dispatcher_contract", "_hub_nodes", "_hub_operator",
+    "_identity", "_image_inspection", "_maintenance_errors", "_maintenance_publication", "_offline_migration",
+    "_remote_dispatcher", "_task_selection", "approved_submit", "bounded_capture", "bounded_file",
+    "dispatcher", "doctor", "hub_instance", "hub_maintenance", "manifest", "mcp_events", "prepare",
+    "prepare_inputs", "private_workspace", "profiles", "remote", "runtime", "server",
 }
 
 # Folders each folder may import from, besides itself. Lower folders never import higher ones or the root.
@@ -53,27 +51,27 @@ ALLOWED_IMPORTS = {
 
 _ASSEMBLY = {"__main__", "runtime"}
 _LOCAL_HUB = {
-    "dispatcher", "_hub_nodes", "doorbell", "queue",
-    "_hub_storage", "_storage",
+    "dispatcher", "_hub_nodes", "notify.doorbell", "queue.queue",
+    "storage._hub_storage", "storage._storage",
 }
 
 # Modules that must not reach another one, directly or through any chain.
 UNREACHABLE = {
-    "core.config": {"_hub_storage", "_storage"},
-    "core._hub_status": {"_notifications", "_storage"},
+    "core.config": {"storage._hub_storage", "storage._storage"},
+    "core._hub_status": {"notify._notifications", "storage._storage"},
     "core.task_snapshot": {*_LOCAL_HUB, "profiles", "remote"},
     "_remote_dispatcher": {*_ASSEMBLY, *_LOCAL_HUB},
     "remote": {*_ASSEMBLY, *_LOCAL_HUB, "_dispatch_target", "profiles"},
-    "_hub_operator": {*_ASSEMBLY, "server", "queue", "_storage"},
-    "server": {*_ASSEMBLY, "_remote_dispatcher", "dispatcher", "doorbell"},
-    "_image_inspection": {*_ASSEMBLY, "server", "queue"},
+    "_hub_operator": {*_ASSEMBLY, "server", "queue.queue", "storage._storage"},
+    "server": {*_ASSEMBLY, "_remote_dispatcher", "dispatcher", "notify.doorbell"},
+    "_image_inspection": {*_ASSEMBLY, "server", "queue.queue"},
     "hub_maintenance": {*_ASSEMBLY, "server"},
-    "hub_delivery": {*_ASSEMBLY, "server"},
+    "notify.hub_delivery": {*_ASSEMBLY, "server"},
     "prepare": _LOCAL_HUB,
-    "_hub_replay": {"queue"},
-    "_storage": {
+    "queue._hub_replay": {"queue.queue"},
+    "storage._storage": {
         *_ASSEMBLY, "core.config", "core.task_snapshot", "server", "_image_inspection",
-        "_offline_migration", "hub_maintenance", "_notifications", "queue",
+        "_offline_migration", "hub_maintenance", "notify._notifications", "queue.queue",
     },
 }
 

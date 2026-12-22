@@ -16,17 +16,17 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from babojubus import _notifications
+from babojubus.notify import _notifications
 from babojubus.__main__ import dispatch, main
-from babojubus._storage import _Store
-from babojubus._subscriptions import EventSubscriptions
+from babojubus.storage._storage import _Store
+from babojubus.notify._subscriptions import EventSubscriptions
 from babojubus.core.config import Config
 from babojubus.dispatcher import Dispatcher
-from babojubus.doorbell import Doorbell
+from babojubus.notify.doorbell import Doorbell
 from babojubus.manifest import MAX_TASK_BYTES
 from babojubus.core.model_catalog import parse_model_catalog
 from babojubus.prepare import DIFF_ARTIFACT, prepare_task, save_workspace
-from babojubus.queue import Queue
+from babojubus.queue.queue import Queue
 from babojubus.core.task_snapshot import Task
 from babojubus.core.task_snapshot import task_wire_payload
 from babojubus.core._encoding import encoded
