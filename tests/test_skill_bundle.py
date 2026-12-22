@@ -252,7 +252,7 @@ def _write_fake_cli(root: Path) -> Path:
             subcommand = args[2]
             if subcommand == "manifest":
                 record({"cmd": "manifest", "args": args})
-                from babojubus.manifest import create_manifest
+                from babojubus.prepare.manifest import create_manifest
 
                 def option(name, default=None):
                     return args[args.index(name) + 1] if name in args else default
@@ -270,7 +270,7 @@ def _write_fake_cli(root: Path) -> Path:
                 record({"cmd": "submit", "args": args})
                 work = Path(args[args.index("--work") + 1])
                 approved = args[args.index("--approved-sha256") + 1]
-                from babojubus.manifest import load_approved_manifest
+                from babojubus.prepare.manifest import load_approved_manifest
                 load_approved_manifest(
                     work, approved, cli=args[args.index("--cli") + 1], config=args[1], batch_id=args[3],
                     worker=args[args.index("--worker") + 1], channel=args[args.index("--channel") + 1],

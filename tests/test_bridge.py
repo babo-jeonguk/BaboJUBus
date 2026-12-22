@@ -20,15 +20,16 @@ from mcp.server.auth.provider import AccessToken
 from mcp.types import ToolAnnotations
 from mcp.types.version import LATEST_MODERN_VERSION
 
-from babojubus import bounded_capture, server as server_module
+from babojubus.prepare import bounded_capture
+from babojubus import server as server_module
 from babojubus.core._encoding import encoded
 from babojubus.storage._storage import _Store
 from babojubus.core.config import Config
 from babojubus.dispatch.dispatcher import Dispatcher
 from babojubus.notify.doorbell import Doorbell
 from babojubus.mcp_events import EVENT, EventSubscriptions
-from babojubus.prepare import DIFF_ARTIFACT, prepare_task, prepare_tasks
-from babojubus.prepare_inputs import TaskSpec, git_source
+from babojubus.prepare.prepare import DIFF_ARTIFACT, prepare_task, prepare_tasks
+from babojubus.prepare.prepare_inputs import TaskSpec, git_source
 from babojubus.queue.queue import Queue
 from babojubus.core._task_outcome import Result
 from babojubus.core.task_snapshot import Task, task_wire_payload
@@ -902,7 +903,7 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
             calls.append(list(command))
             return real_run(command, **kwargs)
 
-        with patch("babojubus.prepare.bounded_capture.run", side_effect=record_run):
+        with patch("babojubus.prepare.prepare.bounded_capture.run", side_effect=record_run):
             task = prepare_task(
                 self.root, "Example", request, ["a.txt", "b.txt"],
                 model="gpt-6.3-astra", base="HEAD", head="HEAD",
@@ -1217,7 +1218,7 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         self.git("commit", "-qam", "head")
         request = self.root / "request.md"
         request.write_text("Review.")
-        from babojubus import bounded_capture
+        from babojubus.prepare import bounded_capture
 
         run_git = bounded_capture.run
         for corruption in ("prefix", "mode", "id", "status", "duplicate", "missing", "framing"):
@@ -1243,7 +1244,7 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
                         stdout = b"" if corruption == "missing" else record + boundary + b"\0" + patch
                     return code, stdout, stderr
 
-                with patch("babojubus.bounded_capture.run", side_effect=run):
+                with patch("babojubus.prepare.bounded_capture.run", side_effect=run):
                     with self.assertRaisesRegex(ValueError, "^Git diff did not match the selected regular files\\.$"):
                         prepare_task(
                             self.root, "Example", request, ["selected"], model="gpt-6.3-astra",

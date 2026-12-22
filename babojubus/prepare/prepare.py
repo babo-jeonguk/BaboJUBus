@@ -6,12 +6,12 @@ from pathlib import Path
 from pydantic import TypeAdapter
 
 from . import bounded_capture, bounded_file
-from .core._batch_admission import MAX_BATCH_TASKS
-from .core._encoding import MAX_TASK_BYTES
-from .core._task_outcome import Instruction
+from ..core._batch_admission import MAX_BATCH_TASKS
+from ..core._encoding import MAX_TASK_BYTES
+from ..core._task_outcome import Instruction
 from ._task_selection import PreparedSelection, resolve_batch_selections
 from .bounded_capture import MAX_GIT_STDERR_BYTES as MAX_GIT_STDERR_BYTES
-from .core.model_catalog import ModelCatalog
+from ..core.model_catalog import ModelCatalog
 from .prepare_inputs import (
     Attachment as Attachment,
     GitSource as GitSource,
@@ -23,7 +23,7 @@ from .prepare_inputs import (
     single_spec,
 )
 from .private_workspace import create_task_files
-from .core.task_snapshot import (
+from ..core.task_snapshot import (
     DIFF_ARTIFACT as DIFF_ARTIFACT,
     Task as Task,
     build_task,

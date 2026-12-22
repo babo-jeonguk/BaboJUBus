@@ -15,7 +15,7 @@ from babojubus.dispatch import remote
 from babojubus.core._node_protocol import PROTOCOL_VERSION
 from babojubus.core.config import Config
 from babojubus.core.errors import BridgeError
-from babojubus.manifest import create_manifest
+from babojubus.prepare.manifest import create_manifest
 from babojubus.dispatch._dispatch_target import standalone_destination
 from babojubus.core.task_snapshot import Task
 

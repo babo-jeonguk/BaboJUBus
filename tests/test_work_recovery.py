@@ -30,7 +30,7 @@ from babojubus.core.config import Config, Worker
 from babojubus.notify.doorbell import Doorbell
 from babojubus.core.errors import PublicBridgeError
 from babojubus.notify.hub_delivery import HubDelivery
-from babojubus.manifest import create_manifest
+from babojubus.prepare.manifest import create_manifest
 from babojubus.queue.queue import Queue
 from babojubus.core._batch_admission import admit_batch
 from babojubus.core._hub_status import HUB_STATUS_ATTEMPT_LIMIT, HUB_STATUS_NOTIFICATION_LIMIT

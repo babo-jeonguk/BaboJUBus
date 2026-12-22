@@ -24,10 +24,10 @@ from .core._encoding import MAX_TASK_BYTES
 from .core.config import Config, resolve_config_path
 from .doctor import diagnose, render_text
 from .core.errors import BridgeError
-from .manifest import create_manifest
+from .prepare.manifest import create_manifest
 from .core.model_catalog import load_bundled_catalog, visible_models
-from .prepare import prepare_tasks, require_private_workspace, save_workspace
-from .prepare_inputs import git_source, load_task_specs, selector_fields, single_spec
+from .prepare.prepare import prepare_tasks, require_private_workspace, save_workspace
+from .prepare.prepare_inputs import git_source, load_task_specs, selector_fields, single_spec
 from .dispatch.profiles import resolve_profiles
 from .server import dispatcher_server
 from .core.task_snapshot import Task, parse_task_json

@@ -7,10 +7,10 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, StrictBool, TypeAdapter, ValidationError, model_validator
 
-from .core._encoding import load_unique_json
-from .core._profile_contract import ProfileId
+from ..core._encoding import load_unique_json
+from ..core._profile_contract import ProfileId
 from .bounded_file import read_text
-from .core.model_catalog import EffortId, ModelId
+from ..core.model_catalog import EffortId, ModelId
 
 
 MAX_SPEC_BYTES = 2 * 1024 * 1024

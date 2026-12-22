@@ -6,7 +6,7 @@ import re
 import unittest
 
 from babojubus.core.config import Config
-from babojubus.manifest import DESTINATION_MANIFEST_VERSION, MANIFEST_VERSION
+from babojubus.prepare.manifest import DESTINATION_MANIFEST_VERSION, MANIFEST_VERSION
 from babojubus.dispatch.profiles import Catalog
 
 

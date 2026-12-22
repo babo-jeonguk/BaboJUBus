@@ -12,19 +12,19 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TypedDict
 
-from .core._batch_admission import MAX_BATCH_TASKS
-from .dispatch._destination import Destination, Remote, Standalone
-from .dispatch._dispatch_target import (
+from ..core._batch_admission import MAX_BATCH_TASKS
+from ..dispatch._destination import Destination, Remote, Standalone
+from ..dispatch._dispatch_target import (
     bind_approval,
     destination_for_manifest,
     resolve_standalone_database,
     standalone_destination,
 )
-from .core._encoding import MAX_TASK_BYTES as MAX_TASK_BYTES, load_unique_json
-from .core._node_protocol import PROTOCOL_VERSION
-from .core.config import Config, canonical_https_origin, identifier
+from ..core._encoding import MAX_TASK_BYTES as MAX_TASK_BYTES, load_unique_json
+from ..core._node_protocol import PROTOCOL_VERSION
+from ..core.config import Config, canonical_https_origin, identifier
 from .private_workspace import MANIFEST_NAME as MANIFEST_NAME, inspect_work
-from .core.task_snapshot import Task, parse_task_json
+from ..core.task_snapshot import Task, parse_task_json
 
 
 MANIFEST_VERSION = 2

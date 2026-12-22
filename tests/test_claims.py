@@ -15,7 +15,7 @@ from pydantic import ValidationError
 from babojubus.core._encoding import encoded
 from babojubus.storage._storage import _Store
 from babojubus.core.errors import BridgeRejection
-from babojubus.prepare_inputs import TaskSpec
+from babojubus.prepare.prepare_inputs import TaskSpec
 from babojubus.queue.queue import Queue, _stored_task
 from babojubus.core._batch_admission import TaskAdmissionError, admit_submitted_tasks, admit_task_documents
 from babojubus.core._task_outcome import Result

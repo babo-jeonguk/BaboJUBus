@@ -13,9 +13,8 @@ _DATA_MODULES = {"importlib.metadata", "importlib.resources"}  # these only read
 # Modules at the package root. The ones that belong in a folder leave this list as they move.
 ROOT_MODULES = {
     "__main__", "_hub_nodes", "_hub_operator", "_identity", "_image_inspection", "_maintenance_errors",
-    "_maintenance_publication", "_offline_migration", "_task_selection", "approved_submit", "bounded_capture",
-    "bounded_file", "doctor", "hub_instance", "hub_maintenance", "manifest", "mcp_events", "prepare",
-    "prepare_inputs", "private_workspace", "runtime", "server",
+    "_maintenance_publication", "_offline_migration", "approved_submit", "doctor", "hub_instance",
+    "hub_maintenance", "mcp_events", "runtime", "server",
 }
 
 # Folders each folder may import from, besides itself. Lower folders never import higher ones or the root.
@@ -66,7 +65,7 @@ UNREACHABLE = {
     "_image_inspection": {*_ASSEMBLY, "server", "queue.queue"},
     "hub_maintenance": {*_ASSEMBLY, "server"},
     "notify.hub_delivery": {*_ASSEMBLY, "server"},
-    "prepare": _LOCAL_HUB,
+    "prepare.prepare": _LOCAL_HUB,
     "queue._hub_replay": {"queue.queue"},
     "storage._storage": {
         *_ASSEMBLY, "core.config", "core.task_snapshot", "server", "_image_inspection",

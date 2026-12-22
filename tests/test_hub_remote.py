@@ -35,7 +35,7 @@ from babojubus.dispatch.dispatcher import Dispatcher
 from babojubus.notify.doorbell import Doorbell
 from babojubus.core.errors import BridgeError, BridgeRejection, PublicBridgeError
 from babojubus.notify.hub_delivery import HubDelivery, _NotificationLane
-from babojubus.manifest import MANIFEST_NAME, create_manifest, load_approved_manifest
+from babojubus.prepare.manifest import MANIFEST_NAME, create_manifest, load_approved_manifest
 from babojubus.dispatch._destination import Remote
 from babojubus.mcp_events import EventSubscriptions
 from babojubus.queue.queue import HubQueue, Queue

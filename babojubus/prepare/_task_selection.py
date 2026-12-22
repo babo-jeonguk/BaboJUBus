@@ -4,13 +4,13 @@ import os
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from .core.model_catalog import (
+from ..core.model_catalog import (
     EffortId, ModelCatalog, ModelId, load_bundled_catalog,
     validate_model_selection, validate_profile_selection,
 )
 from .prepare_inputs import TaskSpec
-from .dispatch.profiles import ResolvedProfile, resolve_profiles
-from .core.task_snapshot import DIFF_ARTIFACT, MAX_TASK_PATHS, validate_path
+from ..dispatch.profiles import ResolvedProfile, resolve_profiles
+from ..core.task_snapshot import DIFF_ARTIFACT, MAX_TASK_PATHS, validate_path
 
 
 @dataclass(frozen=True)
