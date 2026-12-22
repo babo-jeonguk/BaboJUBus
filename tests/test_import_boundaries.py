@@ -8,11 +8,15 @@ from pathlib import Path
 
 PACKAGE = Path(__file__).resolve().parent.parent / "babojubus"
 
-# Contracts shared by several modules. Each may import only what is listed.
-CONTRACT_IMPORTS = {
+# Contracts and owners shared by several modules. Each may import only what is listed.
+ALLOWED_IMPORTS = {
     "_batch_admission": {"config", "errors", "task_snapshot"},
     "_delivery": {"_wire_rules"},
     "_destination": {"_node_protocol", "errors"},
+    "_dispatcher_contract": {
+        "_batch_admission", "_delivery", "_destination", "_hub_status", "_task_outcome", "task_snapshot",
+    },
+    "_maintenance_publication": {"_maintenance_errors"},
     "_node_protocol": set(),
     "_profile_contract": set(),
     "_retention_policy": set(),
@@ -21,25 +25,27 @@ CONTRACT_IMPORTS = {
     "_work_protocol": {"_wire_rules"},
 }
 
+_ASSEMBLY = {"__main__", "runtime"}
+_LOCAL_HUB = {"_hub_nodes", "_hub_storage", "_storage", "dispatcher", "doorbell", "queue"}
+
 # Modules that must not reach another one, directly or through any chain.
 UNREACHABLE = {
-    "_dispatcher_contract": {"_remote_dispatcher", "_storage", "dispatcher", "doorbell", "queue", "remote"},
-    "_hub_operator": {"_storage", "queue", "runtime", "server"},
+    "_hub_operator": {*_ASSEMBLY, "_storage", "queue", "server"},
     "_hub_replay": {"queue"},
     "_hub_status": {"_notifications", "_storage"},
-    "hub_delivery": {"runtime", "server"},
-    "hub_maintenance": {"runtime", "server"},
-    "_maintenance_publication": {"_storage", "config", "hub_instance", "hub_maintenance", "remote"},
-    "_remote_dispatcher": {"_storage", "dispatcher", "doorbell", "queue"},
+    "_image_inspection": {*_ASSEMBLY, "queue", "server"},
+    "_remote_dispatcher": {*_ASSEMBLY, *_LOCAL_HUB},
     "_storage": {
-        "_image_inspection", "_notifications", "_offline_migration", "config", "hub_maintenance",
-        "queue", "runtime", "server", "task_snapshot",
+        *_ASSEMBLY, "_image_inspection", "_notifications", "_offline_migration", "config",
+        "hub_maintenance", "queue", "server", "task_snapshot",
     },
     "config": {"_hub_storage", "_storage"},
-    "prepare": {"_storage", "queue"},
-    "remote": {"_dispatch_target", "_hub_nodes", "_hub_storage", "_storage", "profiles", "queue"},
-    "server": {"_remote_dispatcher", "dispatcher", "doorbell", "runtime"},
-    "task_snapshot": {"_storage", "profiles", "queue", "remote"},
+    "hub_delivery": {*_ASSEMBLY, "server"},
+    "hub_maintenance": {*_ASSEMBLY, "server"},
+    "prepare": _LOCAL_HUB,
+    "remote": {*_ASSEMBLY, *_LOCAL_HUB, "_dispatch_target", "profiles"},
+    "server": {*_ASSEMBLY, "_remote_dispatcher", "dispatcher", "doorbell"},
+    "task_snapshot": {*_LOCAL_HUB, "profiles", "remote"},
 }
 
 
@@ -180,8 +186,8 @@ class PackageBoundaryTests(unittest.TestCase):
     def test_there_are_no_import_cycles(self):
         self.assertEqual([sorted(component) for component in cyclic_components(self.graph)], [])
 
-    def test_shared_contracts_stay_at_the_bottom(self):
-        for module, allowed in CONTRACT_IMPORTS.items():
+    def test_shared_owners_import_only_what_is_listed(self):
+        for module, allowed in ALLOWED_IMPORTS.items():
             with self.subTest(module=module):
                 self.assertLessEqual(self.graph[module], allowed)
 

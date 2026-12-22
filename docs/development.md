@@ -18,6 +18,12 @@ Edit [Dot instructions](../dot-instructions.md) at the root and synchronize both
 
 Keep each rule in one public guide and link to it from the others. Split long explanations by the decision the reader needs to make. Check links and decision tables with `tests.test_public_docs`. The skill and manifest tests exercise isolated examples and approvals. Live OAuth, TLS and transport delivery need separately authorized checks.
 
+## Module dependencies
+
+Imports inside `babojubus` form no cycles, and lower modules never reach the ones that assemble them. `tests/test_import_boundaries.py` checks imports in every scope, including local and type-only ones, and rejects dynamic imports. When it fails, move the shared rule to the module that owns it. Change a listed rule only for a real second user, and say why in the commit.
+
+Test through a module's interface. Pass a scripted work call to `RemoteDispatcher` for decoded Hub replies, and keep the HTTPS tests for identity, TLS and transport failures.
+
 ## Commit convention
 
 Commit messages use `<type>: <subject>` (optional scope, for example `fix(queue): ...`) with a subject of 50 characters or fewer. Allowed types are `feat`, `fix`, `refactor`, `docs`, `test`, `chore`, `style`, `ci`, `perf`, and `revert`.
