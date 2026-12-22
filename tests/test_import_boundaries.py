@@ -1,0 +1,158 @@
+"""Keep the package's import graph acyclic and pointed at the modules that own each contract."""
+
+import ast
+import tempfile
+import unittest
+from pathlib import Path
+
+
+PACKAGE = Path(__file__).resolve().parent.parent / "babojubus"
+
+# Existing cycle, removed step by step. Never add a member.
+KNOWN_CYCLE = frozenset({
+    "_dispatch_target", "_hub_nodes", "_hub_replay", "_hub_status", "_notifications",
+    "_storage", "profiles", "queue", "remote", "task_snapshot",
+})
+
+
+def _module_name(root: Path, path: Path) -> str:
+    parts = [root.name, *path.relative_to(root).with_suffix("").parts]
+    if parts[-1] == "__init__":
+        parts.pop()
+    return ".".join(parts)
+
+
+def _resolve(name: str, modules: set[str]) -> str | None:
+    """Return the nearest package module that provides a dotted name."""
+    while name:
+        if name in modules:
+            return name
+        name = name.rpartition(".")[0]
+    return None
+
+
+def package_edges(root: Path) -> dict[str, set[str]]:
+    """Collect every explicit internal import, in any scope, without running the package."""
+    paths = {_module_name(root, path): path for path in sorted(root.rglob("*.py"))}
+    modules = set(paths)
+    edges: dict[str, set[str]] = {}
+    for module, path in paths.items():
+        package = module if path.name == "__init__.py" else module.rpartition(".")[0]
+        targets: set[str] = set()
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"), str(path))):
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                base = node.module or ""
+                if node.level:
+                    parents = package.split(".")
+                    anchor = ".".join(parents[:len(parents) - node.level + 1])
+                    base = f"{anchor}.{base}" if base else anchor
+                names = [f"{base}.{alias.name}" for alias in node.names]
+            elif isinstance(node, ast.Call) and _is_dynamic_import(node):
+                raise AssertionError(f"{path.name}:{node.lineno} imports a module dynamically.")
+            else:
+                continue
+            for name in names:
+                target = _resolve(name, modules)
+                # A name provided by the package itself is not a dependency on a module.
+                if target is not None and target != root.name:
+                    targets.add(target)
+        edges[module] = targets
+    return edges
+
+
+def _is_dynamic_import(node: ast.Call) -> bool:
+    called = node.func
+    return (
+        isinstance(called, ast.Name) and called.id in ("__import__", "import_module")
+        or isinstance(called, ast.Attribute) and called.attr == "import_module"
+    )
+
+
+def reachable(edges: dict[str, set[str]], start: str) -> set[str]:
+    found: set[str] = set()
+    pending = [start]
+    while pending:
+        for target in edges[pending.pop()]:
+            if target not in found:
+                found.add(target)
+                pending.append(target)
+    return found
+
+
+def cyclic_components(edges: dict[str, set[str]]) -> set[frozenset[str]]:
+    """Group modules that reach each other, including a module that imports itself."""
+    reach = {module: reachable(edges, module) for module in edges}
+    return {
+        frozenset(other for other in reach[module] if module in reach[other])
+        for module in edges if module in reach[module]
+    }
+
+
+class CollectorTests(unittest.TestCase):
+    def edges(self, **sources):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())) / "pkg"
+        for name, source in {"__init__": "", **sources}.items():
+            path = root / f"{name.replace('__in__', '/')}.py"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(source, encoding="utf-8")
+        return {
+            module.removeprefix("pkg."): {target.removeprefix("pkg.") for target in targets}
+            for module, targets in package_edges(root).items()
+        }
+
+    def test_every_import_form_and_scope_is_an_edge(self):
+        forms = {
+            "relative": "from .b import name",
+            "alias": "from . import b as other",
+            "absolute": "import pkg.b as other",
+            "absolute_from": "from pkg import b",
+            "multiline": "from .b import (\n    one,\n    two,\n)",
+            "local": "def load():\n    from .b import name",
+            "typing": "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from .b import Name",
+            "guarded": "try:\n    from . import b\nexcept ImportError:\n    b = None",
+        }
+        for label, source in forms.items():
+            with self.subTest(form=label):
+                self.assertEqual(self.edges(a=source, b="")["a"], {"b"})
+
+    def test_unrelated_and_package_level_names_are_not_edges(self):
+        edges = self.edges(a="import json\nfrom pathlib import Path\nfrom . import VERSION", b="")
+        self.assertEqual(edges, {"pkg": set(), "a": set(), "b": set()})
+
+    def test_subpackage_imports_resolve_from_their_own_package(self):
+        edges = self.edges(top="", sub__in____init__="", sub__in__leaf="from ..top import x\nfrom . import peer",
+                           sub__in__peer="")
+        self.assertEqual(edges["sub.leaf"], {"top", "sub.peer"})
+
+    def test_cycles_and_self_imports_are_reported_but_chains_are_not(self):
+        self.assertEqual(cyclic_components(self.edges(a="from . import b", b="from . import c", c="")), set())
+        self.assertEqual(
+            cyclic_components(self.edges(
+                a="from . import b", b="def f():\n    from . import a", c="from . import c",
+            )),
+            {frozenset({"a", "b"}), frozenset({"c"})},
+        )
+
+    def test_dynamic_imports_are_rejected(self):
+        for source in ("__import__('pkg.b')", "import importlib\nimportlib.import_module('pkg.b')"):
+            with self.subTest(source=source), self.assertRaisesRegex(AssertionError, "dynamically"):
+                self.edges(a=source, b="")
+
+
+class PackageBoundaryTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.graph = {
+            module.removeprefix("babojubus."): {target.removeprefix("babojubus.") for target in targets}
+            for module, targets in package_edges(PACKAGE).items()
+        }
+
+    def test_no_new_import_cycles(self):
+        for component in cyclic_components(self.graph):
+            self.assertLessEqual(component, KNOWN_CYCLE, f"New import cycle: {sorted(component)}")
+
+
+if __name__ == "__main__":
+    unittest.main()
