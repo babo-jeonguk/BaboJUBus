@@ -1,6 +1,6 @@
 # Connect a Dispatcher
 
-Use POSIX with file locking and owner-only permissions (Linux filesystem on WSL). Confirm the operator's HTTPS origin, CA trust, Hub ID and Worker ID. The node owns batches. The Worker receives assignments. Preparation stays local and the running Hub can read submitted content.
+Use POSIX with file locking and owner-only permissions (Linux filesystem on WSL). Confirm the operator's HTTPS origin, CA trust and Hub ID. The node owns batches. The Worker receives assignments. Preparation stays local and the running Hub can read submitted content.
 
 Follow [installation and paths](installation.md). Save the following JSON at a separate, stable `$config` path with a dedicated credential file. The Hub hosts the database, Worker, OAuth and notifications.
 
@@ -22,7 +22,11 @@ For a private CA set `remote.ca_file` to its verified certificate path. Run the 
 "$cli" --config "$config" remote status
 ```
 
-Require exit 0 and `server_confirmed: true`. Match `origin` and `hub_id` to operator records. Confirm the newly assigned `node_id` with the operator before sending work. For agent use, [register the stdio Dispatcher](connection.md#register-stdio-dot-bridge-dispatcher-mcp-server) with the verified config.
+Require exit 0 and `server_confirmed: true`. Match `origin` and `hub_id` to operator records. Confirm the newly assigned `node_id` with the operator before sending work.
+
+To reuse a Worker for future submissions, record its operator-approved ID alongside the verified origin, Hub ID and node ID in your setup notes.
+
+For agent use, [register the stdio Dispatcher](connection.md#register-stdio-dot-bridge-dispatcher-mcp-server) with the verified config.
 
 ## Disconnect and reconnect
 
