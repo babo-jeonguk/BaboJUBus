@@ -150,25 +150,7 @@ jobs:
             echo "Default branch changed during generation; refusing stale catalog update." >&2
             exit 1
           fi
-          python - <<'PY'
-          from pathlib import Path
-          from babojubus.core.model_catalog import (
-              load_bundled_catalog,
-              parse_model_catalog,
-              read_bounded_file,
-              semantic_model_records,
-          )
-
-          proposed_matches = list(Path("proposed").rglob("codex_models.json"))
-          if len(proposed_matches) != 1:
-              raise SystemExit("Expected exactly one proposed codex_models.json artifact.")
-          data = read_bounded_file(proposed_matches[0])
-          proposed = parse_model_catalog(data)
-          existing = load_bundled_catalog()
-          if semantic_model_records(proposed) == semantic_model_records(existing):
-              raise SystemExit("Proposed catalog has no semantic model change.")
-          Path("babojubus/codex_models.json").write_bytes(data)
-          PY
+          python scripts/apply_proposed_codex_catalog.py
           if git diff --quiet -- babojubus/codex_models.json; then
             exit 0
           fi

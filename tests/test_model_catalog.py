@@ -1,14 +1,10 @@
-import ast
 import hashlib
-import importlib
 import io
 import json
 import os
-import re
 import subprocess
 import sys
 import tempfile
-import textwrap
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -37,6 +33,7 @@ from babojubus.core.model_catalog import (
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = REPO_ROOT / "scripts" / "update_codex_models.py"
+APPLY_SCRIPT = REPO_ROOT / "scripts" / "apply_proposed_codex_catalog.py"
 UPDATE_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "update-codex-models.yml"
 UPSTREAM_FIXTURE = REPO_ROOT / "tests" / "fixtures" / "codex_models_upstream_fixture.json"
 
@@ -383,21 +380,65 @@ class ModelCatalogTests(unittest.TestCase):
             self.assertEqual(bad_input.returncode, 2)
             self.assertEqual(out_path.read_bytes(), initial)
 
-    def test_update_workflow_imports_names_that_exist(self):
-        # Pull requests do not run this workflow, so a stale import would only fail after merging.
-        _, publish = UPDATE_WORKFLOW.read_text(encoding="utf-8").split("\n  publish:\n")
-        script, = re.findall(r"^ *python - <<'PY'\n(.*?)\n *PY$", publish, re.S | re.M)
-        imported = set()
-        for node in ast.walk(ast.parse(textwrap.dedent(script))):
-            if isinstance(node, ast.Import):
-                imported.update((alias.name, None) for alias in node.names)
-            elif isinstance(node, ast.ImportFrom):
-                imported.update((node.module, alias.name) for alias in node.names)
-        self.assertIn(("babojubus.core.model_catalog", "parse_model_catalog"), imported)
-        for module, name in imported:
-            with self.subTest(module=module, name=name):
-                loaded = importlib.import_module(module)
-                self.assertTrue(name is None or hasattr(loaded, name))
+    def test_apply_proposed_catalog_writes_only_semantic_changes(self):
+        bundled = load_bundled_catalog()
+        bundled_bytes = (REPO_ROOT / "babojubus" / "codex_models.json").read_bytes()
+        changed_payload = catalog_payload(bundled)
+        first_model = changed_payload["models"][0]
+        first_model["visibility"] = "list" if first_model["visibility"] == "hide" else "hide"
+        changed_bytes = json.dumps(changed_payload, indent=4).encode("utf-8")
+        identical_payload = catalog_payload(bundled)
+        identical_payload["source"]["version"] = "0.0.0-source-only"
+        identical_payload["source"]["artifact_sha256"] = "f" * 64
+        identical_bytes = json.dumps(identical_payload, indent=2).encode("utf-8")
+        oversized_bytes = changed_bytes + b" " * (MAX_CATALOG_BYTES + 1 - len(changed_bytes))
+
+        cases = (
+            ("semantic change", (("nested/deeper/codex_models.json", changed_bytes),), True),
+            ("zero artifacts", (), False),
+            (
+                "two artifacts",
+                (
+                    ("a/codex_models.json", changed_bytes),
+                    ("b/codex_models.json", changed_bytes),
+                ),
+                False,
+            ),
+            ("invalid JSON", (("nested/codex_models.json", b"{not json"),), False),
+            ("oversized", (("nested/codex_models.json", oversized_bytes),), False),
+            ("semantically identical", (("nested/codex_models.json", identical_bytes),), False),
+        )
+
+        for name, artifacts, expect_success in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                helper = root / "scripts" / "apply_proposed_codex_catalog.py"
+                helper.parent.mkdir(parents=True)
+                helper.write_bytes(APPLY_SCRIPT.read_bytes())
+                destination = root / "babojubus" / "codex_models.json"
+                destination.parent.mkdir(parents=True)
+                destination.write_bytes(bundled_bytes)
+                proposed = root / "proposed"
+                proposed.mkdir()
+                for relative, data in artifacts:
+                    artifact = proposed / relative
+                    artifact.parent.mkdir(parents=True, exist_ok=True)
+                    artifact.write_bytes(data)
+                result = subprocess.run(
+                    [sys.executable, "scripts/apply_proposed_codex_catalog.py"],
+                    cwd=root, capture_output=True, text=True,
+                    env={**os.environ, "PYTHONPATH": str(REPO_ROOT)},
+                )
+                if expect_success:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(destination.read_bytes(), changed_bytes)
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(destination.read_bytes(), bundled_bytes)
+
+    def test_update_workflow_invokes_apply_script(self):
+        lines = [line.strip() for line in UPDATE_WORKFLOW.read_text(encoding="utf-8").splitlines()]
+        self.assertIn("python scripts/apply_proposed_codex_catalog.py", lines)
 
     def test_profile_catalog_effort_tokens_are_bounded_not_enums(self):
         self.assertEqual(
