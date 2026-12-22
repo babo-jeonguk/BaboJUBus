@@ -10,11 +10,8 @@ from unittest.mock import patch
 from babojubus import hub_instance, hub_maintenance
 from babojubus._hub_nodes import HubNodes
 from babojubus._maintenance_errors import MaintenanceError as LeafMaintenanceError
-from babojubus._hub_storage import (
-    DEFAULT_COMPLETED_RETENTION,
-    DISABLED_COMPLETED_RETENTION,
-    generate_hub_key,
-)
+from babojubus._hub_storage import generate_hub_key
+from babojubus._retention_policy import DEFAULT_COMPLETED_RETENTION, DISABLED_COMPLETED_RETENTION
 from babojubus._offline_migration import (
     AppliedMigration,
     PreparedMigration,

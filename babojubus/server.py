@@ -21,7 +21,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from . import _work_protocol
-from ._dispatch_target import Destination
+from ._destination import Destination
 from ._encoding import (
     MAX_TASK_BYTES,
     MAX_WORK_ERROR_BYTES,
@@ -29,9 +29,10 @@ from ._encoding import (
     bounded_utf8,
     load_unique_json,
 )
-from ._hub_nodes import PROTOCOL_VERSION, HubNodes, NodeAuthenticationError
+from ._hub_nodes import HubNodes, NodeAuthenticationError
 from ._hub_status import MAX_BATCH_TASKS, validate_status
 from ._identity import authenticated_worker
+from ._node_protocol import ENROLL_PATH, WHOAMI_PATH
 from ._subscriptions import EventSubscriptions
 from .config import Config, identifier, oauth_workers, worker_tokens
 from .dispatcher import DispatcherOperations
@@ -276,8 +277,8 @@ def hub_node_routes(nodes: HubNodes) -> list[Route]:
         return JSONResponse(principal.public(), headers={"Cache-Control": "no-store"})
 
     return [
-        Route("/hub/v1/nodes/enroll", enroll, methods=["POST"]),
-        Route("/hub/v1/nodes/whoami", whoami, methods=["GET"]),
+        Route(ENROLL_PATH, enroll, methods=["POST"]),
+        Route(WHOAMI_PATH, whoami, methods=["GET"]),
     ]
 
 

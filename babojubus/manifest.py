@@ -12,17 +12,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TypedDict
 
+from ._destination import Destination, Remote, Standalone
 from ._dispatch_target import (
-    Destination as Destination,
-    Remote as Remote,
-    Standalone as Standalone,
     bind_approval,
     destination_for_manifest,
-    resolve_standalone_database as resolve_standalone_database,
-    standalone_destination as standalone_destination,
+    resolve_standalone_database,
+    standalone_destination,
 )
 from ._encoding import MAX_TASK_BYTES as MAX_TASK_BYTES, load_unique_json
-from ._hub_nodes import PROTOCOL_VERSION
+from ._node_protocol import PROTOCOL_VERSION
 from .config import Config, canonical_https_origin, identifier
 from .private_workspace import MANIFEST_NAME as MANIFEST_NAME, inspect_work
 from .task_snapshot import Task, parse_task_json

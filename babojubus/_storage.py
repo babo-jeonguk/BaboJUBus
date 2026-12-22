@@ -13,7 +13,6 @@ from typing import Any
 from urllib.parse import quote
 
 from ._hub_storage import (
-    DEFAULT_COMPLETED_RETENTION,
     FORMAT_VERSION,
     HubStorageError,
     RecordAccessor,
@@ -25,6 +24,7 @@ from ._hub_storage import (
     prune_completed_in as _prune_completed_in,
     validate_retention,
 )
+from ._retention_policy import DEFAULT_COMPLETED_RETENTION
 
 
 class StoreMode(str, Enum):

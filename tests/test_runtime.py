@@ -18,7 +18,8 @@ from babojubus.config import Config
 from babojubus.dispatcher import BatchSubmission, ChangeDelivery
 from babojubus.doorbell import Channel, DeliveryReceipt
 from babojubus.errors import BridgeError, BridgeRejection
-from babojubus.manifest import create_manifest, standalone_destination
+from babojubus.manifest import create_manifest
+from babojubus._dispatch_target import standalone_destination
 from babojubus.queue import AdmittedBatch, BatchStatus, Instruction, Task, admit_batch
 
 

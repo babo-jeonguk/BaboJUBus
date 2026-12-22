@@ -23,7 +23,8 @@ from mcp.client.streamable_http import streamable_http_client
 
 from babojubus import _notifications, remote, runtime
 from babojubus._encoding import MAX_WORK_RESPONSE_BYTES, bounded_utf8, load_unique_json
-from babojubus._hub_nodes import PROTOCOL_VERSION, HubNodes
+from babojubus._hub_nodes import HubNodes
+from babojubus._node_protocol import PROTOCOL_VERSION
 from babojubus._hub_storage import generate_hub_key
 from babojubus._remote_dispatcher import RemoteDispatcher
 from babojubus._storage import open_hub
@@ -32,13 +33,8 @@ from babojubus.dispatcher import Dispatcher
 from babojubus.doorbell import Doorbell
 from babojubus.errors import BridgeError, BridgeRejection, PublicBridgeError
 from babojubus.hub_delivery import HubDelivery, _NotificationLane
-from babojubus.manifest import (
-    MANIFEST_NAME,
-    Remote,
-    Standalone,
-    create_manifest,
-    load_approved_manifest,
-)
+from babojubus.manifest import MANIFEST_NAME, create_manifest, load_approved_manifest
+from babojubus._destination import Remote
 from babojubus.mcp_events import EventSubscriptions
 from babojubus.queue import HubQueue, Queue, Result, Task, admit_batch
 from babojubus.residual_reminder import RESIDUAL_REMINDER_IDLE_SECONDS

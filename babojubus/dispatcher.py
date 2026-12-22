@@ -5,7 +5,8 @@ from typing import Protocol, TypedDict, get_args
 
 from pydantic import TypeAdapter
 
-from ._dispatch_target import Destination, Standalone, standalone_destination, require_supplied_destination
+from ._destination import Destination, Standalone, require_supplied_destination
+from ._dispatch_target import standalone_destination
 from .config import Config
 from .doorbell import Channel, DeliveryReceipt, Doorbell
 from .errors import BridgeRejection

@@ -18,7 +18,8 @@ from starlette.testclient import TestClient
 from babojubus import __main__ as cli
 from babojubus import _notifications, remote, runtime
 from babojubus._encoding import MAX_WORK_RESPONSE_BYTES
-from babojubus._hub_nodes import PROTOCOL_VERSION, HubNodes, NodeAuthenticationError
+from babojubus._hub_nodes import HubNodes, NodeAuthenticationError
+from babojubus._node_protocol import PROTOCOL_VERSION
 from babojubus._hub_storage import generate_hub_key
 from babojubus._remote_dispatcher import RemoteDispatcher
 from babojubus._storage import open_hub

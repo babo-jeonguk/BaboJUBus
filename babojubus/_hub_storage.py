@@ -24,12 +24,12 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
+from ._retention_policy import valid_completed_retention
+
 
 HUB_KEY_BYTES = 32
 NONCE_BYTES = 24
 FORMAT_VERSION = 1
-DEFAULT_COMPLETED_RETENTION = 7 * 24 * 60 * 60
-DISABLED_COMPLETED_RETENTION = None
 _ENVELOPE_PREFIX = "bjbhub1."
 _MAX_RETENTION_DELETE = 1000
 
@@ -249,9 +249,7 @@ def subscription_id(keys: _HubKeys, store_id: str, worker: str, event: str, url:
 
 
 def validate_retention(value: Any) -> int | None:
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+    if not valid_completed_retention(value):
         raise ValueError(
             "completed_retention must be a positive integer number of seconds or None to disable.",
         )

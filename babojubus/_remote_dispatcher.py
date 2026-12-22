@@ -11,7 +11,7 @@ from pydantic import TypeAdapter
 
 from . import _work_protocol
 from . import remote as remote_client
-from ._dispatch_target import Destination, Remote as RemoteDestination, require_supplied_destination
+from ._destination import Destination, Remote as RemoteDestination, require_supplied_destination
 from ._hub_status import valid_text, validate_status
 from .config import Config, identifier
 from .dispatcher import BatchSubmission, ChangeDelivery

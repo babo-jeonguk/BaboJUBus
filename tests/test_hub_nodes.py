@@ -33,7 +33,8 @@ from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 
 from babojubus import hub_instance, remote, runtime
-from babojubus._hub_nodes import HubNodes, PROTOCOL_VERSION
+from babojubus._hub_nodes import HubNodes
+from babojubus._node_protocol import PROTOCOL_VERSION
 from babojubus._hub_storage import HubStorageError, generate_hub_key
 from babojubus._storage import _Store, open_hub
 from babojubus.config import Config

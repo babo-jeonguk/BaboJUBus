@@ -12,13 +12,13 @@ from . import _notifications as _notifications
 from ._claim_leases import MAX_ACTIVE_CLAIMS, ClaimLeases
 from ._encoding import encoded as encoded
 from ._hub_replay import DispatcherReplay, batch_ref
-from ._hub_storage import DEFAULT_COMPLETED_RETENTION
 from ._hub_status import (
     BatchStatus as BatchStatus,
     HUB_STATUS_ATTEMPT_LIMIT as HUB_STATUS_ATTEMPT_LIMIT,
     HUB_STATUS_NOTIFICATION_LIMIT as HUB_STATUS_NOTIFICATION_LIMIT,
     TaskStatus as TaskStatus,
 )
+from ._retention_policy import DEFAULT_COMPLETED_RETENTION
 from ._storage import SCHEMA as SCHEMA, _Store
 from ._task_outcome import (
     Instruction as Instruction,

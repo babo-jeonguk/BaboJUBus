@@ -9,10 +9,22 @@ from pathlib import Path
 PACKAGE = Path(__file__).resolve().parent.parent / "babojubus"
 
 # Existing cycle, removed step by step. Never add a member.
-KNOWN_CYCLE = frozenset({
-    "_dispatch_target", "_hub_nodes", "_hub_replay", "_hub_status", "_notifications",
-    "_storage", "profiles", "queue", "remote", "task_snapshot",
-})
+KNOWN_CYCLE = frozenset({"_hub_replay", "_hub_status", "_notifications", "_storage", "queue"})
+
+# Contracts shared by several modules. Each may import only what is listed.
+CONTRACT_IMPORTS = {
+    "_destination": {"_node_protocol", "errors"},
+    "_node_protocol": set(),
+    "_profile_contract": set(),
+    "_retention_policy": set(),
+}
+
+# Modules that must not reach another one, directly or through any chain.
+UNREACHABLE = {
+    "config": {"_hub_storage", "_storage"},
+    "remote": {"_dispatch_target", "_hub_nodes", "_hub_storage", "_storage", "profiles", "queue"},
+    "task_snapshot": {"_storage", "profiles", "queue", "remote"},
+}
 
 
 def _module_name(root: Path, path: Path) -> str:
@@ -152,6 +164,17 @@ class PackageBoundaryTests(unittest.TestCase):
     def test_no_new_import_cycles(self):
         for component in cyclic_components(self.graph):
             self.assertLessEqual(component, KNOWN_CYCLE, f"New import cycle: {sorted(component)}")
+
+    def test_shared_contracts_stay_at_the_bottom(self):
+        for module, allowed in CONTRACT_IMPORTS.items():
+            with self.subTest(module=module):
+                self.assertLessEqual(self.graph[module], allowed)
+
+    def test_lower_modules_cannot_reach_upper_ones(self):
+        for module, forbidden in UNREACHABLE.items():
+            with self.subTest(module=module):
+                self.assertLessEqual(forbidden, set(self.graph), "Update the rule for a renamed module.")
+                self.assertEqual(reachable(self.graph, module) & forbidden, set())
 
 
 if __name__ == "__main__":

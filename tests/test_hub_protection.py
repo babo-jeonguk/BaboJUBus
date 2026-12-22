@@ -8,12 +8,8 @@ from contextlib import closing
 from pathlib import Path
 
 from babojubus._delivery import Notice, Outcome
-from babojubus._hub_storage import (
-    DEFAULT_COMPLETED_RETENTION,
-    DISABLED_COMPLETED_RETENTION,
-    HubStorageError,
-    generate_hub_key,
-)
+from babojubus._hub_storage import HubStorageError, generate_hub_key
+from babojubus._retention_policy import DEFAULT_COMPLETED_RETENTION, DISABLED_COMPLETED_RETENTION
 from babojubus._storage import HUB_STORAGE_APPLICATION_ID, STORAGE_APPLICATION_ID, _Store, open_hub
 from babojubus.config import Config
 from babojubus.dispatcher import Dispatcher

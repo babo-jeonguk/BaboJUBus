@@ -17,7 +17,8 @@ from starlette.applications import Starlette
 from starlette.routing import Mount
 
 from . import hub_instance
-from ._dispatch_target import Remote, Standalone, bind_dispatch_target, require_standalone
+from ._destination import Remote, Standalone
+from ._dispatch_target import bind_dispatch_target, require_standalone
 from ._hub_nodes import HubNodes
 from ._hub_storage import generate_hub_key
 from ._storage import _Store, open_hub

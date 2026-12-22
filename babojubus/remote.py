@@ -15,17 +15,17 @@ from typing import Any
 import httpx
 
 from . import _work_protocol
-from ._dispatch_target import Remote as RemoteDestination
+from ._destination import Remote as RemoteDestination
 from ._encoding import (
     MAX_WORK_ERROR_BYTES,
     MAX_WORK_REQUEST_BYTES,
     MAX_WORK_RESPONSE_BYTES,
     load_unique_json,
 )
-from ._hub_nodes import CREDENTIAL_PATTERN, PROTOCOL_VERSION
+from ._node_protocol import CREDENTIAL_PATTERN, ENROLL_PATH, PROTOCOL_VERSION, WHOAMI_PATH
+from ._profile_contract import MAX_PROFILES_BYTES
 from .config import Config, canonical_https_origin
 from .errors import BridgeError, PublicBridgeError
-from .profiles import MAX_PROFILES_BYTES
 
 try:
     import fcntl
@@ -33,8 +33,6 @@ except ImportError:  # pragma: no cover - non-POSIX
     fcntl = None
 
 
-ENROLL_PATH = "/hub/v1/nodes/enroll"
-WHOAMI_PATH = "/hub/v1/nodes/whoami"
 # Compatibility alias; the shared v1 contract owns the path table.
 WORK_PATHS = _work_protocol.WORK_PATHS
 _WORK_BODY_KEYS = _work_protocol.WORK_BODY_KEYS
