@@ -28,7 +28,7 @@ VERIFY_CACHE_SECONDS = 3600
 MAX_ACTIVE_SUBSCRIPTIONS_PER_WORKER = 8
 _QUOTA_ERROR = "Active webhook subscription limit reached for this worker."
 _OUTCOME_RANK = {"failed": 0, "uncertain": 1, "accepted": 2}
-logger = logging.getLogger("babojubus._subscriptions")
+logger = logging.getLogger("babojubus._subscriptions")  # operators filter on this name
 
 Sleeper = Callable[[float], Awaitable[None]]
 

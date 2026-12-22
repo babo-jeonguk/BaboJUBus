@@ -53,7 +53,7 @@ EVENT_DEFINITION = {
         "additionalProperties": False,
     },
 }
-logger = logging.getLogger("babojubus.mcp_events")
+logger = logging.getLogger("babojubus.mcp_events")  # operators filter on this name
 
 EventMethod = Literal["events/list", "events/subscribe", "events/unsubscribe"]
 

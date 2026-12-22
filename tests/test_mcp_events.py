@@ -24,7 +24,9 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 
 from babojubus.core._delivery import Notice, Outcome
+from babojubus.hub import mcp_events
 from babojubus.hub._identity import authenticated_worker
+from babojubus.notify import _subscriptions
 from babojubus.storage._storage import STORAGE_APPLICATION_ID, _Store
 from babojubus.core.config import Config
 from babojubus.core.errors import BridgeRejection
@@ -114,6 +116,12 @@ async def during_reserved_write(database, operation, *, writes):
         release.set()
         if not await holder:
             raise AssertionError("The writer released on its external safety timeout")
+
+
+class LogChannelTests(unittest.TestCase):
+    def test_log_names_do_not_follow_the_folders(self):
+        self.assertEqual(mcp_events.logger.name, "babojubus.mcp_events")
+        self.assertEqual(_subscriptions.logger.name, "babojubus._subscriptions")
 
 
 class EventSubscriptionsTests(unittest.IsolatedAsyncioTestCase):
