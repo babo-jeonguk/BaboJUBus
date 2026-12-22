@@ -22,13 +22,9 @@ from pydantic import TypeAdapter
 from ._batch_admission import MAX_BATCH_TASKS
 from ._delivery import CHANNELS, NOTICE_KINDS, TRANSPORTS, is_stored_detail
 from ._encoding import encoded
+from ._image_inspection import open_sqlite_readonly
 from ._maintenance_errors import MaintenanceError, _fail
-from ._storage import (
-    StoreMode,
-    _Store,
-    _maintenance_hub_view,
-    _open_sqlite_readonly,
-)
+from ._storage import StoreMode, _Store
 from ._subscriptions import EVENT as SUBSCRIPTION_EVENT, VERIFY_CACHE_SECONDS
 from ._task_outcome import ACTIVE_TASK_STATES, Instruction, RESULT_STATES, Result
 from ._webhook import _callback_url
@@ -86,7 +82,7 @@ def _source_notification_event_plan(
 
 
 def _read_source_rows(database: Path) -> dict[str, list[sqlite3.Row]]:
-    connection = _open_sqlite_readonly(database, immutable=False)
+    connection = open_sqlite_readonly(database, immutable=False)
     try:
         return {
             "batches": list(connection.execute("SELECT * FROM batches ORDER BY rowid")),
@@ -99,17 +95,6 @@ def _read_source_rows(database: Path) -> dict[str, list[sqlite3.Row]]:
         }
     finally:
         connection.close()
-
-
-def _standalone_view(database: Path, clock: Any) -> _Store:
-    view = _Store.__new__(_Store)
-    view._mode = StoreMode.STANDALONE
-    view._database = str(database)
-    view._clock = clock
-    view._hub_keys = None
-    view._store_id = None
-    view._completed_retention = None
-    return view
 
 
 class _PlanBuilder:
@@ -128,8 +113,8 @@ class _PlanBuilder:
         self.completed_at = completed_at
         self.now = now
         self.clock = clock
-        self.target_view = _maintenance_hub_view(
-            target_db, key_source=key_path, store_id=target_hub_id,
+        self.target_view = _Store.for_existing_image(
+            target_db, mode=StoreMode.HUB, key_source=key_path, store_id=target_hub_id,
             completed_retention=config.completed_retention, clock=clock,
         )
 
@@ -164,7 +149,7 @@ class _PlanBuilder:
             raise _fail("MAINTENANCE_SOURCE_INVALID", "Standalone notification IDs are not unique.")
 
         # Target existing state and authenticated node records.
-        target_conn = _open_sqlite_readonly(self.target_db, immutable=True)
+        target_conn = open_sqlite_readonly(self.target_db, immutable=True)
         try:
             target_accessor = self.target_view.accessor(target_conn)
             target_batches = {row["id"] for row in target_conn.execute("SELECT id FROM batches")}
@@ -218,7 +203,9 @@ class _PlanBuilder:
             target_conn.close()
 
         # Validate ordered source tasks, payloads and original submission reservation.
-        source_view = _standalone_view(self.source_db, self.clock)
+        source_view = _Store.for_existing_image(
+            self.source_db, mode=StoreMode.STANDALONE, clock=self.clock,
+        )
         accessor = source_view.accessor(None)
         hub_accessor = self.target_view.accessor(None)
         ordered_batches = []
@@ -804,7 +791,7 @@ class AppliedMigration:
         self._source_counts = source_counts
 
     def verify(self) -> VerifiedImport:
-        connection = _open_sqlite_readonly(self._stage_db, immutable=True)
+        connection = open_sqlite_readonly(self._stage_db, immutable=True)
         try:
             for batch in self._batch_expectations:
                 row = connection.execute(
@@ -884,8 +871,8 @@ def _apply_migration_plan(
     stage_db: Path, *, plan: dict[str, Any], config: Config, key_path: Path,
     hub_id: str, clock: Any, now: int,
 ) -> AppliedMigration:
-    view = _maintenance_hub_view(
-        stage_db, key_source=key_path, store_id=hub_id,
+    view = _Store.for_existing_image(
+        stage_db, mode=StoreMode.HUB, key_source=key_path, store_id=hub_id,
         completed_retention=config.completed_retention, clock=clock,
     )
     connection = sqlite3.connect(str(stage_db))

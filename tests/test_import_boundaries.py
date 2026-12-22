@@ -25,7 +25,10 @@ CONTRACT_IMPORTS = {
 UNREACHABLE = {
     "_hub_replay": {"queue"},
     "_hub_status": {"_notifications", "_storage"},
-    "_storage": {"_notifications", "queue"},
+    "_storage": {
+        "_image_inspection", "_notifications", "_offline_migration", "config", "hub_maintenance",
+        "queue", "runtime", "server", "task_snapshot",
+    },
     "config": {"_hub_storage", "_storage"},
     "prepare": {"_storage", "queue"},
     "remote": {"_dispatch_target", "_hub_nodes", "_hub_storage", "_storage", "profiles", "queue"},

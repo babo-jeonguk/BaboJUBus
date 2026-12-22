@@ -1,18 +1,14 @@
 import hmac
-import json
 import os
 import secrets
 import sqlite3
-import stat
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from enum import Enum
 from pathlib import Path
-from typing import Any, get_args
-from urllib.parse import quote
+from typing import Any
 
-from ._delivery import CHANNELS, NOTICE_KINDS, TRANSPORTS, is_stored_detail
 from ._hub_storage import (
     FORMAT_VERSION,
     HubStorageError,
@@ -21,15 +17,12 @@ from ._hub_storage import (
     derive_keys,
     forget_settled_notice as _forget_settled_notice,
     format_mac,
+    keyed_tag,
     load_hub_key,
     prune_completed_in as _prune_completed_in,
     validate_retention,
 )
 from ._retention_policy import DEFAULT_COMPLETED_RETENTION
-from ._task_outcome import RESULT_STATES, Result, TASK_STATES, TerminalOutcome
-from ._wire_rules import DELIVERY_STATES, NOTIFICATION_STATES
-from .config import identifier
-from .task_snapshot import parse_task_json
 
 
 class StoreMode(str, Enum):
@@ -402,18 +395,9 @@ class _Store:
                 mode = StoreMode(mode)
             except ValueError:
                 raise ValueError("Unknown queue database mode; expected standalone or hub.") from None
-        self._mode = mode
-        self._database = database
-        self._clock = time.time if clock is None else clock
-        self._hub_keys = None
-        self._store_id: str | None = None
-        self._completed_retention: int | None = None
-        if self.is_hub:
-            retention = validate_retention(completed_retention)
-            self._completed_retention = retention
-            if key_source is None:
-                raise HubStorageError("Hub encryption key is missing.")
-            self._hub_keys = derive_keys(load_hub_key(key_source))
+        self._configure(
+            database, mode, key_source=key_source, completed_retention=completed_retention, clock=clock,
+        )
         Path(database).parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         if not os.path.exists(database):
             try:
@@ -431,6 +415,43 @@ class _Store:
         db.close()
         if self.is_hub and self._completed_retention is not None:
             self.prune_completed(self._clock(), limit=100)
+
+    def _configure(
+        self, database: str, mode: StoreMode, *, key_source: Any, completed_retention: Any,
+        clock: Any, store_id: str | None = None,
+    ) -> None:
+        """Set every field from the arguments alone, without touching the database path."""
+        self._mode = mode
+        self._database = database
+        self._clock = time.time if clock is None else clock
+        self._hub_keys = None
+        self._store_id = None
+        self._completed_retention: int | None = None
+        if self.is_hub:
+            self._completed_retention = validate_retention(completed_retention)
+            if key_source is None:
+                raise HubStorageError("Hub encryption key is missing.")
+            self._hub_keys = derive_keys(load_hub_key(key_source))
+            self._store_id = store_id
+
+    @classmethod
+    def for_existing_image(
+        cls, database: str | os.PathLike[str], *, mode: StoreMode, key_source: Any = None,
+        store_id: str | None = None, completed_retention: Any = DEFAULT_COMPLETED_RETENTION,
+        clock: Any = time.time,
+    ) -> "_Store":
+        """Describe a maintenance image without creating, initializing, upgrading or pruning it.
+
+        This does not make the store read-only: maintenance also writes to its own staged copy
+        through it. How the caller opens the image decides that. A store_id given here is
+        trusted until verify_hub_image confirms it.
+        """
+        store = cls.__new__(cls)
+        store._configure(
+            os.fspath(database), mode, key_source=key_source, store_id=store_id,
+            completed_retention=completed_retention, clock=clock,
+        )
+        return store
 
     @property
     def database(self) -> str:
@@ -458,7 +479,6 @@ class _Store:
     def protected_tag(self, *parts: Any) -> str:
         if not self.is_hub or self._hub_keys is None or self._store_id is None:
             raise HubStorageError("Hub lookup tags require an opened Hub store.")
-        from ._hub_storage import keyed_tag
         return keyed_tag(self._hub_keys, self._store_id, *parts)
 
     def subscription_id(self, worker: str, event: str, url: str) -> str:
@@ -678,8 +698,21 @@ class _Store:
             expected_schema_sql=HUB_V2_EXPECTED_SCHEMA_SQL,
         )
 
-    def _authenticate_hub_format(self, db: sqlite3.Connection) -> None:
-        from ._hub_storage import authenticate_records, format_mac
+    def verify_hub_image(self, db: sqlite3.Connection, *, expected_store_id: str | None) -> None:
+        """Check the schema, format MAC, identity and every sealed record on an open connection."""
+        self._validate_hub_schema(db, self._schema_objects(db))
+        store_id = self._authenticate_hub_format(db)
+        if expected_store_id is not None:
+            if not isinstance(expected_store_id, str) or not store_id or not hmac.compare_digest(
+                store_id, expected_store_id,
+            ):
+                raise HubStorageError("Hub identity does not match the expected Hub ID.")
+        authenticate_records(self, db, version=3)
+
+    def verify_standalone_schema(self, db: sqlite3.Connection) -> None:
+        self._validate_v2_schema(db, self._schema_objects(db))
+
+    def _authenticate_hub_format(self, db: sqlite3.Connection) -> str:
         rows = list(db.execute(
             "SELECT singleton, format_version, store_id, mac FROM hub_format",
         ))
@@ -819,498 +852,6 @@ class _Store:
                 yield db
         finally:
             db.close()
-
-
-
-def _maintenance_hub_view(
-    database: str | os.PathLike[str], *, key_source: Any, store_id: str | None = None,
-    completed_retention: Any = DEFAULT_COMPLETED_RETENTION, clock: Any = time.time,
-) -> _Store:
-    """Build an existing-Hub view without initializing, evolving or pruning storage."""
-    view = _Store.__new__(_Store)
-    view._mode = StoreMode.HUB
-    view._database = os.fspath(database)
-    view._clock = time.time if clock is None else clock
-    retention = validate_retention(completed_retention)
-    view._completed_retention = retention
-    if key_source is None:
-        raise HubStorageError("Hub encryption key is missing.")
-    view._hub_keys = derive_keys(load_hub_key(key_source))
-    view._store_id = store_id
-    return view
-
-
-def _open_sqlite_readonly(
-    database: str | os.PathLike[str], *, immutable: bool = True,
-) -> sqlite3.Connection:
-    path = os.path.abspath(os.fspath(database))
-    for suffix in ("-wal", "-shm", "-journal"):
-        sidecar = path + suffix
-        try:
-            info = os.lstat(sidecar)
-        except FileNotFoundError:
-            continue
-        except OSError:
-            raise ValueError("SQLite sidecar path is inaccessible.") from None
-        if not stat.S_ISREG(info.st_mode):
-            raise ValueError("SQLite sidecar path must be a regular file.")
-        if info.st_nlink != 1:
-            raise ValueError("SQLite sidecar path must not be a hardlink.")
-    uri = "file:" + quote(path, safe="/") + "?mode=ro"
-    if immutable:
-        uri += "&immutable=1"
-    db = sqlite3.connect(uri, uri=True)
-    db.row_factory = sqlite3.Row
-    try:
-        db.execute("PRAGMA foreign_keys = ON")
-        db.execute("PRAGMA temp_store = MEMORY")
-    except BaseException:
-        db.close()
-        raise
-    return db
-
-
-def _check_integrity_and_keys(db: sqlite3.Connection, *, label: str) -> None:
-    integrity = [str(row[0]) for row in db.execute("PRAGMA integrity_check")]
-    if integrity != ["ok"]:
-        raise ValueError(f"{label} database integrity check failed.")
-    if list(db.execute("PRAGMA foreign_key_check")):
-        raise ValueError(f"{label} database foreign key check failed.")
-
-
-def _validate_hub_invariants(view: _Store, db: sqlite3.Connection) -> dict[str, Any]:
-    """Validate Hub relational/state invariants and return redacted inventories."""
-    accessor = view.accessor(db)
-
-    batches = {}
-    for row in db.execute("SELECT * FROM batches ORDER BY rowid"):
-        if not isinstance(row["id"], str) or not row["id"] or not isinstance(row["submission_hash"], str):
-            raise ValueError("Hub batch record is invalid.")
-        if isinstance(row["created_at"], bool) or not isinstance(row["created_at"], int):
-            raise ValueError("Hub batch record is invalid.")
-        batches[row["id"]] = row
-    tasks: dict[str, sqlite3.Row] = {}
-    for row in db.execute("SELECT * FROM tasks ORDER BY rowid"):
-        task_id = row["id"]
-        state = row["state"]
-        if not isinstance(task_id, str) or not task_id or state not in TASK_STATES:
-            raise ValueError("Hub task record is invalid.")
-        if row["batch"] not in batches or not isinstance(row["worker"], str) or not row["worker"]:
-            raise ValueError("Hub task record is invalid.")
-        try:
-            identifier(row["worker"])
-        except ValueError:
-            raise ValueError("Hub task record is invalid.") from None
-        revision = row["revision"]
-        if isinstance(revision, bool) or not isinstance(revision, int) or revision < 1:
-            raise ValueError("Hub task record is invalid.")
-        batch_ref, sep, ordinal_text = task_id.rpartition(":")
-        if not sep or batch_ref != row["batch"] or not ordinal_text.isdigit():
-            raise ValueError("Hub task record is invalid.")
-        ordinal = int(ordinal_text)
-        if ordinal < 1 or str(ordinal) != ordinal_text:
-            raise ValueError("Hub task record is invalid.")
-        if task_id in tasks:
-            raise ValueError("Hub task record is invalid.")
-        tasks[task_id] = row
-        claim_token = row["claim_token"]
-        claimed_at = row["claimed_at"]
-        lease_until = row["lease_until"]
-        if state == "claimed":
-            if (
-                not isinstance(claim_token, str) or not claim_token
-                or isinstance(claimed_at, bool) or not isinstance(claimed_at, int)
-                or isinstance(lease_until, bool) or not isinstance(lease_until, int)
-            ):
-                raise ValueError("Hub task record is invalid.")
-        else:
-            if lease_until is not None:
-                raise ValueError("Hub task record is invalid.")
-            if claim_token is not None and (not isinstance(claim_token, str) or not claim_token):
-                raise ValueError("Hub task record is invalid.")
-            if state in ("queued", "expired") and claim_token is not None:
-                raise ValueError("Hub task record is invalid.")
-            if state == "expired" and claimed_at is not None:
-                raise ValueError("Hub task record is invalid.")
-            if claimed_at is not None and (
-                isinstance(claimed_at, bool) or not isinstance(claimed_at, int)
-            ):
-                raise ValueError("Hub task record is invalid.")
-        if state != "expired":
-            payload = accessor.open_task_payload(task_id, row["payload"])
-            try:
-                parsed_task = parse_task_json(payload)
-            except (ValueError, UnicodeError, RecursionError):
-                raise ValueError("Hub task payload is invalid.") from None
-            if parsed_task.task_version != 2:
-                raise ValueError("Hub task payload is invalid.")
-        if row["progress"] is not None:
-            accessor.open_task_progress(task_id, row["progress"])
-        if state in RESULT_STATES:
-            raw_result = accessor.open_task_result(task_id, row["result"])
-            try:
-                parsed_result = json.loads(raw_result)
-                result = Result.model_validate(parsed_result)
-            except (TypeError, ValueError):
-                raise ValueError("Hub task result is invalid.") from None
-            if result.outcome != state:
-                raise ValueError("Hub task result is invalid.")
-        elif state == "expired":
-            if row["expired_at"] is None:
-                raise ValueError("Hub task record is invalid.")
-        if (state == "expired" or state in RESULT_STATES) != (row["terminal_at"] is not None):
-            raise ValueError("Hub task record is invalid.")
-    task_revisions: dict[str, list[int]] = {}
-    for row in db.execute("SELECT * FROM changes ORDER BY rowid"):
-        request_id = row["request_id"]
-        if not isinstance(request_id, str) or not request_id or row["task"] not in tasks:
-            raise ValueError("Hub change record is invalid.")
-        if row["operation"] not in ("instruction", "reassign"):
-            raise ValueError("Hub change record is invalid.")
-        value = accessor.open_change_value(request_id, row["value"])
-        if row["operation"] == "instruction":
-            if not isinstance(value, str) or not value or len(value) > 16000 or value != value.strip():
-                raise ValueError("Hub change record is invalid.")
-        else:
-            try:
-                identifier(value)
-            except ValueError:
-                raise ValueError("Hub change record is invalid.") from None
-        revision = row["revision"]
-        if isinstance(revision, bool) or not isinstance(revision, int) or revision < 2:
-            raise ValueError("Hub change record is invalid.")
-        if isinstance(row["created_at"], bool) or not isinstance(row["created_at"], int):
-            raise ValueError("Hub change record is invalid.")
-        task_revisions.setdefault(row["task"], []).append(revision)
-    for task_id, revisions in task_revisions.items():
-        if len(revisions) != len(set(revisions)):
-            raise ValueError("Hub change record is invalid.")
-        if max(revisions) > tasks[task_id]["revision"]:
-            raise ValueError("Hub change record is invalid.")
-    notices: dict[str, sqlite3.Row] = {}
-    for row in db.execute("SELECT * FROM notifications ORDER BY rowid"):
-        notice_id = row["id"]
-        kind = row["kind"]
-        state = row["state"]
-        channel = row["channel"]
-        if (
-            not isinstance(notice_id, str) or not notice_id
-            or not isinstance(row["event"], str) or not row["event"]
-            or row["batch"] not in batches
-            or not isinstance(row["worker"], str) or not row["worker"]
-            or kind not in NOTICE_KINDS or channel not in CHANNELS
-            or state not in NOTIFICATION_STATES
-            or not is_stored_detail(state, row["detail"])
-            or isinstance(row["updated_at"], bool) or not isinstance(row["updated_at"], int)
-        ):
-            raise ValueError("Hub notification record is invalid.")
-        task_id = row["task"]
-        if task_id is not None:
-            if task_id not in tasks or tasks[task_id]["batch"] != row["batch"]:
-                raise ValueError("Hub notification record is invalid.")
-        if kind in ("new", "manual") and task_id is not None:
-            raise ValueError("Hub notification record is invalid.")
-        if kind in ("update", "new_assignment", "revoked") and task_id is None:
-            raise ValueError("Hub notification record is invalid.")
-        try:
-            identifier(row["worker"])
-        except ValueError:
-            raise ValueError("Hub notification record is invalid.") from None
-        notices[notice_id] = row
-    unresolved_notices: set[str] = set()
-    for row in db.execute("SELECT * FROM deliveries ORDER BY rowid"):
-        if (
-            row["notification"] not in notices
-            or row["transport"] not in TRANSPORTS
-            or row["state"] not in DELIVERY_STATES
-            or not is_stored_detail(row["state"], row["detail"])
-        ):
-            raise ValueError("Hub delivery record is invalid.")
-        if isinstance(row["sequence"], bool) or not isinstance(row["sequence"], int) or row["sequence"] < 1:
-            raise ValueError("Hub delivery record is invalid.")
-        if isinstance(row["updated_at"], bool) or not isinstance(row["updated_at"], int):
-            raise ValueError("Hub delivery record is invalid.")
-        if row["state"] in ("sending", "uncertain"):
-            unresolved_notices.add(row["notification"])
-    if any(notices[notice_id]["state"] == "pending" for notice_id in unresolved_notices):
-        raise ValueError("Hub notification record is invalid.")
-    for row in db.execute("SELECT * FROM event_subscriptions"):
-        sub_id = row["id"]
-        if not isinstance(sub_id, str) or not sub_id or not isinstance(row["worker"], str) or not row["worker"]:
-            raise ValueError("Hub subscription record is invalid.")
-        url = accessor.open_subscription_url(sub_id, row["url"])
-        secret = accessor.open_subscription_secret(sub_id, "secret", row["secret"])
-        if not isinstance(url, str) or not url or not 24 <= len(secret) <= 64:
-            raise ValueError("Hub subscription record is invalid.")
-        if (row["previous_secret"] is not None) != (row["rotate_until"] is not None):
-            raise ValueError("Hub subscription record is invalid.")
-        if row["previous_secret"] is not None:
-            previous = accessor.open_subscription_secret(sub_id, "previous_secret", row["previous_secret"])
-            if not 24 <= len(previous) <= 64:
-                raise ValueError("Hub subscription record is invalid.")
-        for field in ("verified_at", "expires_at"):
-            if isinstance(row[field], bool) or not isinstance(row[field], int):
-                raise ValueError("Hub subscription record is invalid.")
-        if row["rotate_until"] is not None and (
-            isinstance(row["rotate_until"], bool) or not isinstance(row["rotate_until"], int)
-        ):
-            raise ValueError("Hub subscription record is invalid.")
-    for row in db.execute("SELECT * FROM event_verifications"):
-        if not isinstance(row["ticket"], str) or not row["ticket"]:
-            raise ValueError("Hub verification record is invalid.")
-        if isinstance(row["created_at"], bool) or not isinstance(row["created_at"], int):
-            raise ValueError("Hub verification record is invalid.")
-    owners = []
-    for row in db.execute("SELECT * FROM dispatcher_batches ORDER BY rowid"):
-        if (
-            not isinstance(row["owner"], str) or not row["owner"]
-            or not isinstance(row["local_id"], str) or not row["local_id"]
-            or row["ref"] not in batches
-        ):
-            raise ValueError("Hub ownership record is invalid.")
-        owners.append(row)
-    for row in db.execute("SELECT * FROM hub_tombstones ORDER BY rowid"):
-        if row["kind"] not in ("batch", "change", "ring") or not isinstance(row["lookup"], str) or not row["lookup"]:
-            raise ValueError("Hub tombstone record is invalid.")
-        if isinstance(row["expired_at"], bool) or not isinstance(row["expired_at"], int):
-            raise ValueError("Hub tombstone record is invalid.")
-    for row in db.execute("SELECT * FROM hub_nodes"):
-        if not isinstance(row["id"], str) or not row["id"]:
-            raise ValueError("Hub node record is invalid.")
-    for row in db.execute("SELECT * FROM hub_node_credentials"):
-        if not isinstance(row["node_id"], str) or not isinstance(row["verifier"], str):
-            raise ValueError("Hub node credential record is invalid.")
-    for row in db.execute("SELECT * FROM hub_node_invites"):
-        if not isinstance(row["verifier"], str) or not row["verifier"]:
-            raise ValueError("Hub node invitation record is invalid.")
-
-    now = int(view._clock())
-    retention = view._completed_retention
-    task_state_counts = {state: 0 for state in sorted(TASK_STATES)}
-    for row in tasks.values():
-        task_state_counts[row["state"]] += 1
-    notice_state_counts = {state: 0 for state in sorted(NOTIFICATION_STATES)}
-    for row in notices.values():
-        notice_state_counts[row["state"]] += 1
-    delivery_state_counts = {state: 0 for state in sorted(DELIVERY_STATES)}
-    for row in db.execute("SELECT state FROM deliveries"):
-        delivery_state_counts[row["state"]] += 1
-    node_state_rows = list(db.execute("SELECT id, record FROM hub_nodes ORDER BY id"))
-    nodes_inventory = []
-    for row in node_state_rows:
-        data = json.loads(accessor.open_node(row["id"], row["record"]))
-        nodes_inventory.append({
-            "node_id": row["id"], "state": data["state"], "generation": data["generation"],
-        })
-    active_claims = []
-    for row in db.execute(
-        "SELECT id, batch, worker, revision, lease_until FROM tasks "
-        "WHERE state = 'claimed' AND lease_until IS NOT NULL AND lease_until > ? ORDER BY rowid",
-        (now,),
-    ):
-        active_claims.append({
-            "task_id": row["id"], "batch": row["batch"], "worker": row["worker"],
-            "revision": row["revision"], "lease_until": row["lease_until"],
-        })
-    uncertain = []
-    for notice_id, row in notices.items():
-        attempt_states = [
-            attempt["state"] for attempt in db.execute(
-                "SELECT state FROM deliveries WHERE notification = ? ORDER BY sequence", (notice_id,),
-            )
-        ]
-        if row["state"] in ("sending", "uncertain") or any(
-            state in ("sending", "uncertain") for state in attempt_states
-        ):
-            uncertain.append({
-                "notification_id": notice_id, "batch": row["batch"], "worker": row["worker"],
-                "kind": row["kind"], "channel": row["channel"], "state": row["state"],
-                "attempt_states": attempt_states,
-            })
-    pending_notifications = int(db.execute(
-        "SELECT COUNT(*) FROM notifications WHERE state = 'pending'",
-    ).fetchone()[0])
-    retention_due = []
-    if retention is not None:
-        cutoff = now - retention
-        retention_due = [
-            row["id"] for row in db.execute(
-                "SELECT id FROM tasks WHERE state IN ('completed', 'unverified', 'blocked') "
-                "AND terminal_at IS NOT NULL AND terminal_at <= ? ORDER BY rowid",
-                (cutoff,),
-            )
-        ]
-    counts = {
-        "batches": len(batches),
-        "dispatcher_batches": len(owners),
-        "tasks": len(tasks),
-        "tasks_by_state": task_state_counts,
-        "changes": int(db.execute("SELECT COUNT(*) FROM changes").fetchone()[0]),
-        "notifications": len(notices),
-        "notifications_by_state": notice_state_counts,
-        "deliveries": int(db.execute("SELECT COUNT(*) FROM deliveries").fetchone()[0]),
-        "deliveries_by_state": delivery_state_counts,
-        "event_subscriptions": int(db.execute("SELECT COUNT(*) FROM event_subscriptions").fetchone()[0]),
-        "event_verifications": int(db.execute("SELECT COUNT(*) FROM event_verifications").fetchone()[0]),
-        "hub_nodes": len(nodes_inventory),
-        "nodes_active": sum(item["state"] == "active" for item in nodes_inventory),
-        "nodes_revoked": sum(item["state"] == "revoked" for item in nodes_inventory),
-        "hub_node_credentials": int(db.execute("SELECT COUNT(*) FROM hub_node_credentials").fetchone()[0]),
-        "hub_node_invites": int(db.execute("SELECT COUNT(*) FROM hub_node_invites").fetchone()[0]),
-        "hub_tombstones": int(db.execute("SELECT COUNT(*) FROM hub_tombstones").fetchone()[0]),
-    }
-    return {
-        "hub_id": view.store_id,
-        "format_version": FORMAT_VERSION,
-        "storage_version": HUB_STORAGE_VERSION,
-        "counts": counts,
-        "nodes": nodes_inventory,
-        "active_claims": active_claims,
-        "uncertain_deliveries": uncertain,
-        "pending_notifications": pending_notifications,
-        "retention_due_tasks": len(retention_due),
-        "retention_due_task_ids": retention_due,
-    }
-
-
-def inspect_hub_database(
-    database: str | os.PathLike[str], *, key_source: Any, immutable: bool = True,
-    expected_store_id: str | None = None,
-    completed_retention: Any = DEFAULT_COMPLETED_RETENTION, clock: Any = time.time,
-) -> dict[str, Any]:
-    """Validate a Hub SQLite image read-only and return a redacted inventory."""
-    path = os.fspath(database)
-    db = _open_sqlite_readonly(path, immutable=immutable)
-    try:
-        _check_integrity_and_keys(db, label="Hub")
-        version = db.execute("PRAGMA user_version").fetchone()[0]
-        application_id = db.execute("PRAGMA application_id").fetchone()[0]
-        if application_id in (STORAGE_APPLICATION_ID, 0):
-            raise ValueError(
-                "Incompatible queue database: expected an authenticated Hub database.",
-            )
-        if application_id != HUB_STORAGE_APPLICATION_ID:
-            raise ValueError(
-                "Incompatible queue database application ID; expected an authenticated Hub database.",
-            )
-        if version != HUB_STORAGE_VERSION:
-            raise ValueError("Unsupported Hub database version; restore requires the current Hub format.")
-        view = _maintenance_hub_view(
-            path, key_source=key_source, store_id=None,
-            completed_retention=completed_retention, clock=clock,
-        )
-        objects = _Store._schema_objects(db)
-        _Store._validate_hub_schema(view, db, objects)
-        store_id = _Store._authenticate_hub_format(view, db)
-        if expected_store_id is not None:
-            if not isinstance(expected_store_id, str) or not store_id or not hmac.compare_digest(
-                store_id, expected_store_id,
-            ):
-                raise HubStorageError("Hub identity does not match the expected Hub ID.")
-        authenticate_records(view, db, version=3)
-        return _validate_hub_invariants(view, db)
-    except HubStorageError:
-        raise
-    except ValueError:
-        raise
-    except Exception:
-        raise ValueError("Hub database inspection failed.") from None
-    finally:
-        db.close()
-
-
-def inspect_standalone_database(
-    database: str | os.PathLike[str], *, immutable: bool = False, clock: Any = time.time,
-) -> dict[str, Any]:
-    """Validate a standalone v2 SQLite image read-only and return redacted counts."""
-    path = os.fspath(database)
-    db = _open_sqlite_readonly(path, immutable=immutable)
-    try:
-        _check_integrity_and_keys(db, label="Standalone")
-        version = db.execute("PRAGMA user_version").fetchone()[0]
-        application_id = db.execute("PRAGMA application_id").fetchone()[0]
-        if application_id == HUB_STORAGE_APPLICATION_ID:
-            raise ValueError("Incompatible queue database: a Hub database cannot be migrated as standalone.")
-        if application_id not in (0, STORAGE_APPLICATION_ID):
-            raise ValueError("Incompatible queue database application ID.")
-        if version != STORAGE_VERSION:
-            raise ValueError(
-                "Unsupported standalone queue database version; migration requires standalone v2.",
-            )
-        view = _Store.__new__(_Store)
-        view._mode = StoreMode.STANDALONE
-        view._database = path
-        view._clock = time.time if clock is None else clock
-        view._hub_keys = None
-        view._store_id = None
-        view._completed_retention = None
-        objects = _Store._schema_objects(db)
-        _Store._validate_v2_schema(view, db, objects)
-        # Report order is part of the output; keep it explicit instead of iterating a set.
-        task_states = ("queued", "claimed", *get_args(TerminalOutcome), "expired")
-        counts_rows = {
-            "batches": int(db.execute("SELECT COUNT(*) FROM batches").fetchone()[0]),
-            "tasks": int(db.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]),
-            "changes": int(db.execute("SELECT COUNT(*) FROM changes").fetchone()[0]),
-            "notifications": int(db.execute("SELECT COUNT(*) FROM notifications").fetchone()[0]),
-            "deliveries": int(db.execute("SELECT COUNT(*) FROM deliveries").fetchone()[0]),
-            "event_subscriptions": int(db.execute("SELECT COUNT(*) FROM event_subscriptions").fetchone()[0]),
-            "event_verifications": int(db.execute("SELECT COUNT(*) FROM event_verifications").fetchone()[0]),
-        }
-        tasks_by_state = {state: int(db.execute(
-            "SELECT COUNT(*) FROM tasks WHERE state = ?", (state,),
-        ).fetchone()[0]) for state in task_states}
-        notifications_by_state = {state: int(db.execute(
-            "SELECT COUNT(*) FROM notifications WHERE state = ?", (state,),
-        ).fetchone()[0]) for state in sorted(NOTIFICATION_STATES)}
-        deliveries_by_state = {state: int(db.execute(
-            "SELECT COUNT(*) FROM deliveries WHERE state = ?", (state,),
-        ).fetchone()[0]) for state in sorted(DELIVERY_STATES)}
-        counts_rows["tasks_by_state"] = tasks_by_state
-        counts_rows["notifications_by_state"] = notifications_by_state
-        counts_rows["deliveries_by_state"] = deliveries_by_state
-        now = int(view._clock())
-        active_claims = [
-            {
-                "task_id": row["id"], "batch": row["batch"], "worker": row["worker"],
-                "revision": row["revision"], "lease_until": row["lease_until"],
-            }
-            for row in db.execute(
-                "SELECT id, batch, worker, revision, lease_until FROM tasks "
-                "WHERE state = 'claimed' AND lease_until IS NOT NULL AND lease_until > ? ORDER BY rowid",
-                (now,),
-            )
-        ]
-        uncertain = []
-        for row in db.execute("SELECT * FROM notifications ORDER BY rowid"):
-            attempt_states = [
-                attempt["state"] for attempt in db.execute(
-                    "SELECT state FROM deliveries WHERE notification = ? ORDER BY sequence", (row["id"],),
-                )
-            ]
-            if row["state"] in ("sending", "uncertain") or any(
-                state in ("sending", "uncertain") for state in attempt_states
-            ):
-                uncertain.append({
-                    "notification_id": row["id"], "batch": row["batch"], "worker": row["worker"],
-                    "kind": row["kind"], "channel": row["channel"], "state": row["state"],
-                    "attempt_states": attempt_states,
-                })
-        return {
-            "storage_version": STORAGE_VERSION,
-            "counts": counts_rows,
-            "active_claims": active_claims,
-            "uncertain_deliveries": uncertain,
-            "pending_notifications": int(db.execute(
-                "SELECT COUNT(*) FROM notifications WHERE state = 'pending'",
-            ).fetchone()[0]),
-        }
-    except ValueError:
-        raise
-    except Exception:
-        raise ValueError("Standalone database inspection failed.") from None
-    finally:
-        db.close()
 
 
 def open_hub(

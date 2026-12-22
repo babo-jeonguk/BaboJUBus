@@ -11,7 +11,8 @@ from babojubus import hub_maintenance
 from babojubus._hub_nodes import HubNodes
 from babojubus._hub_storage import generate_hub_key
 from babojubus._retention_policy import DEFAULT_COMPLETED_RETENTION
-from babojubus._storage import _Store, inspect_hub_database, open_hub
+from babojubus._storage import _Store, open_hub
+from babojubus._image_inspection import inspect_hub_database
 from babojubus.errors import BridgeError
 from babojubus.queue import HubQueue, Queue
 from test_hub_maintenance import (

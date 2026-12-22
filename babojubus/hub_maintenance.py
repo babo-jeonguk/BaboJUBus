@@ -28,20 +28,11 @@ from typing import Any, Iterator
 
 from . import hub_instance
 from ._encoding import DuplicateJsonKeyError, encoded, load_unique_json
-from ._hub_storage import (
-    FORMAT_VERSION,
-    HubStorageError,
-    keyed_mac,
-)
+from ._hub_storage import FORMAT_VERSION, HubStorageError, derive_keys, keyed_mac, load_hub_key
+from ._image_inspection import inspect_hub_database, inspect_standalone_database, open_sqlite_readonly
 from ._maintenance_errors import MaintenanceError, _fail
 from ._offline_migration import prepare_migration
-from ._storage import (
-    _maintenance_hub_view,
-    _open_sqlite_readonly,
-    inspect_hub_database,
-    inspect_standalone_database,
-    HUB_STORAGE_VERSION,
-)
+from ._storage import HUB_STORAGE_VERSION, StoreMode, _Store
 from .config import Config, canonical_https_origin
 from .errors import BridgeError
 
@@ -93,7 +84,7 @@ def _hash_database_image(database: Path) -> str:
     source = None
     snapshot = None
     try:
-        source = _open_sqlite_readonly(database, immutable=False)
+        source = open_sqlite_readonly(database, immutable=False)
         snapshot = sqlite3.connect(":memory:")
         source.backup(snapshot)
         serialize = getattr(snapshot, "serialize", None)
@@ -592,7 +583,7 @@ def _writer_locks(entries: list[tuple[str, Path]]) -> Iterator[None]:
 
 
 def _backup_sqlite(source: Path, destination: Path) -> None:
-    source_uri = _open_sqlite_readonly(source, immutable=False)
+    source_uri = open_sqlite_readonly(source, immutable=False)
     try:
         descriptor = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         os.close(descriptor)
@@ -720,13 +711,13 @@ def _validate_standalone_image(database: Path, *, clock: Any) -> dict[str, Any]:
 
 
 def _manifest_mac(key_path: Path, hub_id: str, payload_without_mac: dict[str, Any]) -> str:
-    view = _maintenance_hub_view("/nonexistent", key_source=key_path, store_id=hub_id)
-    return keyed_mac(view._hub_keys, hub_id, "maintenance-manifest-v1", encoded(payload_without_mac))
+    keys = derive_keys(load_hub_key(key_path))
+    return keyed_mac(keys, hub_id, "maintenance-manifest-v1", encoded(payload_without_mac))
 
 
 def _receipt_mac(key_path: Path, hub_id: str, payload_without_mac: dict[str, Any]) -> str:
-    view = _maintenance_hub_view("/nonexistent", key_source=key_path, store_id=hub_id)
-    return keyed_mac(view._hub_keys, hub_id, "maintenance-receipt-v1", encoded(payload_without_mac))
+    keys = derive_keys(load_hub_key(key_path))
+    return keyed_mac(keys, hub_id, "maintenance-receipt-v1", encoded(payload_without_mac))
 
 
 def _sign_manifest(manifest: dict[str, Any], key_path: Path) -> dict[str, Any]:
@@ -1180,8 +1171,8 @@ def stage_restore(
     def build(temp_db: Path) -> tuple[dict[str, Any], dict[str, Any]]:
         inventory = validate_verified_copy(temp_db)
         if revoke_list or apply_retention:
-            view = _maintenance_hub_view(
-                temp_db, key_source=key_path, store_id=manifest["hub_id"],
+            view = _Store.for_existing_image(
+                temp_db, mode=StoreMode.HUB, key_source=key_path, store_id=manifest["hub_id"],
                 completed_retention=config.completed_retention, clock=clock,
             )
             if revoke_list:
