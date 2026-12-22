@@ -10,13 +10,13 @@ from typing import TYPE_CHECKING
 
 from . import _notifications
 from ._claim_leases import ClaimLeases
+from ._delivery import DeliveryReceipt
 from ._notifications import (
-    DeliveryReceipt,
-    RESIDUAL_REMINDER_IDLE_SECONDS as RESIDUAL_REMINDER_IDLE_SECONDS,
-    RESIDUAL_REMINDER_MAX_ACTIVE_CLAIMS as RESIDUAL_REMINDER_MAX_ACTIVE_CLAIMS,
+    RESIDUAL_REMINDER_IDLE_SECONDS,
+    RESIDUAL_REMINDER_MAX_ACTIVE_CLAIMS,
     eligible_channel as _eligible_channel,
-    is_automatic_reminder as is_automatic_reminder,
-    reminder_event as reminder_event,
+    is_automatic_reminder,
+    reminder_event,
 )
 from ._storage import _Store
 

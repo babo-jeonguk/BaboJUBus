@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import secrets
 import time
 from collections.abc import Callable
@@ -16,13 +15,10 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ._hub_storage import HubStorageError, RecordAccessor
+from ._node_protocol import CREDENTIAL_PATTERN, PROTOCOL_VERSION
 from ._storage import _Store
 from .config import canonical_https_origin
 from .errors import BridgeRejection
-
-
-PROTOCOL_VERSION = 1
-CREDENTIAL_PATTERN = re.compile(r"cred_[A-Za-z0-9_-]{43}\Z")
 
 
 class NodeAuthenticationError(BridgeRejection):

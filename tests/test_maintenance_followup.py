@@ -7,10 +7,13 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
+from babojubus import _maintenance_publication as publication
 from babojubus import hub_maintenance
 from babojubus._hub_nodes import HubNodes
-from babojubus._hub_storage import DEFAULT_COMPLETED_RETENTION, generate_hub_key
-from babojubus._storage import _Store, inspect_hub_database, open_hub
+from babojubus._hub_storage import generate_hub_key
+from babojubus._retention_policy import DEFAULT_COMPLETED_RETENTION
+from babojubus._storage import _Store, open_hub
+from babojubus._image_inspection import inspect_hub_database
 from babojubus.errors import BridgeError
 from babojubus.queue import HubQueue, Queue
 from test_hub_maintenance import (
@@ -173,7 +176,7 @@ class MaintenanceFollowupTests(unittest.TestCase):
         )
         config_out = self.root / "config-area" / "config.json"
         output = self.root / "fresh" / "nested" / "backup"
-        real_fsync_path = hub_maintenance._fsync_path
+        real_fsync_path = publication.sync_path
         synced_dirs = []
 
         def record_fsync(path, *, directory=False):
@@ -181,7 +184,7 @@ class MaintenanceFollowupTests(unittest.TestCase):
                 synced_dirs.append(Path(path))
             return real_fsync_path(path, directory=directory)
 
-        real_publish = hub_maintenance._publish_no_clobber
+        real_publish = publication.publish_no_clobber
         published = []
 
         def record_publish(temp, final):
@@ -189,9 +192,8 @@ class MaintenanceFollowupTests(unittest.TestCase):
                 published.append((Path(temp), Path(final)))
             return real_publish(temp, final)
 
-        with patch("babojubus.hub_maintenance._fsync_path", side_effect=record_fsync), patch(
-            "babojubus.hub_maintenance._publish_no_clobber", side_effect=record_publish,
-        ):
+        with patch.object(publication, "sync_path", side_effect=record_fsync), \
+                patch.object(publication, "publish_no_clobber", side_effect=record_publish):
             report = hub_maintenance.backup(
                 config_path, output, config_out=config_out, stopped=True, clock=self.clock,
             )
@@ -231,14 +233,14 @@ class MaintenanceFollowupTests(unittest.TestCase):
         config_path, _database, _store, _nodes, _enrollment = self.make_hub("partial-output-hub")
         output = self.root / "partial-backup"
         config_out = self.root / "partial-config.json"
-        real_publish = hub_maintenance._publish_no_clobber
+        real_publish = publication.publish_no_clobber
 
         def fail_bundle(staged, final):
             if Path(final) == output:
                 raise hub_maintenance.MaintenanceError("MAINTENANCE_IO", "simulated bundle failure")
             return real_publish(staged, final)
 
-        with patch("babojubus.hub_maintenance._publish_no_clobber", side_effect=fail_bundle):
+        with patch.object(publication, "publish_no_clobber", side_effect=fail_bundle):
             with self.assertRaises(BridgeError) as caught:
                 hub_maintenance.backup(
                     config_path, output, config_out=config_out, stopped=True, clock=self.clock,

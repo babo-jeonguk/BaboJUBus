@@ -9,16 +9,12 @@ import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 from babojubus import hub_instance, hub_maintenance
 from babojubus._hub_nodes import HubNodes
-from babojubus._hub_storage import (
-    DEFAULT_COMPLETED_RETENTION,
-    DISABLED_COMPLETED_RETENTION,
-    generate_hub_key,
-)
+from babojubus._hub_storage import generate_hub_key
+from babojubus._retention_policy import DEFAULT_COMPLETED_RETENTION, DISABLED_COMPLETED_RETENTION
 from babojubus._storage import open_hub
 from babojubus._subscriptions import EventSubscriptions
 from babojubus._webhook import PreparedEvent
@@ -27,7 +23,9 @@ from babojubus.doorbell import Doorbell
 from babojubus.errors import BridgeError, PublicBridgeError
 from babojubus._delivery import Notice
 from babojubus.hub_delivery import HubDelivery
-from babojubus.queue import HubQueue, Queue, Result, Task
+from babojubus.queue import HubQueue, Queue
+from babojubus._task_outcome import Result
+from babojubus.task_snapshot import Task
 
 
 ORIGIN = "https://hub.example.test"
@@ -485,10 +483,7 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
         doorbell = Doorbell(
             migrated_store, hub_config, clock=self.clock, events=migrated_events,
         )
-        delivery = HubDelivery(
-            SimpleNamespace(store=migrated_store, doorbell=doorbell, clock=self.clock),
-            hub_config,
-        )
+        delivery = HubDelivery(migrated_store, doorbell, hub_config, clock=self.clock)
         with patch("babojubus.hub_delivery._HUB_DRAIN_INTERVAL", 0.01):
             async with delivery.running():
                 deadline = asyncio.get_running_loop().time() + 2
@@ -636,7 +631,7 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
         def fail_publish(temp_dir, final):
             raise hub_maintenance.MaintenanceError("MAINTENANCE_IO", "simulated publication failure")
 
-        with patch("babojubus.hub_maintenance._publish_no_clobber", side_effect=fail_publish):
+        with patch("babojubus._maintenance_publication.publish_no_clobber", side_effect=fail_publish):
             with self.assertRaises(BridgeError):
                 hub_maintenance.stage_migration(
                     hub_cfg, source_cfg, owners, stage, stopped=True, clock=self.clock,

@@ -11,7 +11,6 @@ from unittest.mock import patch
 from babojubus import profiles
 from babojubus.profiles import (
     MAX_PROFILES,
-    MAX_PROFILES_BYTES,
     PROFILES_V1_MIGRATION,
     ResolvedProfile,
     load_catalog,
@@ -19,6 +18,7 @@ from babojubus.profiles import (
     resolve_profiles,
     resolve_profiles_path,
 )
+from babojubus._profile_contract import MAX_PROFILES_BYTES
 
 
 class ProfileTests(unittest.TestCase):

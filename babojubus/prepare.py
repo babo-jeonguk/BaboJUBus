@@ -6,10 +6,11 @@ from pathlib import Path
 from pydantic import TypeAdapter
 
 from . import bounded_capture, bounded_file
+from ._batch_admission import MAX_BATCH_TASKS
 from ._encoding import MAX_TASK_BYTES
 from ._task_outcome import Instruction
-from .bounded_capture import MAX_GIT_STDERR_BYTES as MAX_GIT_STDERR_BYTES
 from ._task_selection import PreparedSelection, resolve_batch_selections
+from .bounded_capture import MAX_GIT_STDERR_BYTES as MAX_GIT_STDERR_BYTES
 from .model_catalog import ModelCatalog
 from .prepare_inputs import (
     Attachment as Attachment,
@@ -22,7 +23,6 @@ from .prepare_inputs import (
     single_spec,
 )
 from .private_workspace import create_task_files
-from .queue import Parallelism
 from .task_snapshot import (
     DIFF_ARTIFACT as DIFF_ARTIFACT,
     Task as Task,
@@ -188,7 +188,7 @@ def prepare_tasks(
     catalog: ModelCatalog | None = None,
 ) -> tuple[Task, ...]:
     """Prepare ordered tasks from a common commit pair, each with its own allowlist."""
-    if not 1 <= len(specs) <= Parallelism:
+    if not 1 <= len(specs) <= MAX_BATCH_TASKS:
         raise ValueError("Prepare 1–6 tasks at a time.")
     selections = resolve_batch_selections(
         specs, profiles_file=profiles_file, config=config, catalog=catalog,
@@ -259,7 +259,7 @@ def require_private_workspace() -> None:
 def save_workspace(tasks: Sequence[Task], *, parent: Path | None = None) -> tuple[Path, ...]:
     """Keep the private workspace available for inspection and subsequent submission."""
     require_private_workspace()
-    if not 1 <= len(tasks) <= Parallelism:
+    if not 1 <= len(tasks) <= MAX_BATCH_TASKS:
         raise ValueError("Prepare 1–6 tasks at a time.")
     payloads = []
     for index, task in enumerate(tasks, start=1):

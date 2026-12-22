@@ -3,28 +3,25 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import time
-from pathlib import Path
+from collections.abc import Callable
 from typing import Any, get_args
 
 from pydantic import TypeAdapter
 
 from . import _work_protocol
-from . import remote as remote_client
-from ._dispatch_target import Destination, Remote as RemoteDestination, require_supplied_destination
-from ._hub_status import valid_text, validate_status
+from ._batch_admission import AdmittedBatch, admit_submitted_tasks
+from ._delivery import Channel, DeliveryReceipt
+from ._destination import Destination, Remote as RemoteDestination, require_supplied_destination
+from ._dispatcher_contract import BatchSubmission, ChangeDelivery
+from ._hub_status import BatchStatus, validate_status
+from ._task_outcome import Instruction, TERMINAL_STATES
+from ._wire_rules import valid_text
 from .config import Config, identifier
-from .dispatcher import BatchSubmission, ChangeDelivery
-from .doorbell import Channel, DeliveryReceipt
 from .errors import BridgeError, BridgeRejection, PublicBridgeError
-from .queue import (
-    TERMINAL_STATES,
-    AdmittedBatch,
-    BatchStatus,
-    Instruction,
-    Task,
-    admit_submitted_tasks,
-)
+from .remote import PinnedWorkCall, unknown_work_outcome
+from .task_snapshot import Task
 
 
 _instruction_adapter = TypeAdapter(Instruction)
@@ -34,24 +31,18 @@ class RemoteDispatcher:
     """DispatcherOperations over one pinned, verified remote node destination."""
 
     def __init__(
-        self, config: Config, config_path, expected_destination: RemoteDestination,
-    ):
+        self, config: Config, config_path: str | os.PathLike[str],
+        expected_destination: RemoteDestination, *,
+        work_call: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
+    ) -> None:
         if config.mode != "remote" or config.remote is None:
             raise BridgeError("REMOTE_MODE_REQUIRED", "Remote mode configuration is required.")
         if not isinstance(expected_destination, RemoteDestination):
             raise BridgeError("REMOTE_DESTINATION_REQUIRED", "A verified remote destination is required.")
-        self._config_path = config_path
         self._destination = expected_destination
-
-    def _call(self, operation: str, body: dict[str, Any]) -> dict[str, Any]:
-        current = Config.load_verified(Path(self._config_path))
-        return remote_client.work_call(
-            current, self._config_path, self._destination, operation, body, pinned=True,
+        self._work_call = (
+            PinnedWorkCall(config_path, expected_destination) if work_call is None else work_call
         )
-
-    @staticmethod
-    def _unknown(operation: str, body: dict[str, Any]) -> RemoteOutcomeUnknown:
-        return remote_client.RemoteOutcomeUnknown(remote_client._guidance_for(operation, body))
 
     @staticmethod
     def _channel(channel: Channel) -> None:
@@ -92,13 +83,13 @@ class RemoteDispatcher:
             "batch_id": batch.batch_id, "worker": worker,
             "channel": channel, "tasks": list(batch.payloads),
         }
-        document = await asyncio.to_thread(self._call, "submit", body)
+        document = await asyncio.to_thread(self._work_call, "submit", body)
         try:
             return _work_protocol.decode_mutation_reply(
                 "submit", document, batch_id=batch.batch_id,
             )
         except (ValueError, TypeError):
-            raise self._unknown("submit", body) from None
+            raise unknown_work_outcome("submit", body) from None
 
     async def ring_doorbell(
         self, batch_id: str, worker: str, request_id: str, *, channel: Channel,
@@ -112,22 +103,22 @@ class RemoteDispatcher:
             "batch_id": batch_id, "worker": worker,
             "request_id": request_id, "channel": channel,
         }
-        document = await asyncio.to_thread(self._call, "ring", body)
+        document = await asyncio.to_thread(self._work_call, "ring", body)
         try:
             return _work_protocol.decode_mutation_reply("ring", document)
         except (ValueError, TypeError):
-            raise self._unknown("ring", body) from None
+            raise unknown_work_outcome("ring", body) from None
 
     async def add_instruction(self, task_id: str, request_id: str, instruction: Instruction) -> ChangeDelivery:
         normalized = _instruction_adapter.validate_python(instruction)
         self._bounded_task_id(task_id)
         self._bounded_identifier(request_id, "request_id")
         body = {"task_id": task_id, "request_id": request_id, "instruction": normalized}
-        document = await asyncio.to_thread(self._call, "instruction", body)
+        document = await asyncio.to_thread(self._work_call, "instruction", body)
         try:
             return _work_protocol.decode_mutation_reply("instruction", document)
         except (ValueError, TypeError):
-            raise self._unknown("instruction", body) from None
+            raise unknown_work_outcome("instruction", body) from None
 
     async def reassign_task(self, task_id: str, request_id: str, worker: str) -> ChangeDelivery:
         self._bounded_task_id(task_id)
@@ -135,11 +126,11 @@ class RemoteDispatcher:
         if not isinstance(worker, str) or not worker or len(worker) > 128:
             raise BridgeRejection("Expected a registered destination worker ID.")
         body = {"task_id": task_id, "request_id": request_id, "worker": worker}
-        document = await asyncio.to_thread(self._call, "reassign", body)
+        document = await asyncio.to_thread(self._work_call, "reassign", body)
         try:
             return _work_protocol.decode_mutation_reply("reassign", document)
         except (ValueError, TypeError):
-            raise self._unknown("reassign", body) from None
+            raise unknown_work_outcome("reassign", body) from None
 
     def batch_status(self, batch_id: str, *, wait: int = 0) -> BatchStatus:
         if not isinstance(wait, int) or isinstance(wait, bool) or wait < 0:
@@ -147,7 +138,7 @@ class RemoteDispatcher:
         self._bounded_identifier(batch_id, "batch_id")
         deadline = time.monotonic() + wait
         while True:
-            document = self._call("status", {"batch_id": batch_id})
+            document = self._work_call("status", {"batch_id": batch_id})
             try:
                 status = validate_status(document, batch_id)
             except (ValueError, TypeError):

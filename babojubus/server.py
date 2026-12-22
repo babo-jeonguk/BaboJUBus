@@ -3,6 +3,7 @@ import inspect
 import ipaddress
 import json
 import re
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from hmac import compare_digest
 from typing import Annotated, Any, get_args
@@ -21,7 +22,11 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from . import _work_protocol
-from ._dispatch_target import Destination
+from ._batch_admission import MAX_BATCH_TASKS
+from ._batch_admission import TaskAdmissionError, admit_task_documents
+from ._delivery import Channel, DeliveryReceipt
+from ._destination import Destination
+from ._dispatcher_contract import DispatcherOperations
 from ._encoding import (
     MAX_TASK_BYTES,
     MAX_WORK_ERROR_BYTES,
@@ -29,23 +34,17 @@ from ._encoding import (
     bounded_utf8,
     load_unique_json,
 )
-from ._hub_nodes import PROTOCOL_VERSION, HubNodes, NodeAuthenticationError
-from ._hub_status import MAX_BATCH_TASKS, validate_status
+from ._hub_nodes import HubNodes, NodeAuthenticationError
+from ._hub_status import validate_status
 from ._identity import authenticated_worker
+from ._node_protocol import ENROLL_PATH, WHOAMI_PATH
 from ._subscriptions import EventSubscriptions
+from ._task_outcome import Instruction, Result
 from .config import Config, identifier, oauth_workers, worker_tokens
-from .dispatcher import DispatcherOperations
-from .doorbell import Channel
 from .errors import BridgeRejection, PublicBridgeError
 from .mcp_events import EventsMCPServer
 from .profiles import shared_document
-from .queue import (
-    Instruction,
-    Queue,
-    Result,
-    TaskAdmissionError,
-    admit_task_documents,
-)
+from .queue import Queue
 from .task_snapshot import (
     MAX_ARTIFACT_READ_BYTES,
     Task,
@@ -276,8 +275,8 @@ def hub_node_routes(nodes: HubNodes) -> list[Route]:
         return JSONResponse(principal.public(), headers={"Cache-Control": "no-store"})
 
     return [
-        Route("/hub/v1/nodes/enroll", enroll, methods=["POST"]),
-        Route("/hub/v1/nodes/whoami", whoami, methods=["GET"]),
+        Route(ENROLL_PATH, enroll, methods=["POST"]),
+        Route(WHOAMI_PATH, whoami, methods=["GET"]),
     ]
 
 
@@ -403,9 +402,11 @@ def _check_work_destination(document: dict[str, Any], principal, nodes: HubNodes
         )
 
 
-def hub_work_routes(parts, config: Config, *, wake=None) -> list[Route]:
+def hub_work_routes(
+    nodes: HubNodes, config: Config, *, read_receipt: Callable[[str], DeliveryReceipt],
+    clock: Callable[[], float], wake: Callable[[], Awaitable[None] | None] | None = None,
+) -> list[Route]:
     """Authenticated node-to-Dispatcher work API; owner authority comes only from the bearer."""
-    nodes = parts.nodes
     authority = urlsplit(nodes.origin).netloc
 
     def host_error(request: Request) -> JSONResponse | None:
@@ -414,7 +415,7 @@ def hub_work_routes(parts, config: Config, *, wake=None) -> list[Route]:
         return None
 
     async def receipt(notification_id: str):
-        return await asyncio.to_thread(parts.doorbell.notification_receipt, notification_id)
+        return await asyncio.to_thread(read_receipt, notification_id)
 
     async def wake_delivery() -> None:
         if wake is None:
@@ -465,7 +466,7 @@ def hub_work_routes(parts, config: Config, *, wake=None) -> list[Route]:
                 except (OSError, ValueError):
                     return _work_json_error(503, "PROFILES_UNAVAILABLE", "Shared profiles unavailable.")
                 return JSONResponse(catalog, headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
-            queue = nodes.queue_for(principal, config.lease_seconds, clock=parts.clock)
+            queue = nodes.queue_for(principal, config.lease_seconds, clock=clock)
             if operation == "submit":
                 batch_id = _work_identifier(document["batch_id"])
                 worker = _work_worker_id(document["worker"])

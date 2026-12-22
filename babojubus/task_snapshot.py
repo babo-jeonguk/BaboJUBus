@@ -27,10 +27,10 @@ from pydantic import (
 )
 
 from ._encoding import MAX_TASK_BYTES, encoded, load_unique_json
+from ._profile_contract import ProfileId
 from ._task_outcome import Instruction
 from .errors import BridgeRejection
 from .model_catalog import EffortId, ModelId
-from .profiles import ProfileId
 
 
 LEGACY_TASK_ERROR: Final = "Legacy task format; prepare and approve a new v2 task."

@@ -5,18 +5,14 @@ import sqlite3
 import ssl
 import sys
 from email.message import EmailMessage
-from typing import Literal, Protocol
+from typing import Protocol
 
 from . import _notifications
-from ._delivery import EventOutcome, Notice, Outcome
-from ._notifications import DeliveryReceipt as DeliveryReceipt
+from ._delivery import DeliveryReceipt, EventOutcome, Notice, Outcome
 from ._storage import _Store
 from ._subscriptions import EventSubscriptions
 from ._webhook import Clock, PreparedEvent
 from .config import Config, SmtpFacts, Worker, smtp_facts
-
-
-Channel = Literal["auto", "events", "smtp", "none"]
 
 
 class SMTPFactory(Protocol):

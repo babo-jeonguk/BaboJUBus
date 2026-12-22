@@ -3,50 +3,12 @@
 import hashlib
 import json
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
 
-from ._hub_nodes import PROTOCOL_VERSION
+from ._destination import Destination, Remote, Standalone
 from .config import Config
-from .errors import BridgeError, PublicBridgeError
-
-
-@dataclass(frozen=True)
-class Standalone:
-    """Approval destination for one local standalone Dispatcher queue/config identity."""
-
-    identity: str | None = None
-    kind: Literal["standalone"] = field(init=False, default="standalone")
-
-    def public(self) -> dict[str, Any]:
-        document: dict[str, Any] = {"kind": "standalone"}
-        if self.identity is not None:
-            document["identity"] = self.identity
-        return document
-
-
-@dataclass(frozen=True)
-class Remote:
-    """Approval destination bound to one enrolled Hub node identity."""
-
-    origin: str
-    hub_id: str
-    node_id: str
-    protocol_version: int = PROTOCOL_VERSION
-    kind: Literal["remote"] = field(init=False, default="remote")
-
-    def public(self) -> dict[str, Any]:
-        return {
-            "kind": "remote",
-            "origin": self.origin,
-            "hub_id": self.hub_id,
-            "node_id": self.node_id,
-            "protocol_version": self.protocol_version,
-        }
-
-
-Destination = Standalone | Remote
+from .errors import BridgeError
 
 
 @dataclass(frozen=True)
@@ -200,18 +162,3 @@ def bind_dispatch_target(
             "The selected standalone queue does not match the approved destination; no local queue was opened.",
         )
     return LocalTarget(current_standalone, resolved_database)
-
-
-def require_supplied_destination(expected: Destination, supplied: Destination | None) -> None:
-    """Validate a tool caller's destination against the selected adapter."""
-    if supplied is None or supplied == expected:
-        return
-    if isinstance(expected, Remote):
-        raise PublicBridgeError(
-            "REMOTE_DESTINATION_MISMATCH",
-            "The supplied destination does not match the pinned remote destination; no work was sent.",
-        )
-    raise PublicBridgeError(
-        "STANDALONE_DESTINATION_MISMATCH",
-        "The supplied destination does not match the standalone Dispatcher; no work was sent.",
-    )

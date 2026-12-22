@@ -32,7 +32,8 @@ from babojubus.mcp_events import (
     EVENT, EVENT_DEFINITION, CallbackError, EventRequests, EventSubscriptions, EventsMCPServer, PreparedEvent,
     PublicHTTPSConnection, Subscription, event_time, post_callback,
 )
-from babojubus.queue import Queue, Task, encoded
+from babojubus.queue import Queue
+from babojubus._encoding import encoded
 from babojubus.server import worker_server
 
 

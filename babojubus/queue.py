@@ -4,133 +4,41 @@ import sqlite3
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import InitVar, dataclass, field
 from typing import Any, Literal, NotRequired, Protocol, TypedDict
 
-from . import _hub_status
-from . import _notifications as _notifications
+from . import _notifications
+from ._batch_admission import AdmittedBatch, admit_batch
 from ._claim_leases import MAX_ACTIVE_CLAIMS, ClaimLeases
-from ._encoding import encoded as encoded
+from ._encoding import encoded
 from ._hub_replay import DispatcherReplay, batch_ref
-from ._hub_storage import DEFAULT_COMPLETED_RETENTION
 from ._hub_status import (
-    BatchStatus as BatchStatus,
-    HUB_STATUS_ATTEMPT_LIMIT as HUB_STATUS_ATTEMPT_LIMIT,
-    HUB_STATUS_NOTIFICATION_LIMIT as HUB_STATUS_NOTIFICATION_LIMIT,
-    TaskStatus as TaskStatus,
+    BatchStatus,
+    HUB_STATUS_ATTEMPT_LIMIT,
+    HUB_STATUS_NOTIFICATION_LIMIT,
+    TaskStatus,
 )
-from ._storage import SCHEMA as SCHEMA, _Store
-from ._task_outcome import (
-    Instruction as Instruction,
-    Result as Result,
-    TERMINAL_STATES as TERMINAL_STATES,
-    TerminalOutcome,
-    TaskState as TaskState,
-)
+from ._retention_policy import DEFAULT_COMPLETED_RETENTION
+from ._storage import _Store
+from ._task_outcome import Result, TERMINAL_STATES, TerminalOutcome
 from .config import identifier
 from .errors import BridgeRejection, PublicBridgeError
 from .model_catalog import EffortId, ModelId
 from .task_snapshot import (
-    DIFF_ARTIFACT as DIFF_ARTIFACT,
-    LEGACY_TASK_ERROR as LEGACY_TASK_ERROR,
-    MAX_ARTIFACT_BYTES as MAX_ARTIFACT_BYTES,
-    MAX_ARTIFACT_READ_BYTES as MAX_ARTIFACT_READ_BYTES,
-    MAX_TASK_PATHS as MAX_TASK_PATHS,
-    ArtifactChunk as ArtifactChunk,
-    ArtifactIndexEntry as ArtifactIndexEntry,
-    Task as Task,
-    freeze_task,
+    ArtifactChunk,
+    ArtifactIndexEntry,
+    Task,
     parse_stored_task_json,
-    parse_task_json as parse_task_json,
     project_claim_artifacts,
     read_artifact_range,
-    task_wire_payload as task_wire_payload,
-    validate_path as validate_path,
 )
 
 
 Clock = Callable[[], float]
-Parallelism = _hub_status.MAX_BATCH_TASKS
 
 
 def _stored_task(raw: str | bytes) -> Task:
     """Strictly validate a stored v2 payload without legacy defaults or tolerant parsing."""
     return parse_stored_task_json(raw)
-
-
-def validate_batch_identity(batch_id: str, task_count: int) -> None:
-    identifier(batch_id)
-    if not 1 <= task_count <= Parallelism:
-        raise BridgeRejection("A batch must contain 1–6 tasks.")
-
-
-@dataclass(frozen=True, slots=True)
-class AdmittedBatch:
-    """Package-internal batch of validated task JSON in submission order."""
-
-    batch_id: str
-    tasks: InitVar[list[Task]]
-    payloads: tuple[str, ...] = field(init=False)
-
-    def __post_init__(self, tasks: list[Task]) -> None:
-        payloads = tuple(text for _, text in _validated_v2_payloads(self.batch_id, tasks))
-        object.__setattr__(self, "payloads", payloads)
-
-
-def _validated_v2_payloads(batch_id: str, tasks: list[Task]) -> Iterator[tuple[dict[str, Any], str]]:
-    validate_batch_identity(batch_id, len(tasks))
-    for task in tasks:
-        frozen = freeze_task(task)
-        yield frozen.payload, frozen.canonical_json
-
-
-def admit_batch(batch_id: str, tasks: list[Task]) -> AdmittedBatch:
-    """Validate each v2 task and freeze its exact storage JSON in submission order."""
-    return AdmittedBatch(batch_id, tasks)
-
-
-def validate_batch_submission(batch_id: str, tasks: list[Task]) -> list[dict[str, Any]]:
-    return [payload for payload, _ in _validated_v2_payloads(batch_id, tasks)]
-
-
-AdmissionStage = Literal["parse", "freeze"]
-
-
-class TaskAdmissionError(ValueError):
-    """Stage-tagged raw task admission failure for adapter-specific translation."""
-
-    def __init__(self, stage: AdmissionStage, cause: BaseException):
-        self.stage = stage
-        self.cause = cause
-        super().__init__(str(cause))
-
-
-def admit_submitted_tasks(batch_id: str, tasks: list[Task]) -> AdmittedBatch:
-    """Validate every Task type, then every v2 version, then admit the batch."""
-    if any(not isinstance(task, Task) for task in tasks):
-        raise BridgeRejection("Expected Task instances.")
-    if any(getattr(task, "task_version", None) != 2 for task in tasks):
-        raise BridgeRejection(LEGACY_TASK_ERROR)
-    return admit_batch(batch_id, tasks)
-
-
-def admit_task_documents(batch_id: str, documents) -> AdmittedBatch:
-    """Strictly parse ordered raw task documents, then use the same freeze path."""
-    tasks: list[Task] = []
-    documents = iter(documents)
-    while True:
-        try:
-            document = next(documents)
-        except StopIteration:
-            break
-        try:
-            tasks.append(parse_task_json(document))
-        except (ValueError, UnicodeError, RecursionError) as error:
-            raise TaskAdmissionError("parse", error) from error
-    try:
-        return admit_batch(batch_id, tasks)
-    except (ValueError, BridgeRejection) as error:
-        raise TaskAdmissionError("freeze", error) from error
 
 
 class Claim(TypedDict):
@@ -473,7 +381,13 @@ class _DispatcherCore:
         tasks = _Claims(db, now, self.lease_seconds, records).status(
             ref, expire_all=not self._store.is_hub,
         )
-        return _hub_status.project(db, batch, ref, tasks, bounded=self._store.is_hub)
+        bounded = self._store.is_hub
+        notifications = _notifications.project(
+            db, ref,
+            notification_limit=HUB_STATUS_NOTIFICATION_LIMIT if bounded else None,
+            attempt_limit=HUB_STATUS_ATTEMPT_LIMIT if bounded else None,
+        )
+        return BatchStatus(batch_id=batch, tasks=tasks, notifications=notifications)
 
 
 class Queue(_DispatcherCore):

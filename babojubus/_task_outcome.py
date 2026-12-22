@@ -10,7 +10,11 @@ from .model_catalog import EffortId, ModelId
 Instruction = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=16000)]
 TerminalOutcome = Literal["completed", "unverified", "blocked"]
 TaskState = Literal["queued", "claimed", "expired"] | TerminalOutcome
-TERMINAL_STATES: Final[frozenset[str]] = frozenset(get_args(TerminalOutcome)) | {"expired"}
+# A result exists only in RESULT_STATES; expiry is terminal but erases it.
+RESULT_STATES: Final[frozenset[str]] = frozenset(get_args(TerminalOutcome))
+TERMINAL_STATES: Final[frozenset[str]] = RESULT_STATES | {"expired"}
+ACTIVE_TASK_STATES: Final[frozenset[str]] = frozenset({"queued", "claimed"})
+TASK_STATES: Final[frozenset[str]] = ACTIVE_TASK_STATES | TERMINAL_STATES
 
 
 class Result(BaseModel):

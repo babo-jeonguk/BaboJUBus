@@ -9,21 +9,20 @@ from dataclasses import dataclass
 from json import JSONDecodeError
 from pathlib import Path, PurePath
 from types import MappingProxyType
-from typing import Annotated, Final, Literal
+from typing import Final, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from ._encoding import DuplicateJsonKeyError, load_unique_json
+from ._profile_contract import MAX_PROFILES_BYTES
 from .config import Config, IDENTIFIER, resolve_config_path
 from .errors import PublicBridgeError
 from .model_catalog import DEFAULT_EFFORT, DEFAULT_MODEL, EffortId, ModelId
 
 
 Effort = EffortId
-ProfileId = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$")]
 
 MAX_PROFILES: Final = 100
-MAX_PROFILES_BYTES: Final = 64 * 1024
 PROFILES_FILENAME: Final = "profiles.json"
 _BUILTIN_NAMES: Final = frozenset(("reviewer", "design-checker", "analyst"))
 

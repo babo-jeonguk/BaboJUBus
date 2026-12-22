@@ -22,12 +22,11 @@ from babojubus.manifest import (
     MANIFEST_NAME,
     MAX_MANIFEST_BYTES,
     MAX_TASK_BYTES,
-    Standalone,
     create_manifest,
     load_approved_manifest,
-    standalone_destination,
 )
-from babojubus.queue import Task
+from babojubus._dispatch_target import standalone_destination
+from babojubus.task_snapshot import Task
 from babojubus.server import dispatcher_server
 
 

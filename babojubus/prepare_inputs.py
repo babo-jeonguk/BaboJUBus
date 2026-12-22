@@ -8,9 +8,9 @@ from pathlib import Path
 from pydantic import BaseModel, ConfigDict, StrictBool, TypeAdapter, ValidationError, model_validator
 
 from ._encoding import load_unique_json
+from ._profile_contract import ProfileId
 from .bounded_file import read_text
 from .model_catalog import EffortId, ModelId
-from .profiles import ProfileId
 
 
 MAX_SPEC_BYTES = 2 * 1024 * 1024

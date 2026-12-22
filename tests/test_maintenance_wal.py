@@ -11,7 +11,8 @@ from unittest.mock import patch
 
 from babojubus import hub_maintenance
 from babojubus._hub_nodes import HubNodes
-from babojubus._hub_storage import DEFAULT_COMPLETED_RETENTION, generate_hub_key
+from babojubus._hub_storage import generate_hub_key
+from babojubus._retention_policy import DEFAULT_COMPLETED_RETENTION
 from babojubus._storage import _Store, open_hub
 from babojubus.errors import BridgeError
 from babojubus.queue import HubQueue, Queue

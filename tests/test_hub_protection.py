@@ -8,19 +8,16 @@ from contextlib import closing
 from pathlib import Path
 
 from babojubus._delivery import Notice, Outcome
-from babojubus._hub_storage import (
-    DEFAULT_COMPLETED_RETENTION,
-    DISABLED_COMPLETED_RETENTION,
-    HubStorageError,
-    generate_hub_key,
-)
+from babojubus._hub_storage import HubStorageError, generate_hub_key
+from babojubus._retention_policy import DEFAULT_COMPLETED_RETENTION, DISABLED_COMPLETED_RETENTION
 from babojubus._storage import HUB_STORAGE_APPLICATION_ID, STORAGE_APPLICATION_ID, _Store, open_hub
 from babojubus.config import Config
 from babojubus.dispatcher import Dispatcher
 from babojubus.doorbell import Doorbell
 from babojubus.errors import BridgeRejection, PublicBridgeError
 from babojubus.mcp_events import EventSubscriptions
-from babojubus.queue import HubQueue, Queue, Result
+from babojubus.queue import HubQueue, Queue
+from babojubus._task_outcome import Result
 from test_doorbell import TASK
 from test_mcp_events import URL, ScriptedCallback, signing_secret
 

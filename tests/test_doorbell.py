@@ -16,7 +16,8 @@ from babojubus.dispatcher import Dispatcher
 from babojubus.doctor import diagnose
 from babojubus.doorbell import Doorbell
 from babojubus.mcp_events import EventSubscriptions, event_time
-from babojubus.queue import Queue, Task
+from babojubus.queue import Queue
+from babojubus.task_snapshot import Task
 from test_mcp_events import KEY, NEW_KEY, URL, ScriptedCallback, signing_secret
 
 

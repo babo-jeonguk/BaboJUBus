@@ -15,11 +15,16 @@ from babojubus import runtime
 from babojubus.__main__ import main
 from babojubus._storage import _Store
 from babojubus.config import Config
-from babojubus.dispatcher import BatchSubmission, ChangeDelivery
-from babojubus.doorbell import Channel, DeliveryReceipt
+from babojubus._dispatcher_contract import BatchSubmission, ChangeDelivery
+from babojubus._delivery import Channel, DeliveryReceipt
 from babojubus.errors import BridgeError, BridgeRejection
-from babojubus.manifest import create_manifest, standalone_destination
-from babojubus.queue import AdmittedBatch, BatchStatus, Instruction, Task, admit_batch
+from babojubus.manifest import create_manifest
+from babojubus._dispatch_target import standalone_destination
+from babojubus._batch_admission import AdmittedBatch, admit_batch
+from babojubus._hub_operator import write_protected_output
+from babojubus._hub_status import BatchStatus
+from babojubus._task_outcome import Instruction
+from babojubus.task_snapshot import Task
 
 
 @unittest.skipUnless(os.name == "posix", "Protected outputs require POSIX permissions")
@@ -38,7 +43,7 @@ class ProtectedOutputTests(unittest.TestCase):
             return original_open(path, flags, *args, **kwargs)
 
         with patch.object(os, "open", swap), self.assertRaises(BridgeError):
-            runtime.write_protected_output(parent / "invite", b"fixture")
+            write_protected_output(parent / "invite", b"fixture")
         self.assertEqual(list(parent.iterdir()), [])
         self.assertEqual(list(moved.iterdir()), [])
 
@@ -52,7 +57,7 @@ class ProtectedOutputTests(unittest.TestCase):
             raise OSError("simulated sync failure")
 
         with patch.object(os, "fsync", replace), self.assertRaises(BridgeError):
-            runtime.write_protected_output(target, b"fixture")
+            write_protected_output(target, b"fixture")
         self.assertEqual(target.read_bytes(), b"unrelated")
 
 

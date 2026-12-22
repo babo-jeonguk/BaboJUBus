@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from ._encoding import DuplicateJsonKeyError, load_unique_json
-from ._hub_storage import DEFAULT_COMPLETED_RETENTION
+from ._retention_policy import DEFAULT_COMPLETED_RETENTION, valid_completed_retention
 from .errors import BridgeError, BridgeRejection, PublicBridgeError
 
 
@@ -361,9 +361,7 @@ class Config(BaseModel):
     @field_validator("completed_retention", mode="before")
     @classmethod
     def validate_completed_retention(cls, value):
-        if value is None:
-            return None
-        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        if not valid_completed_retention(value):
             raise ValueError(
                 "completed_retention must be a positive integer number of seconds or null to disable.",
             )

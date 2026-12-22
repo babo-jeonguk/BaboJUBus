@@ -6,15 +6,13 @@ import hmac
 import secrets
 import sqlite3
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Literal, TypeVar
+from typing import Literal, TypeVar
 
 from . import _notifications
+from ._batch_admission import AdmittedBatch
 from ._claim_leases import ClaimLeases
 from ._storage import _Store
 from .errors import BridgeRejection, PublicBridgeError
-
-if TYPE_CHECKING:
-    from .queue import AdmittedBatch
 
 
 _Receipt = TypeVar("_Receipt", str, list[str])

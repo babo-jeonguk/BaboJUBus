@@ -12,17 +12,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TypedDict
 
+from ._batch_admission import MAX_BATCH_TASKS
+from ._destination import Destination, Remote, Standalone
 from ._dispatch_target import (
-    Destination as Destination,
-    Remote as Remote,
-    Standalone as Standalone,
     bind_approval,
     destination_for_manifest,
-    resolve_standalone_database as resolve_standalone_database,
-    standalone_destination as standalone_destination,
+    resolve_standalone_database,
+    standalone_destination,
 )
 from ._encoding import MAX_TASK_BYTES as MAX_TASK_BYTES, load_unique_json
-from ._hub_nodes import PROTOCOL_VERSION
+from ._node_protocol import PROTOCOL_VERSION
 from .config import Config, canonical_https_origin, identifier
 from .private_workspace import MANIFEST_NAME as MANIFEST_NAME, inspect_work
 from .task_snapshot import Task, parse_task_json
@@ -170,7 +169,7 @@ def create_manifest(
     config_object = Config.load_verified(Path(config_value))
     destination = destination_for_manifest(config_object, config_value)
     version = DESTINATION_MANIFEST_VERSION if isinstance(destination, Remote) else MANIFEST_VERSION
-    if not 1 <= len(tasks) <= 6:
+    if not 1 <= len(tasks) <= MAX_BATCH_TASKS:
         raise ValueError("A manifest requires 1–6 task files.")
     checked = inspect_work(work)
     work_real = checked.root
@@ -275,7 +274,7 @@ def load_approved_manifest(
         cli_value, config_value, batch_value, worker_value, channel_value, work_real, destination,
     )
     entries = manifest["tasks"]
-    if not isinstance(entries, list) or not 1 <= len(entries) <= 6:
+    if not isinstance(entries, list) or not 1 <= len(entries) <= MAX_BATCH_TASKS:
         raise ValueError("Manifest must list 1–6 ordered task entries.")
     tasks: list[Task] = []
     seen: set[Path] = set()

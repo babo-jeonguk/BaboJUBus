@@ -9,8 +9,6 @@ returned to callers are redacted inventories.
 
 from __future__ import annotations
 
-import ctypes
-import errno
 import hashlib
 import hmac
 import json
@@ -26,22 +24,15 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
+from . import _maintenance_publication as publication
 from . import hub_instance
 from ._encoding import DuplicateJsonKeyError, encoded, load_unique_json
-from ._hub_storage import (
-    FORMAT_VERSION,
-    HubStorageError,
-    keyed_mac,
-)
+from ._hub_operator import require_hub_operator
+from ._hub_storage import FORMAT_VERSION, HubStorageError, derive_keys, keyed_mac, load_hub_key
+from ._image_inspection import inspect_hub_database, inspect_standalone_database, open_sqlite_readonly
 from ._maintenance_errors import MaintenanceError, _fail
 from ._offline_migration import prepare_migration
-from ._storage import (
-    _maintenance_hub_view,
-    _open_sqlite_readonly,
-    inspect_hub_database,
-    inspect_standalone_database,
-    HUB_STORAGE_VERSION,
-)
+from ._storage import HUB_STORAGE_VERSION, StoreMode, _Store
 from .config import Config, canonical_https_origin
 from .errors import BridgeError
 
@@ -93,7 +84,7 @@ def _hash_database_image(database: Path) -> str:
     source = None
     snapshot = None
     try:
-        source = _open_sqlite_readonly(database, immutable=False)
+        source = open_sqlite_readonly(database, immutable=False)
         snapshot = sqlite3.connect(":memory:")
         source.backup(snapshot)
         serialize = getattr(snapshot, "serialize", None)
@@ -343,7 +334,7 @@ def _ensure_parent(output: Path, *, create: bool) -> Path:
                     )
                 if not stat.S_ISDIR(info.st_mode):
                     raise _fail("MAINTENANCE_IO", "Output parent directory is unavailable.")
-                _fsync_path(directory.parent, directory=True)
+                publication.sync_path(directory.parent, directory=True)
         except BaseException:
             for directory in reversed(created):
                 try:
@@ -408,68 +399,6 @@ def _bounded_json_bytes(document: Any, label: str) -> bytes:
     return raw
 
 
-def _fsync_path(path: Path, *, directory: bool = False) -> None:
-    flags = os.O_RDONLY | (getattr(os, "O_DIRECTORY", 0) if directory else 0)
-    descriptor = -1
-    try:
-        descriptor = os.open(path, flags)
-        os.fsync(descriptor)
-    except OSError:
-        raise _fail("MAINTENANCE_IO", "Maintenance output could not be made durable.") from None
-    finally:
-        if descriptor >= 0:
-            os.close(descriptor)
-
-
-def _rename_no_replace(source: Path, destination: Path) -> None:
-    renameat2 = None
-    try:
-        libc = ctypes.CDLL(None, use_errno=True)
-        renameat2 = libc.renameat2
-        renameat2.argtypes = [
-            ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint,
-        ]
-        renameat2.restype = ctypes.c_int
-    except (AttributeError, OSError):
-        renameat2 = None
-    if renameat2 is not None:
-        at_fdcwd = -100
-        rename_noreplace = 1
-        if renameat2(
-            at_fdcwd, os.fsencode(source), at_fdcwd, os.fsencode(destination), rename_noreplace,
-        ) == 0:
-            return
-        error = ctypes.get_errno()
-        if error not in (errno.ENOSYS, errno.EINVAL):
-            if error in (errno.EEXIST, errno.ENOTEMPTY):
-                raise FileExistsError(error, os.strerror(error), str(destination))
-            raise OSError(error, os.strerror(error), str(destination))
-    # A check followed by POSIX rename can overwrite a concurrently created target.
-    if os.name == "nt":
-        os.rename(source, destination)
-        return
-    raise OSError(errno.ENOTSUP, "Atomic no-replace publication is unavailable.")
-
-
-def _publish_no_clobber(staged: Path, final: Path) -> None:
-    """Publish a synced file or a complete directory in its final parent."""
-    _fsync_path(staged, directory=staged.is_dir())
-    try:
-        _rename_no_replace(staged, final)
-    except FileExistsError:
-        raise _fail("MAINTENANCE_CONFLICT", "Publication target already exists; refusing to overwrite it.") from None
-    except OSError:
-        raise _fail("MAINTENANCE_IO", "Maintenance output could not be published.") from None
-    try:
-        _fsync_path(final.parent, directory=True)
-    except MaintenanceError:
-        try:
-            _rename_no_replace(final, staged)
-        except OSError:
-            pass
-        raise
-
-
 def _remove_tree(path: Path) -> None:
     try:
         if path.is_dir() and not path.is_symlink():
@@ -490,7 +419,6 @@ def _load_hub_config(config_path: str | os.PathLike[str]) -> tuple[Config, Path,
     if config.mode != "hub" or config.hub is None:
         raise _fail("MAINTENANCE_HUB_MODE_REQUIRED", "Hub mode configuration is required for maintenance.")
     _reject_parent_traversal(config.database, "Hub database")
-    from .runtime import require_hub_operator
     try:
         require_hub_operator(config)
     except BridgeError as error:
@@ -592,7 +520,7 @@ def _writer_locks(entries: list[tuple[str, Path]]) -> Iterator[None]:
 
 
 def _backup_sqlite(source: Path, destination: Path) -> None:
-    source_uri = _open_sqlite_readonly(source, immutable=False)
+    source_uri = open_sqlite_readonly(source, immutable=False)
     try:
         descriptor = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         os.close(descriptor)
@@ -609,7 +537,7 @@ def _backup_sqlite(source: Path, destination: Path) -> None:
         raise _fail("MAINTENANCE_IO", "Consistent SQLite snapshot could not be created.") from None
     finally:
         source_uri.close()
-    _fsync_path(destination)
+    publication.sync_path(destination)
 
 
 def _copy_verified_snapshot_image(
@@ -691,7 +619,7 @@ def _finalize_single_file(database: Path) -> None:
                 sidecar.unlink()
             except OSError:
                 pass
-    _fsync_path(database)
+    publication.sync_path(database)
 
 
 def _validate_hub_snapshot_image(
@@ -720,13 +648,13 @@ def _validate_standalone_image(database: Path, *, clock: Any) -> dict[str, Any]:
 
 
 def _manifest_mac(key_path: Path, hub_id: str, payload_without_mac: dict[str, Any]) -> str:
-    view = _maintenance_hub_view("/nonexistent", key_source=key_path, store_id=hub_id)
-    return keyed_mac(view._hub_keys, hub_id, "maintenance-manifest-v1", encoded(payload_without_mac))
+    keys = derive_keys(load_hub_key(key_path))
+    return keyed_mac(keys, hub_id, "maintenance-manifest-v1", encoded(payload_without_mac))
 
 
 def _receipt_mac(key_path: Path, hub_id: str, payload_without_mac: dict[str, Any]) -> str:
-    view = _maintenance_hub_view("/nonexistent", key_source=key_path, store_id=hub_id)
-    return keyed_mac(view._hub_keys, hub_id, "maintenance-receipt-v1", encoded(payload_without_mac))
+    keys = derive_keys(load_hub_key(key_path))
+    return keyed_mac(keys, hub_id, "maintenance-receipt-v1", encoded(payload_without_mac))
 
 
 def _sign_manifest(manifest: dict[str, Any], key_path: Path) -> dict[str, Any]:
@@ -882,9 +810,9 @@ class _Stage:
                     _bounded_json_bytes(_sign_receipt(receipt, key_path), "Maintenance receipt"),
                 )
                 os.chmod(temp_db, 0o600)
-                _fsync_path(temp_db)
-                _fsync_path(temp_receipt)
-                _publish_no_clobber(work, self.root)
+                publication.sync_path(temp_db)
+                publication.sync_path(temp_receipt)
+                publication.publish_no_clobber(work, self.root)
             return report
         finally:
             try:
@@ -1029,14 +957,14 @@ def backup(
                 _bounded_json_bytes(manifest, "Snapshot manifest"),
             )
             os.chmod(temp_db, 0o600)
-            _fsync_path(temp_db)
-            _fsync_path(temp_manifest)
+            publication.sync_path(temp_db)
+            publication.sync_path(temp_manifest)
         config_published = False
         if config_out_path is not None and temp_config is not None:
-            _publish_no_clobber(temp_config, config_out_path)
+            publication.publish_no_clobber(temp_config, config_out_path)
             config_published = True
         try:
-            _publish_no_clobber(work, out_path)
+            publication.publish_no_clobber(work, out_path)
         except BridgeError:
             if not config_published:
                 raise
@@ -1180,8 +1108,8 @@ def stage_restore(
     def build(temp_db: Path) -> tuple[dict[str, Any], dict[str, Any]]:
         inventory = validate_verified_copy(temp_db)
         if revoke_list or apply_retention:
-            view = _maintenance_hub_view(
-                temp_db, key_source=key_path, store_id=manifest["hub_id"],
+            view = _Store.for_existing_image(
+                temp_db, mode=StoreMode.HUB, key_source=key_path, store_id=manifest["hub_id"],
                 completed_retention=config.completed_retention, clock=clock,
             )
             if revoke_list:

@@ -15,17 +15,17 @@ from typing import Any
 import httpx
 
 from . import _work_protocol
-from ._dispatch_target import Remote as RemoteDestination
+from ._destination import Remote as RemoteDestination
 from ._encoding import (
     MAX_WORK_ERROR_BYTES,
     MAX_WORK_REQUEST_BYTES,
     MAX_WORK_RESPONSE_BYTES,
     load_unique_json,
 )
-from ._hub_nodes import CREDENTIAL_PATTERN, PROTOCOL_VERSION
+from ._node_protocol import CREDENTIAL_PATTERN, ENROLL_PATH, PROTOCOL_VERSION, WHOAMI_PATH
+from ._profile_contract import MAX_PROFILES_BYTES
 from .config import Config, canonical_https_origin
 from .errors import BridgeError, PublicBridgeError
-from .profiles import MAX_PROFILES_BYTES
 
 try:
     import fcntl
@@ -33,8 +33,6 @@ except ImportError:  # pragma: no cover - non-POSIX
     fcntl = None
 
 
-ENROLL_PATH = "/hub/v1/nodes/enroll"
-WHOAMI_PATH = "/hub/v1/nodes/whoami"
 # Compatibility alias; the shared v1 contract owns the path table.
 WORK_PATHS = _work_protocol.WORK_PATHS
 _WORK_BODY_KEYS = _work_protocol.WORK_BODY_KEYS
@@ -625,6 +623,11 @@ def _guidance_for(operation: str, body: dict[str, Any]) -> str:
     return "Status outcome is unknown; retry status, which does not change work."
 
 
+def unknown_work_outcome(operation: str, body: dict[str, Any]) -> RemoteOutcomeUnknown:
+    """Describe a request the Hub may have committed, with the safe way to retry it."""
+    return RemoteOutcomeUnknown(_guidance_for(operation, body))
+
+
 def _raise_work_rejection(code: Any) -> None:
     if isinstance(code, str) and code in _CLIENT_REJECTIONS:
         raise PublicBridgeError(code, _CLIENT_REJECTIONS[code])
@@ -771,6 +774,20 @@ def work_call(
         raise PublicBridgeError("REMOTE_UNREACHABLE", "Could not reach the Hub over verified HTTPS.") from None
     except (OSError, UnicodeError, ValueError, TypeError):
         raise PublicBridgeError("REMOTE_UNREACHABLE", "Could not complete the request to the Hub.") from None
+
+
+class PinnedWorkCall:
+    """Work calls bound to one configuration path and destination, rechecked on every call."""
+
+    def __init__(self, config_path: str | os.PathLike[str], destination: RemoteDestination) -> None:
+        self._config_path = config_path
+        self._destination = destination
+
+    def __call__(self, operation: str, body: dict[str, Any]) -> dict[str, Any]:
+        current = Config.load_verified(Path(self._config_path))
+        return work_call(
+            current, self._config_path, self._destination, operation, body, pinned=True,
+        )
 
 
 def _same_path(first: str | os.PathLike[str], second: str | os.PathLike[str]) -> bool:

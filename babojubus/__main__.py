@@ -7,31 +7,30 @@ import sys
 from pathlib import Path
 from typing import get_args
 
-from . import approved_submit
+from . import _hub_operator, approved_submit
 from . import remote as remote_client
 from . import runtime
+from ._batch_admission import (
+    AdmittedBatch,
+    TaskAdmissionError,
+    admit_batch,
+    admit_task_documents,
+    validate_batch_identity,
+)
+from ._delivery import Channel
 from ._dispatch_target import cli_expected_destination
+from ._dispatcher_contract import DispatcherOperations
 from ._encoding import MAX_TASK_BYTES
 from .config import Config, resolve_config_path
-from .dispatcher import DispatcherOperations
 from .doctor import diagnose, render_text
 from .errors import BridgeError
-from .doorbell import Channel
 from .manifest import create_manifest
 from .model_catalog import load_bundled_catalog, visible_models
 from .prepare import prepare_tasks, require_private_workspace, save_workspace
 from .prepare_inputs import git_source, load_task_specs, selector_fields, single_spec
 from .profiles import resolve_profiles
-from .queue import (
-    AdmittedBatch,
-    Task,
-    TaskAdmissionError,
-    admit_batch,
-    admit_task_documents,
-    parse_task_json,
-    validate_batch_identity,
-)
 from .server import dispatcher_server
+from .task_snapshot import Task, parse_task_json
 
 
 _WIRE_CHUNK_BYTES = 64 * 1024
@@ -317,13 +316,13 @@ def main():
             if config.mode != "hub":
                 raise BridgeError("HUB_MODE_REQUIRED", "Hub mode configuration is required for hub commands.")
             if args.hub_command == "init-key":
-                runtime.initialize_hub_key(config)
+                _hub_operator.initialize_hub_key(config)
                 print(json.dumps({"status": "created"}))
                 return
             if args.hub_command == "status":
                 print(json.dumps(runtime.hub_status(config), ensure_ascii=False, indent=2))
                 return
-            runtime.require_hub_operator(config)
+            _hub_operator.require_hub_operator(config)
             if args.hub_command == "start":
                 runtime.start_hub(config)
                 return
@@ -332,7 +331,7 @@ def main():
                 published: dict = {}
 
                 def publish(invitation):
-                    published["path"] = runtime.write_protected_output(
+                    published["path"] = _hub_operator.write_protected_output(
                         args.output, (invitation.invitation + "\n").encode("utf-8"),
                     )
 

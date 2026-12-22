@@ -19,44 +19,24 @@ from typing import Any
 
 from pydantic import TypeAdapter
 
-from . import _notifications
+from ._batch_admission import MAX_BATCH_TASKS
+from ._delivery import CHANNELS, NOTICE_KINDS, TRANSPORTS, is_stored_detail
+from ._encoding import encoded
+from ._image_inspection import open_sqlite_readonly
 from ._maintenance_errors import MaintenanceError, _fail
-from ._storage import (
-    StoreMode,
-    _Store,
-    _maintenance_hub_view,
-    _open_sqlite_readonly,
-)
+from ._storage import StoreMode, _Store
 from ._subscriptions import EVENT as SUBSCRIPTION_EVENT, VERIFY_CACHE_SECONDS
+from ._task_outcome import ACTIVE_TASK_STATES, Instruction, RESULT_STATES, Result
 from ._webhook import _callback_url
+from ._wire_rules import DELIVERY_STATES, NOTIFICATION_STATES
 from .config import Config, identifier
 from .errors import BridgeRejection
-from .queue import (
-    Instruction,
-    Parallelism,
-    Result,
-    encoded as queue_encoded,
-    parse_task_json,
-    task_wire_payload,
-)
+from .task_snapshot import parse_task_json, task_wire_payload
 
 
 _instruction_adapter = TypeAdapter(Instruction)
-_CHANNELS = frozenset({"auto", "smtp", "events", "none"})
-_NOTICE_KINDS = frozenset({"new", "manual", "update", "new_assignment", "revoked"})
-_NOTIFICATION_STATES = frozenset({"pending", "sending", "accepted", "failed", "uncertain", "disabled"})
-_DELIVERY_STATES = frozenset({"sending", "accepted", "failed", "uncertain", "disabled"})
-_TRANSPORTS = frozenset({"smtp", "mcp-events"})
-_TASK_STATES = frozenset({"queued", "claimed", "completed", "unverified", "blocked"})
-_TERMINAL_STATES = frozenset({"completed", "unverified", "blocked"})
-
-
-def _safe_detail_ok(state: str, detail: Any) -> bool:
-    if detail is None:
-        return True
-    if not isinstance(detail, str):
-        return False
-    return _notifications._safe_detail(state, detail) == detail
+# A standalone queue never expires work, so an expired source task is not importable.
+_SOURCE_TASK_STATES = ACTIVE_TASK_STATES | RESULT_STATES
 
 
 def _source_notification_event_plan(
@@ -102,7 +82,7 @@ def _source_notification_event_plan(
 
 
 def _read_source_rows(database: Path) -> dict[str, list[sqlite3.Row]]:
-    connection = _open_sqlite_readonly(database, immutable=False)
+    connection = open_sqlite_readonly(database, immutable=False)
     try:
         return {
             "batches": list(connection.execute("SELECT * FROM batches ORDER BY rowid")),
@@ -115,17 +95,6 @@ def _read_source_rows(database: Path) -> dict[str, list[sqlite3.Row]]:
         }
     finally:
         connection.close()
-
-
-def _standalone_view(database: Path, clock: Any) -> _Store:
-    view = _Store.__new__(_Store)
-    view._mode = StoreMode.STANDALONE
-    view._database = str(database)
-    view._clock = clock
-    view._hub_keys = None
-    view._store_id = None
-    view._completed_retention = None
-    return view
 
 
 class _PlanBuilder:
@@ -144,8 +113,8 @@ class _PlanBuilder:
         self.completed_at = completed_at
         self.now = now
         self.clock = clock
-        self.target_view = _maintenance_hub_view(
-            target_db, key_source=key_path, store_id=target_hub_id,
+        self.target_view = _Store.for_existing_image(
+            target_db, mode=StoreMode.HUB, key_source=key_path, store_id=target_hub_id,
             completed_retention=config.completed_retention, clock=clock,
         )
 
@@ -180,7 +149,7 @@ class _PlanBuilder:
             raise _fail("MAINTENANCE_SOURCE_INVALID", "Standalone notification IDs are not unique.")
 
         # Target existing state and authenticated node records.
-        target_conn = _open_sqlite_readonly(self.target_db, immutable=True)
+        target_conn = open_sqlite_readonly(self.target_db, immutable=True)
         try:
             target_accessor = self.target_view.accessor(target_conn)
             target_batches = {row["id"] for row in target_conn.execute("SELECT id FROM batches")}
@@ -234,7 +203,9 @@ class _PlanBuilder:
             target_conn.close()
 
         # Validate ordered source tasks, payloads and original submission reservation.
-        source_view = _standalone_view(self.source_db, self.clock)
+        source_view = _Store.for_existing_image(
+            self.source_db, mode=StoreMode.STANDALONE, clock=self.clock,
+        )
         accessor = source_view.accessor(None)
         hub_accessor = self.target_view.accessor(None)
         ordered_batches = []
@@ -249,7 +220,7 @@ class _PlanBuilder:
             if isinstance(batch_row["created_at"], bool) or not isinstance(batch_row["created_at"], int):
                 raise _fail("MAINTENANCE_SOURCE_INVALID", "A standalone batch timestamp is unsupported.")
             batch_tasks = tasks_by_batch.get(batch_id, [])
-            if not 1 <= len(batch_tasks) <= Parallelism:
+            if not 1 <= len(batch_tasks) <= MAX_BATCH_TASKS:
                 raise _fail("MAINTENANCE_SOURCE_INVALID", "A standalone batch has an unsupported task count.")
             parsed_tasks = []
             for row in batch_tasks:
@@ -272,7 +243,7 @@ class _PlanBuilder:
                     parsed = parse_task_json(row["payload"])
                 except (ValueError, UnicodeError, RecursionError):
                     raise _fail("MAINTENANCE_SOURCE_INVALID", "A standalone task payload is invalid.") from None
-                if parsed.task_version != 2 or queue_encoded(task_wire_payload(parsed)) != row["payload"]:
+                if parsed.task_version != 2 or encoded(task_wire_payload(parsed)) != row["payload"]:
                     raise _fail("MAINTENANCE_SOURCE_INVALID", "A standalone task payload is unsupported.")
                 payloads.append(row["payload"])
             new_reservations = [
@@ -289,7 +260,7 @@ class _PlanBuilder:
                 raise _fail("MAINTENANCE_UNSUPPORTED", "A standalone new-work reservation is invalid.")
             orig_worker = reservation["worker"]
             orig_channel = reservation["channel"]
-            if not isinstance(orig_worker, str) or not isinstance(orig_channel, str) or orig_channel not in _CHANNELS:
+            if not isinstance(orig_worker, str) or not isinstance(orig_channel, str) or orig_channel not in CHANNELS:
                 raise _fail("MAINTENANCE_UNSUPPORTED", "A standalone new-work reservation is invalid.")
             try:
                 identifier(orig_worker)
@@ -335,7 +306,7 @@ class _PlanBuilder:
         # Completion timestamp map must only reference terminal standalone tasks.
         terminal_ids = {
             task_id for task_id, task in task_plans_by_old.items()
-            if task["original_state"] in _TERMINAL_STATES
+            if task["original_state"] in RESULT_STATES
         }
         if not set(self.completed_at) <= terminal_ids:
             raise _fail(
@@ -428,9 +399,9 @@ class _PlanBuilder:
                 raise _fail("MAINTENANCE_SOURCE_INVALID", "A standalone delivery record is invalid.")
             if (
                 isinstance(row["sequence"], bool) or not isinstance(row["sequence"], int) or row["sequence"] < 1
-                or row["transport"] not in _TRANSPORTS
-                or row["state"] not in _DELIVERY_STATES
-                or not _safe_detail_ok(row["state"], row["detail"])
+                or row["transport"] not in TRANSPORTS
+                or row["state"] not in DELIVERY_STATES
+                or not is_stored_detail(row["state"], row["detail"])
                 or isinstance(row["updated_at"], bool) or not isinstance(row["updated_at"], int)
             ):
                 raise _fail("MAINTENANCE_UNSUPPORTED", "A standalone delivery record is unsupported.")
@@ -455,10 +426,10 @@ class _PlanBuilder:
             if batch_id not in batch_plans_by_old or not isinstance(notice_id, str) or not notice_id:
                 raise _fail("MAINTENANCE_SOURCE_INVALID", "A standalone notification record is invalid.")
             if (
-                row["kind"] not in _NOTICE_KINDS or row["channel"] not in _CHANNELS
-                or row["state"] not in _NOTIFICATION_STATES
+                row["kind"] not in NOTICE_KINDS or row["channel"] not in CHANNELS
+                or row["state"] not in NOTIFICATION_STATES
                 or not isinstance(row["worker"], str) or not row["worker"]
-                or not _safe_detail_ok(row["state"], row["detail"])
+                or not is_stored_detail(row["state"], row["detail"])
                 or isinstance(row["updated_at"], bool) or not isinstance(row["updated_at"], int)
             ):
                 raise _fail("MAINTENANCE_UNSUPPORTED", "A standalone notification record is unsupported.")
@@ -661,7 +632,7 @@ class _PlanBuilder:
         revision = row["revision"]
         if (
             not isinstance(worker, str) or not worker
-            or state not in _TASK_STATES
+            or state not in _SOURCE_TASK_STATES
             or isinstance(revision, bool) or not isinstance(revision, int) or revision < 1
         ):
             raise _fail("MAINTENANCE_SOURCE_INVALID", "A standalone task record is unsupported.")
@@ -713,7 +684,7 @@ class _PlanBuilder:
         elif state == "queued":
             if claim_token is not None or lease_until is not None or progress is not None or result is not None:
                 raise _fail("MAINTENANCE_SOURCE_INVALID", "A standalone queued task record is invalid.")
-        elif state in _TERMINAL_STATES:
+        elif state in RESULT_STATES:
             if (
                 not isinstance(result, str) or not result
                 or lease_until is not None
@@ -737,7 +708,7 @@ class _PlanBuilder:
         return task_plan
 
     def _apply_timestamp_policy(self, task_plan: dict[str, Any]) -> None:
-        if task_plan["original_state"] not in _TERMINAL_STATES:
+        if task_plan["original_state"] not in RESULT_STATES:
             return
         provided = self.completed_at.get(task_plan["old_task_id"])
         if provided is None:
@@ -820,7 +791,7 @@ class AppliedMigration:
         self._source_counts = source_counts
 
     def verify(self) -> VerifiedImport:
-        connection = _open_sqlite_readonly(self._stage_db, immutable=True)
+        connection = open_sqlite_readonly(self._stage_db, immutable=True)
         try:
             for batch in self._batch_expectations:
                 row = connection.execute(
@@ -900,8 +871,8 @@ def _apply_migration_plan(
     stage_db: Path, *, plan: dict[str, Any], config: Config, key_path: Path,
     hub_id: str, clock: Any, now: int,
 ) -> AppliedMigration:
-    view = _maintenance_hub_view(
-        stage_db, key_source=key_path, store_id=hub_id,
+    view = _Store.for_existing_image(
+        stage_db, mode=StoreMode.HUB, key_source=key_path, store_id=hub_id,
         completed_retention=config.completed_retention, clock=clock,
     )
     connection = sqlite3.connect(str(stage_db))
