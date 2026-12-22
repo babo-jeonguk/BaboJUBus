@@ -73,7 +73,10 @@ def package_edges(root: Path) -> dict[str, set[str]]:
     for module, path in paths.items():
         package = module if path.name == "__init__.py" else module.rpartition(".")[0]
         targets: set[str] = set()
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"), str(path))):
+        tree = ast.parse(path.read_text(encoding="utf-8"), str(path))
+        for line in _dynamic_imports(tree):
+            raise AssertionError(f"{path.name}:{line} imports a module dynamically.")
+        for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 names = [alias.name for alias in node.names]
             elif isinstance(node, ast.ImportFrom):
@@ -83,25 +86,29 @@ def package_edges(root: Path) -> dict[str, set[str]]:
                     anchor = ".".join(parents[:len(parents) - node.level + 1])
                     base = f"{anchor}.{base}" if base else anchor
                 names = [f"{base}.{alias.name}" for alias in node.names]
-            elif isinstance(node, ast.Call) and _is_dynamic_import(node):
-                raise AssertionError(f"{path.name}:{node.lineno} imports a module dynamically.")
             else:
                 continue
-            for name in names:
-                target = _resolve(name, modules)
-                # A name provided by the package itself is not a dependency on a module.
-                if target is not None and target != root.name:
-                    targets.add(target)
+            targets.update(target for name in names if (target := _resolve(name, modules)) is not None)
         edges[module] = targets
     return edges
 
 
-def _is_dynamic_import(node: ast.Call) -> bool:
-    called = node.func
-    return (
-        isinstance(called, ast.Name) and called.id in ("__import__", "import_module")
-        or isinstance(called, ast.Attribute) and called.attr == "import_module"
-    )
+def _dynamic_imports(tree: ast.AST) -> list[int]:
+    """Find each use of __import__ or importlib.import_module, under any local name."""
+    importlib_names = {
+        alias.asname or "importlib"
+        for node in ast.walk(tree) if isinstance(node, ast.Import)
+        for alias in node.names
+        if alias.name == "importlib" or alias.name.startswith("importlib.") and alias.asname is None
+    }
+    return [
+        node.lineno for node in ast.walk(tree)
+        if isinstance(node, ast.Name) and node.id == "__import__"
+        or isinstance(node, ast.Attribute) and node.attr == "import_module"
+        and isinstance(node.value, ast.Name) and node.value.id in importlib_names
+        or isinstance(node, ast.ImportFrom) and node.module == "importlib" and not node.level
+        and any(alias.name in ("import_module", "__import__") for alias in node.names)
+    ]
 
 
 def reachable(edges: dict[str, set[str]], start: str) -> set[str]:
@@ -151,9 +158,21 @@ class CollectorTests(unittest.TestCase):
             with self.subTest(form=label):
                 self.assertEqual(self.edges(a=source, b="")["a"], {"b"})
 
-    def test_unrelated_and_package_level_names_are_not_edges(self):
-        edges = self.edges(a="import json\nfrom pathlib import Path\nfrom . import VERSION", b="")
+    def test_imports_from_outside_the_package_are_not_edges(self):
+        edges = self.edges(a="import json\nfrom pathlib import Path", b="")
         self.assertEqual(edges, {"pkg": set(), "a": set(), "b": set()})
+
+    def test_a_name_taken_from_the_package_root_is_an_edge_to_the_root(self):
+        constant = self.edges(__init__="VERSION = 1", a="from . import VERSION", b="import pkg")
+        self.assertEqual(constant, {"pkg": set(), "a": {"pkg"}, "b": {"pkg"}})
+        self.assertEqual(cyclic_components(constant), set())
+
+        cycle = self.edges(__init__="from . import a\nVERSION = 1", a="from . import VERSION")
+        self.assertEqual(cycle["pkg"], {"a"})
+        self.assertEqual(cyclic_components(cycle), {frozenset({"pkg", "a"})})
+
+        exported = self.edges(__init__="from .upper import name", lower="from . import name", upper="")
+        self.assertIn("upper", reachable(exported, "lower"))
 
     def test_subpackage_imports_resolve_from_their_own_package(self):
         edges = self.edges(top="", sub__in____init__="", sub__in__leaf="from ..top import x\nfrom . import peer",
@@ -170,9 +189,21 @@ class CollectorTests(unittest.TestCase):
         )
 
     def test_dynamic_imports_are_rejected(self):
-        for source in ("__import__('pkg.b')", "import importlib\nimportlib.import_module('pkg.b')"):
+        for source in (
+            "__import__('pkg.b')",
+            "load = __import__",
+            "import importlib\nimportlib.import_module('pkg.b')",
+            "import importlib as loader\nloader.import_module('pkg.b')",
+            "import importlib.util\nimportlib.import_module('pkg.b')",
+            "from importlib import import_module",
+            "def f():\n    from importlib import import_module as load\n    load('pkg.b')",
+        ):
             with self.subTest(source=source), self.assertRaisesRegex(AssertionError, "dynamically"):
                 self.edges(a=source, b="")
+
+    def test_resources_and_unrelated_methods_are_not_dynamic_imports(self):
+        source = "from importlib.resources import files\nfiles('pkg')\nregistry.import_module('b')"
+        self.assertEqual(self.edges(a=source, b="")["a"], set())
 
 
 class PackageBoundaryTests(unittest.TestCase):

@@ -244,6 +244,13 @@ class MaintenancePublicationTests(unittest.TestCase):
                 self.assert_no_hidden_publications()
 
                 failed = self.root / f"{publish.__name__}-failed"
+                with patch.object(publication, "_rename_no_replace", side_effect=OSError(errno.EIO, "rename")):
+                    with self.assertRaises(BridgeError) as caught:
+                        publish(failed)
+                self.assertEqual(caught.exception.code, "MAINTENANCE_IO")
+                self.assertFalse(failed.exists())
+                self.assert_no_hidden_publications()
+
                 with failing_sync(self.root, when=failed.exists):
                     with self.assertRaises(BridgeError) as caught:
                         publish(failed)
