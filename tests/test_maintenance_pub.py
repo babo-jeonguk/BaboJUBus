@@ -77,6 +77,15 @@ class PublishNoClobberTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "MAINTENANCE_CONFLICT")
         self.assertEqual((staged.read_bytes(), target.read_bytes()), (b"new", b"competitor"))
 
+    def test_keeps_a_target_that_no_earlier_check_could_see(self):
+        self.final.mkdir()
+        created = self.final.stat()
+        with patch("os.path.lexists", return_value=False), patch("os.path.exists", return_value=False), \
+                patch.object(Path, "exists", return_value=False):
+            self.assert_refused("MAINTENANCE_CONFLICT")
+        self.assertTrue(os.path.samestat(self.final.stat(), created))
+        self.assertEqual(list(self.final.iterdir()), [])
+
     def test_moves_the_output_back_when_its_parent_cannot_be_synced(self):
         with failing_sync(self.root):
             self.assert_refused("MAINTENANCE_IO")
@@ -212,7 +221,7 @@ class MaintenancePublicationTests(unittest.TestCase):
                 config, source_config, owners, stage, stopped=True, clock=self.clock,
             )
 
-        real_publish = publication.publish_no_clobber
+        real_rename = publication._rename_no_replace
         for publish in (restore, migrate):
             with self.subTest(operation=publish.__name__):
                 stage = self.root / publish.__name__
@@ -230,13 +239,13 @@ class MaintenancePublicationTests(unittest.TestCase):
 
                 race = self.root / f"{publish.__name__}-race"
 
-                def publish_after_competitor(staged, final):
-                    self.assertEqual(final, race)
-                    final.mkdir()
-                    (final / "other").write_text("competing stage")
-                    return real_publish(staged, final)
+                def competing_rename(source, target):
+                    self.assertEqual(target, race)
+                    target.mkdir()
+                    (target / "other").write_text("competing stage")
+                    return real_rename(source, target)
 
-                with patch.object(publication, "publish_no_clobber", side_effect=publish_after_competitor):
+                with patch.object(publication, "_rename_no_replace", side_effect=competing_rename):
                     with self.assertRaises(BridgeError) as caught:
                         publish(race)
                 self.assertEqual(caught.exception.code, "MAINTENANCE_CONFLICT")

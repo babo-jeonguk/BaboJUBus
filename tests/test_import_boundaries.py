@@ -7,6 +7,7 @@ from pathlib import Path
 
 
 PACKAGE = Path(__file__).resolve().parent.parent / "babojubus"
+_DATA_IMPORTLIB = {"metadata", "resources"}
 
 # Contracts and owners shared by several modules. Each may import only what is listed.
 ALLOWED_IMPORTS = {
@@ -76,6 +77,9 @@ def package_edges(root: Path) -> dict[str, set[str]]:
         tree = ast.parse(path.read_text(encoding="utf-8"), str(path))
         for line in _dynamic_imports(tree):
             raise AssertionError(f"{path.name}:{line} imports a module dynamically.")
+        if path.name == "__init__.py":
+            for hidden in sorted(_hidden_modules(tree, module, modules)):
+                raise AssertionError(f"{path} hides the module {hidden} behind another name.")
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 names = [alias.name for alias in node.names]
@@ -94,21 +98,44 @@ def package_edges(root: Path) -> dict[str, set[str]]:
 
 
 def _dynamic_imports(tree: ast.AST) -> list[int]:
-    """Find each use of __import__ or importlib.import_module, under any local name."""
-    importlib_names = {
-        alias.asname or "importlib"
-        for node in ast.walk(tree) if isinstance(node, ast.Import)
-        for alias in node.names
-        if alias.name == "importlib" or alias.name.startswith("importlib.") and alias.asname is None
-    }
-    return [
-        node.lineno for node in ast.walk(tree)
-        if isinstance(node, ast.Name) and node.id == "__import__"
-        or isinstance(node, ast.Attribute) and node.attr == "import_module"
-        and isinstance(node.value, ast.Name) and node.value.id in importlib_names
-        or isinstance(node, ast.ImportFrom) and node.module == "importlib" and not node.level
-        and any(alias.name in ("import_module", "__import__") for alias in node.names)
-    ]
+    """Find any way to reach __import__ or importlib beyond its data-only submodules."""
+    lines = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            found = any(alias.name.partition(".")[0] == "importlib" for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            names = {alias.name for alias in node.names}
+            top, _, rest = (node.module or "").partition(".")
+            found = "__import__" in names or (
+                top == "importlib" and not node.level
+                and not ({rest.partition(".")[0]} if rest else names) <= _DATA_IMPORTLIB
+            )
+        elif isinstance(node, (ast.Name, ast.Attribute)):
+            found = (node.id if isinstance(node, ast.Name) else node.attr) == "__import__"
+        else:
+            continue
+        if found:
+            lines.append(node.lineno)
+    return lines
+
+
+def _hidden_modules(tree: ast.AST, package: str, modules: set[str]) -> set[str]:
+    """Find submodules whose name a package binds to something else, so imports are ambiguous."""
+    bound: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                from_itself = (node.level, node.module) in ((1, None), (0, package))
+                if not from_itself or alias.asname not in (None, alias.name):
+                    bound.add(alias.asname or alias.name)
+        elif isinstance(node, ast.Import):
+            bound.update(alias.asname for alias in node.names if alias.asname)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            bound.add(node.id)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bound.add(node.name)
+    children = {name for name in modules if name.rpartition(".")[0] == package}
+    return children if "*" in bound else {name for name in children if name.rpartition(".")[2] in bound}
 
 
 def reachable(edges: dict[str, set[str]], start: str) -> set[str]:
@@ -197,13 +224,36 @@ class CollectorTests(unittest.TestCase):
             "import importlib.util\nimportlib.import_module('pkg.b')",
             "from importlib import import_module",
             "def f():\n    from importlib import import_module as load\n    load('pkg.b')",
+            "from builtins import __import__ as load\nload('pkg.b')",
+            "import builtins\nbuiltins.__import__('pkg.b')",
+            "import importlib\nloader = importlib\nloader.import_module('pkg.b')",
+            "from importlib import util",
+            "from importlib.util import find_spec",
+            "from importlib import *",
         ):
             with self.subTest(source=source), self.assertRaisesRegex(AssertionError, "dynamically"):
                 self.edges(a=source, b="")
 
     def test_resources_and_unrelated_methods_are_not_dynamic_imports(self):
-        source = "from importlib.resources import files\nfiles('pkg')\nregistry.import_module('b')"
-        self.assertEqual(self.edges(a=source, b="")["a"], set())
+        for source in (
+            "from importlib.resources import files\nfiles('pkg')",
+            "from importlib import metadata, resources",
+            "def resolve(importlib):\n    return importlib.import_module('b')",
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(self.edges(a=source, b="")["a"], set())
+
+    def test_a_package_may_not_hide_its_own_module_behind_another_name(self):
+        # "from . import item" would then return the package's value, not the module.
+        for source in (
+            "from .upper import item", "from .upper import other as item", "item = 1",
+            "def item(): pass", "class item: pass", "from .upper import *",
+        ):
+            with self.subTest(source=source), self.assertRaisesRegex(AssertionError, "hides"):
+                self.edges(__init__=source, upper="", item="")
+        for source in ("from . import item\nfrom .item import name", "from pkg import item"):
+            with self.subTest(source=source):
+                self.assertEqual(self.edges(__init__=source, item="")["pkg"], {"item"})
 
 
 class PackageBoundaryTests(unittest.TestCase):
