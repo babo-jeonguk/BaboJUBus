@@ -644,6 +644,32 @@ class SkillBundleTests(unittest.TestCase):
         self.assertEqual(positions, sorted(positions))
         self.assertIn("existing absolute local `$config`", (refs / "bindings.md").read_text(encoding="utf-8"))
 
+    def test_remote_worker_selection_and_manifest_binding(self):
+        skill_text = (SKILL_SOURCE / "SKILL.md").read_text(encoding="utf-8")
+        bindings = (SKILL_SOURCE / "references" / "bindings.md").read_text(encoding="utf-8")
+        dispatch = (SKILL_SOURCE / "references" / "dispatch.md").read_text(encoding="utf-8")
+        setup_remote = (SKILLS_ROOT / "setup-babojubus" / "references" / "remote.md").read_text(encoding="utf-8")
+        self.assertIn("- **Remote** — resolve the Worker ID below.", bindings)
+        remote = " ".join(_section(bindings, "## Remote Worker ID").split())
+        self.assertEqual(
+            remote,
+            "1. Use the Worker ID the user specifies for this destination. "
+            "If their instructions conflict, ask for clarification. "
+            "2. If the user omits the ID, use the Worker ID from current operator-approved setup records "
+            "for the same HTTPS origin, Hub ID and submitting node ID. "
+            "Unless they identify exactly one Worker, ask the operator before creating the manifest. "
+            "Never guess from Hub metadata, task content or previous batches. "
+            "If the selected Worker is unavailable, obtain explicit approval before switching.",
+        )
+        for doc in (skill_text, bindings, dispatch, setup_remote):
+            self.assertNotIn("operator-confirmed Worker ID", doc)
+        self.assertIn("setup notes", setup_remote)
+        record = _section(dispatch, "## Record the manifest")
+        inspection, approval, _ = record.partition("Set `manifest_sha256`")
+        self.assertTrue(approval)
+        self.assertIn(". Stop if the manifest Worker ID differs from `$worker`.", " ".join(inspection.split()))
+        self.assertEqual(re.findall(r"--worker\s+(\S+)", dispatch), ['"$worker"'] * 3)
+
     @unittest.skipIf(sys.platform == "win32" or shutil.which("bash") is None, "Bash recipe test requires POSIX bash")
     def test_workflow_recipes_prepare_manifest_and_submit_after_approval(self):
         workflow_text = (SKILL_SOURCE / "references" / "workflow.md").read_text(encoding="utf-8")

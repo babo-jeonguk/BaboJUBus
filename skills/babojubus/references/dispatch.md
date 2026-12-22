@@ -17,7 +17,7 @@ Use the returned work directory and repeat `--task` for every file in submission
   --task "$work/task-1.json"
 ```
 
-Inspect the exact frozen task JSON files and manifest. Check destination, instructions, requested settings, pins, deleted diff lines and attachments. Screen for secrets manually. The user's delegation request authorizes the destination and scope when clear. Resolve ambiguity or suspected secrets before sharing.
+Inspect the exact frozen task JSON files and manifest. Stop if the manifest Worker ID differs from `$worker`. Check destination, instructions, requested settings, pins, deleted diff lines and attachments. Screen for secrets manually. The user's delegation request authorizes the destination and scope when clear. Resolve ambiguity or suspected secrets before sharing.
 
 Set `manifest_sha256` to the printed SHA-256 after inspection. Keep the files unchanged. For changed inputs, prepare and inspect again with a fresh ID.
 
