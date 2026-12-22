@@ -36,7 +36,7 @@ If the database format is unsupported, pause submissions and reconcile outstandi
 | `database` | No | `"state.sqlite3"` | Use an absolute path or a path relative to the config directory. Omit in remote mode. |
 | `lease_seconds` | No | `1800` | Claim lease duration in seconds (`60`–`86400`). |
 | `completed_retention` | No | 7 days (`604800`) | Hub completed-task retention in positive whole seconds, or `null` to disable automatic content expiry. Booleans, non-integers and non-positive values are rejected. |
-| `residual_reminder` | No | `false` | [Remind a Worker about remaining tasks](#residual-work-reminders) on a Hub. Omit in remote mode. |
+| `residual_reminder` | No | `true` | [Remind a Worker about remaining tasks](#residual-work-reminders) on a Hub. Omit in remote mode. |
 | `workers` | Standalone or Hub | — | Map of worker IDs (`1`–`80` chars: `[A-Za-z0-9][A-Za-z0-9_.-]*`) to worker definitions. At least one worker is required. |
 | `oauth` | For `--oauth` | `null` | OAuth 2.1 verifier settings (`issuer`, `jwks_url`, `resource_url`, optional `scope` defaulting to `"bridge:worker"`). All URLs must use HTTPS without credentials, queries, or fragments; `resource_url` path must be `/mcp`. |
 | `smtp` | For Dot Mail | `null` | Outbound SMTP settings (`host`, `port` default `465`, `implicit_tls` default `true`, `password_env_by_sender` map of sender email → env var name). |
@@ -490,7 +490,7 @@ MCP Events supports eight active subscriptions per worker, renewal at capacity, 
 
 ### Residual work reminders
 
-Set `"residual_reminder": {"enabled": true}` or `"residual_reminder": true` in the Hub config. The default is off. Standalone ignores it and remote configs reject it.
+The Hub enables reminders by default, including for existing configurations that omit this setting. To disable them, set `"residual_reminder": false` or `"residual_reminder": {"enabled": false}` in the Hub config. Standalone ignores it and remote configs reject it.
 
 The Hub can send one extra notice per batch and Worker. It neither resubmits nor claims work. All conditions must hold.
 

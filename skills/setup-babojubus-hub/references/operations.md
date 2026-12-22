@@ -21,7 +21,7 @@ Set top-level `completed_retention` to positive seconds from terminal submission
 
 ## Remaining work
 
-Hub reminders default to off. Set top-level `"residual_reminder": true` only when requested. After at least five minutes of inactivity, a partially completed batch may receive one extra notice per Worker on the original accepting transport. Check existing reminders, active claims and unresolved delivery before requesting another notice.
+Hub reminders default to on. Set top-level `"residual_reminder": false` to disable them. After at least five minutes of inactivity, a partially completed batch may receive one extra notice per Worker on the original accepting transport. Check existing reminders, active claims and unresolved delivery before requesting another notice.
 
 ## Upgrade an existing Hub
 

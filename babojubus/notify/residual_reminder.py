@@ -1,4 +1,4 @@
-"""Opt-in Hub-only reminders for residual queued work after partial completion."""
+"""Hub-only reminders for residual queued work after partial completion."""
 
 from __future__ import annotations
 

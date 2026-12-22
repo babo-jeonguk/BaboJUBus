@@ -302,7 +302,7 @@ class HubSettings(BaseModel):
 
 class ResidualReminderSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    enabled: bool = False
+    enabled: bool = True
 
     @field_validator("enabled", mode="before")
     @classmethod

@@ -87,9 +87,11 @@ class RecordingCallback:
 
 
 class ResidualReminderConfigTests(unittest.TestCase):
-    def test_config_opt_in_is_explicit_and_default_off(self):
+    def test_config_defaults_on_and_accepts_explicit_overrides(self):
         default = Config(workers={"dot": {}})
-        self.assertFalse(default.residual_reminder.enabled)
+        self.assertTrue(default.residual_reminder.enabled)
+        for setting in (False, {"enabled": False}):
+            self.assertFalse(Config(workers={"dot": {}}, residual_reminder=setting).residual_reminder.enabled)
         self.assertTrue(Config(workers={"dot": {}}, residual_reminder=True).residual_reminder.enabled)
         self.assertTrue(
             Config(workers={"dot": {}}, residual_reminder={"enabled": True}).residual_reminder.enabled,
@@ -1314,7 +1316,7 @@ class ResidualReminderRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.callback = RecordingCallback()
         self.events = EventSubscriptions(self.store, clock=self.clock, callback=self.callback)
         self.config = Config(
-            database=self.database, workers={"dot": {}}, residual_reminder=True,
+            database=self.database, workers={"dot": {}},
         )
         self.doorbell = Doorbell(self.store, self.config, clock=self.clock, events=self.events)
         self.queue = HubQueue(self.store, 1800, "node-a", clock=self.clock)
@@ -1370,7 +1372,7 @@ class ResidualReminderRuntimeTests(unittest.IsolatedAsyncioTestCase):
             ).fetchone()
         return manual["id"], ref
 
-    async def test_hub_loop_scans_when_enabled_and_stays_off_by_default(self):
+    async def test_hub_loop_scans_by_default_and_respects_opt_out(self):
         await self.make_eligible("enabled")
         delivery = HubDelivery(self.store, self.doorbell, self.config, clock=self.clock)
         async with delivery.running():
@@ -1398,12 +1400,12 @@ class ResidualReminderRuntimeTests(unittest.IsolatedAsyncioTestCase):
             ),
         )
         self.now += RESIDUAL_REMINDER_IDLE_SECONDS
-        default_config = Config(database=self.database, workers={"dot": {}})
-        self.assertFalse(default_config.residual_reminder.enabled)
-        default_doorbell = Doorbell(
-            self.store, default_config, clock=self.clock, events=self.events,
+        disabled_config = Config(database=self.database, workers={"dot": {}}, residual_reminder=False)
+        self.assertFalse(disabled_config.residual_reminder.enabled)
+        disabled_doorbell = Doorbell(
+            self.store, disabled_config, clock=self.clock, events=self.events,
         )
-        delivery = HubDelivery(self.store, default_doorbell, default_config, clock=self.clock)
+        delivery = HubDelivery(self.store, disabled_doorbell, disabled_config, clock=self.clock)
         async with delivery.running():
             await asyncio.sleep(0.35)
             self.assertEqual(self.manual_notices("disabled"), [])
@@ -1489,12 +1491,12 @@ class ResidualReminderRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_automatic_recovery_cancels_pending_when_disabled_on_startup(self):
         manual_id, _ = await self.reserve_pending_automatic("disabled-startup")
-        default_config = Config(database=self.database, workers={"dot": {}})
-        self.assertFalse(default_config.residual_reminder.enabled)
+        disabled_config = Config(database=self.database, workers={"dot": {}}, residual_reminder=False)
+        self.assertFalse(disabled_config.residual_reminder.enabled)
         disabled_doorbell = Doorbell(
-            self.store, default_config, clock=self.clock, events=self.events,
+            self.store, disabled_config, clock=self.clock, events=self.events,
         )
-        delivery = HubDelivery(self.store, disabled_doorbell, default_config, clock=self.clock)
+        delivery = HubDelivery(self.store, disabled_doorbell, disabled_config, clock=self.clock)
         async with delivery.running():
             await self.wait_for_state(disabled_doorbell, manual_id, "disabled")
             with self.store.transaction(read_only=True) as db:
