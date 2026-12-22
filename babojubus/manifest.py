@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TypedDict
 
+from ._batch_admission import MAX_BATCH_TASKS
 from ._destination import Destination, Remote, Standalone
 from ._dispatch_target import (
     bind_approval,
@@ -168,7 +169,7 @@ def create_manifest(
     config_object = Config.load_verified(Path(config_value))
     destination = destination_for_manifest(config_object, config_value)
     version = DESTINATION_MANIFEST_VERSION if isinstance(destination, Remote) else MANIFEST_VERSION
-    if not 1 <= len(tasks) <= 6:
+    if not 1 <= len(tasks) <= MAX_BATCH_TASKS:
         raise ValueError("A manifest requires 1–6 task files.")
     checked = inspect_work(work)
     work_real = checked.root
@@ -273,7 +274,7 @@ def load_approved_manifest(
         cli_value, config_value, batch_value, worker_value, channel_value, work_real, destination,
     )
     entries = manifest["tasks"]
-    if not isinstance(entries, list) or not 1 <= len(entries) <= 6:
+    if not isinstance(entries, list) or not 1 <= len(entries) <= MAX_BATCH_TASKS:
         raise ValueError("Manifest must list 1–6 ordered task entries.")
     tasks: list[Task] = []
     seen: set[Path] = set()
