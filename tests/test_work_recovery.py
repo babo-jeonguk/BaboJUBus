@@ -403,7 +403,9 @@ class WorkRecoveryTests(unittest.IsolatedAsyncioTestCase):
             notice_id = sent["notification"]["id"]
             self.assertEqual(sent["notification"]["state"], "pending")
 
-            async with HubDelivery(self.parts).running():
+            async with HubDelivery(
+                self.parts.store, self.parts.doorbell, clock=self.parts.clock,
+            ).running():
                 deadline = asyncio.get_running_loop().time() + 2
                 while self.parts.doorbell.notification_receipt(notice_id)["state"] in {"pending", "sending"}:
                     if asyncio.get_running_loop().time() >= deadline:
@@ -435,7 +437,9 @@ class WorkRecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(reminder["state"], "pending")
 
             # Only the explicit reminder is pending; the failed notice is not retried.
-            async with HubDelivery(self.parts).running():
+            async with HubDelivery(
+                self.parts.store, self.parts.doorbell, clock=self.parts.clock,
+            ).running():
                 deadline = asyncio.get_running_loop().time() + 2
                 while self.parts.doorbell.notification_receipt(reminder["id"])["state"] in {"pending", "sending"}:
                     if asyncio.get_running_loop().time() >= deadline:
@@ -640,10 +644,23 @@ class WorkRecoveryTests(unittest.IsolatedAsyncioTestCase):
         def waking():
             events.append("wake")
 
-        routes = {
-            route.path: route.endpoint
-            for route in hub_work_routes(self.parts, self.hub_config, wake=waking)
-        }
+        def failed_receipt(notification_id):
+            raise RuntimeError("receipt lookup failed")
+
+        def observed_receipt(notification_id):
+            events.append("receipt")
+            return self.parts.doorbell.notification_receipt(notification_id)
+
+        def build_routes(read_receipt, wake):
+            return {
+                route.path: route.endpoint
+                for route in hub_work_routes(
+                    self.parts.nodes, self.hub_config,
+                    read_receipt=read_receipt, clock=self.parts.clock, wake=wake,
+                )
+            }
+
+        routes = build_routes(observed_receipt, waking)
 
         def request(path, document):
             body = json.dumps(document).encode("utf-8")
@@ -670,13 +687,9 @@ class WorkRecoveryTests(unittest.IsolatedAsyncioTestCase):
             "destination": destination, "batch_id": "ack-failure", "worker": "dot",
             "channel": "none", "tasks": [make_task("ack").model_dump_json()],
         }
-        with patch.object(
-            self.parts.doorbell, "notification_receipt",
-            side_effect=RuntimeError("receipt lookup failed"),
-        ):
-            response = await routes["/hub/v1/work/submit"](request(
-                "/hub/v1/work/submit", submit_document,
-            ))
+        response = await build_routes(failed_receipt, waking)["/hub/v1/work/submit"](request(
+            "/hub/v1/work/submit", submit_document,
+        ))
         self.assertEqual(response.status_code, 500)
         self.assertEqual(json.loads(response.body)["error"]["code"], "HUB_ERROR")
         self.assertEqual(events, [])
@@ -685,18 +698,9 @@ class WorkRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(status["notifications"]), 1)
         notice_id = status["notifications"][0]["id"]
 
-        real_receipt = self.parts.doorbell.notification_receipt
-
-        def observed_receipt(notification_id):
-            events.append("receipt")
-            return real_receipt(notification_id)
-
-        with patch.object(
-            self.parts.doorbell, "notification_receipt", side_effect=observed_receipt,
-        ):
-            response = await routes["/hub/v1/work/submit"](request(
-                "/hub/v1/work/submit", submit_document,
-            ))
+        response = await routes["/hub/v1/work/submit"](request(
+            "/hub/v1/work/submit", submit_document,
+        ))
         self.assertEqual(response.status_code, 200)
         self.assertEqual(json.loads(response.body), {
             "batch_id": "ack-failure",
@@ -709,21 +713,15 @@ class WorkRecoveryTests(unittest.IsolatedAsyncioTestCase):
             events.append("wake")
             raise RuntimeError("wake failed")
 
-        broken_routes = {
-            route.path: route.endpoint
-            for route in hub_work_routes(self.parts, self.hub_config, wake=broken_wake)
-        }
+        broken_routes = build_routes(observed_receipt, broken_wake)
         events.clear()
         ring_document = {
             "destination": destination, "batch_id": "ack-failure", "worker": "dot",
             "request_id": "ring-ack", "channel": "none",
         }
-        with patch.object(
-            self.parts.doorbell, "notification_receipt", side_effect=observed_receipt,
-        ):
-            response = await broken_routes["/hub/v1/work/ring"](request(
-                "/hub/v1/work/ring", ring_document,
-            ))
+        response = await broken_routes["/hub/v1/work/ring"](request(
+            "/hub/v1/work/ring", ring_document,
+        ))
         self.assertEqual(response.status_code, 200)
         self.assertEqual(events, ["receipt", "wake"])
         self.assertEqual(json.loads(response.body)["state"], "pending")
@@ -734,12 +732,9 @@ class WorkRecoveryTests(unittest.IsolatedAsyncioTestCase):
             "destination": destination, "task_id": claim["task_id"],
             "request_id": "move-ack", "worker": "other",
         }
-        with patch.object(
-            self.parts.doorbell, "notification_receipt", side_effect=observed_receipt,
-        ):
-            response = await routes["/hub/v1/work/reassign"](request(
-                "/hub/v1/work/reassign", reassign_document,
-            ))
+        response = await routes["/hub/v1/work/reassign"](request(
+            "/hub/v1/work/reassign", reassign_document,
+        ))
         self.assertEqual(response.status_code, 200)
         payload = json.loads(response.body)
         self.assertEqual(len(payload["notifications"]), 2)

@@ -24,8 +24,11 @@ CONTRACT_IMPORTS = {
 # Modules that must not reach another one, directly or through any chain.
 UNREACHABLE = {
     "_dispatcher_contract": {"_remote_dispatcher", "_storage", "dispatcher", "doorbell", "queue", "remote"},
+    "_hub_operator": {"_storage", "queue", "runtime", "server"},
     "_hub_replay": {"queue"},
     "_hub_status": {"_notifications", "_storage"},
+    "hub_delivery": {"runtime", "server"},
+    "hub_maintenance": {"runtime", "server"},
     "_remote_dispatcher": {"_storage", "dispatcher", "doorbell", "queue"},
     "_storage": {
         "_image_inspection", "_notifications", "_offline_migration", "config", "hub_maintenance",
@@ -34,6 +37,7 @@ UNREACHABLE = {
     "config": {"_hub_storage", "_storage"},
     "prepare": {"_storage", "queue"},
     "remote": {"_dispatch_target", "_hub_nodes", "_hub_storage", "_storage", "profiles", "queue"},
+    "server": {"_remote_dispatcher", "dispatcher", "doorbell", "runtime"},
     "task_snapshot": {"_storage", "profiles", "queue", "remote"},
 }
 

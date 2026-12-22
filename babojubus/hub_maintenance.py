@@ -28,6 +28,7 @@ from typing import Any, Iterator
 
 from . import hub_instance
 from ._encoding import DuplicateJsonKeyError, encoded, load_unique_json
+from ._hub_operator import require_hub_operator
 from ._hub_storage import FORMAT_VERSION, HubStorageError, derive_keys, keyed_mac, load_hub_key
 from ._image_inspection import inspect_hub_database, inspect_standalone_database, open_sqlite_readonly
 from ._maintenance_errors import MaintenanceError, _fail
@@ -481,7 +482,6 @@ def _load_hub_config(config_path: str | os.PathLike[str]) -> tuple[Config, Path,
     if config.mode != "hub" or config.hub is None:
         raise _fail("MAINTENANCE_HUB_MODE_REQUIRED", "Hub mode configuration is required for maintenance.")
     _reject_parent_traversal(config.database, "Hub database")
-    from .runtime import require_hub_operator
     try:
         require_hub_operator(config)
     except BridgeError as error:

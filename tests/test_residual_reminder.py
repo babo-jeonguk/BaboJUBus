@@ -7,7 +7,6 @@ import threading
 import unittest
 from contextlib import asynccontextmanager
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 from pydantic import ValidationError
@@ -188,12 +187,11 @@ class ResidualReminderTests(unittest.IsolatedAsyncioTestCase):
             ).fetchone()[0]
 
     def recovery(self, *, store=None, doorbell=None, config=None, scanner=None) -> HubDelivery:
-        parts = SimpleNamespace(
-            store=self.store if store is None else store,
-            doorbell=self.doorbell if doorbell is None else doorbell,
-            clock=self.clock,
+        return HubDelivery(
+            self.store if store is None else store,
+            self.doorbell if doorbell is None else doorbell,
+            config, clock=self.clock, scanner=scanner,
         )
-        return HubDelivery(parts, config, scanner=scanner)
 
     @asynccontextmanager
     async def observe_recovery_passes(
@@ -1321,7 +1319,6 @@ class ResidualReminderRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.doorbell = Doorbell(self.store, self.config, clock=self.clock, events=self.events)
         self.queue = HubQueue(self.store, 1800, "node-a", clock=self.clock)
         self.worker = Queue(self.store, 1800, clock=self.clock)
-        self.parts = SimpleNamespace(store=self.store, doorbell=self.doorbell, clock=self.clock)
 
     async def make_eligible(self, batch: str):
         await self.events.subscribe("dot", url=EVENT_URL, secret=EVENT_SECRET)
@@ -1375,7 +1372,7 @@ class ResidualReminderRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_hub_loop_scans_when_enabled_and_stays_off_by_default(self):
         await self.make_eligible("enabled")
-        delivery = HubDelivery(self.parts, self.config)
+        delivery = HubDelivery(self.store, self.doorbell, self.config, clock=self.clock)
         async with delivery.running():
             await self.wait_for(
                 lambda: any(item["state"] == "accepted" for item in self.manual_notices("enabled")),
@@ -1406,10 +1403,7 @@ class ResidualReminderRuntimeTests(unittest.IsolatedAsyncioTestCase):
         default_doorbell = Doorbell(
             self.store, default_config, clock=self.clock, events=self.events,
         )
-        default_parts = SimpleNamespace(
-            store=self.store, doorbell=default_doorbell, clock=self.clock,
-        )
-        delivery = HubDelivery(default_parts, default_config)
+        delivery = HubDelivery(self.store, default_doorbell, default_config, clock=self.clock)
         async with delivery.running():
             await asyncio.sleep(0.35)
             self.assertEqual(self.manual_notices("disabled"), [])
@@ -1447,8 +1441,7 @@ class ResidualReminderRuntimeTests(unittest.IsolatedAsyncioTestCase):
         clock_now = [self.now]
         clock = lambda: clock_now[0]
         scanner = SlowScanner()
-        parts = SimpleNamespace(store=self.store, doorbell=self.doorbell, clock=clock)
-        delivery = HubDelivery(parts, scanner=scanner)
+        delivery = HubDelivery(self.store, self.doorbell, clock=clock, scanner=scanner)
         async with delivery.running():
             await asyncio.wait_for(scanner.first_started.wait(), 2)
             pending = self.queue.enqueue("slow-drain", "dot", [make_task("slow")], "events")
@@ -1482,7 +1475,7 @@ class ResidualReminderRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
         real_deliver_automatic = self.doorbell.deliver_automatic
         with patch.object(self.doorbell, "deliver_automatic", new=slow_deliver_automatic):
-            delivery = HubDelivery(self.parts, None)
+            delivery = HubDelivery(self.store, self.doorbell, clock=self.clock)
             async with delivery.running():
                 await asyncio.wait_for(started.wait(), 2)
                 pending = self.queue.enqueue("automatic-slow-normal", "dot", [make_task("slow")], "events")
@@ -1501,10 +1494,7 @@ class ResidualReminderRuntimeTests(unittest.IsolatedAsyncioTestCase):
         disabled_doorbell = Doorbell(
             self.store, default_config, clock=self.clock, events=self.events,
         )
-        disabled_parts = SimpleNamespace(
-            store=self.store, doorbell=disabled_doorbell, clock=self.clock,
-        )
-        delivery = HubDelivery(disabled_parts, default_config)
+        delivery = HubDelivery(self.store, disabled_doorbell, default_config, clock=self.clock)
         async with delivery.running():
             await self.wait_for_state(disabled_doorbell, manual_id, "disabled")
             with self.store.transaction(read_only=True) as db:
@@ -1555,10 +1545,7 @@ class ResidualReminderRuntimeTests(unittest.IsolatedAsyncioTestCase):
             return 202, b""
 
         callback.delivery = blocked
-        parts = SimpleNamespace(
-            store=reopened_store, doorbell=reopened_doorbell, clock=self.clock,
-        )
-        delivery = HubDelivery(parts, self.config)
+        delivery = HubDelivery(reopened_store, reopened_doorbell, self.config, clock=self.clock)
         try:
             async with delivery.running():
                 try:
@@ -1614,7 +1601,9 @@ class ResidualReminderRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 scanner_called.set()
                 raise RuntimeError("simulated scanner failure")
 
-        delivery = HubDelivery(self.parts, scanner=BrokenScanner())
+        delivery = HubDelivery(
+            self.store, self.doorbell, clock=self.clock, scanner=BrokenScanner(),
+        )
         async with delivery.running():
             await self.wait_for_state(self.doorbell, pending, "accepted")
             self.assertEqual(self.callback.deliveries, 1)

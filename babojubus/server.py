@@ -3,6 +3,7 @@ import inspect
 import ipaddress
 import json
 import re
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from hmac import compare_digest
 from typing import Annotated, Any, get_args
@@ -23,7 +24,7 @@ from starlette.routing import Route
 from . import _work_protocol
 from ._batch_admission import MAX_BATCH_TASKS
 from ._batch_admission import TaskAdmissionError, admit_task_documents
-from ._delivery import Channel
+from ._delivery import Channel, DeliveryReceipt
 from ._destination import Destination
 from ._dispatcher_contract import DispatcherOperations
 from ._encoding import (
@@ -401,9 +402,11 @@ def _check_work_destination(document: dict[str, Any], principal, nodes: HubNodes
         )
 
 
-def hub_work_routes(parts, config: Config, *, wake=None) -> list[Route]:
+def hub_work_routes(
+    nodes: HubNodes, config: Config, *, read_receipt: Callable[[str], DeliveryReceipt],
+    clock: Callable[[], float], wake: Callable[[], Awaitable[None] | None] | None = None,
+) -> list[Route]:
     """Authenticated node-to-Dispatcher work API; owner authority comes only from the bearer."""
-    nodes = parts.nodes
     authority = urlsplit(nodes.origin).netloc
 
     def host_error(request: Request) -> JSONResponse | None:
@@ -412,7 +415,7 @@ def hub_work_routes(parts, config: Config, *, wake=None) -> list[Route]:
         return None
 
     async def receipt(notification_id: str):
-        return await asyncio.to_thread(parts.doorbell.notification_receipt, notification_id)
+        return await asyncio.to_thread(read_receipt, notification_id)
 
     async def wake_delivery() -> None:
         if wake is None:
@@ -463,7 +466,7 @@ def hub_work_routes(parts, config: Config, *, wake=None) -> list[Route]:
                 except (OSError, ValueError):
                     return _work_json_error(503, "PROFILES_UNAVAILABLE", "Shared profiles unavailable.")
                 return JSONResponse(catalog, headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
-            queue = nodes.queue_for(principal, config.lease_seconds, clock=parts.clock)
+            queue = nodes.queue_for(principal, config.lease_seconds, clock=clock)
             if operation == "submit":
                 batch_id = _work_identifier(document["batch_id"])
                 worker = _work_worker_id(document["worker"])

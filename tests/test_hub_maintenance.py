@@ -9,7 +9,6 @@ import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 from babojubus import hub_instance, hub_maintenance
@@ -484,10 +483,7 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
         doorbell = Doorbell(
             migrated_store, hub_config, clock=self.clock, events=migrated_events,
         )
-        delivery = HubDelivery(
-            SimpleNamespace(store=migrated_store, doorbell=doorbell, clock=self.clock),
-            hub_config,
-        )
+        delivery = HubDelivery(migrated_store, doorbell, hub_config, clock=self.clock)
         with patch("babojubus.hub_delivery._HUB_DRAIN_INTERVAL", 0.01):
             async with delivery.running():
                 deadline = asyncio.get_running_loop().time() + 2

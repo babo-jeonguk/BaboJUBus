@@ -35,6 +35,7 @@ from mcp.client.streamable_http import streamable_http_client
 from babojubus import hub_instance, remote, runtime
 from babojubus._hub_nodes import HubNodes
 from babojubus._node_protocol import PROTOCOL_VERSION
+from babojubus._hub_operator import require_hub_operator
 from babojubus._hub_storage import HubStorageError, generate_hub_key
 from babojubus._storage import _Store, open_hub
 from babojubus.config import Config
@@ -1110,9 +1111,9 @@ class HubLockAndProtectionTests(unittest.TestCase):
                     self.assertFalse(socket_path.exists())
 
     def test_require_hub_operator_fails_closed_when_key_protection_cannot_be_verified(self):
-        with patch.object(runtime.os, "name", "nt"):
+        with patch.object(os, "name", "nt"):
             with self.assertRaises(BridgeError) as caught:
-                runtime.require_hub_operator(self.config)
+                require_hub_operator(self.config)
         self.assertEqual(caught.exception.code, "HUB_KEY_PROTECTION_UNSUPPORTED")
 
 

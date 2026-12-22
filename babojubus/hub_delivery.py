@@ -9,6 +9,9 @@ from contextlib import asynccontextmanager
 from . import _notifications
 from ._delivery import DeliveryReceipt
 from ._notifications import DrainCursor, next_drain_ids
+from ._storage import _Store
+from .config import Config
+from .doorbell import Doorbell
 from .residual_reminder import RESIDUAL_REMINDER_SCAN_LIMIT, ResidualReminderScanner
 
 
@@ -57,12 +60,13 @@ class HubDelivery:
     """Own the Hub ordinary recovery, automatic recovery and residual scan tasks."""
 
     def __init__(
-        self, parts, config=None, *, clock: Callable[[], float] | None = None,
+        self, store: _Store, doorbell: Doorbell, config: Config | None = None, *,
+        clock: Callable[[], float],
         scanner: ResidualReminderScanner | None = None,
     ):
-        self._store = parts.store
-        self._doorbell = parts.doorbell
-        self._clock = parts.clock if clock is None else clock
+        self._store = store
+        self._doorbell = doorbell
+        self._clock = clock
         self._ordinary = _NotificationLane(
             self._store,
             automatic=False,

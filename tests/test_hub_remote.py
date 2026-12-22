@@ -315,12 +315,15 @@ class HubWorkRequestTests(unittest.TestCase):
         }, receive)
 
     def _routes(self, nodes):
-        from types import SimpleNamespace
         from babojubus.server import hub_work_routes
+
+        def unexpected_receipt(notification_id):
+            raise AssertionError("A rejected request must not read a receipt.")
+
         return {
             route.path: route.endpoint for route in hub_work_routes(
-                SimpleNamespace(nodes=nodes, clock=time.time),
-                Config(workers={"dot": {}}),
+                nodes, Config(workers={"dot": {}}),
+                read_receipt=unexpected_receipt, clock=time.time,
             )
         }
 
@@ -500,10 +503,6 @@ class WorkProtocolFixtureTests(unittest.TestCase):
         def queue_for(self, principal, lease, *, clock):
             return self.queue
 
-    class Doorbell:
-        def notification_receipt(self, notification_id):
-            return dict(WorkProtocolFixtureTests.receipts[notification_id])
-
     def _build(self, *, with_workspace=True):
         from babojubus.server import hub_work_routes
 
@@ -518,8 +517,9 @@ class WorkProtocolFixtureTests(unittest.TestCase):
             },
         ) if with_workspace else Config(workers={"dot": {}, "other": {}})
         route_objects = hub_work_routes(
-            SimpleNamespace(nodes=nodes, doorbell=self.Doorbell(), clock=time.time),
-            config, wake=lambda: wake_calls.append(None),
+            nodes, config,
+            read_receipt=lambda notification_id: dict(self.receipts[notification_id]),
+            clock=time.time, wake=lambda: wake_calls.append(None),
         )
         routes = {route.path: route.endpoint for route in route_objects}
         return queue, routes, wake_calls, route_objects
@@ -2370,12 +2370,11 @@ class HubDeliveryLifecycleTests(unittest.IsolatedAsyncioTestCase):
         ), callback
 
     def recovery(self, *, store=None, doorbell=None, config=None, scanner=None):
-        parts = SimpleNamespace(
-            store=self.store if store is None else store,
-            doorbell=self.doorbell if doorbell is None else doorbell,
-            clock=self.clock,
+        return HubDelivery(
+            self.store if store is None else store,
+            self.doorbell if doorbell is None else doorbell,
+            config, clock=self.clock, scanner=scanner,
         )
-        return HubDelivery(parts, config, scanner=scanner)
 
     async def wait_for(self, predicate, *, timeout=2.0):
         deadline = asyncio.get_running_loop().time() + timeout
