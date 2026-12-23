@@ -320,27 +320,6 @@ def _load_policy(path: Path) -> int:
     if type(max_bytes) is not int or max_bytes <= 0: raise _fail("policy", "invalid", EXIT_INVALID)
     return max_bytes
 def _validate_ssh_config(path: Path) -> None: _read_file(path, step="policy", max_bytes=MAX_CONFIG_BYTES, trusted=True)
-def initialize_store(role_dir: Path) -> None:
-    with _at("state"):
-        role_dir = Path(role_dir)
-        role_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
-        os.chmod(role_dir, 0o700)
-        for name in ("objects", "history"):
-            directory = role_dir / name
-            directory.mkdir(mode=0o700, exist_ok=True)
-            os.chmod(directory, 0o700)
-        marker = role_dir / EMPTY_MARKER
-        try:
-            fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW | _CLOEXEC, 0o600)
-        except FileExistsError:
-            raise _fail("state", "integrity", EXIT_INTEGRITY) from None
-        try:
-            _write_all(fd, EMPTY_MARKER_BYTES)
-            os.fchmod(fd, 0o600)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        _sync_dir(role_dir)
 def _validate_store(role_dir: Path) -> None:
     try:
         status = os.lstat(role_dir)
@@ -859,7 +838,7 @@ def _require_enabled_marker(path: Path) -> None:
         or status.st_nlink != 1 or status.st_uid not in (0, os.geteuid()) or stat.S_IMODE(status.st_mode) & 0o022 ):
         raise _fail("preflight", "invalid", EXIT_INVALID)
     _parents(target, "preflight")
-def _capture_hub_preflight( *, policy_path: Path, cli: str, age_bin: str, export_root: Path, stage_root: Path,
+def _capture_hub_preflight( *, policy_path: Path, cli: str, age_bin: str, stage_root: Path,
     runtime_dir: Path, window_enabled: Path, now: float | None = None, ) -> None:
     with _at("preflight"):
         policy = _load_role_policy("hub", policy_path)
@@ -1046,7 +1025,7 @@ def run_capture( instance: str, *, policy_path: Path | None = None, cli: str = C
     try:
         with _at("preflight" if instance == "hub-preflight" else "capture"):
             if instance == "hub-preflight":
-                _capture_hub_preflight( policy_path=policy_path, cli=cli, age_bin=age_bin, export_root=export_root,
+                _capture_hub_preflight( policy_path=policy_path, cli=cli, age_bin=age_bin,
                     stage_root=stage_root, runtime_dir=runtime_dir, window_enabled=window_enabled, now=now, )
             elif instance == "hub":
                 _capture_hub( policy_path=policy_path, cli=cli, age_bin=age_bin, export_root=export_root, stage_root=stage_root, runtime_dir=runtime_dir, )

@@ -276,7 +276,7 @@ class Phase1ArchiveTests(unittest.TestCase):
                 for role in archive.ROLES:
                     with self.subTest(role=role):
                         state = state_root / role
-                        archive.initialize_store(state)
+                        _initialize_store(state)
                         published = root / f"source-{role}" / "published"
                         ciphertext = (sentinel + f"-{role}\n").encode("ascii") * 4
                         descriptor, digest = _write_remote(published, role, 1, ciphertext)
@@ -329,7 +329,7 @@ class Phase1ArchiveTests(unittest.TestCase):
             ssh_config = root / "ssh_config"
             state_root = root / "mirror-state"
             state = state_root / "hub"
-            archive.initialize_store(state)
+            _initialize_store(state)
             published = root / "source" / "published"
             with LocalSshd(root) as sshd:
                 sshd.write_ssh_config(ssh_config)
@@ -620,6 +620,16 @@ class Phase1ArchiveTests(unittest.TestCase):
                     code = archive.main(arguments)
                 self.assertEqual(code, archive.EXIT_INVALID)
                 self.assertRegex(output.getvalue(), r"^role=hub step=args result=invalid\n$")
+
+
+def _initialize_store(role_dir: Path) -> None:
+    role_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+    role_dir.chmod(0o700)
+    for name in ("objects", "history"):
+        directory = role_dir / name
+        directory.mkdir(mode=0o700, exist_ok=True)
+        directory.chmod(0o700)
+    _write_private(role_dir / archive.EMPTY_MARKER, b"v1\n")
 
 
 def _write_private(path: Path, data: bytes | str, mode: int = 0o600) -> None:
