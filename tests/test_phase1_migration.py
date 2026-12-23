@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, redirect_stdout
 import grp
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -33,8 +34,24 @@ from mcp.client.streamable_http import streamable_http_client
 from babojubus import runtime
 from babojubus.core.config import Config
 from babojubus.core.task_snapshot import Task
+from babojubus.queue.queue import HubQueue
+from babojubus.storage._storage import open_hub
 
 from tests.test_hub_nodes import ROOT, _write_config, _write_private
+from tests.test_phase1_archive import (
+    AGE,
+    AGE_KEYGEN,
+    SFTP,
+    SSHD,
+    SSH_KEYGEN,
+    LocalSshd,
+    _initialize_store,
+    _make_age_identity,
+    _run_pull,
+    _write_cli_launcher,
+    _write_policy,
+    archive,
+)
 from tests.test_phase1_deployment import _invoke_cli
 from tests.test_phase1_ingress import (
     _IngressFixture,
@@ -635,12 +652,20 @@ class FailedGateTests(unittest.TestCase):
         if os.name != "posix":
             self.skipTest("failed gate tests require a POSIX host")
         missing = [
-            name for name in ("openssl",)
-            if shutil.which(name) is None
+            name for name, value in (
+                ("openssl", shutil.which("openssl")),
+                ("age", AGE),
+                ("age-keygen", AGE_KEYGEN),
+                ("sshd", SSHD),
+                ("sftp", SFTP),
+                ("ssh-keygen", SSH_KEYGEN),
+            ) if value is None
         ]
         if missing:
-            self.skipTest("failed gate tests require openssl on PATH (missing: "
-                          + ", ".join(missing) + ")")
+            self.skipTest(
+                "failed gate tests require openssl, age, age-keygen, sshd, sftp and "
+                "ssh-keygen on PATH (missing: " + ", ".join(missing) + ")"
+            )
 
     def test_failed_gate_keeps_legacy_restore_and_stops_retirement(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -712,19 +737,105 @@ class FailedGateTests(unittest.TestCase):
             self.assertEqual(dispatched["batch_id"], "original")
             original_status = _run_cli_json(node_configs["b"], "status", "original")
             original_task_id = original_status["tasks"][0]["task_id"]
+            self.assertEqual(original_status["tasks"][0]["state"], "queued")
+            hub_id = nodes["a"]["hub_id"]
+            self.assertEqual(nodes["b"]["hub_id"], hub_id)
 
             hub.stop()
-            snapshot = root / "snapshot"
-            saved_config = root / "saved-config.json"
-            backup = _run_cli_json(
-                config, "hub", "backup", "--out", str(snapshot),
-                "--config-out", str(saved_config), "--stopped", env=env,
+            cli_launcher = _write_cli_launcher(root)
+            hub_identity, hub_recipient = _make_age_identity(root, "hub")
+            _dispatcher_identity, dispatcher_recipient = _make_age_identity(
+                root, "dispatcher",
             )
-            self.assertEqual(backup["status"], "backed_up")
-            self.assertEqual(backup["origin"], origin)
-            hub_id = backup["hub_id"]
-            self.assertTrue(snapshot.is_dir())
-            self.assertTrue(saved_config.is_file())
+            hub_policy = root / "hub-policy.json"
+            _write_private(hub_policy, json.dumps({
+                "role": "hub",
+                "hub_recipient": hub_recipient,
+                "dispatcher_recipient": dispatcher_recipient,
+                "config_file": str(config),
+                "expected_hub_id": hub_id,
+                "expected_origin": origin,
+                "max_bytes": 64 * 1024 * 1024,
+            }))
+            export_base = root / "export"
+            export_base.mkdir(mode=0o700)
+            os.chmod(export_base, 0o700)
+            export_root = export_base / "hub"
+            export_root.mkdir(mode=0o755)
+            os.chmod(export_root, 0o755)
+            stage_parent = root / "stage"
+            stage_parent.mkdir(mode=0o700)
+            os.chmod(stage_parent, 0o700)
+            stage_root = stage_parent / "hub"
+            stage_root.mkdir(mode=0o700)
+            os.chmod(stage_root, 0o700)
+            runtime_parent = root / "run"
+            runtime_parent.mkdir(mode=0o700)
+            os.chmod(runtime_parent, 0o700)
+            runtime_dir = runtime_parent / "bb-capture-hub"
+            runtime_dir.mkdir(mode=0o700)
+            os.chmod(runtime_dir, 0o700)
+
+            capture_output = io.StringIO()
+            with redirect_stdout(capture_output):
+                capture_code = archive.run_capture(
+                    "hub", policy_path=hub_policy, cli=str(cli_launcher),
+                    age_bin=AGE, export_root=export_root, stage_root=stage_root,
+                    runtime_dir=runtime_dir,
+                )
+            self.assertEqual(capture_code, archive.EXIT_OK, capture_output.getvalue())
+            self.assertEqual(capture_output.getvalue(), "role=hub step=capture result=ok\n")
+            export_head = (export_root / "published" / "current").read_bytes()
+            export_descriptor = archive.parse_descriptor(export_head, role="hub")
+            export_object = (
+                export_root / "published" / "objects" / f"{export_descriptor.digest}.age"
+            )
+            self.assertTrue(export_object.is_file())
+
+            mirror_policy = root / "mirror-policy.json"
+            _write_policy(mirror_policy, max_bytes=64 * 1024 * 1024)
+            mirror_state = root / "mirror-state"
+            _initialize_store(mirror_state / "hub")
+            ssh_config = root / "ssh_config"
+            with patch(
+                "tests.test_phase1_archive._free_port", side_effect=lambda: _port(used),
+            ):
+                with LocalSshd(root) as sshd:
+                    sshd.write_ssh_config(ssh_config)
+                    pull_code, pull_output = _run_pull(
+                        "hub", state_root=mirror_state, policy=mirror_policy,
+                        ssh_config=ssh_config,
+                        remote_published=export_root / "published", timeout=10,
+                    )
+            self.assertEqual(pull_code, archive.EXIT_OK, pull_output)
+            self.assertEqual(pull_output, "role=hub step=pull result=ok\n")
+            mirror_head = (mirror_state / "hub" / "current").read_bytes()
+            mirror_descriptor = archive.parse_descriptor(mirror_head, role="hub")
+            self.assertEqual(mirror_descriptor.digest, export_descriptor.digest)
+            self.assertEqual(mirror_descriptor.size, export_descriptor.size)
+            mirror_object = (
+                mirror_state / "hub" / "objects" / f"{mirror_descriptor.digest}.age"
+            )
+            self.assertTrue(mirror_object.is_file())
+
+            recovered_root = root / "recovered"
+            recovered_root.mkdir(mode=0o700)
+            os.chmod(recovered_root, 0o700)
+            recovered_hub = recovered_root / "hub"
+            unpack_output = io.StringIO()
+            with redirect_stdout(unpack_output):
+                unpack_code = archive.run_unpack(
+                    [
+                        "unpack", "hub", "--archive", str(mirror_object),
+                        "--identity", str(hub_identity), "--out", str(recovered_hub),
+                    ],
+                    age_bin=AGE,
+                )
+            self.assertEqual(unpack_code, archive.EXIT_OK, unpack_output.getvalue())
+            self.assertEqual(unpack_output.getvalue(), "role=hub step=unpack result=ok\n")
+            snapshot = recovered_hub / "snapshot"
+            self.assertTrue((snapshot / "hub.sqlite3").is_file())
+            self.assertTrue((snapshot / "manifest.json").is_file())
             snapshot_manifest = (snapshot / "manifest.json").read_bytes()
             snapshot_image = (snapshot / "hub.sqlite3").read_bytes()
             snapshot_manifest_digest = hashlib.sha256(snapshot_manifest).hexdigest()
@@ -830,6 +941,17 @@ class FailedGateTests(unittest.TestCase):
             }
             self.assertEqual(staged_nodes[nodes["a"]["node_id"]], "revoked")
             self.assertEqual(staged_nodes[nodes["b"]["node_id"]], "active")
+            staged_store = open_hub(
+                str(restored_stage / "hub.sqlite3"), key_source=str(original_key),
+            )
+            staged_status = HubQueue(
+                staged_store, Config.load(config).lease_seconds, nodes["b"]["node_id"],
+            ).status("original")
+            self.assertEqual(
+                [task["task_id"] for task in staged_status["tasks"]], [original_task_id],
+            )
+            self.assertEqual(staged_status["tasks"][0]["state"], "queued")
+            self.assertEqual(staged_status["tasks"][0]["worker"], "dot")
 
             self.assertTrue((snapshot / "hub.sqlite3").is_file())
             self.assertTrue((snapshot / "manifest.json").is_file())
