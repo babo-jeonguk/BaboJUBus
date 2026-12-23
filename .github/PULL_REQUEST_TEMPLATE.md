@@ -22,6 +22,8 @@ Closes #
 
 ## Review and final head
 
+<!-- Review the diff against CODING_STANDARDS.md at the reviewed commit. For each standards finding, cite the heading, changed location and consequence. Record any checks the reviewer could not perform. -->
+
 - **Reviewed implementation commit:** `<full SHA>`
 - **Final PR head:** `<full SHA>`
 - **Review outcome:** Approved / Changes requested / Not yet reviewed
@@ -74,7 +76,8 @@ Closes #
 - [ ] Validation results above are actual results for the final head.
 - [ ] The documentation freshness review is recorded (inspected, updated, unchanged, remaining concerns).
 - [ ] The Merge Danger assessment is proportionate and records any required maintainer decision.
-- [ ] Behavior changes have tests; a bug fix has a regression test.
+- [ ] Behavior changes have tests and bug fixes have regression coverage.
+- [ ] The review applies `CODING_STANDARDS.md` or identifies what remains unverified.
 - [ ] No diagnostic suppression or quality-gate change was self-authorized. Any approved exception is in a separate PR.
 - [ ] No credentials, tokens, account data, local absolute paths, workspace identifiers, session data, or references to local-only artifacts are included.
 - [ ] The review record is understandable without a local report or inaccessible artifact.

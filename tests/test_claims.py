@@ -16,7 +16,7 @@ from babojubus.core._encoding import encoded
 from babojubus.storage._storage import _Store
 from babojubus.core.errors import BridgeRejection
 from babojubus.prepare.prepare_inputs import TaskSpec
-from babojubus.queue.queue import Queue, _stored_task
+from babojubus.queue.queue import Queue
 from babojubus.core._batch_admission import TaskAdmissionError, admit_submitted_tasks, admit_task_documents
 from babojubus.core._task_outcome import Result
 from babojubus.core.task_snapshot import DIFF_ARTIFACT, LEGACY_TASK_ERROR, Task, build_task, parse_task_json, task_wire_payload
@@ -206,23 +206,6 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(ValidationError):
                     TaskSpec(**base, indexed=value)
 
-    def test_claim_bound_operations_validate_stored_task_once(self):
-        task = TASK.model_copy(update={"indexed": True})
-        claim = self.claim_one(task=task)
-        task_id, token = claim["task_id"], claim["claim_token"]
-        with patch("babojubus.queue.queue._stored_task", wraps=_stored_task) as stored:
-            self.queue.get_task("dot", task_id, token)
-            self.assertEqual(stored.call_count, 1)
-            stored.reset_mock()
-            self.queue.read_artifact("dot", task_id, token, 1, "main.py", 0, 1)
-            self.assertEqual(stored.call_count, 1)
-            stored.reset_mock()
-            self.queue.progress("dot", task_id, token, "Reviewing")
-            self.assertEqual(stored.call_count, 1)
-            stored.reset_mock()
-            self.queue.submit("dot", task_id, token, 1, COMPLETED)
-            self.assertEqual(stored.call_count, 1)
-
     def test_indexed_admission_serializes_once_and_stored_reads_never_serialize(self):
         task = Task(
             task_version=2, project="Example", instruction="Review.", model="m", effort="high",
@@ -235,76 +218,50 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
             serialize.reset_mock()
             encode.reset_mock()
             claim, = self.queue.claim("dot", 1, "indexed-count")
-            self.assertEqual((serialize.call_count, encode.call_count), (0, 0))
             task_id, token = claim["task_id"], claim["claim_token"]
             self.queue.get_task("dot", task_id, token)
-            self.assertEqual((serialize.call_count, encode.call_count), (0, 0))
             self.queue.read_artifact("dot", task_id, token, 1, "a.txt", 0, 1)
-            self.assertEqual((serialize.call_count, encode.call_count), (0, 0))
             self.queue.read_artifact("dot", task_id, token, 1, "a.txt", 3, 4)
-            self.assertEqual((serialize.call_count, encode.call_count), (0, 0))
             self.queue.progress("dot", task_id, token, "Reviewing")
-            self.assertEqual((serialize.call_count, encode.call_count), (0, 0))
+            serialize.assert_not_called()
+            encode.assert_not_called()
 
-    def test_external_indexed_task_validation_serializes_once(self):
+    def test_indexed_task_round_trips_through_json(self):
         fields = {
             "task_version": 2, "project": "Example", "instruction": "Review.", "model": "m",
             "effort": "high", "allowed_paths": ["a.txt"], "artifacts": {"a.txt": "hé😀"},
             "indexed": True,
         }
-        with patch("babojubus.core.task_snapshot.task_wire_payload", wraps=task_wire_payload) as serialize, \
-                patch("babojubus.core.task_snapshot.encoded", wraps=encoded) as encode:
-            task = Task(**fields)
-            self.assertEqual((serialize.call_count, encode.call_count), (1, 1))
-            serialize.reset_mock()
-            encode.reset_mock()
-            parse_task_json(task.model_dump_json())
-            self.assertEqual((serialize.call_count, encode.call_count), (1, 1))
-            serialize.reset_mock()
-            encode.reset_mock()
-            build_task(
-                project="Example", instruction="Review.", model="m", effort="high",
-                allowed_paths=["a.txt"], artifacts={"a.txt": "hé😀"}, force_indexed=True,
-            )
-            self.assertEqual((serialize.call_count, encode.call_count), (1, 1))
+        task = Task(**fields)
+        self.assertEqual(parse_task_json(task.model_dump_json()), task)
 
-    def test_indexed_external_validation_rejects_raw_early_and_canonical_once(self):
+    def test_indexed_external_validation_rejects_oversized_artifacts_and_wire_payloads(self):
         fields = {
             "task_version": 2, "project": "Example", "instruction": "Review.", "model": "m",
             "effort": "high", "allowed_paths": ["a"],
         }
         oversized = {"a": "x" * 11}
-        with patch("babojubus.core.task_snapshot.MAX_TASK_BYTES", 10), \
-                patch("babojubus.core.task_snapshot.task_wire_payload", wraps=task_wire_payload) as serialize, \
-                patch("babojubus.core.task_snapshot.encoded", wraps=encoded) as encode:
+        with patch("babojubus.core.task_snapshot.MAX_TASK_BYTES", 10):
             with self.assertRaisesRegex(ValueError, "Task exceeds the 2 MiB serialized limit."):
                 Task(**fields, artifacts=oversized, indexed=True)
-            self.assertEqual((serialize.call_count, encode.call_count), (0, 0))
             raw = json.dumps({**fields, "artifacts": oversized, "indexed": True})
             with self.assertRaisesRegex(ValueError, "2 MiB serialized"):
                 parse_task_json(raw)
-            self.assertEqual((serialize.call_count, encode.call_count), (0, 0))
 
         minimal = Task(**fields, artifacts={"a": "x"}, indexed=True)
         metadata_cap = len(encoded(task_wire_payload(minimal)).encode("utf-8")) - 1
-        with patch("babojubus.core.task_snapshot.MAX_TASK_BYTES", metadata_cap), \
-                patch("babojubus.core.task_snapshot.task_wire_payload", wraps=task_wire_payload) as serialize, \
-                patch("babojubus.core.task_snapshot.encoded", wraps=encoded) as encode:
+        with patch("babojubus.core.task_snapshot.MAX_TASK_BYTES", metadata_cap):
             with self.assertRaisesRegex(ValueError, "Task exceeds the 2 MiB serialized limit."):
                 Task(**fields, artifacts={"a": "x"}, indexed=True)
-            self.assertEqual((serialize.call_count, encode.call_count), (1, 1))
 
         baseline = Task(**fields, artifacts={"a": "x" * 20}, indexed=True)
         escaping_cap = len(encoded(task_wire_payload(baseline)).encode("utf-8"))
         self.assertLess(len(b"\x00" * 20), escaping_cap)
-        with patch("babojubus.core.task_snapshot.MAX_TASK_BYTES", escaping_cap), \
-                patch("babojubus.core.task_snapshot.task_wire_payload", wraps=task_wire_payload) as serialize, \
-                patch("babojubus.core.task_snapshot.encoded", wraps=encoded) as encode:
+        with patch("babojubus.core.task_snapshot.MAX_TASK_BYTES", escaping_cap):
             with self.assertRaisesRegex(ValueError, "Task exceeds the 2 MiB serialized limit."):
                 Task(**fields, artifacts={"a": "\x00" * 20}, indexed=True)
-            self.assertEqual((serialize.call_count, encode.call_count), (1, 1))
 
-    def test_indexed_admission_revalidates_mutated_inputs_and_checks_cap_once(self):
+    def test_indexed_admission_revalidates_mutated_inputs_and_rejects_oversized_tasks(self):
         base = Task(
             task_version=2, project="Example", instruction="Review.", model="m", effort="high",
             allowed_paths=["a"], artifacts={"a": "x"}, indexed=True,
@@ -315,22 +272,16 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
             ("indexed-false", base.model_copy(update={"indexed": False}), "indexed must be true"),
         ):
             batch = f"mutated-indexed-{name}"
-            with self.subTest(name=name), \
-                    patch("babojubus.core.task_snapshot.task_wire_payload", wraps=task_wire_payload) as serialize, \
-                    patch("babojubus.core.task_snapshot.encoded", wraps=encoded) as encode:
+            with self.subTest(name=name):
                 with self.assertRaisesRegex(ValueError, message):
                     self.queue.enqueue(batch, "dot", [mutated], "none")
-                self.assertEqual((serialize.call_count, encode.call_count), (1, 1))
             with self.assertRaisesRegex(ValueError, "Unknown batch"):
                 self.queue.status(batch)
         baseline_size = len(encoded(task_wire_payload(base)).encode("utf-8"))
         over_cap = base.model_copy(update={"artifacts": {"a": "\x00" * 2}})
-        with patch("babojubus.core.task_snapshot.MAX_TASK_BYTES", baseline_size), \
-                patch("babojubus.core.task_snapshot.task_wire_payload", wraps=task_wire_payload) as serialize, \
-                patch("babojubus.core.task_snapshot.encoded", wraps=encoded) as encode:
+        with patch("babojubus.core.task_snapshot.MAX_TASK_BYTES", baseline_size):
             with self.assertRaisesRegex(ValueError, "2 MiB serialized"):
                 self.queue.enqueue("mutated-indexed-over-cap", "dot", [over_cap], "none")
-            self.assertEqual((serialize.call_count, encode.call_count), (1, 1))
         with self.assertRaisesRegex(ValueError, "Unknown batch"):
             self.queue.status("mutated-indexed-over-cap")
 

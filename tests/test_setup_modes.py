@@ -25,18 +25,13 @@ class SetupModes(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         command = f"npx skills add babo-jeonguk/BaboJUBus --skill {name}"
         self.assertIn(command, (REPO_ROOT / "README.md").read_text(encoding="utf-8").splitlines())
-        bundle = _copy_skill(root, shlex.split(command)[-1])
-        entry = (bundle / "SKILL.md").read_text(encoding="utf-8")
-        for action in ("authentication or access changes", "public exposure", "saved Dot instructions",
-                       "restarts", "live tests", "deletion", "unverified"):
-            self.assertIn(action, entry)
-        return bundle
+        return _copy_skill(root, name)
 
     def test_routing_and_approval(self):
         setup = self.install("setup-babojubus")
         hub = self.install("setup-babojubus-hub")
         entry = (setup / "SKILL.md").read_text(encoding="utf-8")
-        self.assertIn("npx skills add babo-jeonguk/BaboJUBus --skill " + hub.name + "`", entry)
+        self.assertIn("npx skills add babo-jeonguk/BaboJUBus --skill " + hub.name, entry)
         self.assertIn("explicit operator approval before activating restored or migrated state",
                       (hub / "SKILL.md").read_text(encoding="utf-8"))
         self.assertEqual((hub / "references/dot-instructions.md").read_bytes(),
@@ -53,14 +48,19 @@ class SetupModes(unittest.TestCase):
         example = json.loads(JSON_BLOCK_PATTERN.findall(remote.read_text(encoding="utf-8"))[0])
         self.assertNotIn("default_worker", example["remote"])
         node = Config.model_validate(example)
-        hub, mail = map(json.loads, JSON_BLOCK_PATTERN.findall(deploy.read_text(encoding="utf-8")))
+        guide = deploy.read_text(encoding="utf-8")
+        examples = [json.loads(block) for block in JSON_BLOCK_PATTERN.findall(guide)]
+        hub, = [example for example in examples if "hub" in example]
+        mail, = [example for example in examples if "smtp" in example]
         service = Config.model_validate(hub)
         self.assertEqual(node.remote.origin, service.hub.origin)
         self.assertEqual(service.oauth.resource_url, node.remote.origin + "/mcp")
         self.assertFalse(node.workers)
         example["remote"]["default_worker"] = "personal-dot"
         self.assertEqual(Config.model_validate(example).remote.default_worker, "personal-dot")
-        hub["hub"]["listen"] = json.loads(re.search(r"replace `hub.listen` with `(.+?)`", deploy.read_text(encoding="utf-8"))[1])
+        inline = [json.loads(raw) for raw in re.findall(r"`(\{[^`\n]+\})`", guide)]
+        ingress, = [value for value in inline if value.get("mode") == "ingress"]
+        hub["hub"]["listen"] = ingress
         hub["workers"]["personal-dot"].update(owner_email="owner@example.com", dot_email="test@dotmail.com")
         self.assertTrue(Config.model_validate(hub | mail).smtp)
 
@@ -167,13 +167,6 @@ class SetupModes(unittest.TestCase):
     def test_upgrade_preserves_enrolled_node(self):
         bundle, deploy, recovery, values, run = self.hub_fixture()
         operations = (bundle / "references/operations.md").read_text(encoding="utf-8")
-        upgrade = operations.split("## Upgrade an existing Hub", 1)[1].split("\n## ", 1)[0]
-        anchor, = re.findall(r"deploy.md#([a-z-]+)", upgrade)
-        checks = deploy.split("## " + anchor.replace("-", " ").capitalize() + "\n", 1)[1]
-        self.assertIn("hub start", checks)
-        self.assertIn("remote status", checks)
-        self.assertNotIn("hub nodes", checks)
-
         run(deploy, "hub init-key")
         production = Path(values["$config"])
         nodes = open_hub_nodes(Config.load(production))

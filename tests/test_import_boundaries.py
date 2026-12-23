@@ -1,6 +1,8 @@
 """Keep the package's import graph acyclic and pointed at the modules that own each contract."""
 
 import ast
+from graphlib import TopologicalSorter
+from importlib.util import resolve_name
 import tempfile
 import unittest
 from pathlib import Path
@@ -99,13 +101,10 @@ def package_edges(root: Path) -> dict[str, set[str]]:
             if isinstance(node, ast.Import):
                 named, members = [alias.name for alias in node.names], []
             elif isinstance(node, ast.ImportFrom):
-                base = node.module or ""
-                if node.level:
-                    parents = package.split(".")
-                    if node.level > len(parents):
-                        raise AssertionError(f"{path.name}:{node.lineno} imports from outside the package.")
-                    anchor = ".".join(parents[:len(parents) - node.level + 1])
-                    base = f"{anchor}.{base}" if base else anchor
+                try:
+                    base = resolve_name("." * node.level + (node.module or ""), package)
+                except ImportError as error:
+                    raise AssertionError(f"{path.name}:{node.lineno} imports from outside the package.") from error
                 named, members = [base], [f"{base}.{alias.name}" for alias in node.names]
             else:
                 continue
@@ -149,15 +148,6 @@ def reachable(edges: dict[str, set[str]], start: str) -> set[str]:
                 found.add(target)
                 pending.append(target)
     return found
-
-
-def cyclic_components(edges: dict[str, set[str]]) -> set[frozenset[str]]:
-    """Group modules that reach each other, including a module that imports itself."""
-    reach = {module: reachable(edges, module) for module in edges}
-    return {
-        frozenset(other for other in reach[module] if module in reach[other])
-        for module in edges if module in reach[module]
-    }
 
 
 def split_packages(root: Path) -> tuple[dict[str, set[str]], set[str]]:
@@ -252,15 +242,6 @@ class CollectorTests(unittest.TestCase):
         edges = self.edges(top="", sub__in____init__="", sub__in__leaf="from ..top import x\nfrom . import peer",
                            sub__in__peer="")
         self.assertEqual(edges["sub.leaf"], {"top", "sub.peer"})
-
-    def test_cycles_and_self_imports_are_reported_but_chains_are_not(self):
-        self.assertEqual(cyclic_components(self.edges(a="from . import b", b="from . import c", c="")), set())
-        self.assertEqual(
-            cyclic_components(self.edges(
-                a="from . import b", b="def f():\n    from . import a", c="from . import c",
-            )),
-            {frozenset({"a", "b"}), frozenset({"c"})},
-        )
 
     def test_dynamic_imports_are_rejected(self):
         for source in (
@@ -363,7 +344,7 @@ class PackageBoundaryTests(unittest.TestCase):
         self.assertLessEqual(names, set(self.graph), "Update the rule for a renamed module.")
 
     def test_there_are_no_import_cycles(self):
-        self.assertEqual([sorted(component) for component in cyclic_components(self.graph)], [])
+        TopologicalSorter(self.graph).prepare()  # Raises CycleError with the offending path.
 
     def test_modules_live_and_import_where_their_folder_allows(self):
         self.assert_modules(ROOT_MODULES)
