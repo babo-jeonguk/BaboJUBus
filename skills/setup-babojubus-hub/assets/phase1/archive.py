@@ -13,6 +13,7 @@ import json
 import os
 import re
 import resource
+import select
 import shutil
 import signal
 import sqlite3
@@ -888,6 +889,7 @@ def _save_history(history_dir: Path, descriptor: Descriptor) -> None:
         exists = False
     if exists:
         verify_existing()
+        _sync_dir(history_dir)
         return
     temp = _write_temp(history_dir, descriptor.raw, 0o600)
     try:
@@ -1207,13 +1209,12 @@ def _run_command(
     *,
     timeout: float,
     step: str,
-    stdin_data: bytes | None = None,
     max_stdout: int = MAX_SMALL_BYTES,
 ) -> tuple[int, bytes]:
     try:
         process = subprocess.Popen(
             argv,
-            stdin=subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             env=_env(),
@@ -1222,18 +1223,47 @@ def _run_command(
         )
     except (FileNotFoundError, PermissionError):
         raise _fail(step, "invalid", EXIT_INVALID) from None
+    deadline = time.monotonic() + timeout
+    output = bytearray()
     try:
+        while len(output) <= max_stdout:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                _kill_group(process)
+                raise _fail(step, "io", EXIT_IO) from None
+            try:
+                ready, _, _ = select.select([process.stdout], [], [], remaining)
+                if not ready:
+                    _kill_group(process)
+                    raise _fail(step, "io", EXIT_IO) from None
+                chunk = os.read(process.stdout.fileno(), min(max_stdout + 1 - len(output), 65536))
+            except OSError:
+                _kill_group(process)
+                raise _fail(step, "io", EXIT_IO) from None
+            if not chunk:
+                break
+            output.extend(chunk)
+        if len(output) > max_stdout:
+            _kill_group(process)
+            raise _fail(step, "integrity", EXIT_INTEGRITY) from None
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            _kill_group(process)
+            raise _fail(step, "io", EXIT_IO) from None
         try:
-            output, _ = process.communicate(input=stdin_data, timeout=timeout)
+            returncode = process.wait(timeout=remaining)
         except subprocess.TimeoutExpired:
             _kill_group(process)
             raise _fail(step, "io", EXIT_IO) from None
     finally:
         if process.poll() is None:
             _kill_group(process)
-    if len(output) > max_stdout:
-        raise _fail(step, "integrity", EXIT_INTEGRITY)
-    return process.returncode, output
+        if process.stdout is not None and not process.stdout.closed:
+            try:
+                process.stdout.close()
+            except OSError:
+                pass
+    return returncode, bytes(output)
 
 
 def _cli_json(cli: str, args: list[str], *, step: str = "capture") -> object:
@@ -1445,7 +1475,6 @@ def _validate_recipient(age_bin: str, recipient: str, step: str) -> None:
         raise _fail(step, "invalid", EXIT_INVALID)
     rc, _ = _run_command(
         [age_bin, "-r", recipient],
-        stdin_data=b"",
         timeout=30.0,
         step=step,
         max_stdout=4096,

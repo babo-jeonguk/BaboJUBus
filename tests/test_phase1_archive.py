@@ -479,6 +479,101 @@ class Phase1ArchiveTests(unittest.TestCase):
             archive._save_history(history, second)
             self.assertEqual((history / f"{2:020d}.desc").read_bytes(), second.raw)
 
+    def test_history_existing_descriptor_syncs_before_head(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            role_dir = root / "hub"
+            for directory in (role_dir, role_dir / "history", role_dir / "objects"):
+                directory.mkdir(mode=0o700)
+                directory.chmod(0o700)
+            stage = root / "stage"
+            stage.mkdir(mode=0o700)
+            old = archive.parse_descriptor(
+                archive.format_descriptor("hub", 1, 4, "a" * 64), role="hub", step="test"
+            )
+            new_bytes = b"new mirrored ciphertext\n"
+            new = archive.parse_descriptor(
+                archive.format_descriptor(
+                    "hub", 2, len(new_bytes), hashlib.sha256(new_bytes).hexdigest()
+                ),
+                role="hub",
+                step="test",
+            )
+            (role_dir / "current").write_bytes(old.raw)
+            original_sync = archive._sync_dir
+            history = role_dir / "history"
+            target = history / f"{1:020d}.desc"
+
+            def stage_object(name: str) -> Path:
+                path = stage / name
+                path.write_bytes(new_bytes)
+                path.chmod(0o600)
+                return path
+
+            def failing_sync(path):
+                if path == history:
+                    raise OSError("history directory sync failed")
+                return original_sync(path)
+
+            with mock.patch.object(archive, "_sync_dir", side_effect=failing_sync):
+                with self.assertRaises(archive.ArchiveFailure) as caught:
+                    archive._promote_mirror(role_dir, old, new, stage_object("one.age"))
+            self.assertEqual(caught.exception.code, archive.EXIT_IO)
+            self.assertEqual((role_dir / "current").read_bytes(), old.raw)
+            self.assertEqual(target.read_bytes(), old.raw)
+
+            with mock.patch.object(archive, "_sync_dir", side_effect=failing_sync):
+                with self.assertRaises(archive.ArchiveFailure) as caught:
+                    archive._promote_mirror(role_dir, old, new, stage_object("two.age"))
+            self.assertEqual(caught.exception.code, archive.EXIT_IO)
+            self.assertEqual((role_dir / "current").read_bytes(), old.raw)
+
+            events = []
+
+            def record_sync(path):
+                events.append(("sync", path))
+                return original_sync(path)
+
+            original_replace = archive.os.replace
+
+            def record_replace(source, destination):
+                events.append(("replace", Path(destination)))
+                return original_replace(source, destination)
+
+            with mock.patch.object(archive, "_sync_dir", side_effect=record_sync):
+                with mock.patch.object(archive.os, "replace", side_effect=record_replace):
+                    archive._promote_mirror(role_dir, old, new, stage_object("three.age"))
+            self.assertEqual((role_dir / "current").read_bytes(), new.raw)
+            self.assertLess(
+                events.index(("sync", history)),
+                events.index(("replace", role_dir / "current")),
+            )
+
+    def test_run_command_stops_unbounded_cli_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp) / "endless-cli"
+            fake.write_text(
+                f"#!{sys.executable}\n"
+                "import os\n"
+                "chunk = b'x' * 4096\n"
+                "while True:\n"
+                "    os.write(1, chunk)\n",
+                encoding="utf-8",
+            )
+            fake.chmod(0o700)
+            started = time.monotonic()
+            with mock.patch.object(archive, "COMMAND_TIMEOUT", 5.0):
+                with self.assertRaises(archive.ArchiveFailure) as caught:
+                    archive._cli_json(str(fake), [])
+            elapsed = time.monotonic() - started
+            self.assertEqual(caught.exception.code, archive.EXIT_INTEGRITY)
+            self.assertEqual(caught.exception.result, "integrity")
+            self.assertLess(elapsed, 2.0)
+            deadline = time.monotonic() + 1.0
+            while _matching_processes(str(fake)) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(_matching_processes(str(fake)), [])
+
     def test_publication_crash_boundaries(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
