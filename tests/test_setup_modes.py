@@ -50,12 +50,16 @@ class SetupModes(unittest.TestCase):
     def test_examples(self):
         remote = self.install("setup-babojubus") / "references/remote.md"
         deploy = self.install("setup-babojubus-hub") / "references/deploy.md"
-        node = Config.model_validate_json(JSON_BLOCK_PATTERN.findall(remote.read_text(encoding="utf-8"))[0])
+        example = json.loads(JSON_BLOCK_PATTERN.findall(remote.read_text(encoding="utf-8"))[0])
+        self.assertNotIn("default_worker", example["remote"])
+        node = Config.model_validate(example)
         hub, mail = map(json.loads, JSON_BLOCK_PATTERN.findall(deploy.read_text(encoding="utf-8")))
         service = Config.model_validate(hub)
         self.assertEqual(node.remote.origin, service.hub.origin)
         self.assertEqual(service.oauth.resource_url, node.remote.origin + "/mcp")
         self.assertFalse(node.workers)
+        example["remote"]["default_worker"] = "personal-dot"
+        self.assertEqual(Config.model_validate(example).remote.default_worker, "personal-dot")
         hub["hub"]["listen"] = json.loads(re.search(r"replace `hub.listen` with `(.+?)`", deploy.read_text(encoding="utf-8"))[1])
         hub["workers"]["personal-dot"].update(owner_email="owner@example.com", dot_email="test@dotmail.com")
         self.assertTrue(Config.model_validate(hub | mail).smtp)

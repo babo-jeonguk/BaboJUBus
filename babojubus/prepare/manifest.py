@@ -17,6 +17,7 @@ from ..dispatch._destination import Destination, Remote, Standalone
 from ..dispatch._dispatch_target import (
     bind_approval,
     destination_for_manifest,
+    resolve_submission_worker,
     resolve_standalone_database,
     standalone_destination,
 )
@@ -130,9 +131,10 @@ def _validate_absolute(value: Any, name: str) -> str:
     return text
 
 
-def _validate_bindings(
-    *, cli: Any, config: Any, batch_id: Any, worker: Any, channel: Any,
-) -> tuple[str, str, str, str, str]:
+def _validate_binding_inputs(
+    *, cli: Any, config: Any, batch_id: Any, channel: Any,
+) -> tuple[str, str, str, str]:
+    """Check every binding except the worker, which needs the verified config."""
     cli_value = _validate_absolute(cli, "cli")
     config_value = _validate_absolute(config, "config")
     if not Path(cli_value).is_file() or not os.access(cli_value, os.X_OK):
@@ -141,12 +143,10 @@ def _validate_bindings(
         raise ValueError("Manifest config must be a regular file.")
     batch_value = _validate_text(batch_id, "batch_id")
     identifier(batch_value)
-    worker_value = _validate_text(worker, "worker")
-    identifier(worker_value)
     channel_value = _validate_text(channel, "channel")
     if channel_value not in CHANNELS:
         raise ValueError(f"Manifest channel must be one of: {', '.join(CHANNELS)}.")
-    return cli_value, config_value, batch_value, worker_value, channel_value
+    return cli_value, config_value, batch_value, channel_value
 
 
 def _require_posix() -> None:
@@ -159,15 +159,16 @@ def _sha256(data: bytes) -> str:
 
 
 def create_manifest(
-    work: Path, *, cli: str, config: str, batch_id: str, worker: str, channel: str, tasks: list[Path],
+    work: Path, *, cli: str, config: str, batch_id: str, worker: str | None, channel: str, tasks: list[Path],
 ) -> dict[str, Any]:
     """Record approved bindings, destination and task hashes in a new manifest file."""
     _require_posix()
-    cli_value, config_value, batch_value, worker_value, channel_value = _validate_bindings(
-        cli=cli, config=config, batch_id=batch_id, worker=worker, channel=channel,
+    cli_value, config_value, batch_value, channel_value = _validate_binding_inputs(
+        cli=cli, config=config, batch_id=batch_id, channel=channel,
     )
     config_object = Config.load_verified(Path(config_value))
     destination = destination_for_manifest(config_object, config_value)
+    worker_value = resolve_submission_worker(config_object, worker)
     version = DESTINATION_MANIFEST_VERSION if isinstance(destination, Remote) else MANIFEST_VERSION
     if not 1 <= len(tasks) <= MAX_BATCH_TASKS:
         raise ValueError("A manifest requires 1–6 task files.")
@@ -242,12 +243,12 @@ def _parse_manifest(raw: bytes) -> dict[str, Any]:
 
 
 def load_approved_manifest(
-    work: Path, approved_sha256: str, *, cli: str, config: str, batch_id: str, worker: str, channel: str,
+    work: Path, approved_sha256: str, *, cli: str, config: str, batch_id: str, worker: str | None, channel: str,
 ) -> ApprovedSubmission:
     """Validate the manifest digest, approved bindings, POSIX directory, and task payloads."""
     _require_posix()
-    cli_value, config_value, batch_value, worker_value, channel_value = _validate_bindings(
-        cli=cli, config=config, batch_id=batch_id, worker=worker, channel=channel,
+    cli_value, config_value, batch_value, channel_value = _validate_binding_inputs(
+        cli=cli, config=config, batch_id=batch_id, channel=channel,
     )
     if not isinstance(approved_sha256, str) or not SHA256_PATTERN.fullmatch(approved_sha256):
         raise ValueError("approved-sha256 must be a 64-character lowercase SHA-256 digest.")
@@ -259,17 +260,20 @@ def load_approved_manifest(
         raise ValueError("Approved manifest SHA-256 does not match the manifest file.")
     manifest = _parse_manifest(raw)
     approved_bindings = {
-        "cli": cli_value, "config": config_value, "batch_id": batch_value,
-        "worker": worker_value, "channel": channel_value,
+        "cli": cli_value, "config": config_value, "batch_id": batch_value, "channel": channel_value,
     }
-    for key in BINDING_KEYS[:-1]:
-        if manifest[key] != approved_bindings[key]:
+    for key, value in approved_bindings.items():
+        if manifest[key] != value:
             raise ValueError(f"Approved {key} does not match the manifest.")
     if _validate_absolute(manifest["work"], "work") != str(work_real):
         raise ValueError("Approved work directory does not match the manifest.")
     config_object = Config.load_verified(Path(config_value))
     expected = _parse_destination(manifest["destination"]) if "destination" in manifest else None
     destination = bind_approval(config_object, config_value, expected)
+    # A default only selects a worker. It must never move an approval to another one.
+    worker_value = resolve_submission_worker(config_object, worker)
+    if manifest["worker"] != worker_value:
+        raise ValueError("Approved worker does not match the manifest.")
     bindings = VerifiedBindings(
         cli_value, config_value, batch_value, worker_value, channel_value, work_real, destination,
     )

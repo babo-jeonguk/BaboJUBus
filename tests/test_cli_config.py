@@ -11,7 +11,8 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from babojubus import __main__ as cli
 from babojubus import runtime
-from babojubus.core.config import resolve_config_path
+from babojubus.core.config import Config, resolve_config_path
+from babojubus.core.errors import BridgeError
 from babojubus.core.task_snapshot import Task
 
 
@@ -152,6 +153,46 @@ class CliConfigTests(unittest.TestCase):
                     self.assertNotIn("secret-input", err)
                     self.assertNotIn("Traceback", err)
                     store.assert_not_called()
+
+    def test_remote_default_worker_follows_worker_id_rules(self):
+        remote = {"origin": "https://hub.example.test", "credential_file": "credential.json"}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp).resolve() / "config.json"
+
+            def write(fields):
+                path.write_text(json.dumps(fields), encoding="utf-8")
+                path.chmod(0o600)
+
+            loaders = (Config.load, Config.load_verified)
+            write({"mode": "remote", "remote": remote})
+            for load in loaders:
+                self.assertIsNone(load(path).remote.default_worker)
+            for value in (None, "a", "9", "Personal-Dot_1.b", "a" * 80):
+                write({"mode": "remote", "remote": {**remote, "default_worker": value}})
+                for load in loaders:
+                    with self.subTest(value=value, load=load.__name__):
+                        self.assertEqual(load(path).remote.default_worker, value)
+
+            settings = [{"mode": "remote", "remote": {**remote, "default_worker": value}} for value in (
+                "", " ", "secret worker", " secret", "secret\n", ".secret", "-secret", "_secret", "secret/a",
+                "비밀", "a" * 81, "a" * 129, True, 7, ["secret"], {"id": "secret"},
+            )]
+            worker_settings = {"default_worker": "secret"}
+            settings += [
+                {"mode": "remote", "remote": remote, **worker_settings},
+                {"workers": {"dot": {}}, **worker_settings},
+                {"mode": "remote", "remote": {**remote, **worker_settings}, "workers": {}},
+                {"workers": {"dot": {}}, "remote": {**remote, **worker_settings}},
+            ]
+            for fields in settings:
+                write(fields)
+                for load in loaders:
+                    with self.subTest(fields=fields, load=load.__name__):
+                        with self.assertRaises(BridgeError) as error:
+                            load(path)
+                        self.assertEqual(error.exception.code, "CONFIG_INVALID")
+                        for leaked in ("secret", "비밀", "a" * 81):
+                            self.assertNotIn(leaked, str(error.exception))
 
     def test_config_commands_use_shared_resolver_before_opening_storage(self):
         previous_cwd = os.getcwd()

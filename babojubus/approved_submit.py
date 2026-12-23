@@ -50,7 +50,7 @@ def verify(
     cli: str,
     config: str,
     batch_id: str,
-    worker: str,
+    worker: str | None,
     channel: str,
 ) -> VerifiedSubmit:
     """Verify an approved manifest and return preview/send operations bound to its copies."""

@@ -359,6 +359,98 @@ class ApprovedSubmitTests(unittest.TestCase):
         self.assertEqual(error.exception.code, "REMOTE_DESTINATION_MISMATCH")
         self.assertFalse(self.database.exists())
 
+    def write_remote(self, **settings) -> None:
+        _write_private(self.config, json.dumps({
+            "mode": "remote",
+            "remote": {
+                "origin": "https://hub.example.test", "credential_file": "credential.json", **settings,
+            },
+        }))
+
+    def enroll(self) -> None:
+        self.write_remote()
+        remote._persist_credential(
+            Config.load(self.config), self.config, origin="https://hub.example.test",
+            hub_id="hub_one", node_id="node_one", credential=_credential("A"), replacing=False,
+        )
+
+    def test_changed_default_worker_never_moves_an_approval(self):
+        self.enroll()
+        self.write_remote(default_worker="dot")
+        code, out, err = self.run_cli(
+            "manifest", "--work", self.work, "--cli", self.cli_path, "--batch-id", "batch",
+            "--channel", "none", *(arg for path in self.task_paths for arg in ("--task", path)),
+        )
+        self.assertEqual((code, err), (0, ""))
+        digest = json.loads(out)["sha256"]
+        self.assertEqual(json.loads((self.work / "manifest.json").read_text(encoding="utf-8"))["worker"], "dot")
+
+        mismatch = ("Approved worker does not match", "INVALID_SUBMISSION")
+        required = ("remote.default_worker", "WORKER_REQUIRED")
+        for default, explicit, failure in (
+            ("dot", None, None), ("other", None, mismatch), (None, None, required),
+            ("other", "dot", None), (None, "dot", None), ("other", "other", mismatch), ("dot", "other", mismatch),
+        ):
+            self.write_remote(default_worker=default)
+            worker = () if explicit is None else ("--worker", explicit)
+            for mode in (("--dry-run",), ()):
+                with self.subTest(default=default, explicit=explicit, mode=mode):
+                    batch_send = AsyncMock(return_value={"batch_id": "batch"})
+                    submit = (
+                        "submit", "batch", *worker, "--channel", "none", "--cli", self.cli_path,
+                        "--work", self.work, "--approved-sha256", digest, *mode,
+                    )
+                    with patch("babojubus.dispatch._remote_dispatcher.RemoteDispatcher.batch_send", batch_send), \
+                            patch.object(remote, "work_call", side_effect=AssertionError("Contacted Hub")):
+                        code, out, err = self.run_cli(*submit)
+                        if failure is not None:
+                            structured = self.run_cli("--json-errors", *submit)
+                    if failure is not None:
+                        message, error_code = failure
+                        self.assertEqual((code, out), (2, ""))
+                        self.assertIn(message, err)
+                        self.assertEqual(structured[:2], (2, ""))
+                        self.assertEqual(
+                            json.loads(structured[2]), {"error": {"code": error_code, "retryable": False}},
+                        )
+                        batch_send.assert_not_awaited()
+                    elif mode:
+                        self.assertEqual(code, 0, err)
+                        self.assertEqual(json.loads(out)["send_args"]["worker"], "dot")
+                        batch_send.assert_not_awaited()
+                    else:
+                        self.assertEqual(code, 0, err)
+                        batch_send.assert_awaited_once_with(
+                            batch_id="batch", worker="dot", tasks=self.tasks, channel="none",
+                        )
+
+    def test_default_worker_change_after_verification_keeps_the_approved_worker(self):
+        self.enroll()
+        for default in ("other", None):
+            with self.subTest(default=default):
+                self.write_remote(default_worker="dot")
+                (self.work / "manifest.json").unlink(missing_ok=True)
+                verified = self.verify(self.create(worker=None)["sha256"], worker=None)
+                self.write_remote(default_worker=default)
+                batch_send = AsyncMock(return_value={"batch_id": "batch"})
+                with patch("babojubus.dispatch._remote_dispatcher.RemoteDispatcher.batch_send", batch_send):
+                    asyncio.run(verified.send())
+                batch_send.assert_awaited_once_with(
+                    batch_id="batch", worker="dot", tasks=self.tasks, channel="none",
+                )
+
+    def test_manifest_and_submit_ask_for_config_before_a_worker(self):
+        for command, *args in (
+            ("manifest", "--work", self.work, "--cli", self.cli_path, "--batch-id", "batch", "--task", self.task_paths[0]),
+            ("submit", "batch", "--work", self.work, "--cli", self.cli_path, "--approved-sha256", "0" * 64),
+        ):
+            with self.subTest(command=command):
+                err = io.StringIO()
+                with patch.object(sys, "argv", ["babojubus", command, *map(str, args)]), \
+                        redirect_stderr(err), self.assertRaises(SystemExit):
+                    cli.main()
+                self.assertEqual(err.getvalue(), f"Pass --config PATH before {command}.\n")
+
     def test_live_remote_success_dispatches_approved_copies(self):
         self.config.unlink()
         _write_private(self.config, json.dumps({

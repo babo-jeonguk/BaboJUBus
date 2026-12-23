@@ -20,6 +20,7 @@ class DoctorReport(TypedDict):
     oauth_workers: list[str]
     checks: list[_Check]
     profiles: NotRequired[int]
+    remote_default_worker: NotRequired[str | None]
 
 
 def render_text(report: DoctorReport) -> str:
@@ -61,7 +62,7 @@ def diagnose(explicit: str | None, *, include_profiles: bool = False, profiles_f
                 return report
         else:
             check("CONFIG_ACL", "skipped")
-        config = Config.load(path)
+        config = Config.load_verified(path)
     except FileNotFoundError:
         check("CONFIG_MISSING", "failed")
         return report
@@ -74,6 +75,8 @@ def diagnose(explicit: str | None, *, include_profiles: bool = False, profiles_f
 
     check("CONFIG_VALID")
     report["workers"] = sorted(config.workers)
+    if config.remote is not None:
+        report["remote_default_worker"] = config.remote.default_worker
     if include_profiles:
         try:
             path_to_profiles = resolve_profiles_path(profiles_file, config=report["config"])

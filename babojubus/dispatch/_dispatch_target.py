@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ._destination import Destination, Remote, Standalone
-from ..core.config import Config
+from ..core.config import Config, identifier
 from ..core.errors import BridgeError
 
 
@@ -79,6 +79,20 @@ def bind_approval(config: Config, config_path: str, expected: Destination | None
     if expected is not None and expected.identity is not None and expected != current:
         raise ValueError("Approved standalone destination does not match this configuration.")
     return current
+
+
+def resolve_submission_worker(config: Config, requested: str | None) -> str:
+    """Choose a CLI submission's worker: an explicit ID, else the remote default. Never infer one."""
+    if requested is not None:
+        return identifier(requested)
+    if config.mode == "remote" and config.remote is not None:
+        if config.remote.default_worker is not None:
+            return config.remote.default_worker
+        raise BridgeError(
+            "WORKER_REQUIRED",
+            "Pass --worker ID or set remote.default_worker for this remote configuration.",
+        )
+    raise BridgeError("WORKER_REQUIRED", "Pass --worker ID for this submission.")
 
 
 def require_standalone(config: Config, operation: str) -> None:

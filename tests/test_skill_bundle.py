@@ -651,19 +651,15 @@ class SkillBundleTests(unittest.TestCase):
         setup_remote = (SKILLS_ROOT / "setup-babojubus" / "references" / "remote.md").read_text(encoding="utf-8")
         self.assertIn("- **Remote** — resolve the Worker ID below.", bindings)
         remote = " ".join(_section(bindings, "## Remote Worker ID").split())
-        self.assertEqual(
-            remote,
-            "1. Use the Worker ID the user specifies for this destination. "
-            "If their instructions conflict, ask for clarification. "
-            "2. If the user omits the ID, use the Worker ID from current operator-approved setup records "
-            "for the same HTTPS origin, Hub ID and submitting node ID. "
-            "Unless they identify exactly one Worker, ask the operator before creating the manifest. "
-            "Never guess from Hub metadata, task content or previous batches. "
-            "If the selected Worker is unavailable, obtain explicit approval before switching.",
-        )
+        self.assertRegex(remote, r"user specifies.*Otherwise use `remote_default_worker`.*"
+                                 r"successful `doctor --json`.*`\$config`.*`null`.*ask the user")
+        self.assertRegex(remote, r"older CLI.*explicit ID.*upgrade")
+        self.assertRegex(remote, r"Clarify.*conflict")
+        self.assertRegex(remote, r"Never guess.*previous batches")
+        self.assertRegex(remote, r"explicit approval before switching")
         for doc in (skill_text, bindings, dispatch, setup_remote):
-            self.assertNotIn("operator-confirmed Worker ID", doc)
-        self.assertIn("setup notes", setup_remote)
+            self.assertNotRegex(doc, r"operator-confirmed Worker ID|setup notes|setup records")
+        self.assertRegex(setup_remote, r"operator.*Worker ID.*set `remote\.default_worker`.*`remote_default_worker`")
         record = _section(dispatch, "## Record the manifest")
         inspection, approval, _ = record.partition("Set `manifest_sha256`")
         self.assertTrue(approval)

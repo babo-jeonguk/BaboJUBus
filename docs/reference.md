@@ -42,7 +42,8 @@ If the database format is unsupported, pause submissions and reconcile outstandi
 | `smtp` | For Dot Mail | `null` | Outbound SMTP settings (`host`, `port` default `465`, `implicit_tls` default `true`, `password_env_by_sender` map of sender email → env var name). |
 | `mode` | No | `"standalone"` | Explicit `"standalone"`, `"hub"` or `"remote"`. Contradictory combinations of `hub`, `remote`, local storage or Worker/notification settings are rejected. |
 | `hub` | For `mode: "hub"` | `null` | Required Hub settings: canonical HTTPS `origin`, separate protected `key_file`, and `listen` (`direct-tls` with `tls.cert_file`/`tls.key_file`, or `ingress` with `trusted_upstream: true` and a loopback `host` or `unix_socket`). Paths resolve relative to the config file. |
-| `remote` | For `mode: "remote"` | `null` | Required remote node settings: canonical HTTPS `origin`, optional `ca_file`, and protected local `credential_file`. Remote configs forbid Hub database, key, Worker, OAuth, SMTP and lease settings. Paths resolve relative to the config file. |
+| `remote` | For `mode: "remote"` | `null` | Required remote node settings: canonical HTTPS `origin`, optional `ca_file`, and protected local `credential_file`. Remote configs forbid Hub database, key, local `workers`, OAuth, SMTP and lease settings. Paths resolve relative to the config file. |
+| `remote.default_worker` | No | `null` | Remote only. Omit or set to `null` for no default. Otherwise use a case-sensitive ID matching the `workers` key rules. Invalid values fail config validation even with `--worker`. |
 
 Each entry under `workers.<worker_id>` accepts:
 
@@ -162,17 +163,19 @@ Custom profiles can request hidden models. Known models require supported effort
 
 Place global options before the subcommand. Use `--config PATH` (overrides `BABOJUBUS_CONFIG` and the platform per-user default) and `--profiles-file PATH` (explicit absolute profiles catalog path; defaults to `profiles.json` beside the selected config path).
 
-Use the global `--json-errors` flag before the subcommand for machine-readable argument and command errors on stderr (exit 2). The envelope is `{"error":{"code":"UNKNOWN_BATCH","retryable":false}}`. Codes include `INVALID_ARGUMENTS`, `CONFIG_INVALID`, `INVALID_INPUT`, `INVALID_SUBMISSION`, `UNKNOWN_WORKER`, `UNKNOWN_BATCH`, `BATCH_CONFLICT`, `DATABASE_ERROR`, `IO_ERROR` and `GIT_TIMEOUT`. Stop on these errors. A lost response needs separate recovery. Delivery outcomes remain part of successful submission responses.
+Use the global `--json-errors` flag before the subcommand for machine-readable argument and command errors on stderr (exit 2). The envelope is `{"error":{"code":"UNKNOWN_BATCH","retryable":false}}`. Codes include `INVALID_ARGUMENTS`, `CONFIG_INVALID`, `INVALID_INPUT`, `INVALID_SUBMISSION`, `WORKER_REQUIRED`, `UNKNOWN_WORKER`, `UNKNOWN_BATCH`, `BATCH_CONFLICT`, `DATABASE_ERROR`, `IO_ERROR` and `GIT_TIMEOUT`. Stop on these errors. A lost response needs separate recovery. Delivery outcomes remain part of successful submission responses.
 
 ### `doctor`
 
 Run `babojubus doctor` for text or `babojubus --config "$config" doctor --json` for a report with `ok`, `config`, `workers`, `oauth_workers` and `checks`. Exit 1 indicates failed checks and still writes the report to stdout. Exit 0 means all performed checks passed.
 
-The command checks the config path, POSIX ownership and permissions, schema, OAuth subject availability and configured SMTP sender credentials in the current environment. Unsafe POSIX permissions or ownership stop inspection before loading the config.
+The command checks the config path, POSIX ownership and permissions before loading the file. It applies the same size, unique JSON key and schema checks as `submit`. Failures report `CONFIG_INVALID`. It also checks OAuth subject availability and configured SMTP sender credentials in the current environment.
 
 `oauth_workers` lists IDs with both global OAuth configuration and a subject. Mixed authentication passes with `OAUTH_PARTIAL`. Check the target ID even on exit 0. Use a canonical path without symlinks or parent traversal.
 
 Add `--profiles` to also validate the profiles catalog locally. It reports `PROFILES_VALID` with a profile count, `PROFILES_INVALID` on a malformed, legacy-version, or unsafe catalog, or `PROFILES` skipped when the optional default catalog is absent. Values and raw validation errors are not printed; an explicit `--profiles-file PATH` must exist and be valid.
+
+Only a valid remote config adds `remote_default_worker` to the JSON report. It shows the configured ID or `null`. Worker registration is checked by the Hub.
 
 The check opens no database and makes no network requests. Service health, HTTPS and delivery remain unverified. Windows ACLs require separate inspection. A missing SMTP password in the current shell does not establish what a running dispatcher inherited.
 
@@ -271,6 +274,8 @@ The approved scope stays fixed across instructions and updates. Review is read-o
 
 ### `dispatch`, `manifest`, and `submit`
 
+All three commands accept `--worker ID`. Standalone requires it even with one Worker. In remote mode an explicit ID overrides [`remote.default_worker`](#fields). Omitting the flag without a default returns `WORKER_REQUIRED` (exit 2) only after earlier checks pass. Resolve missing remote credentials, a Hub config or an invalid approval digest first. MCP tools still require explicit Worker IDs for sending, ringing and reassignment.
+
 Use the spec above with a repository containing the selected paths and two commits. Replace the paths and choose an unused batch ID.
 
 ```bash
@@ -291,7 +296,7 @@ Set `work` to the printed directory. Record the destination and task order local
   --task "$work/task-1.json" --task "$work/task-2.json"
 ```
 
-Inspect both tasks and `manifest.json` for scope, destination and secrets. Set `manifest_sha256` to the printed digest. The next command shares both tasks.
+Check the selected Worker ID in `manifest.json`. Inspect the manifest and both tasks for scope, destination and secrets. Set `manifest_sha256` to the printed digest. The next command shares both tasks.
 
 ```bash
 "$cli" --config "$config" submit "review-round-1" --worker "personal-dot" \
@@ -299,10 +304,12 @@ Inspect both tasks and `manifest.json` for scope, destination and secrets. Set `
   --approved-sha256 "$manifest_sha256"
 ```
 
+Both dry-run and live `submit` select the Worker again and require an exact match with the manifest. Without `--worker`, a missing or mismatched default stops submission before sending. For an authorized [retry](#retries), pass the approved ID explicitly. For a different Worker, confirm delegation and approve a new manifest with a fresh batch ID.
+
 - `manifest` requires a private user-owned POSIX directory with 1–6 distinct regular task files directly inside it. Use absolute CLI, config and work paths. Existing manifests are preserved.
 - `submit` verifies the digest, bindings, paths and exact task bytes. Use a readable regular config file with unique JSON keys (1 MiB maximum). Preserve the approved files for retries.
 - For MCP, use `submit --dry-run` offline and pass the entire returned `send_args` unchanged to `bridge_batch_send`. The Dispatcher checks `destination` before accepting work. Omitting it makes a raw submission without that approval check.
-- For direct submission use `babojubus --config PATH dispatch BATCH_ID --worker ID [--channel auto] --task FILE`. Repeat `--task` in order. Omit it or use `-` for one task on stdin. Inspect and retain the original payloads yourself.
+- For direct submission use `babojubus --config PATH dispatch BATCH_ID [--worker ID] [--channel auto] --task FILE`. Repeat `--task` in order. Omit it or use `-` for one task on stdin. Inspect and retain the original payloads yourself.
 - Raw tasks require `task_version: 2`, project, instruction, explicit model and effort, allowed paths and artifacts. Use `prepare` output as a template. Duplicate keys, unknown fields, `role` and author selectors such as `profile` are rejected.
 
 ### Approval versions
