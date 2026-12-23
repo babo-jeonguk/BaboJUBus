@@ -347,6 +347,8 @@ Inspect task states, progress, results, and notification delivery attempts. Like
 
 ## Backup, restore and standalone migration
 
+For a running Hub migrating to restricted service and ingress access, mirrored ciphertext backups and separate recovery keys, follow the [staged least-privilege migration guide](../skills/setup-babojubus-hub/references/phase1-migration.md).
+
 These local operator commands are deliberately offline. They verify protected records with the separately held Hub key, validate exact schemas, integrity and foreign keys before publication, and print redacted inventories. They do not start a sender, contact a remote host or overwrite an existing output.
 
 Use a filesystem with atomic no-replace directory publication and directory sync support, such as Linux with `renameat2`. Use Python 3.12+ with SQLite `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE` for an existing WAL. If the runtime cannot preserve the WAL, maintenance refuses to proceed. Keep the database and all sidecars together and retry with a supported runtime. Migration hashes committed database images in memory. Allow room for the largest database and its serialized copy.

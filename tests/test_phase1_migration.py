@@ -1,0 +1,1192 @@
+"""Unprivileged checks for staged migration, failed gates and the copied kit."""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import asynccontextmanager, contextmanager
+import grp
+import hashlib
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import shutil
+import signal
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import patch
+
+import httpx2
+import jwt
+from cryptography.hazmat.primitives.asymmetric import rsa
+from mcp import Client, StdioServerParameters
+from mcp.client.streamable_http import streamable_http_client
+
+from babojubus import runtime
+from babojubus.core.config import Config
+from babojubus.core.task_snapshot import Task
+
+from tests.test_hub_nodes import ROOT, _write_config, _write_private
+from tests.test_phase1_deployment import _invoke_cli
+from tests.test_phase1_ingress import (
+    _IngressFixture,
+    _free_port,
+    _make_ca,
+    _make_leaf,
+)
+from tests.test_skill_bundle import _copy_skill, _init_tiny_repo, _isolated_git_env
+
+
+ASSETS = ROOT / "skills" / "setup-babojubus-hub" / "assets" / "phase1"
+
+
+def _port(used: set[int]) -> int:
+    for _ in range(200):
+        port = _free_port()
+        if port != 8743 and port not in used:
+            used.add(port)
+            return port
+    raise AssertionError("Could not select a free high test port.")
+
+
+def _run_cli_raw(
+    config: Path, *args: str, stdin: str = "", env: dict[str, str] | None = None,
+    json_errors: bool = False,
+):
+    argv = []
+    if json_errors:
+        argv.append("--json-errors")
+    argv.extend(["--config", str(config), *args])
+    if env is None:
+        return _invoke_cli(argv, stdin=stdin)
+    with patch.dict(os.environ, env, clear=True):
+        return _invoke_cli(argv, stdin=stdin)
+
+
+def _run_cli_json(
+    config: Path, *args: str, stdin: str = "", env: dict[str, str] | None = None,
+):
+    result = _run_cli_raw(config, *args, stdin=stdin, env=env)
+    if result.returncode != 0:
+        raise AssertionError(f"CLI failed: {args}\n{result.stdout}\n{result.stderr}")
+    return json.loads(result.stdout)
+
+
+def _write_bytes_private(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(path.parent, 0o700)
+    path.write_bytes(data)
+    os.chmod(path, 0o600)
+
+
+def _wait_port(process: subprocess.Popen | None, port: int, *, timeout: float = 15.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if process is not None and process.poll() is not None:
+            return False
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                return True
+        except OSError:
+            time.sleep(0.02)
+    return False
+
+
+class _HubServer:
+    """Run the real Hub CLI process against one private config."""
+
+    def __init__(
+        self, root: Path, config: Path, port: int, *, env: dict[str, str] | None = None,
+    ):
+        self.root = root
+        self.config = config
+        self.port = port
+        self.env = os.environ.copy() if env is None else env
+        self.process: subprocess.Popen | None = None
+        self.log = root / "hub-process.log"
+
+    def start(self):
+        with self.log.open("ab") as output:
+            self.process = subprocess.Popen(
+                [sys.executable, "-m", "babojubus", "--config", str(self.config), "hub", "start"],
+                cwd=ROOT, env=self.env, stdin=subprocess.DEVNULL,
+                stdout=output, stderr=subprocess.STDOUT, start_new_session=True,
+            )
+        config = Config.load(self.config)
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline:
+            if self.process.poll() is not None:
+                detail = self.log.read_text(encoding="utf-8", errors="replace")[-2000:]
+                raise AssertionError(f"Hub exited early: {detail}")
+            try:
+                with socket.create_connection(("127.0.0.1", self.port), timeout=0.2):
+                    pass
+            except OSError:
+                time.sleep(0.03)
+                continue
+            try:
+                if runtime.hub_status(config).get("ready"):
+                    return
+            except Exception:
+                pass
+            time.sleep(0.03)
+        self.stop()
+        detail = self.log.read_text(encoding="utf-8", errors="replace")[-2000:]
+        raise AssertionError(f"Hub did not become ready: {detail}")
+
+    def stop(self):
+        process, self.process = self.process, None
+        if process is None:
+            return
+        if process.poll() is None:
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.wait(timeout=5)
+        else:
+            process.wait()
+
+    def restart(self):
+        self.stop()
+        self.start()
+
+
+class _JwksServer:
+    def __init__(self, cert: Path, key: Path, payload: bytes):
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *_args):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.port = self.server.server_address[1]
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(certfile=str(cert), keyfile=str(key))
+        self.server.socket = context.wrap_socket(self.server.socket, server_side=True)
+        self.thread = threading.Thread(
+            target=self.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True,
+        )
+        self.thread.start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+
+
+class _Proxy(_IngressFixture):
+    """Reuse the ingress fixture's shipped-nginx renderer with migration authorities."""
+
+    def __init__(self, testcase, *, root: Path, nginx_port: int, backend_port: int,
+                 w_host: str, w_authority: str, front_cert: Path, front_key: Path,
+                 ca_cert: Path):
+        self.testcase = testcase
+        self.root = root
+        self.nginx_port = nginx_port
+        self.backend_port = backend_port
+        self.w_host = w_host
+        self.w_authority = w_authority
+        self.certs = {"front_cert": front_cert, "front_key": front_key}
+        self.ca_cert = ca_cert
+        self._objects = []
+        self.nginx = None
+        self._nginx_count = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc_info):
+        self.stop_nginx()
+        for obj in reversed(self._objects):
+            try:
+                obj.close()
+            except Exception:
+                pass
+        return False
+
+
+def _stdio_params(config: Path) -> StdioServerParameters:
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(ROOT) + os.pathsep + env.get("PYTHONPATH", "")
+    return StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "babojubus", "--config", str(config), "dispatcher"],
+        cwd=str(ROOT), env=env,
+    )
+
+
+def _write_remote_config(path: Path, *, origin: str, ca_file: Path) -> None:
+    _write_config(path, {
+        "mode": "remote",
+        "remote": {
+            "origin": origin,
+            "ca_file": str(ca_file),
+            "credential_file": "credential.json",
+        },
+    })
+
+
+class _StagedCutoverCase:
+    def __init__(self, testcase: unittest.TestCase, layout: str):
+        self.testcase = testcase
+        self.layout = layout
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name).resolve()
+        os.chmod(self.root, 0o700)
+        self.used_ports: set[int] = set()
+        self.cleanups = []
+        self.hub = None
+        self.proxy = None
+        self.jwks = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc_info):
+        for cleanup in reversed(self.cleanups):
+            try:
+                cleanup()
+            except Exception:
+                pass
+        self.temp.cleanup()
+        return False
+
+    def setup(self):
+        root = self.root
+        certdir = root / "certs"
+        certdir.mkdir(mode=0o700)
+        os.chmod(certdir, 0o700)
+        ca_cert, ca_key = _make_ca(certdir, "ca", "Phase 1 migration CA")
+        self.ca_cert = ca_cert
+        backend_port = _port(self.used_ports)
+        front_port = _port(self.used_ports)
+        if self.layout == "shared":
+            self.w_host = "localhost"
+            self.w_authority = f"localhost:{front_port}"
+            self.n_origin = f"https://localhost:{backend_port}"
+            front_sans = ["DNS:localhost"]
+            backend_sans = ["DNS:localhost"]
+        else:
+            self.w_host = "worker.example.invalid"
+            self.w_authority = f"{self.w_host}:{front_port}"
+            self.n_origin = f"https://127.0.0.1:{backend_port}"
+            front_sans = [f"DNS:{self.w_host}"]
+            backend_sans = [f"DNS:{self.w_host}", "IP:127.0.0.1"]
+        self.backend_port = backend_port
+        self.front_port = front_port
+        self.w_resource = f"https://{self.w_authority}/mcp"
+        front_cert, front_key = _make_leaf(certdir, "front", ca_cert, ca_key, front_sans)
+        backend_cert, backend_key = _make_leaf(certdir, "backend", ca_cert, ca_key, backend_sans)
+        issuer_cert, issuer_key = _make_leaf(
+            certdir, "issuer", ca_cert, ca_key, ["IP:127.0.0.1"],
+        )
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(key.public_key()))
+        jwk.update({"kid": "phase1-key", "alg": "RS256", "use": "sig"})
+        self.signing_key = key
+        self.jwks = _JwksServer(
+            issuer_cert, issuer_key, json.dumps({"keys": [jwk]}).encode("utf-8"),
+        )
+        self.cleanups.append(self.jwks.close)
+        self.jwks_port = self.jwks.port
+
+        hub_dir = root / "hub"
+        hub_dir.mkdir(mode=0o700)
+        os.chmod(hub_dir, 0o700)
+        self.hub_config = hub_dir / "config.json"
+        _write_config(self.hub_config, {
+            "mode": "hub",
+            "database": "hub.sqlite3",
+            "workers": {
+                "dot": {"oauth_subject": "subject-dot"},
+                "other": {"oauth_subject": "subject-other"},
+            },
+            "oauth": {
+                "issuer": "https://issuer.example.invalid",
+                "jwks_url": f"https://127.0.0.1:{self.jwks.port}/jwks",
+                "resource_url": self.w_resource,
+                "scope": "bridge:worker",
+            },
+            "hub": {
+                "origin": self.n_origin,
+                "key_file": "hub.key",
+                "listen": {
+                    "mode": "direct-tls", "host": "127.0.0.1", "port": backend_port,
+                    "tls": {"cert_file": str(backend_cert), "key_file": str(backend_key)},
+                },
+            },
+        })
+        created = _run_cli_json(self.hub_config, "hub", "init-key")
+        self.testcase.assertEqual(created, {"status": "created"})
+        self.hub_env = {**os.environ, "SSL_CERT_FILE": str(ca_cert)}
+        self.hub = _HubServer(root, self.hub_config, backend_port, env=self.hub_env)
+        self.hub.start()
+        self.cleanups.append(self.hub.stop)
+        self.proxy = _Proxy(
+            self.testcase, root=root, nginx_port=front_port, backend_port=backend_port,
+            w_host=self.w_host, w_authority=self.w_authority,
+            front_cert=front_cert, front_key=front_key, ca_cert=ca_cert,
+        )
+        self.proxy.start_nginx(backend_port=backend_port, backend_dns_san=self.w_host)
+        self.cleanups.append(self.proxy.stop_nginx)
+        return self
+
+    def provision_node(self, name: str):
+        invite_path = self.root / f"invite-{name}.txt"
+        invite = _run_cli_json(
+            self.hub_config, "hub", "invite", "--ttl", "120", "--output", str(invite_path),
+            env=self.hub_env,
+        )
+        self.testcase.assertNotIn("invitation", invite)
+        invitation = invite_path.read_text(encoding="utf-8").strip()
+        node_dir = self.root / f"node-{name}"
+        node_dir.mkdir(mode=0o700)
+        os.chmod(node_dir, 0o700)
+        config = node_dir / "config.json"
+        _write_remote_config(config, origin=self.n_origin, ca_file=self.ca_cert)
+        connected = _run_cli_json(config, "remote", "connect", stdin=invitation + "\n")
+        self.testcase.assertTrue(connected["server_confirmed"])
+        self.testcase.assertEqual(connected["origin"], self.n_origin)
+        return config, connected
+
+    def prepare_task(self, node_config: Path, marker: str):
+        repo = self.repo
+        instruction = self.root / f"instruction-{marker}.md"
+        _write_private(instruction, f"Review app.py for marker {marker}.\n")
+        env = _isolated_git_env({"TMPDIR": str(self.root / "tmp")})
+        prepared = _run_cli_json(
+            node_config, "prepare", "--repo", str(repo), "--project", "Phase1 migration",
+            "--model", "gpt-6.3-astra", "--effort", "high",
+            "--instruction-file", str(instruction), "--at", "HEAD",
+            "--include=app.py", "--output-workspace", env=env,
+        )
+        work = Path(prepared["work"])
+        task_path = Path(prepared["task"])
+        manifest = _run_cli_json(
+            node_config, "manifest", "--work", str(work), "--cli", sys.executable,
+            "--batch-id", "shared", "--worker", "dot", "--channel", "none",
+            "--task", str(task_path),
+        )
+        return work, task_path, manifest["sha256"]
+
+    def submit_args(self, node_config: Path, work: Path, digest: str, *, worker: str = "dot"):
+        return (
+            node_config, "submit", "shared", "--worker", worker, "--channel", "none",
+            "--cli", sys.executable, "--work", str(work), "--approved-sha256", digest,
+        )
+
+    def worker_token(self):
+        return jwt.encode(
+            {
+                "iss": "https://issuer.example.invalid",
+                "aud": self.w_resource,
+                "sub": "subject-dot",
+                "exp": 4102444800,
+                "scope": "bridge:worker",
+            },
+            self.signing_key, algorithm="RS256", headers={"kid": "phase1-key"},
+        )
+
+    @contextmanager
+    def resolved_worker_name(self):
+        real = socket.getaddrinfo
+
+        def mapped(host, port, *args, **kwargs):
+            if host in (self.w_host, self.w_host.encode("ascii")):
+                host = "127.0.0.1"
+            return real(host, port, *args, **kwargs)
+
+        with patch("socket.getaddrinfo", side_effect=mapped):
+            yield
+
+
+class StagedCutoverTests(unittest.TestCase):
+    def setUp(self):
+        if os.name != "posix":
+            self.skipTest("staged cutover tests require a POSIX host")
+        missing = [
+            name for name in ("nginx", "openssl") if shutil.which(name) is None
+        ]
+        if missing:
+            self.skipTest("staged cutover tests require nginx and openssl on PATH (missing: "
+                          + ", ".join(missing) + ")")
+
+    def test_staged_cutover_cli_and_stdio(self):
+        for layout in ("shared", "split"):
+            with self.subTest(layout=layout):
+                self._exercise(layout)
+
+    def _exercise(self, layout: str):
+        with _StagedCutoverCase(self, layout) as case:
+            case.setup()
+            repo_root = case.root
+            case.repo = _init_tiny_repo(repo_root, filenames=("app.py",))
+            tmp = case.root / "tmp"
+            tmp.mkdir(mode=0o700)
+            os.chmod(tmp, 0o700)
+            node_a, connected_a = case.provision_node("a")
+            node_b, connected_b = case.provision_node("b")
+            self.assertNotEqual(connected_a["node_id"], connected_b["node_id"])
+            self.assertEqual(connected_a["hub_id"], connected_b["hub_id"])
+
+            work_a, task_file_a, digest_a = case.prepare_task(node_a, "A")
+            work_b, task_file_b, digest_b = case.prepare_task(node_b, "B")
+
+            submitted_a = _run_cli_json(*case.submit_args(node_a, work_a, digest_a))
+            self.assertEqual(submitted_a["batch_id"], "shared")
+            notice_a = submitted_a["notification"]
+            self.assertIn("id", notice_a)
+            self.assertIn("state", notice_a)
+
+            dry = _run_cli_json(*case.submit_args(node_b, work_b, digest_b), "--dry-run")
+            send_args = dry["send_args"]
+            self.assertEqual(send_args["batch_id"], "shared")
+            self.assertEqual(send_args["worker"], "dot")
+            self.assertEqual(send_args["destination"]["origin"], case.n_origin)
+
+            async def send_stdio(args):
+                async with Client(_stdio_params(node_b), mode="legacy") as client:
+                    result = await client.call_tool("bridge_batch_send", args)
+                    if result.is_error:
+                        raise AssertionError(result.content)
+                    return result.structured_content
+
+            sent_b = asyncio.run(send_stdio(send_args))
+            self.assertEqual(sent_b["batch_id"], "shared")
+            notice_b = sent_b["notification"]
+            self.assertIn("state", notice_b)
+            self.assertNotEqual(notice_b["id"], notice_a["id"])
+
+            status_a = _run_cli_json(node_a, "status", "shared")
+            status_b = _run_cli_json(node_b, "status", "shared")
+            task_a = status_a["tasks"][0]
+            task_b = status_b["tasks"][0]
+            self.assertEqual((task_a["worker"], task_b["worker"]), ("dot", "dot"))
+            self.assertEqual((task_a["revision"], task_b["revision"]), (1, 1))
+            self.assertEqual((task_a["state"], task_b["state"]), ("queued", "queued"))
+            self.assertNotEqual(task_a["task_id"], task_b["task_id"])
+            self.assertEqual(len(status_a["notifications"]), 1)
+            self.assertEqual(len(status_b["notifications"]), 1)
+            self.assertEqual(status_a["notifications"][0]["id"], notice_a["id"])
+            self.assertEqual(status_b["notifications"][0]["id"], notice_b["id"])
+
+            # Close the stdio client, leave the nodes unused, and restart the Hub.
+            case.hub.restart()
+
+            token = case.worker_token()
+
+            async def worker_round_trip():
+                ssl_context = ssl.create_default_context(cafile=str(case.ca_cert))
+
+                @asynccontextmanager
+                async def transport():
+                    async with httpx2.AsyncClient(
+                        base_url=f"https://{case.w_authority}", verify=ssl_context,
+                        trust_env=False, follow_redirects=False,
+                        headers={"Authorization": f"Bearer {token}"}, timeout=15,
+                    ) as http:
+                        async with streamable_http_client(case.w_resource, http_client=http) as streams:
+                            yield streams
+
+                async with Client(transport(), mode="legacy") as worker:
+                    claimed = await worker.call_tool("bridge_claim_tasks", {"limit": 2})
+                    if claimed.is_error:
+                        raise AssertionError(claimed.content)
+                    claims = claimed.structured_content["tasks"]
+                    self.assertEqual(len(claims), 2)
+                    by_id = {claim["task_id"]: claim for claim in claims}
+                    self.assertEqual(set(by_id), {task_a["task_id"], task_b["task_id"]})
+                    markers = {
+                        task_a["task_id"]: "A",
+                        task_b["task_id"]: "B",
+                    }
+                    for task_id, marker in markers.items():
+                        claim = by_id[task_id]
+                        fetched = await worker.call_tool("bridge_get_task", {
+                            "task_id": task_id, "claim_token": claim["claim_token"],
+                        })
+                        if fetched.is_error:
+                            raise AssertionError(fetched.content)
+                        task = fetched.structured_content
+                        progress = await worker.call_tool("bridge_report_progress", {
+                            "task_id": task_id, "claim_token": claim["claim_token"],
+                            "progress": f"working {marker}",
+                        })
+                        if progress.is_error:
+                            raise AssertionError(progress.content)
+                        submitted = await worker.call_tool("bridge_submit_result", {
+                            "task_id": task_id, "claim_token": claim["claim_token"],
+                            "revision": claim["revision"],
+                            "result": {
+                                "outcome": "completed",
+                                "body": f"Findings: {marker}.",
+                                "model": task["model"],
+                                "effort": task["effort"],
+                                "run_reference": f"run-{marker}",
+                            },
+                        })
+                        if submitted.is_error:
+                            raise AssertionError(submitted.content)
+                        self.assertEqual(submitted.structured_content["state"], "completed")
+
+            with case.resolved_worker_name():
+                asyncio.run(worker_round_trip())
+
+            for node, expected, marker in (
+                (node_a, task_a, "A"), (node_b, task_b, "B"),
+            ):
+                status = _run_cli_json(node, "status", "shared")
+                self.assertEqual(len(status["tasks"]), 1)
+                self.assertEqual(len(status["notifications"]), 1)
+                task = status["tasks"][0]
+                self.assertEqual(task["task_id"], expected["task_id"])
+                self.assertEqual(task["state"], "completed")
+                self.assertEqual(task["result"]["body"], f"Findings: {marker}.")
+                self.assertEqual(task["worker"], "dot")
+                self.assertEqual(status["notifications"][0]["id"],
+                                 notice_a["id"] if marker == "A" else notice_b["id"])
+                report = _run_cli_json(node, "remote", "status")
+                self.assertTrue(report["server_confirmed"])
+                self.assertEqual(report["node_id"],
+                                 connected_a["node_id"] if marker == "A" else connected_b["node_id"])
+                self.assertEqual(report["hub_id"], connected_a["hub_id"])
+                self.assertEqual(report["origin"], case.n_origin)
+
+            replay_a = _run_cli_json(*case.submit_args(node_a, work_a, digest_a))
+            self.assertEqual(replay_a["notification"]["id"], notice_a["id"])
+
+            async def status_replay_and_negative_destination():
+                async with Client(_stdio_params(node_b), mode="legacy") as client:
+                    status = await client.call_tool("bridge_batch_status", {"batch_id": "shared"})
+                    if status.is_error:
+                        raise AssertionError(status.content)
+                    document = status.structured_content
+                    self.assertEqual(len(document["tasks"]), 1)
+                    self.assertEqual(len(document["notifications"]), 1)
+                    self.assertEqual(document["tasks"][0]["task_id"], task_b["task_id"])
+                    self.assertEqual(document["tasks"][0]["state"], "completed")
+                    self.assertEqual(document["tasks"][0]["result"]["body"], "Findings: B.")
+                    self.assertEqual(document["tasks"][0]["worker"], "dot")
+                    self.assertEqual(document["notifications"][0]["id"], notice_b["id"])
+
+                    replay = await client.call_tool("bridge_batch_send", send_args)
+                    if replay.is_error:
+                        raise AssertionError(replay.content)
+                    self.assertEqual(replay.structured_content["notification"]["id"],
+                                     notice_b["id"])
+
+                    bad_destination = json.loads(json.dumps(send_args))
+                    bad_destination["destination"]["node_id"] = "node-not-enrolled"
+                    rejected = await client.call_tool("bridge_batch_send", bad_destination)
+                    self.assertTrue(rejected.is_error)
+
+                    after = await client.call_tool("bridge_batch_status", {"batch_id": "shared"})
+                    self.assertEqual(len(after.structured_content["tasks"]), 1)
+                    self.assertEqual(len(after.structured_content["notifications"]), 1)
+
+            asyncio.run(status_replay_and_negative_destination())
+
+            rejected_worker = _run_cli_raw(*case.submit_args(
+                node_a, work_a, digest_a, worker="other",
+            ), json_errors=True)
+            self.assertEqual(rejected_worker.returncode, 2, rejected_worker.stderr)
+            self.assertEqual(json.loads(rejected_worker.stderr)["error"]["code"], "INVALID_SUBMISSION")
+
+            original_bytes = task_file_a.read_bytes()
+            try:
+                task_file_a.write_bytes(original_bytes + b" ")
+                rejected_bytes = _run_cli_raw(*case.submit_args(
+                    node_a, work_a, digest_a,
+                ), json_errors=True)
+                self.assertEqual(rejected_bytes.returncode, 2, rejected_bytes.stderr)
+                self.assertEqual(
+                    json.loads(rejected_bytes.stderr)["error"]["code"], "INVALID_SUBMISSION",
+                )
+            finally:
+                task_file_a.write_bytes(original_bytes)
+
+            for node, expected in ((node_a, task_a), (node_b, task_b)):
+                final = _run_cli_json(node, "status", "shared")
+                self.assertEqual(len(final["tasks"]), 1)
+                self.assertEqual(len(final["notifications"]), 1)
+                self.assertEqual(final["tasks"][0]["task_id"], expected["task_id"])
+                self.assertEqual(final["tasks"][0]["result"]["body"],
+                                 "Findings: A." if node == node_a else "Findings: B.")
+
+
+class FailedGateTests(unittest.TestCase):
+    def setUp(self):
+        if os.name != "posix":
+            self.skipTest("failed gate tests require a POSIX host")
+        missing = [
+            name for name in ("openssl", "age", "age-keygen", "tar")
+            if shutil.which(name) is None
+        ]
+        if missing:
+            self.skipTest("failed gate tests require openssl, age, age-keygen and tar on PATH (missing: "
+                          + ", ".join(missing) + ")")
+
+    def test_failed_gate_keeps_legacy_restore_and_stops_retirement(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        os.chmod(root, 0o700)
+        used: set[int] = set()
+        certdir = root / "certs"
+        certdir.mkdir(mode=0o700)
+        ca_cert, ca_key = _make_ca(certdir, "ca", "Phase 1 gate CA")
+        hub_cert, hub_key = _make_leaf(
+            certdir, "hub", ca_cert, ca_key, ["IP:127.0.0.1", "DNS:localhost"],
+        )
+        port = _port(used)
+        origin = f"https://127.0.0.1:{port}"
+        hub_dir = root / "hub"
+        hub_dir.mkdir(mode=0o700)
+        os.chmod(hub_dir, 0o700)
+        config = hub_dir / "config.json"
+        _write_config(config, {
+            "mode": "hub",
+            "database": "hub.sqlite3",
+            "workers": {"dot": {"token_env": "HUB_TEST_DOT_TOKEN"}},
+            "hub": {
+                "origin": origin,
+                "key_file": "hub.key",
+                "listen": {
+                    "mode": "direct-tls", "host": "127.0.0.1", "port": port,
+                    "tls": {"cert_file": str(hub_cert), "key_file": str(hub_key)},
+                },
+            },
+        })
+        created = _run_cli_json(config, "hub", "init-key")
+        self.assertEqual(created, {"status": "created"})
+        env = {**os.environ, "HUB_TEST_DOT_TOKEN": "token-" + "a" * 40}
+        hub = _HubServer(root, config, port, env=env)
+        hub.start()
+        try:
+            node_configs = {}
+            nodes = {}
+            for name in ("a", "b"):
+                invite_path = root / f"invite-{name}.txt"
+                _run_cli_json(
+                    config, "hub", "invite", "--ttl", "120", "--output", str(invite_path),
+                    env=env,
+                )
+                node_dir = root / f"node-{name}"
+                node_dir.mkdir(mode=0o700)
+                os.chmod(node_dir, 0o700)
+                node_config = node_dir / "config.json"
+                _write_remote_config(node_config, origin=origin, ca_file=ca_cert)
+                connected = _run_cli_json(
+                    node_config, "remote", "connect",
+                    stdin=invite_path.read_text(encoding="utf-8"),
+                )
+                node_configs[name] = node_config
+                nodes[name] = connected
+
+            task = Task(
+                task_version=2, project="Phase 1 gate",
+                instruction="Keep the original accepted task.",
+                model="gpt-6.3-astra", effort="high", allowed_paths=["main.py"],
+                artifacts={"main.py": "value = 1\n"},
+            )
+            task_file = root / "task.json"
+            _write_private(task_file, task.model_dump_json())
+            dispatched = _run_cli_json(
+                node_configs["b"], "dispatch", "original", "--worker", "dot",
+                "--channel", "none", "--task", str(task_file),
+            )
+            self.assertEqual(dispatched["batch_id"], "original")
+            original_status = _run_cli_json(node_configs["b"], "status", "original")
+            original_task_id = original_status["tasks"][0]["task_id"]
+
+            hub.stop()
+            snapshot = root / "snapshot"
+            saved_config = root / "saved-config.json"
+            backup = _run_cli_json(
+                config, "hub", "backup", "--out", str(snapshot),
+                "--config-out", str(saved_config), "--stopped", env=env,
+            )
+            self.assertEqual(backup["status"], "backed_up")
+            self.assertEqual(backup["origin"], origin)
+            hub_id = backup["hub_id"]
+            self.assertTrue(snapshot.is_dir())
+            self.assertTrue(saved_config.is_file())
+            snapshot_manifest = (snapshot / "manifest.json").read_bytes()
+            snapshot_image = (snapshot / "hub.sqlite3").read_bytes()
+            snapshot_manifest_digest = hashlib.sha256(snapshot_manifest).hexdigest()
+            snapshot_image_digest = hashlib.sha256(snapshot_image).hexdigest()
+            original_key = hub_dir / "hub.key"
+            original_key_digest = hashlib.sha256(original_key.read_bytes()).hexdigest()
+
+            hub.start()
+            revoked = _run_cli_json(config, "hub", "revoke", nodes["a"]["node_id"], env=env)
+            self.assertEqual(revoked["state"], "revoked")
+            a_status = _run_cli_raw(node_configs["a"], "remote", "status")
+            self.assertEqual(a_status.returncode, 1)
+            self.assertEqual(json.loads(a_status.stdout)["error"], "REMOTE_AUTH_REJECTED")
+            b_status = _run_cli_json(node_configs["b"], "remote", "status")
+            self.assertTrue(b_status["server_confirmed"])
+            self.assertEqual(b_status["node_id"], nodes["b"]["node_id"])
+
+            # 1. A failed Hub restore (tampered snapshot image) publishes nothing.
+            bad_snapshot = root / "bad-snapshot"
+            shutil.copytree(snapshot, bad_snapshot)
+            bad_image = bad_snapshot / "hub.sqlite3"
+            bytes_image = bad_image.read_bytes()
+            bad_image.write_bytes(bytes_image[:-1] + bytes([bytes_image[-1] ^ 0xFF]))
+            os.chmod(bad_image, 0o600)
+            bad_stage = root / "stage-bad"
+            failed_restore = _run_cli_raw(
+                config, "hub", "restore", "--from", str(bad_snapshot),
+                "--stage", str(bad_stage), "--expected-hub-id", hub_id,
+                "--expected-origin", origin, "--check-only",
+                json_errors=True, env=env,
+            )
+            self.assertNotEqual(failed_restore.returncode, 0)
+            self.assertTrue(failed_restore.stderr.strip())
+            self.assertFalse(bad_stage.exists())
+
+            # 2. A missing store key cannot open or authenticate a restore.
+            missing_dir = root / "missing-key"
+            missing_dir.mkdir(mode=0o700)
+            os.chmod(missing_dir, 0o700)
+            document = json.loads(config.read_text(encoding="utf-8"))
+            document["database"] = str(missing_dir / "hub.sqlite3")
+            document["hub"]["key_file"] = str(missing_dir / "missing.key")
+            missing_config = missing_dir / "config.json"
+            _write_private(missing_config, json.dumps(document))
+            missing_stage = root / "stage-missing-key"
+            missing_restore = _run_cli_raw(
+                missing_config, "hub", "restore", "--from", str(snapshot),
+                "--stage", str(missing_stage), "--expected-hub-id", hub_id,
+                "--expected-origin", origin, "--check-only",
+                json_errors=True, env=env,
+            )
+            self.assertNotEqual(missing_restore.returncode, 0)
+            self.assertEqual(
+                json.loads(missing_restore.stderr)["error"]["code"], "HUB_KEY_MISSING",
+            )
+            self.assertFalse(missing_stage.exists())
+
+            # 3. Restoring the pre-revocation snapshot without the ledger exposes stale A.
+            stale_stage = root / "stage-stale"
+            stale = _run_cli_json(
+                config, "hub", "restore", "--from", str(snapshot),
+                "--stage", str(stale_stage), "--expected-hub-id", hub_id,
+                "--expected-origin", origin, "--check-only", env=env,
+            )
+            self.assertEqual(stale["status"], "checked")
+            self.assertFalse(stale_stage.exists())
+            stale_nodes = {row["node_id"]: row["state"] for row in stale["nodes"]}
+            self.assertEqual(stale_nodes[nodes["a"]["node_id"]], "active")
+            self.assertEqual(stale_nodes[nodes["b"]["node_id"]], "active")
+
+            # Retained-generation restore with the recorded revocation succeeds separately.
+            check_revoked = root / "stage-check-revoked"
+            checked = _run_cli_json(
+                config, "hub", "restore", "--from", str(snapshot),
+                "--stage", str(check_revoked), "--expected-hub-id", hub_id,
+                "--expected-origin", origin, "--revoke-node", nodes["a"]["node_id"],
+                "--check-only", env=env,
+            )
+            self.assertEqual(checked["status"], "checked")
+            self.assertFalse(check_revoked.exists())
+
+            restored_stage = root / "stage-restored"
+            restored = _run_cli_json(
+                config, "hub", "restore", "--from", str(snapshot),
+                "--stage", str(restored_stage), "--expected-hub-id", hub_id,
+                "--expected-origin", origin, "--revoke-node", nodes["a"]["node_id"],
+                env=env,
+            )
+            self.assertEqual(restored["status"], "staged")
+            restored_nodes = {row["node_id"]: row["state"] for row in restored["nodes"]}
+            self.assertEqual(restored_nodes[nodes["a"]["node_id"]], "revoked")
+            self.assertEqual(restored_nodes[nodes["b"]["node_id"]], "active")
+            self.assertTrue((restored_stage / "hub.sqlite3").is_file())
+            self.assertTrue((restored_stage / "maintenance.json").is_file())
+            staged_doc = json.loads(config.read_text(encoding="utf-8"))
+            staged_doc["database"] = str(restored_stage / "hub.sqlite3")
+            staged_doc["hub"]["key_file"] = str(hub_dir / "hub.key")
+            staged_config = root / "staged-config.json"
+            _write_private(staged_config, json.dumps(staged_doc))
+            staged_nodes = {
+                row["node_id"]: row["state"]
+                for row in _run_cli_json(staged_config, "hub", "nodes", env=env)
+            }
+            self.assertEqual(staged_nodes[nodes["a"]["node_id"]], "revoked")
+            self.assertEqual(staged_nodes[nodes["b"]["node_id"]], "active")
+
+            # 4. An interrupted mirror copy is rejected; the last verified copy remains usable.
+            identity_dir = root / "offline-identity"
+            identity_dir.mkdir(mode=0o700)
+            os.chmod(identity_dir, 0o700)
+            identity = identity_dir / "hub-identity.txt"
+            keygen = subprocess.run(
+                [shutil.which("age-keygen"), "-o", str(identity)],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(keygen.returncode, 0, keygen.stderr)
+            os.chmod(identity, 0o600)
+            match = re.search(r"Public key:\s*(age1\w+)", keygen.stdout + keygen.stderr)
+            self.assertIsNotNone(match)
+            recipient = match.group(1)
+            archive_source = root / "archive-source"
+            archive_source.mkdir(mode=0o700)
+            os.chmod(archive_source, 0o700)
+            (archive_source / "snapshot").mkdir(mode=0o700)
+            shutil.copyfile(snapshot / "hub.sqlite3", archive_source / "snapshot" / "hub.sqlite3")
+            shutil.copyfile(snapshot / "manifest.json", archive_source / "snapshot" / "manifest.json")
+            shutil.copyfile(config, archive_source / "hub-config.json")
+            for path in (archive_source / "snapshot", archive_source):
+                os.chmod(path, 0o700)
+            for path in archive_source.rglob("*"):
+                if path.is_file():
+                    os.chmod(path, 0o600)
+            tar_path = root / "hub.tar"
+            tar_result = subprocess.run(
+                [
+                    shutil.which("tar"), "-C", str(archive_source), "--no-recursion",
+                    "--format=ustar", "-cf", str(tar_path),
+                    "snapshot/hub.sqlite3", "snapshot/manifest.json", "hub-config.json",
+                ],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(tar_result.returncode, 0, tar_result.stderr)
+            archive_path = root / "hub-archive.age"
+            age_result = subprocess.run(
+                [shutil.which("age"), "-r", recipient, "-o", str(archive_path), str(tar_path)],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(age_result.returncode, 0, age_result.stderr)
+            os.chmod(archive_path, 0o600)
+            verified_plain = subprocess.run(
+                [shutil.which("age"), "--decrypt", "-i", str(identity), str(archive_path)],
+                capture_output=True, timeout=30,
+            )
+            self.assertEqual(verified_plain.returncode, 0)
+            verified_digest = hashlib.sha256(verified_plain.stdout).hexdigest()
+            truncated = root / "interrupted-mirror.age"
+            raw = archive_path.read_bytes()
+            _write_bytes_private(truncated, raw[: max(1, len(raw) // 2)])
+            interrupted = subprocess.run(
+                [shutil.which("age"), "--decrypt", "-i", str(identity), str(truncated)],
+                capture_output=True, timeout=30,
+            )
+            self.assertNotEqual(interrupted.returncode, 0)
+            verified_again = subprocess.run(
+                [shutil.which("age"), "--decrypt", "-i", str(identity), str(archive_path)],
+                capture_output=True, timeout=30,
+            )
+            self.assertEqual(verified_again.returncode, 0)
+            self.assertEqual(
+                hashlib.sha256(verified_again.stdout).hexdigest(), verified_digest,
+            )
+            self.assertTrue((snapshot / "hub.sqlite3").is_file())
+            self.assertTrue((snapshot / "manifest.json").is_file())
+            self.assertEqual(
+                hashlib.sha256((snapshot / "manifest.json").read_bytes()).hexdigest(),
+                snapshot_manifest_digest,
+            )
+            self.assertEqual(
+                hashlib.sha256((snapshot / "hub.sqlite3").read_bytes()).hexdigest(),
+                snapshot_image_digest,
+            )
+            self.assertEqual(
+                hashlib.sha256(original_key.read_bytes()).hexdigest(), original_key_digest,
+            )
+
+            # No retirement occurred: the original Hub, its retained credential and accepted
+            # task are still available; the revoked node remains denied.
+            current_a = _run_cli_raw(node_configs["a"], "remote", "status")
+            self.assertEqual(current_a.returncode, 1)
+            self.assertEqual(json.loads(current_a.stdout)["error"], "REMOTE_AUTH_REJECTED")
+            current_b = _run_cli_json(node_configs["b"], "remote", "status")
+            self.assertTrue(current_b["server_confirmed"])
+            self.assertEqual(current_b["node_id"], nodes["b"]["node_id"])
+            self.assertEqual(current_b["hub_id"], hub_id)
+            # Node A is revoked; inspect the original queue without resurrecting its access.
+            original_nodes = {
+                row["node_id"]: row["state"]
+                for row in _run_cli_json(config, "hub", "nodes", env=env)
+            }
+            self.assertEqual(original_nodes[nodes["a"]["node_id"]], "revoked")
+            self.assertEqual(original_nodes[nodes["b"]["node_id"]], "active")
+            retained = _run_cli_json(node_configs["b"], "status", "original")
+            self.assertEqual(retained["tasks"][0]["task_id"], original_task_id)
+            self.assertEqual(retained["tasks"][0]["state"], "queued")
+        finally:
+            hub.stop()
+
+
+class CopiedKitTests(unittest.TestCase):
+    def setUp(self):
+        if os.name != "posix":
+            self.skipTest("copied kit template checks require a POSIX host")
+        missing = [
+            name for name in ("nginx", "sshd", "ssh", "ssh-keygen")
+            if shutil.which(name) is None
+        ]
+        if missing:
+            self.skipTest("copied kit template checks require nginx, sshd, ssh and ssh-keygen on PATH "
+                          "(missing: " + ", ".join(missing) + ")")
+
+    def test_copied_kit_renders_and_runs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            os.chmod(root, 0o700)
+            bundle = _copy_skill(root, "setup-babojubus-hub")
+            assets = bundle / "assets" / "phase1"
+            self.assertTrue(assets.is_dir())
+
+            named_assets: set[str] = set()
+            for guide in (bundle / "SKILL.md", *sorted((bundle / "references").glob("*.md"))):
+                text = guide.read_text(encoding="utf-8")
+                named_assets.update(re.findall(r"assets/phase1/([A-Za-z0-9@._-]+)", text))
+            self.assertTrue(named_assets)
+            for name in sorted(named_assets):
+                with self.subTest(asset=name):
+                    self.assertTrue((assets / name).is_file(), f"Missing copied asset {name}")
+
+            used: set[int] = set()
+            certdir = root / "certs"
+            certdir.mkdir(mode=0o700)
+            ca_cert, ca_key = _make_ca(certdir, "ca", "Copied kit CA")
+            front_cert, front_key = _make_leaf(
+                certdir, "front", ca_cert, ca_key, ["DNS:hub.example.invalid"],
+            )
+            backend_port = _port(used)
+            front_port = _port(used)
+
+            # nginx -t on the rendered public ingress template.
+            nginx_conf = assets / "public.nginx.conf"
+            rendered = nginx_conf.read_text(encoding="utf-8")
+            rendered = rendered.replace(
+                "listen <W-port>", f"listen 127.0.0.1:{front_port}",
+            )
+            rendered = rendered.replace("<W-host>", "hub.example.invalid")
+            rendered = rendered.replace("<W-authority>", "hub.example.invalid")
+            rendered = rendered.replace("<public-chain>", str(front_cert))
+            rendered = rendered.replace("<public-key>", str(front_key))
+            rendered = rendered.replace("<verified-backend-DNS-SAN>", "hub.example.invalid")
+            rendered = rendered.replace("<backend-ca>", str(ca_cert))
+            rendered = rendered.replace(
+                "proxy_pass https://127.0.0.1:8743;",
+                f"proxy_pass https://127.0.0.1:{backend_port};",
+            )
+            nginx_dir = root / "nginx-check"
+            nginx_dir.mkdir(mode=0o700)
+            for name in ("client_body", "proxy", "fastcgi", "uwsgi", "scgi"):
+                (nginx_dir / name).mkdir(mode=0o700)
+            wrapper = (
+                "daemon off;\n"
+                f"pid {nginx_dir / 'nginx.pid'};\n"
+                f"error_log {nginx_dir / 'error.log'} emerg;\n"
+                "events {}\n"
+                "http {\n"
+                f"    client_body_temp_path {nginx_dir / 'client_body'};\n"
+                f"    proxy_temp_path {nginx_dir / 'proxy'};\n"
+                f"    fastcgi_temp_path {nginx_dir / 'fastcgi'};\n"
+                f"    uwsgi_temp_path {nginx_dir / 'uwsgi'};\n"
+                f"    scgi_temp_path {nginx_dir / 'scgi'};\n"
+                "    access_log off;\n"
+                f"{rendered}\n"
+                "}\n"
+            )
+            nginx_config = nginx_dir / "nginx.conf"
+            nginx_config.write_text(wrapper, encoding="utf-8")
+            nginx_test = subprocess.run(
+                [shutil.which("nginx"), "-t", "-p", str(nginx_dir), "-c", str(nginx_config)],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(nginx_test.returncode, 0, nginx_test.stderr)
+
+            # sshd -t and ssh -G on the rendered SSH fragments.
+            host_key = root / "host-key"
+            keygen = subprocess.run(
+                [shutil.which("ssh-keygen"), "-q", "-t", "ed25519", "-N", "", "-f", str(host_key)],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(keygen.returncode, 0, keygen.stderr)
+            authorized_dir = root / "authorized"
+            authorized_dir.mkdir(mode=0o700)
+            ssh_port = _port(used)
+            permit_port = _port(used)
+
+            def sshd_check(name: str, fragment: str, *, match_user: bool) -> None:
+                directory = root / f"sshd-{name}"
+                directory.mkdir(mode=0o700)
+                config_path = directory / "sshd_config"
+                prefix = [
+                    f"Port {ssh_port}",
+                    "ListenAddress 127.0.0.1",
+                    f"HostKey {host_key}",
+                    f"PidFile {directory / 'sshd.pid'}",
+                    "UsePAM no",
+                    "StrictModes no",
+                    "LogLevel ERROR",
+                    "Subsystem sftp internal-sftp",
+                ]
+                text = fragment.replace(
+                    "/etc/ssh/bb-authorized/%u", str(authorized_dir / "%u"),
+                ).replace("127.0.0.1:8743", f"127.0.0.1:{permit_port}")
+                if match_user:
+                    user = pwd.getpwuid(os.getuid()).pw_name
+                    text = text.replace("bb-fetch-hub", user)
+                config_path.write_text("\n".join([*prefix, text]) + "\n", encoding="utf-8")
+                result = subprocess.run(
+                    [shutil.which("sshd"), "-t", "-f", str(config_path)],
+                    capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+            tunnel_fragment = (assets / "tunnel.sshd.conf").read_text(encoding="utf-8")
+            sshd_check("tunnel", tunnel_fragment, match_user=False)
+            export_fragment = (assets / "export.sshd.conf").read_text(encoding="utf-8")
+            sshd_check("export", export_fragment, match_user=True)
+
+            tunnel_config = (assets / "tunnel.ssh_config").read_text(encoding="utf-8")
+            tunnel_config = tunnel_config.replace(
+                "127.0.0.1:8743", f"127.0.0.1:{permit_port}",
+            )
+            tunnel_config_path = root / "tunnel.ssh_config"
+            tunnel_config_path.write_text(tunnel_config, encoding="utf-8")
+            os.chmod(tunnel_config_path, 0o600)
+            tunnel_ssh = subprocess.run(
+                [shutil.which("ssh"), "-G", "-F", str(tunnel_config_path), "bb-node-path"],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(tunnel_ssh.returncode, 0, tunnel_ssh.stderr)
+            self.assertIn(
+                f"localforward [127.0.0.2]:443 [127.0.0.1]:{permit_port}", tunnel_ssh.stdout,
+            )
+
+            mirror_config = (assets / "mirror.ssh_config").read_text(encoding="utf-8")
+            mirror_config = (
+                mirror_config.replace("<hub-source-ssh-host>", "127.0.0.1")
+                .replace("<dispatcher-source-ssh-host>", "127.0.0.1")
+            )
+            mirror_config_path = root / "mirror.ssh_config"
+            mirror_config_path.write_text(mirror_config, encoding="utf-8")
+            os.chmod(mirror_config_path, 0o600)
+            for alias in ("bb-export-hub", "bb-export-dispatcher"):
+                result = subprocess.run(
+                    [shutil.which("ssh"), "-G", "-F", str(mirror_config_path), alias],
+                    capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("clearallforwardings yes", result.stdout)
+
+            # systemd-analyze verify works unprivileged when the tool is present.
+            systemd_analyze = shutil.which("systemd-analyze")
+            if systemd_analyze is not None:
+                unit_dir = root / "units"
+                unit_dir.mkdir(mode=0o700)
+                stub = unit_dir / "babojubus"
+                stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                stub.chmod(0o755)
+                window_stub = unit_dir / "window"
+                shutil.copyfile(assets / "window", window_stub)
+                window_stub.chmod(0o755)
+                units = {}
+                probe = unit_dir / "probe.service"
+                probe.write_text(
+                    "[Unit]\nDescription=Probe\n[Service]\nType=oneshot\nExecStart=/bin/true\n",
+                    encoding="utf-8",
+                )
+                probe_result = subprocess.run(
+                    [systemd_analyze, "verify", "--man=no", str(probe)],
+                    capture_output=True, text=True, timeout=60,
+                )
+                if probe_result.returncode == 0:
+                    for name in (
+                        "hub.service", "hub-window.service", "hub-window.timer",
+                        "capture@.service", "dispatcher-capture.timer",
+                        "mirror@.service", "mirror@.timer", "tunnel.service",
+                    ):
+                        text = (assets / name).read_text(encoding="utf-8")
+                        text = text.replace("/opt/bb/bin/babojubus", str(stub))
+                        text = text.replace("/usr/local/libexec/bb/window", str(window_stub))
+                        path = unit_dir / name
+                        path.write_text(text, encoding="utf-8")
+                        units[name] = path
+                    for name, path in units.items():
+                        with self.subTest(unit=name):
+                            result = subprocess.run(
+                                [systemd_analyze, "verify", "--man=no", str(path)],
+                                capture_output=True, text=True, timeout=60,
+                            )
+                            self.assertEqual(result.returncode, 0, result.stderr)
+                    for name in ("capture@hub-preflight.conf", "capture@dispatcher.conf"):
+                        text = (assets / "capture@.service").read_text(encoding="utf-8")
+                        dropin = (assets / name).read_text(encoding="utf-8")
+                        if name == "capture@dispatcher.conf":
+                            user = pwd.getpwuid(os.getuid()).pw_name
+                            group = grp.getgrgid(os.getgid()).gr_name
+                            known_hosts = root / "known-hosts"
+                            known_hosts.write_text("host ssh-ed25519 AAAA\n", encoding="utf-8")
+                            dispatcher_config = root / "dispatcher-config.json"
+                            dispatcher_config.write_text(
+                                '{"workers": {"dot": {}}}\n', encoding="utf-8",
+                            )
+                            profiles_file = root / "profiles.json"
+                            profiles_file.write_text(
+                                '{"version": 2, "profiles": {}}\n', encoding="utf-8",
+                            )
+                            dropin = (
+                                dropin.replace("<dispatcher-user>", user)
+                                .replace("<dispatcher-group>", group)
+                                .replace("<absolute-config>", str(dispatcher_config))
+                                .replace("<absolute-known-hosts>", str(known_hosts))
+                                .replace("<absolute-profiles>", str(profiles_file))
+                                .replace("<absolute-ca>", str(ca_cert))
+                            )
+                        merged = unit_dir / f"bb-{name.replace('.conf', '.service')}"
+                        merged.write_text(text + "\n" + dropin, encoding="utf-8")
+                        with self.subTest(dropin=name):
+                            result = subprocess.run(
+                                [systemd_analyze, "verify", "--man=no", str(merged)],
+                                capture_output=True, text=True, timeout=60,
+                            )
+                            self.assertEqual(result.returncode, 0, result.stderr)
+
+            # The copied helper scripts run standalone with documented invalid-argument exits.
+            archive_script = assets / "archive.py"
+            archive_run = subprocess.run(
+                [sys.executable, "-I", str(archive_script)],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(archive_run.returncode, 2)
+            self.assertEqual(archive_run.stdout, "role=hub step=args result=invalid\n")
+            window_script = assets / "window"
+            window_run = subprocess.run(
+                [sys.executable, "-I", str(window_script)],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(window_run.returncode, 2)
+            self.assertEqual(window_run.stdout, "role=hub step=args result=invalid\n")
+
+
+if __name__ == "__main__":
+    unittest.main()

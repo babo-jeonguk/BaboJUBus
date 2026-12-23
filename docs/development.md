@@ -36,6 +36,25 @@ When changing access guidance, review the installed skills alongside [review acc
 
 Run `.venv/bin/python -B -m unittest tests.test_public_docs` for links, decision tables and configuration examples. For changes to commands or skills, run the relevant modules from `tests.test_skill_bundle`, `tests.test_setup_skill_bundle` and `tests.test_setup_modes`. These exercise copied bundles and CLI examples with temporary state. Live OAuth, TLS and transport delivery need separate authorization.
 
+## Evidence tiers
+
+The ordinary test suite covers pure parsing, role and inventory allowlists, temporary-directory atomicity, real CLI commands and in-process or local transport with temporary keys. Where the tools exist on `PATH`, it also exercises real age, real unprivileged nginx on loopback high ports and unprivileged OpenSSH positive paths. Those checks do not establish a different-UID boundary, service capabilities, systemd units, timers, chroot or host isolation.
+
+The disposable root lane runs the same behavioral cases under `BB_PHASE1_DISPOSABLE=required` on a throwaway host only:
+
+```bash
+BB_PHASE1_DISPOSABLE=required python -B -m unittest tests.test_phase1_deployment -v
+```
+
+Run it only from a separate manual `workflow_dispatch` on the protected default branch at the reviewed SHA, using a fresh GitHub-hosted Ubuntu VM with `permissions: {contents: read}` and checkout `persist-credentials: false`. Do not add a pull-request privileged job, self-hosted runner, production endpoint, secret, deployment environment or OIDC. Install the reviewed project plus distro age, OpenSSH and nginx, with a Python/SQLite pair whose WAL support is tested. Require working systemd as PID 1, root, local filesystem publication and isolated networking; use fixture-only identities, units, temporary authorities and networks, and block external fixture traffic after setup. Missing prerequisites or any skipped required case must fail. Bound duration, clean up, emit only redacted case statuses, tested SHA and versions, and retain no keys, logs or databases. Ordinary CI stays unchanged.
+
+| Tier | Needs | Proves |
+| --- | --- | --- |
+| Ordinary suite | Python 3.11+, Git, temporary keys; optional `nginx`, `sshd`/`ssh-keygen`/`sftp`, `age`/`age-keygen` on `PATH`. | Parser, policy, local transport, CLI and some real tool positive paths. |
+| Disposable root lane | Root, working systemd as PID 1, Linux local filesystem, tested Python/SQLite WAL support, distro nginx, OpenSSH, age, isolated networking, `sudo`. | Fixture units, timers, SSH/nginx boundaries, both restores and CLI/stdio on the exercised guest. |
+
+A missing prerequisite skips with a precise reason in the ordinary suite; a skipped check is never a pass. The root lane fails preflight or a skipped required case. It proves only the exercised guest, synthetic identities and topology, not a production host's ingress, revocation, host isolation, operator escrow or rollback records.
+
 ## Module dependencies
 
 Put each module in the folder that owns its job. From the bottom up they are `core` (shared contracts), `storage`, `notify`, `queue`, `dispatch` (destinations, profiles and Dispatchers), `prepare`, `hub` (servers and node access) and `maintenance`. Besides its own modules, a folder imports only the lower folders listed for it in `FOLDER_IMPORTS`. The package root keeps the modules that assemble and start the product.

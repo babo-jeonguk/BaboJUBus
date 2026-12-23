@@ -1,0 +1,192 @@
+# Staged least-privilege migration
+
+Migrate an existing Hub in reviewed stages without creating a second queue, changing the canonical origin or protocol, re-enrolling nodes or losing accepted work. Keep one writer and one sender per queue. Use the commands and checks owned by [deploy](deploy.md), [operations](operations.md) and [recovery](recovery.md).
+
+| Stage | Goal | New writes or notices allowed? |
+| --- | --- | --- |
+| 1. Baseline | Record the existing inventory, revocations and recovery map. | No new exposure. |
+| 2. Prepare | Build isolated new access and service paths in parallel. | No production cutover. |
+| 3. Cut over runtime | Put the stopped, reconciled Hub under the restricted identity. | Only after verification. |
+| 4. Move each node | Switch each node to its restricted private path. | Existing queue only. |
+| 5. Backup and restore drill | Prove scheduled backups, mirror pulls and isolated restore. | Synthetic isolated delivery only. |
+| 6. CLI and stdio round trip | Prove approved work, offline completion and retrieval. | Synthetic batches only. |
+| 7. Retire | Remove old routine access only on positive evidence. | No retirement without signoff. |
+
+## Rollback rules
+
+| When | Action |
+| --- | --- |
+| Before any new writes or external effects | Stop and fence both sides, restore the protected original configuration and permissions, and start one original sender. Never re-enable compromised authority. |
+| After new writes or notice effects | Never blindly restore an old snapshot. Preserve the latest state, reconcile accepted work, delivery outcomes, instructions, revocations, rotations and expiry first, then resume one sender on the operator-approved state. |
+
+## 1. Baseline before changes
+
+**Preconditions.** The operator approves the work window and has private access to the vault, independent administrator channel, backup and isolated restore tooling.
+
+**Actions**
+- Split administrative, node, transfer, service and recovery accounts.
+- In the blank private checklist, record launchers and config paths; independently checked N (`hub.origin`), W (`oauth.resource_url`), protocol and Hub ID; node IDs and generations; per-node batch and task IDs, revisions, claims, outcomes and queued or uncertain notices; external catalog and retention; ingress, socket and route inventory; live-key generation and escrow custodians or contacts, not key bytes; SSH host pins and fingerprints; current authorities; and the retained-copy-to-recovery map.
+- Confirm a prior recoverable backup, test an isolated restore, identify every writer and supervisor, and drain or fence capture activity. Record independent revocations, including later changes.
+- If versions are mixed or rollout is unknown, keep the review to supplied snapshots only.
+- Run later steps on isolated copies first; do not expose production publicly or notify real people during the drill.
+
+**Verification.** Every checklist field has positive evidence; backup, restore and writer inventory agree. Unsupported versions, unknown inventory or missing escrow means stop with the original unchanged.
+
+**Failure.** Hold without changing production. The original stays available only behind its approved controls.
+
+**Rollback.** Nothing has changed yet, so no rollback is needed; repair the inventory or escrow gap first.
+
+## 2. Prepare in parallel
+
+**Preconditions.** Stage 1 evidence is complete and the reviewed build, identities, recipients and host prerequisites are approved.
+
+**Actions**
+- Root-install the reviewed pinned launcher, new service and config paths with the [hardened deployment profile](deploy.md#hardened-deployment-profile), the staged proxy, the same canonical origin, new bounded tunnel and transfer accounts, separate backup recipients, restore station and read-only export.
+- Use synthetic work against a disposable instance. Check that restricted identities cannot read administrator or each other's files and have no sudo, agent socket or write tokens. Ensure no two active senders share one queue.
+- If needed, allow only the identified migration operator to use the legacy path before replacing it. Do not disable independent administrator rescue.
+
+**Verification.** New units and config validate, restricted-identity deny checks pass, backup preflight and recipient checks pass, and the old path remains unchanged until cutover.
+
+**Failure.** Disable the new inactive units and keys and restore previous routing and ownership without deleting backups or accepting new trust.
+
+**Rollback.** Before new writes, revert only the prepared new assets; the original service and routing remain untouched.
+
+## 3. Cut over runtime
+
+**Preconditions.** Stage 2 checks pass; the maintenance lock is available; submitters are paused, work is drained, and old writers, restart supervisors and outbound senders are stopped or disabled.
+
+**Actions**
+- Preserve the protected original: matching database and sidecars, config, key and bind state, and compare the stage with the original. Never reset or initialize existing state.
+- Put one Hub under `bb-hub` with the correct files and live key. Start one sender only after reconciliation.
+- Keep N and W pinned independently: node Host, node identity and destination, and restore `--expected-origin` use N; OAuth audience, discovery, front certificate and public ingress use W. Do not rewrite either authority. Keep one loopback backend and use the [deploy verification](deploy.md#what-to-verify).
+
+**Verification.** Confirm verified discovery and the unauthenticated `401` challenge, a valid Worker bearer claim and report, guarded Origin and Host, public node routes denied with zero upstream deliveries, the permitted private node path, service ownership and readiness through a restart. Start and restart checks are in [deploy](deploy.md#start-and-verify-the-service).
+
+**Failure.** Stop the new writer and fence both routes. Record the failing check before any further action.
+
+**Rollback.** Before new writes or external effects, restore the old protected config and permissions and start one original sender, never re-enabling compromised authority. After writes or notices, preserve latest state and reconcile accepted work, delivery outcomes and revocations before one sender resumes.
+
+## 4. Move each node
+
+**Preconditions.** Stage 3 is verified; each node has an approved private path and its original credential and config path are recorded.
+
+**Actions**
+- Provision a fresh dedicated tunnel before switching local name resolution. Use the [node tunnel procedure](operations.md#node-tunnels), preserving the SSH endpoint, host pin, node credential path, TLS verification and original IDs.
+- Follow the shared-name or IP-origin layout in [pin both authorities](deploy.md#pin-both-authorities): shared name uses a local-only resolver override for N; an IP node has no resolver override; a distinct DNS N overrides only N.
+- Keep the original credential and config path; do not fresh-enroll during an outage. Verify two nodes, including two nodes reusing the same local batch ID, and old known-bad destinations with synthetic data.
+
+**Verification.** The host pin was obtained over an independent channel; certificate name, chain and private address verify; `remote status` reports `server_confirmed: true` with the original Hub and node IDs; each node sees only its own work. A changed host or TLS identity is rejected before work is sent.
+
+**Failure.** Stop attempts and keep the work and manifest. If safe and explicitly approved, undo only the local resolver override and restore a verified private previous route. Never expose node endpoints as the rollback, bypass TLS or change who receives work.
+
+**Rollback.** Before new writes, restore the previous private route and leave accepted work with its owner. After new writes, follow the post-write reconciliation rule and [node revocation](operations.md#revoke-a-node) when an identity must be stopped.
+
+## 5. Backup, mirror and stale-restore drill
+
+**Preconditions.** Stages 3 and 4 pass; recipients, escrow, mirror stores, export jails and restore station are provisioned per [encrypted environment backups](recovery.md#encrypted-environment-backups).
+
+**Actions**
+- Observe a timer-triggered Hub offline backup and Dispatcher capture, confirm the Hub resumes, perform a real mirror pull, and preserve the last verified copies across a failed fetch. Map both current synthetic generations and digests to independent receipts.
+- Revoke disposable node A after the snapshot and record that revocation independently, including SSH keys, outstanding invitations, rotations and post-snapshot events.
+- On an isolated recovery principal, block inbound, outbound and external effects before first open. Unpack with the matching role identity using [unpack and restore](recovery.md#unpack-and-restore), restore exact authorized config bytes and any external catalog, provide the separate matching live store key as a `0600` file under the restoring UID, and repoint only key, database and listener paths while preserving config binding fields. Check the saved raw config digest privately and confirm no alias to production data.
+- Apply the [recovery restore checks](recovery.md#restore): `--check-only` with the recorded Hub ID and origin first, then with repeated `--revoke-node A` from the ledger and approved retention options, check first and then stage. Check-only authenticates and inspects a temporary copy and creates no stage or receipt; only the approved non-check run creates the staged database and receipt.
+- Inspect `maintenance.json`, node states and generations, receipt inventory, stale invitations and rotations, retention, pending or uncertain deliveries, post-snapshot submissions and externally observed deliveries. Rebuild SSH authorization files from the current ledger, not old archives.
+- Start one isolated sender on the disposable stage only for synthetic delivery. Verify A is denied, B is unaffected, B's accepted result is retrievable and A's accepted work is retained.
+- Restore the Dispatcher settings, pins and public CA at their verified paths using [recovery](recovery.md#unpack-and-restore). Check the original config path and destination, provision a fresh dedicated SSH key, reconfirm the pinned host independently, rotate or redeem the same node credential where necessary as disaster recovery, and revalidate profiles and transport secrets before activation.
+
+**Verification.** Hub capture, resume, pull and restore commands report success within their documented exit codes; failed fetch leaves the prior verified copy; staged revocation removes A while preserving B. Any wrong role, key, identity, origin, alias, member set or unsupported input fails closed.
+
+**Failure.** Leave active systems and last verified copies unchanged. Quarantine only the failed staging area, hold all legacy recovery paths and do not activate or retire anything.
+
+**Rollback.** Before new writes or notices, discard only the isolated staging output and keep the active Hub and last verified copies. After any synthetic or real external effect, reconcile before resuming a sender; never duplicate an uncertain notice or restore revoked access.
+
+### Stale revocation handling
+
+| Situation | Required handling |
+| --- | --- |
+| Node A revoked after the snapshot | Apply every recorded `--revoke-node A` to the staged copy and verify `revoked`; keep A's accepted work. |
+| Pending invitation or rotation existed at the snapshot | Wait out or disallow redemption, or revoke or replace the affected node under private control. |
+| Old credential appears valid on a restore | Treat it as stale; do not start a sender. Revoke or rotate the node and rebuild authorization from the ledger. |
+| Revocation history cannot be established precisely | Keep access fenced and escalate. Do not perform a blanket trust reset. |
+| SSH key changed or was removed after the snapshot | Rebuild SSH authorization from the current ledger; never restore old authorized keys. |
+
+## 6. CLI and real stdio round trip
+
+**Preconditions.** Stages 3 to 5 pass; use explicit synthetic batch IDs and a synthetic repository with an inspectable, nonsensitive task.
+
+**Actions**
+- Run `prepare`, then `manifest` bound to the same Worker and destination, and approve the existing manifest SHA deliberately. On the first node submit the approved batch through the CLI; on the second node run the same submission with `--dry-run` and pass the entire returned `send_args` unchanged to a real stdio `bridge_batch_send` call. Never substitute a raw or unbound call.
+- Save the queue acceptance receipt, task IDs, revisions, assigned Worker and notice state separately.
+- Close and restart the MCP client and stop the tunnel or Dispatcher. Do not use `remote disconnect`, which removes the local credential. Restart the Hub under its service identity while nodes are offline.
+- Through public Worker OAuth over HTTPS on W, claim the intended batches, fetch tasks, report progress and submit a uniquely recognizable terminal answer using the current revision and claim token. Report `unverified` when execution evidence is missing.
+- Restore the private files and start the Dispatcher CLI and a fresh stdio process with no stdin prompts and no agent or human authentication. Retrieve the same task IDs and answers through CLI `status` and `bridge_batch_status`, with the same Worker and origin.
+- Replay the identical uncertain submission with the same approved payload and identity. Verify one queue task and no duplicate notice or delivery, not just an HTTP `200`. Repeat only with identical identity and approved bytes.
+- Test a changed Worker, changed destination and changed approved bytes; each must queue nothing and leave the original work untouched.
+- As a separate de-registration drill, `remote disconnect` removes only the local binding and auto-enrollment does not occur. After owner-approved rotation for the same node, reconnect using the original config identity and recover the same accepted record.
+
+**Verification.** Both nodes retain the same local batch ID without seeing each other's work; Worker and CLI retrieve identical task IDs, answers, Worker and origin after restart; the replay adds no task or notice; negatives add nothing.
+
+**Failure.** Stop and hold the test queues; do not switch queues, create replacement batches, re-enroll nodes or resend uncertain notices blindly.
+
+**Rollback.** Before new writes or notices, discard synthetic work and restore the prior private state. After any external effect, reconcile accepted work and delivery outcomes before resuming the sender; never undo with a stale snapshot.
+
+## Remaining exposure
+
+The architecture and security guide owns the compromise impact table. Use that table for remaining exposure from compromise of each host, repository and archive copy; do not copy or replace it in private checklists, repositories or tickets. The migration reduces routine authority but does not claim end-to-end encryption.
+
+## 7. Retirement gate
+
+**Preconditions.** Stages 1 to 6 have positive evidence and restore and rollback receipts for every retained generation. Independent private operator signoff is available. Rehearse both rollback modes once before retiring any old grant: pre-write reversal and post-write reconciliation or HOLD.
+
+**Actions.** At the planned cutover, deny the old routine key or forward, public node ingress and obsolete transfer identity, and terminate active transports. Confirm old credentials are denied after rotation or revocation, the replacement or unaffected node and Worker still operate, and no stale writer or sender remains. Keep escrow, old readers and mapped keys for all retained generations until verified rewrap or approved expiry; retiring stale routine authorization never destroys archival decryption material.
+
+**Verification.** No old access path, routine credential, key or backup copy is retired until every check below has positive evidence. A skipped, missing or unexplained check is a failure and means HOLD. Include all sixteen Phase 1 acceptance checks. Manual operator signoff is required; no script deletes keys or grants completion. Record results privately, including what passed, failed and remains host-specific.
+
+**Failure.** If a denial test fails, fence old and new conflicting access and correct it before declaring completion. Any failed, missing or skipped gate check keeps all old access and recovery material in place.
+
+**Rollback.** Use the global rollback table: before new writes or notices restore the protected original with one sender; after writes or notices reconcile first or HOLD. Never retire the last verified copy or key material while a check is unresolved.
+
+| Gate check | Positive evidence required | HOLD condition |
+| --- | --- | --- |
+| Baseline and inventory | All checklist entries and independent revocations recorded. | Unknown inventory, missing escrow or unsupported version. |
+| Runtime cutover | Discovery, `401`, Worker round trip, Origin and Host, public deny and private node path verified through restart. | Any failed or skipped check. |
+| Node paths | Both nodes server-confirmed with original IDs; bad destinations and identities rejected. | Any fallback, re-enrollment or identity change. |
+| Backup and mirror | Observed scheduled capture, resume, real pull and last verified copy survived a failure. | Unobserved timer, failed pull or unverified copy. |
+| Isolated restore and stale revocations | Matching live key, ID, origin and ledger applied; A denied, B works, accepted work retained; Dispatcher restored and round-tripped. | Wrong key or identity, resurrected credential, alias or unresolved access. |
+| CLI and stdio | Same task IDs and answers after restart with no prompt or duplicate; negatives queued nothing. | Any duplicate, prompt, changed recipient or queued negative. |
+| Rollback rehearsal | Both pre-write reversal and post-write reconciliation/HOLD recorded. | Missing or failed rehearsal. |
+| Old access denial | Old routine key, forward, public node ingress and obsolete transfer identity denied; unaffected node and Worker operate. | Any denial failure or stale writer. |
+| Retained recovery material | Every retained generation maps to working escrow, reader and restore evidence. | Missing or unverified recovery input. |
+| Signoff | Independent private operator approval records all sixteen acceptance rows and host-specific limits. | Missing signoff or any unexplained skip. |
+
+## Private operator checklist
+
+Copy this blank checklist to the access-controlled operator vault outside the checkout. Fill it only there. Never put a completed record in Git, pull requests, tickets, job output, skills, manifests or plaintext exports.
+
+| Check | Evidence or result | Operator and time |
+| --- | --- | --- |
+| Accounts split; launchers, config paths, N, W, protocol and Hub ID recorded |  |  |
+| Node IDs, generations, SSH pins and fingerprints recorded |  |  |
+| Per-node batches, tasks, revisions, claims, outcomes and notices recorded |  |  |
+| Catalog, retention, ingress, sockets, routes and listener inventory recorded |  |  |
+| Live-key generation, escrow custodians and retained-copy recovery map recorded |  |  |
+| Prior backup restored in isolation; writers and supervisors identified |  |  |
+| Independent revocations recorded, including post-snapshot changes |  |  |
+| New units, proxy, tunnel, transfer accounts and recipients staged |  |  |
+| Restricted-identity deny checks and single-sender check passed |  |  |
+| Legacy path limited to migration operator; administrator rescue retained |  |  |
+| Runtime cutover verification and restart readiness passed |  |  |
+| Both nodes moved, server-confirmed and isolated with shared local ID |  |  |
+| Timer-triggered Hub backup, Dispatcher capture and Hub resume passed |  |  |
+| Mirror pull, failed fetch and last verified copy persisted |  |  |
+| Disposable A revoked after snapshot; ledger and independent receipts recorded |  |  |
+| Isolated restore key, ID, origin, staging, stale revocations and sender check passed |  |  |
+| Dispatcher restore, doctor, remote status and round trip passed |  |  |
+| CLI and real stdio round trip, replay and negative cases passed |  |  |
+| De-registration drill and same-node rotation preserved accepted work |  |  |
+| Pre-write and post-write rollback rehearsals passed |  |  |
+| Old routine key, forward, public node ingress and transfer identity denied |  |  |
+| Unaffected node and Worker still operate; no stale writer or sender |  |  |
+| Retained generations mapped to escrow, readers and working restore evidence |  |  |
+| All sixteen Phase 1 acceptance checks evidenced; no unexplained skip |  |  |
+| Independent operator signoff: HOLD or PROCEED |  |  |

@@ -17,5 +17,6 @@ Use the [hardened deployment profile](references/deploy.md#hardened-deployment-p
 - [Deploy](references/deploy.md) a fresh Hub or verify HTTPS, Worker OAuth and notifications. Use the [Dot template](references/dot-instructions.md) on owner request.
 - [Administer](references/operations.md) nodes, retention, upgrades or removal.
 - [Recover](references/recovery.md) from backup or migrate a standalone queue.
+- [Migrate](references/phase1-migration.md) an existing Hub in staged isolation to least-privilege access and separate recovery keys.
 
 Report changed paths, sanitized identities, passed checks, failures and unverified steps. Repository access is independent of Worker authentication. Keep credentials and review content private.
