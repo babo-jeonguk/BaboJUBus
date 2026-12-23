@@ -116,6 +116,8 @@ def _fail(step: str, result: str, code: int) -> ArchiveFailure:
 def _open_checked(
     path: Path, *, step: str, max_bytes: int | None, missing_code: int = EXIT_IO,
     missing_result: str = "io", nlink_one: bool = True,
+    unsafe_code: int = EXIT_INTEGRITY, unsafe_result: str = "integrity",
+    forbidden_mode: int = 0,
 ) -> int:
     flags = os.O_RDONLY | _NOFOLLOW | _CLOEXEC
     try:
@@ -124,16 +126,17 @@ def _open_checked(
         raise _fail(step, missing_result, missing_code) from None
     except OSError as error:
         if error.errno in (errno.ELOOP, errno.EISDIR, errno.ENOTDIR):
-            raise _fail(step, "integrity", EXIT_INTEGRITY) from None
+            raise _fail(step, unsafe_result, unsafe_code) from None
         raise _fail(step, "io", EXIT_IO) from None
     try:
         status = os.fstat(descriptor)
-        if not stat.S_ISREG(status.st_mode):
-            raise _fail(step, "integrity", EXIT_INTEGRITY)
-        if nlink_one and status.st_nlink != 1:
-            raise _fail(step, "integrity", EXIT_INTEGRITY)
-        if max_bytes is not None and status.st_size > max_bytes:
-            raise _fail(step, "integrity", EXIT_INTEGRITY)
+        if (
+            not stat.S_ISREG(status.st_mode)
+            or (nlink_one and status.st_nlink != 1)
+            or (max_bytes is not None and status.st_size > max_bytes)
+            or (forbidden_mode and stat.S_IMODE(status.st_mode) & forbidden_mode)
+        ):
+            raise _fail(step, unsafe_result, unsafe_code)
     except BaseException:
         os.close(descriptor)
         raise
@@ -143,10 +146,14 @@ def _open_checked(
 def _read_checked(
     path: Path, *, step: str, max_bytes: int, missing_code: int = EXIT_IO,
     missing_result: str = "io", nlink_one: bool = True,
+    unsafe_code: int = EXIT_INTEGRITY, unsafe_result: str = "integrity",
+    forbidden_mode: int = 0,
 ) -> bytes:
     descriptor = _open_checked(
         path, step=step, max_bytes=max_bytes, missing_code=missing_code,
         missing_result=missing_result, nlink_one=nlink_one,
+        unsafe_code=unsafe_code, unsafe_result=unsafe_result,
+        forbidden_mode=forbidden_mode,
     )
     try:
         parts: list[bytes] = []
@@ -154,7 +161,7 @@ def _read_checked(
         while True:
             limit = min(CHUNK_SIZE, max_bytes + 1 - total)
             if limit <= 0:
-                raise _fail(step, "integrity", EXIT_INTEGRITY)
+                raise _fail(step, unsafe_result, unsafe_code)
             try:
                 chunk = os.read(descriptor, limit)
             except OSError:
@@ -163,7 +170,7 @@ def _read_checked(
                 break
             total += len(chunk)
             if total > max_bytes:
-                raise _fail(step, "integrity", EXIT_INTEGRITY)
+                raise _fail(step, unsafe_result, unsafe_code)
             parts.append(chunk)
         return b"".join(parts)
     finally:
@@ -207,24 +214,12 @@ def _write_all(descriptor: int, data: bytes) -> None:
         offset += written
 
 
-def _fsync_fd(descriptor: int) -> None:
-    os.fsync(descriptor)
-
-
 def _sync_dir(path: Path) -> None:
     descriptor = os.open(path, os.O_RDONLY | _DIRECTORY | _NOFOLLOW | _CLOEXEC)
     try:
-        _fsync_fd(descriptor)
+        os.fsync(descriptor)
     finally:
         os.close(descriptor)
-
-
-def _link_noreplace(source: Path, destination: Path) -> None:
-    os.link(source, destination)
-
-
-def _replace_path(source: Path, destination: Path) -> None:
-    os.replace(source, destination)
 
 
 def _write_temp(directory: Path, data: bytes, mode: int, group: int | None = None) -> Path:
@@ -234,7 +229,7 @@ def _write_temp(directory: Path, data: bytes, mode: int, group: int | None = Non
         if group is not None and os.fstat(descriptor).st_gid != group:
             os.fchown(descriptor, -1, group)
         _write_all(descriptor, data)
-        _fsync_fd(descriptor)
+        os.fsync(descriptor)
         status = os.fstat(descriptor)
         if not stat.S_ISREG(status.st_mode) or stat.S_IMODE(status.st_mode) != mode:
             raise OSError(errno.EPERM, "mode verification failed")
@@ -258,13 +253,10 @@ def _verify_object_file(
     path: Path, descriptor: Descriptor, *, step: str,
     required_mode: int | None = None, required_gid: int | None = None,
 ) -> None:
-    try:
-        size, digest = _hash_checked(
-            path, step=step, max_bytes=descriptor.size, missing_code=EXIT_INTEGRITY,
-            missing_result="integrity", nlink_one=False,
-        )
-    except ArchiveFailure:
-        raise
+    size, digest = _hash_checked(
+        path, step=step, max_bytes=descriptor.size, missing_code=EXIT_INTEGRITY,
+        missing_result="integrity", nlink_one=False,
+    )
     if size != descriptor.size or digest != descriptor.digest:
         raise _fail(step, "integrity", EXIT_INTEGRITY)
     if required_mode is not None or required_gid is not None:
@@ -297,6 +289,76 @@ def _ensure_publish_dir(path: Path, mode: int, group: int | None) -> None:
         raise _fail("publish", "io", EXIT_IO) from None
     if not stat.S_ISDIR(status.st_mode):
         raise _fail("publish", "integrity", EXIT_INTEGRITY)
+
+
+def _install_generation(
+    staged_object: Path, *, stage_dir: Path, objects_dir: Path, current_dir: Path,
+    descriptor: Descriptor, object_mode: int, group: int | None,
+    identity: tuple[int, int], before_head=None, after_head=None,
+) -> None:
+    object_path = objects_dir / f"{descriptor.digest}.age"
+    try:
+        os.link(staged_object, object_path)
+        linked = True
+    except FileExistsError:
+        linked = False
+    except OSError:
+        raise _fail("publish", "io", EXIT_IO) from None
+    if linked:
+        try:
+            status = os.lstat(object_path)
+        except OSError:
+            raise _fail("publish", "io", EXIT_IO) from None
+        if (
+            (status.st_dev, status.st_ino) != identity
+            or not stat.S_ISREG(status.st_mode)
+            or stat.S_IMODE(status.st_mode) != object_mode
+            or (group is not None and status.st_gid != group)
+        ):
+            raise _fail("publish", "integrity", EXIT_INTEGRITY)
+    else:
+        _verify_object_file(
+            object_path, descriptor, step="publish",
+            required_mode=object_mode, required_gid=group,
+        )
+    try:
+        _sync_dir(objects_dir)
+    except OSError:
+        raise _fail("publish", "io", EXIT_IO) from None
+    if before_head is not None:
+        before_head()
+    try:
+        temp_head = _write_temp(stage_dir, descriptor.raw, object_mode, group)
+    except OSError:
+        raise _fail("publish", "io", EXIT_IO) from None
+    current_path = current_dir / "current"
+    try:
+        try:
+            os.replace(temp_head, current_path)
+            temp_head = None
+        except OSError:
+            try:
+                current_now = _read_checked(
+                    current_path, step="publish", max_bytes=MAX_DESCRIPTOR_BYTES,
+                    missing_code=EXIT_INTEGRITY, missing_result="integrity", nlink_one=True,
+                )
+            except ArchiveFailure:
+                current_now = None
+            if current_now == descriptor.raw:
+                raise _fail("publish", "uncertain", EXIT_UNCERTAIN) from None
+            raise _fail("publish", "io", EXIT_IO) from None
+        try:
+            _sync_dir(current_dir)
+        except OSError:
+            raise _fail("publish", "uncertain", EXIT_UNCERTAIN) from None
+    finally:
+        if temp_head is not None:
+            try:
+                os.unlink(temp_head)
+            except OSError:
+                pass
+    if after_head is not None:
+        after_head()
 
 
 def publish_ciphertext(
@@ -338,7 +400,7 @@ def publish_ciphertext(
             os.fchmod(descriptor, 0o640)
             if status.st_gid != target_gid:
                 os.fchown(descriptor, -1, target_gid)
-            _fsync_fd(descriptor)
+            os.fsync(descriptor)
             verified = os.fstat(descriptor)
         except OSError:
             raise _fail("publish", "io", EXIT_IO) from None
@@ -390,88 +452,21 @@ def publish_ciphertext(
             )
             return current_descriptor
 
-    object_path = objects_dir / f"{digest}.age"
-    try:
-        _link_noreplace(staged_ciphertext, object_path)
-        linked = True
-    except FileExistsError:
-        linked = False
-    except OSError:
-        raise _fail("publish", "io", EXIT_IO) from None
-    if linked:
-        try:
-            final_status = os.lstat(object_path)
-        except OSError:
-            raise _fail("publish", "io", EXIT_IO) from None
-        if (
-            (final_status.st_dev, final_status.st_ino) != identity
-            or not stat.S_ISREG(final_status.st_mode)
-            or stat.S_IMODE(final_status.st_mode) != 0o640
-            or final_status.st_gid != target_gid
-        ):
-            raise _fail("publish", "integrity", EXIT_INTEGRITY)
-    else:
-        _verify_object_file(
-            object_path, new_descriptor, step="publish",
-            required_mode=0o640, required_gid=target_gid,
-        )
-    try:
-        _sync_dir(objects_dir)
-    except OSError:
-        raise _fail("publish", "io", EXIT_IO) from None
-
-    try:
-        temp_head = _write_temp(staged_ciphertext.parent, new_descriptor.raw, 0o640, target_gid)
-    except OSError:
-        raise _fail("publish", "io", EXIT_IO) from None
-    try:
-        try:
-            _replace_path(temp_head, current_path)
-            temp_head = None
-        except OSError:
-            try:
-                current_now = _read_checked(
-                    current_path, step="publish", max_bytes=MAX_DESCRIPTOR_BYTES,
-                    missing_code=EXIT_INTEGRITY, missing_result="integrity", nlink_one=True,
-                )
-            except ArchiveFailure:
-                current_now = None
-            if current_now == new_descriptor.raw:
-                raise _fail("publish", "uncertain", EXIT_UNCERTAIN) from None
-            raise _fail("publish", "io", EXIT_IO) from None
-        try:
-            _sync_dir(published_dir)
-        except OSError:
-            raise _fail("publish", "uncertain", EXIT_UNCERTAIN) from None
-    finally:
-        if temp_head is not None:
-            try:
-                os.unlink(temp_head)
-            except OSError:
-                pass
+    _install_generation(
+        staged_ciphertext, stage_dir=staged_ciphertext.parent,
+        objects_dir=objects_dir, current_dir=published_dir,
+        descriptor=new_descriptor, object_mode=0o640, group=target_gid,
+        identity=identity,
+    )
     return new_descriptor
 
 
 def _load_policy(path: Path) -> int:
-    try:
-        raw = _read_checked(
-            path, step="policy", max_bytes=MAX_POLICY_BYTES,
-            missing_code=EXIT_INVALID, missing_result="invalid", nlink_one=True,
-        )
-    except ArchiveFailure as error:
-        if error.code == EXIT_INTEGRITY:
-            raise _fail("policy", "invalid", EXIT_INVALID) from None
-        raise
-    try:
-        status = os.lstat(path)
-    except OSError:
-        raise _fail("policy", "invalid", EXIT_INVALID) from None
-    if (
-        not stat.S_ISREG(status.st_mode)
-        or status.st_nlink != 1
-        or stat.S_IMODE(status.st_mode) & 0o022
-    ):
-        raise _fail("policy", "invalid", EXIT_INVALID)
+    raw = _read_checked(
+        path, step="policy", max_bytes=MAX_POLICY_BYTES,
+        missing_code=EXIT_INVALID, missing_result="invalid", nlink_one=True,
+        unsafe_code=EXIT_INVALID, unsafe_result="invalid", forbidden_mode=0o022,
+    )
     try:
         def unique_pairs(pairs):
             result = {}
@@ -495,25 +490,12 @@ def _load_policy(path: Path) -> int:
 
 
 def _validate_ssh_config(path: Path) -> None:
-    flags = os.O_RDONLY | _NOFOLLOW | _CLOEXEC
-    try:
-        descriptor = os.open(path, flags)
-    except FileNotFoundError:
-        raise _fail("policy", "invalid", EXIT_INVALID) from None
-    except OSError as error:
-        if error.errno in (errno.ELOOP, errno.EISDIR, errno.ENOTDIR):
-            raise _fail("policy", "invalid", EXIT_INVALID) from None
-        raise _fail("policy", "io", EXIT_IO) from None
-    try:
-        status = os.fstat(descriptor)
-    finally:
-        os.close(descriptor)
-    if (
-        not stat.S_ISREG(status.st_mode)
-        or status.st_nlink != 1
-        or stat.S_IMODE(status.st_mode) & 0o022
-    ):
-        raise _fail("policy", "invalid", EXIT_INVALID)
+    descriptor = _open_checked(
+        path, step="policy", max_bytes=None, missing_code=EXIT_INVALID,
+        missing_result="invalid", nlink_one=True, unsafe_code=EXIT_INVALID,
+        unsafe_result="invalid", forbidden_mode=0o022,
+    )
+    os.close(descriptor)
 
 
 def initialize_store(role_dir: Path) -> None:
@@ -533,7 +515,7 @@ def initialize_store(role_dir: Path) -> None:
         try:
             _write_all(descriptor, EMPTY_MARKER_BYTES)
             os.fchmod(descriptor, 0o600)
-            _fsync_fd(descriptor)
+            os.fsync(descriptor)
         finally:
             os.close(descriptor)
         _sync_dir(role_dir)
@@ -729,7 +711,7 @@ def _require_free_space(path: Path, size: int) -> None:
         raise _fail("object", "io", EXIT_IO)
 
 
-def _prepare_private_file(path: Path) -> None:
+def _prepare_private_file(path: Path) -> tuple[int, int]:
     try:
         descriptor = os.open(path, os.O_RDONLY | _NOFOLLOW | _CLOEXEC)
         try:
@@ -737,14 +719,13 @@ def _prepare_private_file(path: Path) -> None:
             if not stat.S_ISREG(status.st_mode) or status.st_nlink != 1:
                 raise _fail("publish", "integrity", EXIT_INTEGRITY)
             os.fchmod(descriptor, 0o600)
-            _fsync_fd(descriptor)
+            os.fsync(descriptor)
             verified = os.fstat(descriptor)
             if not stat.S_ISREG(verified.st_mode) or stat.S_IMODE(verified.st_mode) != 0o600:
                 raise _fail("publish", "integrity", EXIT_INTEGRITY)
+            return verified.st_dev, verified.st_ino
         finally:
             os.close(descriptor)
-    except ArchiveFailure:
-        raise
     except OSError:
         raise _fail("publish", "io", EXIT_IO) from None
 
@@ -772,7 +753,7 @@ def _save_history(history_dir: Path, descriptor: Descriptor) -> None:
         raise _fail("publish", "io", EXIT_IO) from None
     try:
         try:
-            _link_noreplace(temp, target)
+            os.link(temp, target)
         except FileExistsError:
             existing = _read_checked(
                 target, step="publish", max_bytes=MAX_DESCRIPTOR_BYTES,
@@ -797,66 +778,19 @@ def _promote_mirror(
     role_dir: Path, old_descriptor: Descriptor | None, new_descriptor: Descriptor,
     staged_object: Path,
 ) -> None:
-    objects_dir = role_dir / "objects"
+    identity = _prepare_private_file(staged_object)
     history_dir = role_dir / "history"
-    object_path = objects_dir / f"{new_descriptor.digest}.age"
-    _prepare_private_file(staged_object)
-    try:
-        _link_noreplace(staged_object, object_path)
-        linked = True
-    except FileExistsError:
-        linked = False
-    except OSError:
-        raise _fail("publish", "io", EXIT_IO) from None
-    if linked:
-        try:
-            status = os.lstat(object_path)
-        except OSError:
-            raise _fail("publish", "io", EXIT_IO) from None
-        if not stat.S_ISREG(status.st_mode) or stat.S_IMODE(status.st_mode) != 0o600:
-            raise _fail("publish", "integrity", EXIT_INTEGRITY)
-    else:
-        _verify_object_file(
-            object_path, new_descriptor, step="publish",
-            required_mode=0o600,
-        )
-    try:
-        _sync_dir(objects_dir)
-    except OSError:
-        raise _fail("publish", "io", EXIT_IO) from None
-    if old_descriptor is not None:
-        _save_history(history_dir, old_descriptor)
-    try:
-        temp_head = _write_temp(staged_object.parent, new_descriptor.raw, 0o600)
-    except OSError:
-        raise _fail("publish", "io", EXIT_IO) from None
-    current_path = role_dir / "current"
-    try:
-        try:
-            _replace_path(temp_head, current_path)
-            temp_head = None
-        except OSError:
-            try:
-                current_now = _read_checked(
-                    current_path, step="publish", max_bytes=MAX_DESCRIPTOR_BYTES,
-                    missing_code=EXIT_INTEGRITY, missing_result="integrity", nlink_one=True,
-                )
-            except ArchiveFailure:
-                current_now = None
-            if current_now == new_descriptor.raw:
-                raise _fail("publish", "uncertain", EXIT_UNCERTAIN) from None
-            raise _fail("publish", "io", EXIT_IO) from None
-        try:
-            _sync_dir(role_dir)
-        except OSError:
-            raise _fail("publish", "uncertain", EXIT_UNCERTAIN) from None
-    finally:
-        if temp_head is not None:
-            try:
-                os.unlink(temp_head)
-            except OSError:
-                pass
-    _clear_empty_marker(role_dir, step="publish")
+    _install_generation(
+        staged_object, stage_dir=staged_object.parent,
+        objects_dir=role_dir / "objects", current_dir=role_dir,
+        descriptor=new_descriptor, object_mode=0o600, group=None,
+        identity=identity,
+        before_head=(
+            (lambda: _save_history(history_dir, old_descriptor))
+            if old_descriptor is not None else None
+        ),
+        after_head=lambda: _clear_empty_marker(role_dir, step="publish"),
+    )
 
 
 def _pull_source(

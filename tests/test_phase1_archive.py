@@ -15,13 +15,15 @@ import stat
 import subprocess
 import sys
 import tempfile
-import textwrap
 import time
 import unittest
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-ARCHIVE_PATH = REPO_ROOT / "skills" / "setup-babojubus-hub" / "assets" / "phase1" / "archive.py"
+ASSETS = REPO_ROOT / "skills" / "setup-babojubus-hub" / "assets" / "phase1"
+ARCHIVE_PATH = ASSETS / "archive.py"
+EXPORT_SSHD_CONF = ASSETS / "export.sshd.conf"
+MIRROR_SSH_CONFIG = ASSETS / "mirror.ssh_config"
 _SPEC = importlib.util.spec_from_file_location("phase1_archive_asset", ARCHIVE_PATH)
 archive = importlib.util.module_from_spec(_SPEC)
 sys.modules[_SPEC.name] = archive
@@ -83,24 +85,32 @@ class LocalSshd:
         authorized_path = self.runtime / "authorized_keys"
         authorized_path.write_text("\n".join(authorized) + "\n", encoding="ascii")
         authorized_path.chmod(0o600)
+        directives = []
+        for line in EXPORT_SSHD_CONF.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#") or stripped.startswith("Match "):
+                continue
+            if stripped.startswith("ChrootDirectory "):
+                continue
+            if stripped.startswith("AuthorizedKeysFile "):
+                directives.append(f"    AuthorizedKeysFile {authorized_path}")
+            elif stripped.startswith("ForceCommand "):
+                directives.append(f"    ForceCommand internal-sftp -R -d {self.runtime}")
+            else:
+                directives.append(line)
         sshd_config = self.runtime / "sshd_config"
         sshd_config.write_text(
-            textwrap.dedent(
-                f"""\
-                Port {self.port}
-                ListenAddress 127.0.0.1
-                HostKey {host_key}
-                AuthorizedKeysFile {authorized_path}
-                PubkeyAuthentication yes
-                PasswordAuthentication no
-                KbdInteractiveAuthentication no
-                UsePAM no
-                StrictModes no
-                LogLevel ERROR
-                Subsystem sftp internal-sftp
-                ForceCommand internal-sftp -R -d {self.runtime}
-                """
-            ),
+            "\n".join([
+                "# ChrootDirectory and Match lines are omitted here; they need the root lane.",
+                f"Port {self.port}",
+                "ListenAddress 127.0.0.1",
+                f"HostKey {host_key}",
+                "UsePAM no",
+                "StrictModes no",
+                "LogLevel ERROR",
+                "Subsystem sftp internal-sftp",
+                *directives,
+            ]) + "\n",
             encoding="ascii",
         )
         sshd_config.chmod(0o600)
@@ -114,38 +124,23 @@ class LocalSshd:
         _wait_for_port(self.process, self.port)
 
     def write_ssh_config(self, path: Path) -> None:
-        stanzas = []
-        for role in archive.ROLES:
-            stanzas.append(
-                textwrap.dedent(
-                    f"""\
-                    Host bb-export-{role}
-                        HostName 127.0.0.1
-                        User {self.user}
-                        Port {self.port}
-                        HostKeyAlias bb-export-{role}
-                        UserKnownHostsFile {self.known_hosts}
-                        IdentityFile {self.client_keys[role]}
-                        GlobalKnownHostsFile /dev/null
-                        IdentityAgent none
-                        IdentitiesOnly yes
-                        BatchMode yes
-                        StrictHostKeyChecking yes
-                        HostKeyAlgorithms ssh-ed25519
-                        PreferredAuthentications publickey
-                        ClearAllForwardings yes
-                        ControlMaster no
-                        ControlPath none
-                        RequestTTY no
-                        ForwardAgent no
-                        ProxyCommand none
-                        ConnectTimeout 10
-                        ServerAliveInterval 15
-                        ServerAliveCountMax 3
-                    """
-                )
-            )
-        path.write_text("\n".join(stanzas), encoding="ascii")
+        text = MIRROR_SSH_CONFIG.read_text(encoding="utf-8")
+        replacements = {
+            "<hub-source-ssh-host>": "127.0.0.1",
+            "<dispatcher-source-ssh-host>": "127.0.0.1",
+            "User bb-fetch-hub": f"User {self.user}",
+            "User bb-fetch-dispatcher": f"User {self.user}",
+            "Port 22": f"Port {self.port}",
+            "/etc/bb/mirror/hub.known_hosts": str(self.known_hosts),
+            "/etc/bb/mirror/dispatcher.known_hosts": str(self.known_hosts),
+            "/etc/bb/mirror/hub.key": str(self.client_keys["hub"]),
+            "/etc/bb/mirror/dispatcher.key": str(self.client_keys["dispatcher"]),
+        }
+        for source, replacement in replacements.items():
+            if source not in text:
+                raise AssertionError(f"missing shipped ssh_config token: {source}")
+            text = text.replace(source, replacement)
+        path.write_text(text, encoding="ascii")
         path.chmod(0o600)
 
     def close(self) -> None:
@@ -542,7 +537,6 @@ class Phase1ArchiveTests(unittest.TestCase):
             new_raw_holder: dict[str, bytes] = {}
 
             cases = []
-            original_fsync = archive._fsync_fd
             for call_index in range(1, 5):
                 for timing in ("before", "after"):
                     cases.append(("fsync", call_index, timing))
@@ -563,11 +557,7 @@ class Phase1ArchiveTests(unittest.TestCase):
                     )
                     new_raw_holder["raw"] = expected_third
                     calls = 0
-                    original = {
-                        "fsync": archive._fsync_fd,
-                        "link": archive._link_noreplace,
-                        "replace": archive._replace_path,
-                    }[operation]
+                    original = getattr(archive.os, operation)
 
                     def fault(*args, _operation=operation, _original=original, **kwargs):
                         nonlocal calls
@@ -579,10 +569,7 @@ class Phase1ArchiveTests(unittest.TestCase):
                         _original(*args, **kwargs)
                         raise OSError("injected failure")
 
-                    attribute = {
-                        "fsync": "_fsync_fd", "link": "_link_noreplace", "replace": "_replace_path",
-                    }[operation]
-                    with mock.patch.object(archive, attribute, side_effect=fault):
+                    with mock.patch.object(archive.os, operation, side_effect=fault):
                         with self.assertRaises(archive.ArchiveFailure) as caught:
                             archive.publish_ciphertext(
                                 third_stage, case_published, "hub", 3, max_bytes=4096,
