@@ -1540,12 +1540,8 @@ def _next_sequence(published_dir: Path, role: str, stage_root: Path) -> int:
 
 def _finish_marker(stage_root: Path) -> None:
     marker = stage_root / CAPTURE_INITIALIZED
-    try:
-        os.lstat(marker)
-        existing = True
-    except FileNotFoundError:
-        existing = False
-    if existing:
+
+    def verify_existing() -> None:
         raw = _read_file(
             marker,
             step="capture",
@@ -1556,18 +1552,31 @@ def _finish_marker(stage_root: Path) -> None:
         )
         if raw != CAPTURE_INITIALIZED_BYTES:
             raise _fail("capture", "uncertain", EXIT_UNCERTAIN)
-        return
+
     try:
-        fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW | _CLOEXEC, 0o600)
+        os.lstat(marker)
+        existing = True
+    except FileNotFoundError:
+        existing = False
+    if existing:
+        verify_existing()
+        return
+    temp = None
+    try:
+        temp = _write_temp(stage_root, CAPTURE_INITIALIZED_BYTES, 0o600)
         try:
-            _write_all(fd, CAPTURE_INITIALIZED_BYTES)
-            os.fchmod(fd, 0o600)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+            _rename_no_replace(temp, marker)
+        except FileExistsError:
+            verify_existing()
         _sync_dir(stage_root)
     except OSError:
         raise _fail("capture", "uncertain", EXIT_UNCERTAIN) from None
+    finally:
+        if temp is not None:
+            try:
+                os.unlink(temp)
+            except OSError:
+                pass
 
 
 def _preflight_database(database: Path, now: float) -> None:

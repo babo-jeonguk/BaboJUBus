@@ -725,6 +725,32 @@ class Phase1ArchiveTests(unittest.TestCase):
                         len(list((case_published / "objects").iterdir())), 3,
                     )
 
+            marker_stage = root / "marker-stage"
+            marker_stage.mkdir(mode=0o700)
+            marker = marker_stage / archive.CAPTURE_INITIALIZED
+            with mock.patch.object(
+                archive, "_write_temp", side_effect=OSError("injected marker write failure"),
+            ):
+                with self.assertRaises(archive.ArchiveFailure) as caught:
+                    archive._finish_marker(marker_stage)
+            self.assertEqual(caught.exception.code, archive.EXIT_UNCERTAIN)
+            self.assertEqual(list(marker_stage.iterdir()), [])
+            with mock.patch.object(
+                archive, "_rename_no_replace", side_effect=OSError("injected marker publish failure"),
+            ):
+                with self.assertRaises(archive.ArchiveFailure) as caught:
+                    archive._finish_marker(marker_stage)
+            self.assertEqual(caught.exception.code, archive.EXIT_UNCERTAIN)
+            self.assertEqual(list(marker_stage.iterdir()), [])
+            archive._finish_marker(marker_stage)
+            self.assertEqual(marker.read_bytes(), archive.CAPTURE_INITIALIZED_BYTES)
+            archive._finish_marker(marker_stage)
+            self.assertEqual(marker.read_bytes(), archive.CAPTURE_INITIALIZED_BYTES)
+            marker.write_bytes(b"")
+            with self.assertRaises(archive.ArchiveFailure) as caught:
+                archive._finish_marker(marker_stage)
+            self.assertEqual(caught.exception.code, archive.EXIT_UNCERTAIN)
+
             for arguments in (
                 ["capture"], ["capture", "bogus"], ["unpack", "hub", "--archive"],
                 ["pull", "hub", "extra"], ["pull"],
