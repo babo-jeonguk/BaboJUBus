@@ -41,7 +41,7 @@ Root owns `/etc/bb/backup` and its root-owned `0640` group-readable policy files
 | `shared_profiles_file` | conditional | — | — | Required when the Hub config sets it; exact absolute path |
 | `known_hosts_file` | — | required | — | Public host pin file |
 | `profiles_file`, `ca_file` | — | optional | — | Enrolled catalog and custom CA paths; `ca_file` must match the config |
-| `max_bytes` | optional | optional | optional | Hard archive/pull bound; default `4294967296` |
+| `max_bytes` | optional | optional | optional | Hard archive/pull bound; at most `4294967296` (default `4294967296`) |
 
 Replace placeholders from the offline custodian and enrollment record:
 

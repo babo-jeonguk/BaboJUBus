@@ -460,6 +460,25 @@ class Phase1ArchiveTests(unittest.TestCase):
                     (state / "history" / f"{5:020d}.desc").read_bytes(), old_descriptor,
                 )
 
+    def test_history_publication_restart_after_crash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            history = Path(tmp) / "history"
+            history.mkdir(mode=0o700)
+            first = archive.parse_descriptor(
+                archive.format_descriptor("hub", 1, 4, "a" * 64), role="hub", step="test"
+            )
+            temp = archive._write_temp(history, first.raw, 0o600)
+            os.link(temp, history / f"{1:020d}.desc")
+            archive._save_history(history, first)
+            self.assertEqual((history / f"{1:020d}.desc").read_bytes(), first.raw)
+
+            second = archive.parse_descriptor(
+                archive.format_descriptor("hub", 2, 4, "b" * 64), role="hub", step="test"
+            )
+            archive._write_temp(history, second.raw, 0o600)
+            archive._save_history(history, second)
+            self.assertEqual((history / f"{2:020d}.desc").read_bytes(), second.raw)
+
     def test_publication_crash_boundaries(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1134,6 +1153,36 @@ class EnvironmentBackupTests(unittest.TestCase):
                 self.assertEqual(code, archive.EXIT_INVALID, output.getvalue())
                 self.assertEqual((export / "current").read_bytes(), head)
                 self.assertEqual((objects / f"{digest}.age").read_bytes(), object_before)
+
+    def test_capture_refuses_alias_inputs_without_hardlink(self):
+        self.require_age()
+        dispatcher = self.make_dispatcher_fixture()
+        dispatcher["credential"].unlink()
+        dispatcher["credential"].symlink_to(dispatcher["config"])
+        policy = self.write_policy("alias-dispatcher", {
+            "role": "dispatcher",
+            "hub_recipient": self.hub_recipient,
+            "dispatcher_recipient": self.dispatcher_recipient,
+            "config_file": str(dispatcher["config"]),
+            "known_hosts_file": str(dispatcher["known"]),
+            "profiles_file": str(dispatcher["profiles"]),
+            "ca_file": str(dispatcher["ca"]),
+        })
+        export = self.root / "alias-export" / "dispatcher"
+        (self.root / "alias-export").mkdir(mode=0o700)
+        (self.root / "alias-export").chmod(0o700)
+        export.mkdir(mode=0o755)
+        stage = self.root / "alias-stage" / "dispatcher"
+        (self.root / "alias-stage").mkdir(mode=0o700)
+        (self.root / "alias-stage").chmod(0o700)
+        stage.mkdir(mode=0o700)
+        runtime = self.root / "alias-run" / "bb-capture-dispatcher"
+        (self.root / "alias-run").mkdir(mode=0o700)
+        (self.root / "alias-run").chmod(0o700)
+        runtime.mkdir(mode=0o700)
+        code, output = self.run_capture("dispatcher", policy, export, stage, runtime)
+        self.assertEqual(code, archive.EXIT_INVALID, output)
+        self.assertFalse((export / "published").exists())
 
     def test_hostile_archive_trailing_data_and_extension_header_rejected(self):
         self.require_age()

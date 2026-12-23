@@ -638,7 +638,7 @@ def _load_policy(path: Path) -> int:
     ):
         raise _fail("policy", "invalid", EXIT_INVALID)
     max_bytes = payload.get("max_bytes", DEFAULT_MAX_BYTES)
-    if type(max_bytes) is not int or max_bytes <= 0:
+    if type(max_bytes) is not int or max_bytes <= 0 or max_bytes > DEFAULT_MAX_BYTES:
         raise _fail("policy", "invalid", EXIT_INVALID)
     return max_bytes
 
@@ -868,38 +868,33 @@ def _prepare_private_file(path: Path) -> tuple[int, int]:
 
 def _save_history(history_dir: Path, descriptor: Descriptor) -> None:
     target = history_dir / f"{descriptor.sequence:020d}.desc"
-    try:
-        os.lstat(target)
-        exists = True
-    except FileNotFoundError:
-        exists = False
-    if exists:
+
+    def verify_existing() -> None:
         existing = _read_file(
             target,
             step="publish",
             max_bytes=MAX_DESCRIPTOR_BYTES,
             missing_code=EXIT_INTEGRITY,
             missing_result="integrity",
-            nlink_one=True,
+            nlink_one=False,
         )
         if existing != descriptor.raw:
             raise _fail("publish", "integrity", EXIT_INTEGRITY)
+
+    try:
+        os.lstat(target)
+        exists = True
+    except FileNotFoundError:
+        exists = False
+    if exists:
+        verify_existing()
         return
     temp = _write_temp(history_dir, descriptor.raw, 0o600)
     try:
         try:
-            os.link(temp, target)
+            _rename_no_replace(temp, target)
         except FileExistsError:
-            existing = _read_file(
-                target,
-                step="publish",
-                max_bytes=MAX_DESCRIPTOR_BYTES,
-                missing_code=EXIT_INTEGRITY,
-                missing_result="integrity",
-                nlink_one=True,
-            )
-            if existing != descriptor.raw:
-                raise _fail("publish", "integrity", EXIT_INTEGRITY)
+            verify_existing()
         _sync_dir(history_dir)
     finally:
         try:
@@ -1071,6 +1066,73 @@ def _resolve_path(value: object, config_path: Path, step: str) -> Path:
     return _lexical(path, step)
 
 
+def _ancestor_inodes(path: Path) -> list[tuple[int, int]]:
+    current = Path(path.anchor)
+    inodes = []
+    for part in path.parts[1:]:
+        current /= part
+        try:
+            info = os.stat(current)
+        except (FileNotFoundError, NotADirectoryError, PermissionError):
+            break
+        inodes.append((info.st_dev, info.st_ino))
+    return inodes
+
+
+def _check_backup_aliases(inputs: list[tuple[str, Path]], protected_dirs: list[Path]) -> None:
+    protected = []
+    for directory in protected_dirs:
+        try:
+            info = os.stat(directory)
+        except OSError:
+            continue
+        if stat.S_ISDIR(info.st_mode):
+            protected.append((info.st_dev, info.st_ino))
+    seen: set[tuple[int, int]] = set()
+    for _label, path in inputs:
+        for ancestor in _ancestor_inodes(path):
+            if ancestor in protected:
+                raise _fail("config", "invalid", EXIT_INVALID)
+        try:
+            info = os.stat(path)
+        except (FileNotFoundError, NotADirectoryError, PermissionError):
+            continue
+        key = (info.st_dev, info.st_ino)
+        if key in seen:
+            raise _fail("config", "invalid", EXIT_INVALID)
+        seen.add(key)
+
+
+def _hub_backup_paths(
+    policy: dict, payload: dict, shared_path: Path | None
+) -> list[tuple[str, Path]]:
+    config_path = policy["config_file"]
+    hub = payload["hub"]
+    key_path = _resolve_path(hub["key_file"], config_path, "config")
+    database = _resolve_path(payload.get("database", "state.sqlite3"), config_path, "config")
+    paths = [
+        ("Hub config", config_path),
+        ("Hub live key", key_path),
+        ("Hub database", database),
+    ]
+    for suffix in ("-wal", "-shm", "-journal", ".hub.lock", ".hub-state.json"):
+        paths.append((f"Hub database{suffix}", Path(f"{database}{suffix}")))
+    if shared_path is not None:
+        paths.append(("Hub shared profiles", shared_path))
+    return paths
+
+
+def _dispatcher_backup_paths(
+    policy: dict, payload: dict, inputs: dict[str, tuple[Path, bytes]]
+) -> list[tuple[str, Path]]:
+    config_path = policy["config_file"]
+    credential = _resolve_path(payload["remote"]["credential_file"], config_path, "config")
+    paths = [("Dispatcher config", config_path), ("Dispatcher credential", credential)]
+    for name, (path, _content) in inputs.items():
+        paths.append((f"Dispatcher input {name}", path))
+    return paths
+
+
 def _load_role_policy(role: str, path: Path) -> dict:
     if role not in ROLES:
         raise _fail("args", "invalid", EXIT_INVALID)
@@ -1109,7 +1171,7 @@ def _load_role_policy(role: str, path: Path) -> dict:
     ):
         raise _fail("policy", "invalid", EXIT_INVALID)
     max_bytes = payload.get("max_bytes", DEFAULT_MAX_BYTES)
-    if type(max_bytes) is not int or max_bytes <= 0:
+    if type(max_bytes) is not int or max_bytes <= 0 or max_bytes > DEFAULT_MAX_BYTES:
         raise _fail("policy", "invalid", EXIT_INVALID)
     result = {
         "role": role,
@@ -1567,7 +1629,11 @@ def _capture_hub_preflight(
     with _at("preflight"):
         policy = _load_role_policy("hub", policy_path)
         _require_enabled_marker(window_enabled)
-        payload, _, _, _ = _validate_hub_inputs(policy, cli)
+        payload, _, shared_path, _ = _validate_hub_inputs(policy, cli)
+        _check_backup_aliases(
+            _hub_backup_paths(policy, payload, shared_path),
+            [stage_root, export_root / "published", runtime_dir],
+        )
         _validate_recipient(age_bin, policy["hub_recipient"], "preflight")
         _validate_recipient(age_bin, policy["dispatcher_recipient"], "preflight")
         if not isinstance(payload.get("database"), str):
@@ -1718,10 +1784,15 @@ def _capture_hub(
 ) -> None:
     with _at("capture"):
         policy = _load_role_policy("hub", policy_path)
-        _, config_bytes, shared_path, shared_bytes = _validate_hub_inputs(policy, cli)
+        payload, config_bytes, shared_path, shared_bytes = _validate_hub_inputs(policy, cli)
         _validate_recipient(age_bin, policy["hub_recipient"], "capture")
+        _validate_recipient(age_bin, policy["dispatcher_recipient"], "capture")
         _require_private_dir(stage_root, "capture")
         _require_private_dir(runtime_dir, "capture")
+        _check_backup_aliases(
+            _hub_backup_paths(policy, payload, shared_path),
+            [stage_root, export_root / "published", runtime_dir],
+        )
         lock = _lock_file(stage_root / "capture.lock")
         work = ciphertext = None
         try:
@@ -1876,12 +1947,19 @@ def _capture_dispatcher(
     age_bin: str,
     export_root: Path,
     stage_root: Path,
+    runtime_dir: Path,
 ) -> None:
     with _at("capture"):
         policy = _load_role_policy("dispatcher", policy_path)
-        _, config_bytes, inputs, _ = _validate_dispatcher_inputs(policy, cli)
+        payload, config_bytes, inputs, _ = _validate_dispatcher_inputs(policy, cli)
+        _validate_recipient(age_bin, policy["hub_recipient"], "capture")
         _validate_recipient(age_bin, policy["dispatcher_recipient"], "capture")
         _require_private_dir(stage_root, "capture")
+        _require_private_dir(runtime_dir, "capture")
+        _check_backup_aliases(
+            _dispatcher_backup_paths(policy, payload, inputs),
+            [stage_root, export_root / "published", runtime_dir],
+        )
         lock = _lock_file(stage_root / "capture.lock")
         ciphertext = None
         try:
@@ -1985,6 +2063,7 @@ def run_capture(
                     age_bin=age_bin,
                     export_root=export_root,
                     stage_root=stage_root,
+                    runtime_dir=runtime_dir,
                 )
     except ArchiveFailure as error:
         sys.stdout.write(_record(role, error.step, error.result))
