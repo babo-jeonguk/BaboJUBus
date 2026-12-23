@@ -183,20 +183,17 @@ class CliScenarios(unittest.TestCase):
             self.assertNotIn("hidden", str(report))
 
     def test_smtp_sender_and_local_credential_cases(self):
-        self.config.touch(mode=0o600)
-        self.config.chmod(0o600)
         worker = {"dot_email": "a@dotmail.com", "owner_email": "Sender@Example.com"}
-        smtp = {"host": "example.com", "password_env_by_sender": {"sender@example.com": "TEST_PASSWORD"}}
+        mapped = {"sender@example.com": "TEST_PASSWORD"}
         for workers, senders, env, code, exit_code in (
-            ({"dot": {}}, smtp["password_env_by_sender"], {}, "SMTP", 0),
+            ({"dot": {}}, mapped, {}, "SMTP", 0),
             ({"dot": worker}, {}, {}, "SMTP_SENDER_MISSING", 1),
-            ({"dot": worker}, smtp["password_env_by_sender"], {}, "SMTP_PASSWORD_MISSING", 1),
-            ({"dot": worker}, smtp["password_env_by_sender"], {"TEST_PASSWORD": ""}, "SMTP_PASSWORD_MISSING", 1),
-            ({"dot": worker}, smtp["password_env_by_sender"], {"TEST_PASSWORD": "secret-sentinel"}, "SMTP_PASSWORD_PRESENT", 0),
+            ({"dot": worker}, mapped, {}, "SMTP_PASSWORD_MISSING", 1),
+            ({"dot": worker}, mapped, {"TEST_PASSWORD": ""}, "SMTP_PASSWORD_MISSING", 1),
+            ({"dot": worker}, mapped, {"TEST_PASSWORD": "secret-sentinel"}, "SMTP_PASSWORD_PRESENT", 0),
         ):
             with self.subTest(code=code, supplied=tuple(env)):
-                fixture = json.dumps({"workers": workers, "smtp": {**smtp, "password_env_by_sender": senders}})
-                self.config.write_text(fixture, encoding="utf-8")
+                self.write_config(workers=workers, smtp={"host": "example.com", "password_env_by_sender": senders})
                 with patch.dict(os.environ, env, clear=True):
                     report = self.cli("doctor", "--json", exit_code=exit_code)
                 self.assertIn(code, [check["code"] for check in report["checks"]])
