@@ -1,0 +1,197 @@
+name: Phase 1 disposable deployment
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: phase1-disposable
+  cancel-in-progress: false
+
+jobs:
+  disposable:
+    name: disposable
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out reviewed revision
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install reviewed project and system tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install .
+          sudo -n apt-get update
+          sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            age iptables nginx openssh-server
+
+      - name: Record tested revision and toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "tested_sha=$(git rev-parse HEAD)"
+          uname -srmo
+          python --version
+          /usr/bin/python3 --version
+          python - <<'PY'
+          import sqlite3
+          print(f"sqlite={sqlite3.sqlite_version}")
+          PY
+          ssh -V 2>&1 | head -n 1
+          /usr/sbin/sshd -V 2>&1 | head -n 1
+          nginx -v 2>&1 | head -n 1
+          age --version
+          systemctl --version | head -n 1
+
+      - name: Check disposable runner prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          [ "$(tr -d '\n' < /proc/1/comm)" = "systemd" ]
+          [ "$(sudo -n id -u)" = "0" ]
+          PYTHON="$(command -v python)"
+          sudo -n env PATH="$PATH" "$PYTHON" - <<'PY'
+          import os
+          import sqlite3
+          import sys
+          import tempfile
+          from pathlib import Path
+          if os.geteuid() != 0:
+              raise SystemExit("root is required")
+          if sys.version_info < (3, 12):
+              raise SystemExit("Python 3.12+ is required")
+          option = getattr(sqlite3, "SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE", None)
+          if option is None or not hasattr(sqlite3.Connection, "setconfig"):
+              raise SystemExit("SQLite WAL preservation support is required")
+          with tempfile.TemporaryDirectory(prefix="bb-phase1-preflight-") as directory:
+              database = Path(directory) / "wal.sqlite3"
+              connection = sqlite3.connect(database)
+              try:
+                  if connection.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
+                      raise SystemExit("SQLite WAL mode is unavailable")
+                  connection.execute("CREATE TABLE probe (value INTEGER)")
+                  connection.execute("INSERT INTO probe VALUES (1)")
+                  connection.commit()
+                  connection.setconfig(option, True)
+              finally:
+                  connection.close()
+          PY
+
+      - name: Block external fixture traffic
+        shell: bash
+        run: |
+          set -euo pipefail
+          RUNNER_UID="$(id -u)"
+          sudo -n iptables -A OUTPUT -o lo -j ACCEPT
+          sudo -n iptables -A OUTPUT -m owner --uid-owner "$RUNNER_UID" -j ACCEPT
+          sudo -n iptables -A OUTPUT -j REJECT
+          if command -v ip6tables >/dev/null 2>&1; then
+            sudo -n ip6tables -A OUTPUT -o lo -j ACCEPT
+            sudo -n ip6tables -A OUTPUT -m owner --uid-owner "$RUNNER_UID" -j ACCEPT
+            sudo -n ip6tables -A OUTPUT -j REJECT
+          fi
+
+      - name: Run phase 1 disposable modules
+        shell: bash
+        env:
+          BB_PHASE1_DISPOSABLE: required
+        run: |
+          set -euo pipefail
+          PYTHON="$(command -v python)"
+          sudo -n env \
+            BB_PHASE1_DISPOSABLE=required \
+            GITHUB_ACTIONS=true \
+            "PATH=$PATH" \
+            "PYTHONPATH=$PWD" \
+            "$PYTHON" -B - <<'PY'
+          import os
+          import sys
+          import unittest
+
+          sys.path.insert(0, os.getcwd())
+          REQUIRED_MODULES = (
+              "tests.test_phase1_ingress",
+              "tests.test_phase1_archive",
+              "tests.test_phase1_deployment",
+          )
+          REQUIRED_DISPOSABLE_CASES = (
+              "test_hardened_identity_restarts_and_finishes_offline",
+              "test_tunnel_account_and_reconnect",
+              "test_mirror_timer_chroot_and_readonly",
+              "test_window_restores_only_previous_active_service",
+          )
+
+          class RedactedResult(unittest.TestResult):
+              def __init__(self):
+                  super().__init__()
+                  self.ran = set()
+                  self.skipped_cases = set()
+
+              def _record(self, label, test):
+                  test_id = test.id()
+                  self.ran.add(test_id)
+                  print(f"{label} {test_id}", flush=True)
+
+              def startTest(self, test):
+                  super().startTest(test)
+
+              def addSuccess(self, test):
+                  super().addSuccess(test)
+                  self._record("PASS", test)
+
+              def addFailure(self, test, err):
+                  super().addFailure(test, err)
+                  self._record("FAIL", test)
+
+              def addError(self, test, err):
+                  super().addError(test, err)
+                  self._record("ERROR", test)
+
+              def addSkip(self, test, reason):
+                  super().addSkip(test, reason)
+                  self.skipped_cases.add(test.id())
+                  self._record("SKIP", test)
+
+              def addExpectedFailure(self, test, err):
+                  super().addExpectedFailure(test, err)
+                  self._record("EXPECTED_FAILURE", test)
+
+              def addUnexpectedSuccess(self, test):
+                  super().addUnexpectedSuccess(test)
+                  self._record("UNEXPECTED_SUCCESS", test)
+
+              def addSubTest(self, test, subtest, err):
+                  if err is not None:
+                      super().addSubTest(test, subtest, err)
+                      label = "FAIL" if isinstance(err[1], test.failureException) else "ERROR"
+                      self._record(label, test)
+
+          suite = unittest.defaultTestLoader.loadTestsFromNames(REQUIRED_MODULES)
+          result = RedactedResult()
+          suite.run(result)
+          print(
+              f"tests_run={result.testsRun} failures={len(result.failures)} "
+              f"errors={len(result.errors)} skipped={len(result.skipped)}",
+              flush=True,
+          )
+          missing = [
+              name for name in REQUIRED_DISPOSABLE_CASES
+              if not any(test_id.endswith(f".Phase1DisposableTests.{name}") for test_id in result.ran)
+          ]
+          if missing:
+              print("missing required disposable cases: " + ", ".join(missing), flush=True)
+          if not result.wasSuccessful() or result.skipped_cases or missing:
+              raise SystemExit(1)
+          PY
