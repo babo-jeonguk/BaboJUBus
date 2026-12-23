@@ -1125,6 +1125,53 @@ class EnvironmentBackupTests(unittest.TestCase):
                 self.assertEqual((export / "current").read_bytes(), head)
                 self.assertEqual((objects / f"{digest}.age").read_bytes(), object_before)
 
+    def test_hostile_archive_trailing_data_and_extension_header_rejected(self):
+        self.require_age()
+        root = self.root / "hostile-archive"
+        root.mkdir(mode=0o700)
+        root.chmod(0o700)
+        out_parent = root / "out"
+        out_parent.mkdir(mode=0o700)
+        out_parent.chmod(0o700)
+
+        def encrypt(name: str, tar_bytes: bytes) -> Path:
+            target = root / f"{name}.age"
+            with target.open("wb") as handle:
+                subprocess.run(
+                    [AGE, "-r", self.hub_recipient], input=tar_bytes,
+                    stdout=handle, stderr=subprocess.DEVNULL, check=True,
+                )
+            target.chmod(0o600)
+            return target
+
+        def archive_bytes(member: str, data: bytes, fmt: int, pax=None) -> bytes:
+            buffer = io.BytesIO()
+            with tarfile.open(fileobj=buffer, mode="w", format=fmt) as tar:
+                info = tarfile.TarInfo(member)
+                info.size, info.mtime, info.mode, info.type = len(data), 0, 0o600, tarfile.REGTYPE
+                if pax is not None:
+                    info.pax_headers = pax
+                tar.addfile(info, io.BytesIO(data))
+            return buffer.getvalue()
+
+        with self.subTest(case="trailing data"):
+            encrypted = encrypt("trailing", archive_bytes(
+                "hub-config.json", b"{}", tarfile.USTAR_FORMAT,
+            ) + b"TRAILING")
+            out = out_parent / "trailing"
+            code, output = self.run_unpack("hub", encrypted, self.hub_identity, out)
+            self.assertEqual(code, archive.EXIT_INTEGRITY, output)
+            self.assertFalse(out.exists())
+
+        with self.subTest(case="pax extension header"):
+            encrypted = encrypt("pax", archive_bytes(
+                "hub-config.json", b"{}", tarfile.PAX_FORMAT, {"comment": "extension"},
+            ))
+            out = out_parent / "pax"
+            code, output = self.run_unpack("hub", encrypted, self.hub_identity, out)
+            self.assertEqual(code, archive.EXIT_INTEGRITY, output)
+            self.assertFalse(out.exists())
+
     def test_existing_hub_restore_identity_and_revocation(self):
         self.require_age()
         hub = self.make_hub_fixture(nodes=2, shared=False)
