@@ -1351,6 +1351,19 @@ class EnvironmentBackupTests(unittest.TestCase):
         self.assertFalse(temp.exists())
         self.assertEqual(list(staging.iterdir()), [])
 
+        published.chmod(0o2750)
+        staging.chmod(0o2700)
+        self.assertEqual(stat.S_IMODE(staging.stat().st_mode), 0o2700)
+        code, output = self.run_capture("hub", policy, export, stage, runtime)
+        self.assertEqual(code, archive.EXIT_OK, output)
+        self.assertEqual(stat.S_IMODE(staging.stat().st_mode), 0o700)
+        previous_head = (published / "current").read_bytes()
+        staging.chmod(0o750)
+        code, output = self.run_capture("hub", policy, export, stage, runtime)
+        self.assertEqual(code, archive.EXIT_INTEGRITY, output)
+        self.assertEqual(output, "role=hub step=capture result=integrity\n")
+        self.assertEqual((published / "current").read_bytes(), previous_head)
+
     def test_hostile_archive_trailing_data_and_extension_header_rejected(self):
         self.require_age()
         root = self.root / "hostile-archive"

@@ -414,6 +414,15 @@ def _ensure_staging_dir(published_dir: Path, *, step: str) -> Path:
         os.mkdir(staging, 0o700)
         os.chmod(staging, 0o700)
         status = os.lstat(staging)
+    # A setgid parent can leave a new staging directory at 02700 before chmod.
+    if (
+        not stat.S_ISLNK(status.st_mode)
+        and stat.S_ISDIR(status.st_mode)
+        and status.st_uid == os.geteuid()
+        and stat.S_IMODE(status.st_mode) == 0o2700
+    ):
+        os.chmod(staging, 0o700)
+        status = os.lstat(staging)
     if (
         not stat.S_ISDIR(status.st_mode)
         or stat.S_ISLNK(status.st_mode)
