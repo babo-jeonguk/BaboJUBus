@@ -4,6 +4,7 @@ Description=BaboJUBus backup capture %i
 Type=oneshot
 User=bb-hub
 Group=bb-hub
+SupplementaryGroups=bb-read-hub
 UMask=0077
 ExecStart=/usr/bin/python3 -I /usr/local/libexec/bb/archive.py capture %i
 RuntimeDirectory=bb-capture-%i

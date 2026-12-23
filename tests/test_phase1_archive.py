@@ -1252,6 +1252,17 @@ class WindowTests(unittest.TestCase):
         self.lock = self.lock_parent / "bb-ops.lock"
         self.enabled = self.root / "window-enabled"
         _write_private(self.enabled, b"v1\n")
+        self.plan_path = self.root / "plan.json"
+        self.status_script = self.root / "hub-status"
+        self.status_script.write_text(
+            f"#!{sys.executable}\n"
+            "import json, pathlib, sys\n"
+            f"plan = json.loads(pathlib.Path({str(self.plan_path)!r}).read_text())\n"
+            "print(json.dumps({'ready': bool(plan.get('ready', True))}))\n"
+            "sys.exit(int(plan.get('status_exit', 0)))\n",
+            encoding="utf-8",
+        )
+        self.status_script.chmod(0o700)
 
     def make_systemctl(self, plan: dict) -> tuple[Path, Path, Path]:
         plan_path = self.root / "plan.json"
@@ -1319,14 +1330,19 @@ class WindowTests(unittest.TestCase):
         script.chmod(0o700)
         return script, state_path, log_path
 
-    def run_window(self, verb: str, script: Path, *, stop_timeout: float = 1.0) -> tuple[int, str]:
+    def run_window(
+        self, verb: str, script: Path, *, stop_timeout: float = 3.0,
+        resume_timeout: float = 1.5,
+    ) -> tuple[int, str]:
         output = io.StringIO()
         with redirect_stdout(output):
             code = window.run_window(
                 verb, runtime_dir=self.runtime, lock_path=self.lock,
                 enabled_path=self.enabled, systemctl=str(script),
-                cgroup_root=self.root / "cgroups", stop_timeout=stop_timeout,
-                capture_timeout=2.0, resume_timeout=1.0,
+                cgroup_root=self.root / "cgroups",
+                hub_status_command=(str(self.status_script),), hub_account=None,
+                stop_timeout=stop_timeout, capture_timeout=2.0,
+                resume_timeout=resume_timeout,
             )
         return code, output.getvalue()
 
@@ -1419,30 +1435,21 @@ class WindowTests(unittest.TestCase):
         self.assertFalse((self.runtime / "owned").exists())
         self.assertFalse((self.runtime / "fence").exists())
 
-        inactive_runtime = self.root / "inactive-owned"
-        inactive_runtime.mkdir(mode=0o700)
-        _write_private(inactive_runtime / "owned", b"inactive\n")
-        _write_private(inactive_runtime / "fence", b"fence\n")
-        script, _state, log = self.make_systemctl({"hub": "inactive"})
-        output = io.StringIO()
-        with redirect_stdout(output):
-            code = window.run_window(
-                "resume-if-owned", runtime_dir=inactive_runtime, lock_path=self.lock,
-                enabled_path=self.enabled, systemctl=str(script),
-                cgroup_root=self.root / "cgroups", stop_timeout=1.0,
-                capture_timeout=2.0, resume_timeout=1.0,
-            )
-        self.assertEqual(code, window.EXIT_OK, output.getvalue())
+    def test_active_service_without_ready_fails_resume(self):
+        script, _state, log = self.make_systemctl({"hub": "active", "ready": False})
+        code, output = self.run_window("run", script, resume_timeout=1.0)
+        self.assertEqual(code, window.EXIT_UNCERTAIN, output)
+        self.assertIn("step=resume result=failed", output)
         calls = log.read_text(encoding="utf-8").splitlines()
-        self.assertNotIn("start bb-hub.service", calls)
-        self.assertFalse((inactive_runtime / "owned").exists())
-        self.assertFalse((inactive_runtime / "fence").exists())
+        self.assertIn("start bb-hub.service", calls)
+        self.assertTrue((self.runtime / "owned").exists())
+        self.assertFalse((self.runtime / "fence").exists())
 
     def test_resume_does_not_run_while_capture_is_active(self):
         script, _state, log = self.make_systemctl({
             "hub": "active", "capture_stuck": True,
         })
-        code, output = self.run_window("run", script, stop_timeout=0.15)
+        code, output = self.run_window("run", script, stop_timeout=1.0, resume_timeout=1.5)
         self.assertEqual(code, window.EXIT_UNCERTAIN, output)
         calls = log.read_text(encoding="utf-8").splitlines()
         self.assertIn("stop bb-capture@hub.service", calls)

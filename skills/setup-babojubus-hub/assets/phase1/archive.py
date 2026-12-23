@@ -1519,7 +1519,29 @@ def _preflight_database(database: Path, now: float) -> None:
             pass
 
 
-def _check_preflight_disk(path: Path, max_bytes: int) -> None:
+def _preflight_image_size(database: Path) -> int:
+    try:
+        status = os.lstat(database)
+    except OSError:
+        raise _fail("preflight", "deferred", EXIT_DEFERRED) from None
+    if not stat.S_ISREG(status.st_mode) or status.st_nlink != 1:
+        raise _fail("preflight", "deferred", EXIT_DEFERRED)
+    image = status.st_size
+    wal = Path(f"{database}-wal")
+    try:
+        wal_status = os.lstat(wal)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        raise _fail("preflight", "deferred", EXIT_DEFERRED) from None
+    else:
+        if not stat.S_ISREG(wal_status.st_mode) or wal_status.st_nlink != 1:
+            raise _fail("preflight", "deferred", EXIT_DEFERRED)
+        image += wal_status.st_size
+    return max(image, 1)
+
+
+def _check_preflight_space(path: Path, needed: int) -> None:
     try:
         stats = os.statvfs(path)
     except OSError:
@@ -1527,7 +1549,7 @@ def _check_preflight_disk(path: Path, max_bytes: int) -> None:
     free = stats.f_bavail * stats.f_frsize
     total = stats.f_blocks * stats.f_frsize
     reserve = max(FREE_SPACE_RESERVE_MIN, total // 10)
-    if free < max_bytes + reserve:
+    if free < needed + reserve:
         raise _fail("preflight", "io", EXIT_IO)
 
 
@@ -1548,18 +1570,20 @@ def _require_enabled_marker(path: Path) -> None:
 
 def _capture_hub_preflight(
     *, policy_path: Path, cli: str, age_bin: str, export_root: Path, stage_root: Path,
-    window_enabled: Path, now: float | None = None,
+    runtime_dir: Path, window_enabled: Path, now: float | None = None,
 ) -> None:
     policy = _load_role_policy("hub", policy_path)
     _require_enabled_marker(window_enabled)
     payload, _, _, _ = _validate_hub_inputs(policy, cli, "config")
     _validate_recipient_with_age(age_bin, policy["hub_recipient"], "preflight")
     _validate_recipient_with_age(age_bin, policy["dispatcher_recipient"], "preflight")
-    _check_preflight_disk(stage_root, policy["max_bytes"])
     if not isinstance(payload.get("database"), str):
         raise _fail("config", "invalid", EXIT_INVALID)
     database = _resolve_config_path_value(payload["database"], policy["config_file"], "config")
     _preflight_database(database, time.time() if now is None else now)
+    image = _preflight_image_size(database)
+    _check_preflight_space(runtime_dir, 2 * image)
+    _check_preflight_space(stage_root, image)
 
 
 def _member_total_size(members: list[tuple[str, bytes | Path]]) -> int:
@@ -1897,7 +1921,8 @@ def _capture_source(
     if instance == "hub-preflight":
         _capture_hub_preflight(
             policy_path=policy_path, cli=cli, age_bin=age_bin, export_root=export_root,
-            stage_root=stage_root, window_enabled=window_enabled, now=now,
+            stage_root=stage_root, runtime_dir=runtime_dir,
+            window_enabled=window_enabled, now=now,
         )
     elif instance == "hub":
         _capture_hub(

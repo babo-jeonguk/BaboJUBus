@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import fcntl
+import json
 import os
 from pathlib import Path
 import signal
@@ -20,11 +21,20 @@ SYSTEMCTL = "/usr/bin/systemctl"
 HUB_SERVICE = "bb-hub.service"
 PREFLIGHT_SERVICE = "bb-capture@hub-preflight.service"
 CAPTURE_SERVICE = "bb-capture@hub.service"
+HUB_STATUS_COMMAND = (
+    "/opt/bb/bin/babojubus", "--config", "/etc/bb/hub/config.json", "hub", "status",
+)
+HUB_ACCOUNT = ("bb-hub", "bb-hub", ())
 OWNED_NAME = "owned"
 FENCE_NAME = "fence"
 OWNED_ACTIVE = b"active\n"
-OWNED_INACTIVE = b"inactive\n"
 FENCE_BYTES = b"fence\n"
+# TimeoutStopSec=2min must cover one whole resume with margin.
+RESUME_BUDGET = 90.0
+# TimeoutStartSec=15min covers preflight 60 + stop/wait 60 + capture 600 + resume 90.
+PREFLIGHT_TIMEOUT = 60.0
+STOP_TIMEOUT = 30.0
+CAPTURE_TIMEOUT = 600.0
 
 EXIT_OK = 0
 EXIT_INVALID = 2
@@ -157,17 +167,64 @@ def _wait_inactive(
         time.sleep(0.05)
 
 
-def _wait_ready(systemctl: str, timeout: float) -> bool:
-    deadline = time.monotonic() + timeout
+def _status_ready(
+    command: tuple[str, ...], account: tuple[str, str, tuple[str, ...]] | None,
+    timeout: float,
+) -> bool:
+    if timeout <= 0:
+        return False
+    options: dict = {}
+    if account is not None:
+        user, group, extra_groups = account
+        options = {"user": user, "group": group, "extra_groups": list(extra_groups)}
+    try:
+        process = subprocess.Popen(
+            list(command), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, env=_env(), start_new_session=True,
+            close_fds=True, **options,
+        )
+    except (OSError, ValueError):
+        return False
+    try:
+        try:
+            output, _ = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_group(process)
+            return False
+    finally:
+        if process.poll() is None:
+            _kill_group(process)
+        if process.stdout is not None and not process.stdout.closed:
+            try:
+                process.stdout.close()
+            except OSError:
+                pass
+    if process.returncode != 0 or len(output) > 65536:
+        return False
+    try:
+        report = json.loads(output.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return False
+    return isinstance(report, dict) and report.get("ready") is True
+
+
+def _wait_ready(
+    systemctl: str, command: tuple[str, ...],
+    account: tuple[str, str, tuple[str, ...]] | None, deadline: float,
+) -> bool:
     while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
         state = _service_state(systemctl, HUB_SERVICE)
-        if state == "active":
+        if state == "failed" or state in ("inactive", "deactivating"):
+            return False
+        if state == "active" and _status_ready(command, account, min(remaining, 10.0)):
             return True
-        if state == "failed":
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             return False
-        if time.monotonic() >= deadline:
-            return False
-        time.sleep(0.05)
+        time.sleep(min(0.05, remaining))
 
 
 def _write_record(path: Path, data: bytes) -> None:
@@ -229,8 +286,6 @@ def _read_owned(runtime_dir: Path) -> str | None:
         return None
     if data == OWNED_ACTIVE:
         return "active"
-    if data == OWNED_INACTIVE:
-        return "inactive"
     return None
 
 
@@ -294,25 +349,39 @@ def _acquire_lock(lock_path: Path) -> int | None:
 def _resume_owned(
     *, runtime_dir: Path, systemctl: str, cgroup_root: Path,
     stop_timeout: float, resume_timeout: float,
+    hub_status_command: tuple[str, ...],
+    hub_account: tuple[str, str, tuple[str, ...]] | None,
 ) -> tuple[bool, bool]:
     owned_path = runtime_dir / OWNED_NAME
     if not _path_exists(owned_path):
         return True, False
-    previous = _read_owned(runtime_dir)
-    if previous is None:
+    if _read_owned(runtime_dir) is None:
         return False, True
     fence = runtime_dir / FENCE_NAME
-    _systemctl(systemctl, "stop", CAPTURE_SERVICE, timeout=stop_timeout)
-    if not _wait_inactive(systemctl, CAPTURE_SERVICE, stop_timeout, cgroup_root):
+    deadline = time.monotonic() + resume_timeout
+
+    def remaining() -> float:
+        return deadline - time.monotonic()
+
+    budget = min(stop_timeout, remaining())
+    if budget <= 0:
+        return False, True
+    _systemctl(systemctl, "stop", CAPTURE_SERVICE, timeout=budget)
+    budget = remaining()
+    if budget <= 0 or not _wait_inactive(systemctl, CAPTURE_SERVICE, budget, cgroup_root):
         return False, True
     if _path_exists(fence) and not _remove_record(fence):
         return False, True
-    if previous == "active":
-        returncode, _, timed_out = _systemctl(
-            systemctl, "start", HUB_SERVICE, timeout=resume_timeout,
-        )
-        if timed_out or returncode != 0 or not _wait_ready(systemctl, resume_timeout):
-            return False, True
+    budget = min(stop_timeout, remaining())
+    if budget <= 0:
+        return False, True
+    returncode, _, timed_out = _systemctl(
+        systemctl, "start", HUB_SERVICE, timeout=budget,
+    )
+    if timed_out or returncode != 0 or not _wait_ready(
+        systemctl, hub_status_command, hub_account, deadline,
+    ):
+        return False, True
     if not _remove_record(owned_path):
         return False, True
     return True, True
@@ -320,6 +389,8 @@ def _resume_owned(
 
 def _run_when_owned(
     *, runtime_dir: Path, enabled_path: Path, systemctl: str, cgroup_root: Path,
+    hub_status_command: tuple[str, ...],
+    hub_account: tuple[str, str, tuple[str, ...]] | None,
     stop_timeout: float, preflight_timeout: float, capture_timeout: float,
     resume_timeout: float,
 ) -> int:
@@ -384,6 +455,7 @@ def _run_when_owned(
             _resume_owned(
                 runtime_dir=runtime_dir, systemctl=systemctl, cgroup_root=cgroup_root,
                 stop_timeout=stop_timeout, resume_timeout=resume_timeout,
+                hub_status_command=hub_status_command, hub_account=hub_account,
             )
         except Exception:
             pass
@@ -391,6 +463,7 @@ def _run_when_owned(
     resumed, owned = _resume_owned(
         runtime_dir=runtime_dir, systemctl=systemctl, cgroup_root=cgroup_root,
         stop_timeout=stop_timeout, resume_timeout=resume_timeout,
+        hub_status_command=hub_status_command, hub_account=hub_account,
     )
     if not resumed:
         _record("resume", "failed")
@@ -403,9 +476,11 @@ def _run_when_owned(
 def run_window(
     verb: str, *, runtime_dir: Path = RUNTIME_DIR, lock_path: Path = LOCK_PATH,
     enabled_path: Path = ENABLED_PATH, systemctl: str = SYSTEMCTL,
-    cgroup_root: Path = CGROUP_ROOT, stop_timeout: float = 30.0,
-    preflight_timeout: float = 60.0, capture_timeout: float = 600.0,
-    resume_timeout: float = 60.0,
+    cgroup_root: Path = CGROUP_ROOT,
+    hub_status_command: tuple[str, ...] = HUB_STATUS_COMMAND,
+    hub_account: tuple[str, str, tuple[str, ...]] | None = HUB_ACCOUNT,
+    stop_timeout: float = STOP_TIMEOUT, preflight_timeout: float = PREFLIGHT_TIMEOUT,
+    capture_timeout: float = CAPTURE_TIMEOUT, resume_timeout: float = RESUME_BUDGET,
 ) -> int:
     if verb not in ("run", "resume-if-owned"):
         _record("args", "invalid")
@@ -432,12 +507,14 @@ def run_window(
             resumed, _ = _resume_owned(
                 runtime_dir=runtime_dir, systemctl=systemctl, cgroup_root=cgroup_root,
                 stop_timeout=stop_timeout, resume_timeout=resume_timeout,
+                hub_status_command=hub_status_command, hub_account=hub_account,
             )
             _record("resume", "ok" if resumed else "failed")
             return EXIT_OK if resumed else EXIT_UNCERTAIN
         return _run_when_owned(
             runtime_dir=runtime_dir, enabled_path=enabled_path, systemctl=systemctl,
-            cgroup_root=cgroup_root, stop_timeout=stop_timeout,
+            cgroup_root=cgroup_root, hub_status_command=hub_status_command,
+            hub_account=hub_account, stop_timeout=stop_timeout,
             preflight_timeout=preflight_timeout, capture_timeout=capture_timeout,
             resume_timeout=resume_timeout,
         )
