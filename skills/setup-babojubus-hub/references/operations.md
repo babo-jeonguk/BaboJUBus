@@ -33,7 +33,7 @@ By default give each node its own `sshd` instance so its live transports can be 
 
 ### Revoke a node
 
-Record the node ID and generation, then deny both layers under the same operator change lock:
+Record the node ID and generation, then deny both layers under the [manual change lock](recovery.md#manual-changes-and-the-operation-lock):
 
 1. **SSH** — remove `bb-tun-a`'s authorized-key lines, including pending replacements. Removing the key alone leaves an established tunnel open. Stop A's own `sshd` instance (or, on a qualified shared instance, terminate all A sessions and its monitor using verified sshd/session/cgroup records). Confirm A's forward no longer connects and reauthentication fails. Do not stop the global daemon, match arbitrary UIDs or affect B.
 2. **Hub** — in the same change freeze run `"$cli" --config "$config" hub revoke "$node"` as `bb-hub` with the original config, inspect `hub nodes` for `revoked` and invalidated rotations, and confirm the old A bearer is denied even through an independently authorized path. Preserve B's access and A's accepted work. Record the revocation privately; replace a lost key with a fresh key and same-node rotation, and never un-revoke a stolen credential.

@@ -26,15 +26,24 @@ Review claims, outstanding notices and retention due at first open. Reconcile la
 
 ## Encrypted environment backups
 
-This kit owns the age-encrypted backup archives for the Hub and Dispatcher environments and their read-only mirror transfer. Routine capture and pull processes never receive a private age identity or recovery key. Keep recovery identities off the Hub, Dispatcher and mirror, on offline media in separate custody.
+The Hub, Dispatcher and mirror are separate machines. Install only the role's own policy, directories, units and timer on each host. Routine capture and pull never receive a private age identity or recovery key; keep recovery identities offline in separate custody.
 
 ### Policy files and recipients
 
-Root owns `/etc/bb/backup` and the root-owned `0600` policy files. The capture, service, mirror and node identities must not be able to write them. Use two distinct native age X25519 public recipients, `hub_recipient` and `dispatcher_recipient`, recorded as one lowercase `age1...` token each; missing, malformed or equal recipients fail before any capture. The role selects the one recipient used for `age -r`; no routine script accepts an identity, plugin, SSH recipient or extra age flag. The Hub also records its expected ID/origin so a wrong backup or restore check stops publication.
+Root owns `/etc/bb/backup` and its root-owned `0600` policy files; capture, service, mirror and node identities cannot write them. Both policies carry the same two distinct lowercase native age X25519 public recipients. Missing, malformed or equal recipients fail before capture. The role selects one recipient for `age -r`; no routine script accepts an identity, plugin, SSH recipient or extra age flag.
 
-Set the policy fields to the enrolled absolute paths. `shared_profiles_file` must be present when the Hub config configures it, and omitted otherwise. For the Dispatcher, `ca_file` must match a configured custom CA and `profiles_file` records the enrolled catalog path, including a nonstandard one; `known_hosts_file` is always required. Both policies carry the same validated recipient pair.
+| Field | Hub | Dispatcher | Mirror | Rule |
+| --- | --- | --- | --- | --- |
+| `role` | required | required | required | Exact `hub`, `dispatcher` or `mirror` |
+| `hub_recipient`, `dispatcher_recipient` | required | required | — | Distinct lowercase `age1...` public keys |
+| `config_file` | required | required | — | Enrolled absolute config path |
+| `expected_hub_id`, `expected_origin` | required | — | — | Independently recorded identity; origin is compared as an exact string |
+| `shared_profiles_file` | conditional | — | — | Required when the Hub config sets it; exact absolute path |
+| `known_hosts_file` | — | required | — | Public host pin file |
+| `profiles_file`, `ca_file` | — | optional | — | Enrolled catalog and custom CA paths; `ca_file` must match the config |
+| `max_bytes` | optional | optional | optional | Hard archive/pull bound; default `4294967296` |
 
-The policy examples below use placeholders; replace them from the offline custodian and enrollment record:
+Replace placeholders from the offline custodian and enrollment record:
 
 ```json
 {
@@ -67,11 +76,11 @@ The policy examples below use placeholders; replace them from the offline custod
 }
 ```
 
-Capture validates the original config path and role with the installed CLI's `doctor --json` as its owner. Missing credentials are not injected to obtain exit zero: on a credential-free capture, only `SMTP_PASSWORD_MISSING` is permitted when every configured SMTP sender has a valid password-variable mapping. Any other doctor failure, wrong mode/owner/mode bits or missing artifact blocks capture. Config-derived optional paths must equal the policy paths. Dispatcher capture reads only the approved files and refuses credential files, private keys, symlinks and special files.
+Capture validates the original config path and role with `doctor --json` as its owner. Provider credentials are not injected: on a credential-free capture only `SMTP_PASSWORD_MISSING` is allowed, and only when every SMTP sender has a valid password-variable mapping. Other doctor failures, wrong mode/owner/mode bits or missing artifacts block capture. Dispatcher capture reads only approved files and rejects credential files, private keys, symlinks and special files.
 
 ### Choose two recipients and escrow keys
 
-On an offline recovery system generate two unrelated native age identities and store them in separate protected custody, for example:
+On an offline recovery system generate unrelated Hub and Dispatcher age identities:
 
 ```sh
 umask 077
@@ -79,68 +88,119 @@ age-keygen -o /secure/offline/hub-identity.txt
 age-keygen -o /secure/offline/dispatcher-identity.txt
 ```
 
-Copy only each printed public `age1...` key into the root-owned policies. Keep the private identity files offline, separate from the Hub live store key escrow and from each other. A Dispatcher identity cannot open a Hub archive and vice versa, and a mirror holds neither.
+Copy only each printed public `age1...` key into the policies. Keep the private identities offline and separate from each other and from the Hub live store key escrow. One role cannot open the other role's archive; the mirror holds neither.
 
-The Hub live store key (`hub.key_file`, 32 bytes, owner-only `0600` under the service identity) is a third secret. Keep its online copy for the running service and a separately protected offline escrow for every key generation. It never enters an archive, age identity file or mirror. A Hub restore additionally requires the matching live key; the age identity alone decrypts the wrapper, configuration, catalog and snapshot manifest but cannot authenticate or open the encrypted records. For the Dispatcher, the archive restores settings, pins, catalog and public CA only; no node bearer, private tunnel key, agent or home is archived. Provision a fresh tunnel key, server rotation or replacement credential separately, and re-provide transport-specific secrets.
+The Hub live store key (`hub.key_file`, 32 bytes, `0600` under the service identity) is a third secret. Keep its online copy and a separately protected offline escrow for every key generation. It never enters an archive, identity file or mirror. Hub restore needs the matching live key in addition to the age identity; the identity alone decrypts the wrapper, config, catalog and manifest but cannot authenticate or open encrypted records. A Dispatcher archive restores settings, pins, catalog and public CA only. Provision fresh tunnel and node credentials, rotations and transport secrets separately; no node bearer, private tunnel key, agent or home is archived.
 
-### First-time initialization and timers
+### Install on the Hub host
 
-From the installed `setup-babojubus-hub` skill directory set `kit="$PWD"`. Root creates the fixed export and scratch trees with the writer's restricted read group:
-
-```sh
-install -d -m 0755 -o root -g root /srv/bb-export/hub /srv/bb-export/dispatcher
-install -d -m 0700 -o bb-hub -g bb-hub /srv/bb-stage/hub
-install -d -m 0700 -o <dispatcher-user> -g <dispatcher-group> /srv/bb-stage/dispatcher
-install -d -m 2750 -o bb-hub -g bb-read-hub /srv/bb-export/hub/published /srv/bb-export/hub/published/objects
-install -d -m 2750 -o <dispatcher-user> -g bb-read-dispatcher /srv/bb-export/dispatcher/published /srv/bb-export/dispatcher/published/objects
-```
-
-Grant each capture writer membership in its own `bb-read-<role>` group (for example with a root-installed capture drop-in `SupplementaryGroups=bb-read-hub` or the dispatcher equivalent); never add mirror or tunnel identities to that group. The first successful Hub capture writes sequence `00000000000000000001` and creates the protected initialized marker `/srv/bb-stage/hub/initialized` outside the jail; the first Dispatcher capture does the same in `/srv/bb-stage/dispatcher/initialized`. Later captures increment the existing head. Do not delete or reset a corrupt or missing head after initialization: capture refuses to reinitialize it. Keep old objects for operator-approved retention.
-
-Initialize each mirror store explicitly with its empty-state marker; pull does not treat an uninitialized missing head as empty:
+Set `kit` to the installed `setup-babojubus-hub` skill directory. Install the Hub policy, shared helper scripts, units and only the Hub timer:
 
 ```sh
-install -d -m 0700 -o bb-mirror -g bb-mirror \
-  /var/lib/bb-mirror/hub /var/lib/bb-mirror/hub/objects /var/lib/bb-mirror/hub/history \
-  /var/lib/bb-mirror/dispatcher /var/lib/bb-mirror/dispatcher/objects /var/lib/bb-mirror/dispatcher/history
-printf 'v1\n' > /var/lib/bb-mirror/hub/empty
-printf 'v1\n' > /var/lib/bb-mirror/dispatcher/empty
-chown bb-mirror:bb-mirror /var/lib/bb-mirror/hub/empty /var/lib/bb-mirror/dispatcher/empty
-chmod 0600 /var/lib/bb-mirror/hub/empty /var/lib/bb-mirror/dispatcher/empty
-```
-
-Install the fixed units and helper scripts root-owned. The Dispatcher drop-in is rendered with the enrolled non-root user/group and only the approved inputs visible read-only at their original absolute names, with traversable ancestors and an effective-UID-owned `0700` immediate parent; never bind the credential, agent socket or whole home. The preflight drop-in removes all writable paths. Chroot and Match directives from `export.sshd.conf` require the root provisioning lane; do not copy them into an unprivileged test.
-
-```sh
+groupadd --system bb-read-hub
+useradd --system --no-create-home --shell /usr/sbin/nologin bb-fetch-hub
+usermod -a -G bb-read-hub bb-fetch-hub
+install -d -m 0755 -o root -g root /etc/ssh/bb-authorized
+install -m 0644 -o root -g root /secure/keys/fetch-hub.pub /etc/ssh/bb-authorized/bb-fetch-hub
 install -d -m 0755 -o root -g root /usr/local/libexec/bb /etc/bb/backup
+install -m 0600 -o root -g root <rendered-hub-policy> /etc/bb/backup/hub.json
+install -m 0644 -o root -g root <rendered-export-sshd-hub> /etc/ssh/bb-export-hub.conf
 install -m 0755 -o root -g root "$kit/assets/phase1/archive.py" /usr/local/libexec/bb/archive.py
 install -m 0755 -o root -g root "$kit/assets/phase1/window" /usr/local/libexec/bb/window
 install -m 0644 -o root -g root "$kit/assets/phase1/hub-window.service" /etc/systemd/system/bb-hub-window.service
 install -m 0644 -o root -g root "$kit/assets/phase1/hub-window.timer" /etc/systemd/system/bb-hub-window.timer
 install -m 0644 -o root -g root "$kit/assets/phase1/capture@.service" /etc/systemd/system/bb-capture@.service
-install -m 0644 -o root -g root "$kit/assets/phase1/dispatcher-capture.timer" /etc/systemd/system/bb-capture@dispatcher.timer
-install -m 0644 -o root -g root "$kit/assets/phase1/mirror@.service" /etc/systemd/system/bb-mirror@.service
-install -m 0644 -o root -g root "$kit/assets/phase1/mirror@.timer" /etc/systemd/system/bb-mirror@.timer
-install -d -m 0755 -o root -g root /etc/systemd/system/bb-capture@hub-preflight.service.d /etc/systemd/system/bb-capture@dispatcher.service.d
+install -d -m 0755 -o root -g root /etc/systemd/system/bb-capture@hub-preflight.service.d
 install -m 0644 -o root -g root "$kit/assets/phase1/capture@hub-preflight.conf" /etc/systemd/system/bb-capture@hub-preflight.service.d/override.conf
-install -m 0644 -o root -g root "$kit/assets/phase1/capture@dispatcher.conf" /etc/systemd/system/bb-capture@dispatcher.service.d/override.conf
+install -d -m 0755 -o root -g root /srv/bb-export/hub
+install -d -m 0700 -o bb-hub -g bb-hub /srv/bb-stage/hub
+install -d -m 2750 -o bb-hub -g bb-read-hub /srv/bb-export/hub/published /srv/bb-export/hub/published/objects
 ```
 
-Create `/etc/bb/backup/window-enabled` only after enrollment and recipient/tool/disk checks pass. Then reload systemd and enable only the fixed timers; enabling a timer schedules work, not a successful backup:
+Only `bb-hub` and `bb-fetch-hub` belong to `bb-read-hub`; tunnel, node and mirror identities do not. The base capture unit runs as `bb-hub` with supplementary group `bb-read-hub`. Render `assets/phase1/export.sshd.conf` for `bb-fetch-hub` and `/srv/bb-export/hub`, include it in the dedicated export listener and verify `sshd -t` plus effective `sshd -T` policy before reload; authorized keys are root-owned and not writable by the fetch account. The preflight drop-in removes all writable paths. Create `/etc/bb/backup/window-enabled` only after checks pass:
 
 ```sh
 install -m 0600 -o root -g root /dev/null /etc/bb/backup/window-enabled
 systemctl daemon-reload
-systemctl enable --now bb-hub-window.timer bb-capture@dispatcher.timer bb-mirror@hub.timer bb-mirror@dispatcher.timer
+systemctl enable --now bb-hub-window.timer
 systemctl start bb-hub-window.service
+```
+
+The window runs preflight first, then stops the Hub, runs capture, restores only the previously active Hub and waits for real `hub status` readiness. The first successful capture writes sequence `00000000000000000001` and `/srv/bb-stage/hub/initialized`. Do not reset a missing or corrupt initialized head; keep old objects for approved retention.
+
+### Install on the Dispatcher host
+
+Install only the Dispatcher policy, helper script, capture unit, timer and rendered drop-in:
+
+```sh
+groupadd --system bb-read-dispatcher
+useradd --system --no-create-home --shell /usr/sbin/nologin bb-fetch-dispatcher
+usermod -a -G bb-read-dispatcher bb-fetch-dispatcher
+install -d -m 0755 -o root -g root /etc/ssh/bb-authorized
+install -m 0644 -o root -g root /secure/keys/fetch-dispatcher.pub /etc/ssh/bb-authorized/bb-fetch-dispatcher
+install -d -m 0755 -o root -g root /usr/local/libexec/bb /etc/bb/backup
+install -m 0600 -o root -g root <rendered-dispatcher-policy> /etc/bb/backup/dispatcher.json
+install -m 0644 -o root -g root <rendered-export-sshd-dispatcher> /etc/ssh/bb-export-dispatcher.conf
+install -m 0755 -o root -g root "$kit/assets/phase1/archive.py" /usr/local/libexec/bb/archive.py
+install -m 0644 -o root -g root "$kit/assets/phase1/capture@.service" /etc/systemd/system/bb-capture@.service
+install -m 0644 -o root -g root "$kit/assets/phase1/dispatcher-capture.timer" /etc/systemd/system/bb-capture@dispatcher.timer
+install -d -m 0755 -o root -g root /etc/systemd/system/bb-capture@dispatcher.service.d
+install -m 0644 -o root -g root "$kit/assets/phase1/capture@dispatcher.conf" /etc/systemd/system/bb-capture@dispatcher.service.d/override.conf
+install -d -m 0755 -o root -g root /srv/bb-export/dispatcher
+install -d -m 0700 -o <dispatcher-user> -g <dispatcher-group> /srv/bb-stage/dispatcher
+install -d -m 2750 -o <dispatcher-user> -g bb-read-dispatcher /srv/bb-export/dispatcher/published /srv/bb-export/dispatcher/published/objects
+```
+
+Only the Dispatcher capture user and `bb-fetch-dispatcher` belong to `bb-read-dispatcher`; tunnel, node and mirror identities do not. Render `/etc/ssh/bb-export-dispatcher.conf` from `assets/phase1/export.sshd.conf` for `bb-fetch-dispatcher`, jail `/srv/bb-export/dispatcher` and the Dispatcher user, then include it in the dedicated export listener and verify `sshd -t` and effective `sshd -T`. Render `capture@dispatcher.conf` with the enrolled user/group, uid/gid and approved absolute input paths. It replaces the read group with `bb-read-dispatcher`; `ProtectHome=tmpfs` plus the private `TemporaryFileSystem` parent and read-only binds expose only the approved inputs. Never bind the credential, agent socket or whole home. Enable and initialize:
+
+```sh
+systemctl daemon-reload
+systemctl enable --now bb-capture@dispatcher.timer
 systemctl start bb-capture@dispatcher.service
 ```
 
-The explicit first starts initialize the export sequences and let the operator observe the first success. The scheduled window stops the Hub, runs preflight and capture, restores only the previously active Hub and waits for readiness; capture starts no second Hub writer. Keep old verified objects and independent receipts of generation/digest; never prune automatically.
+The first successful run writes sequence `00000000000000000001` and `/srv/bb-stage/dispatcher/initialized`.
+
+### Install on the mirror host
+
+Render `assets/phase1/mirror.ssh_config` by replacing only the source hostnames and ports; pin each source host key from an independent channel, writing `bb-export-hub <pinned-host-key>` to `hub.known_hosts` and `bb-export-dispatcher <pinned-host-key>` to `dispatcher.known_hosts`. Put only each mirror public key in the matching source's root-owned authorized-key file. Install the mirror policy, helper script, units and both mirror timers. Initialize each role store explicitly with its empty-state marker; pull never treats an uninitialized head as empty.
+
+```sh
+useradd --system --no-create-home --shell /usr/sbin/nologin bb-mirror
+install -d -m 0750 -o root -g bb-mirror /etc/bb/mirror
+install -m 0600 -o bb-mirror -g bb-mirror /secure/keys/mirror-hub.key /etc/bb/mirror/hub.key
+install -m 0600 -o bb-mirror -g bb-mirror /secure/keys/mirror-dispatcher.key /etc/bb/mirror/dispatcher.key
+install -m 0644 -o root -g root <rendered-known-hosts-hub> /etc/bb/mirror/hub.known_hosts
+install -m 0644 -o root -g root <rendered-known-hosts-dispatcher> /etc/bb/mirror/dispatcher.known_hosts
+install -m 0644 -o root -g root <rendered-mirror-ssh-config> /etc/bb/mirror/ssh_config
+install -d -m 0755 -o root -g root /usr/local/libexec/bb /etc/bb/backup
+install -m 0600 -o root -g root <rendered-mirror-policy> /etc/bb/backup/mirror.json
+install -m 0755 -o root -g root "$kit/assets/phase1/archive.py" /usr/local/libexec/bb/archive.py
+install -m 0644 -o root -g root "$kit/assets/phase1/mirror@.service" /etc/systemd/system/bb-mirror@.service
+install -m 0644 -o root -g root "$kit/assets/phase1/mirror@.timer" /etc/systemd/system/bb-mirror@.timer
+install -d -m 0700 -o bb-mirror -g bb-mirror /var/lib/bb-mirror/hub /var/lib/bb-mirror/hub/objects /var/lib/bb-mirror/hub/history /var/lib/bb-mirror/dispatcher /var/lib/bb-mirror/dispatcher/objects /var/lib/bb-mirror/dispatcher/history
+printf 'v1\n' > /var/lib/bb-mirror/hub/empty
+printf 'v1\n' > /var/lib/bb-mirror/dispatcher/empty
+chown bb-mirror:bb-mirror /var/lib/bb-mirror/hub/empty /var/lib/bb-mirror/dispatcher/empty
+chmod 0600 /var/lib/bb-mirror/hub/empty /var/lib/bb-mirror/dispatcher/empty
+systemctl daemon-reload
+systemctl enable --now bb-mirror@hub.timer bb-mirror@dispatcher.timer
+```
+
+### Manual changes and the operation lock
+
+All sanctioned local mutators, including manual backup, revoke, upgrade and retirement, serialize with the stable root lock and refuse while a window owns the Hub:
+
+```sh
+test ! -e /run/bb-window/owned || { echo "backup window owns the Hub" >&2; exit 1; }
+flock -n /run/lock/bb-ops.lock <operator-command>
+```
+
+Keep the lock descriptor open for the whole command; do not remove the lock file between jobs.
 
 ### Unpack and restore
 
-Run unpack only on an offline or isolated recovery principal with the exact role identity in private `0600` custody. `--out` must be a new path; on success the recovered directory is published atomically, and on failure nothing is published.
+Run unpack only on an offline or isolated recovery principal with the exact role identity in private `0600` custody. `--out` must be new; success publishes atomically and failure publishes nothing.
 
 ```sh
 python3 -I /usr/local/libexec/bb/archive.py unpack hub \
@@ -149,21 +209,23 @@ python3 -I /usr/local/libexec/bb/archive.py unpack dispatcher \
   --archive /secure/recovery/dispatcher-object.age --identity /secure/offline/dispatcher-identity.txt --out "$recovered_dispatcher"
 ```
 
-Check independent recorded role, generation and digest first; wrong role, wrong identity, modified/truncated ciphertext and unexpected/duplicate/link/extension tar members fail closed. Inspect the member set: Hub contains `snapshot/hub.sqlite3`, `snapshot/manifest.json`, `hub-config.json` and `shared-profiles.json` only when configured; Dispatcher contains `node-config.json`, `ssh-known-hosts`, optional `profiles.json` and `node-ca.pem` only when configured. Config, profile, pin and certificate files are validated as public data.
+Check independent recorded role, generation and digest first. Wrong role or identity, modified ciphertext and unexpected, duplicate, link or extension members fail closed. Hub members are `snapshot/hub.sqlite3`, `snapshot/manifest.json`, `hub-config.json` and `shared-profiles.json` only when configured. Dispatcher members are `node-config.json`, `ssh-known-hosts`, optional `profiles.json` and `node-ca.pem` only when configured. Public metadata, pins and certificates are validated as public data.
 
-For a Hub, compare the raw `hub-config.json` with the saved digest privately, keep the exact semantic config binding (mode, workers, SMTP mapping, OAuth, lease, retention, origin), point only isolated database/key/listener paths at the disposable copy, and provide the separate matching live store key as the isolated owner (`0600`). Confirm no alias to the production database, stage, snapshot or lock. Check-only validates a temporary copy and creates no stage or config output:
+For a Hub, compare `hub-config.json` with the saved digest privately and keep the exact semantic binding (mode, workers, SMTP mapping, OAuth, lease, retention, origin). Point only isolated database/key/listener paths at the disposable copy and provide the separate matching live store key as the isolated owner (`0600`). Confirm no alias to the live database, stage, snapshot or lock. Check-only creates no stage or config output:
 
 ```sh
 babojubus --config "$isolated_config" hub restore --from "$recovered_hub/snapshot" --stage "$isolated_stage_check" --expected-hub-id "$hub_id" --expected-origin "$origin" --check-only
 ```
 
-Then check with known post-snapshot revocations from the independent ledger, first with `--check-only`, then without it to create the staged `hub.sqlite3` and `maintenance.json` in a new sibling path. Inspect the receipt, node states/generations and retained node access. Wrong live key, wrong Hub ID/origin, corrupt manifest or existing unknown output fails closed and leaves live and snapshot data unchanged.
+Then stage with known post-snapshot revocations from the independent ledger, using one `--revoke-node` option per recorded node into a new sibling path:
 
 ```sh
-babojubus --config "$isolated_config" hub restore --from "$recovered_hub/snapshot" --stage "$isolated_stage" --expected-hub-id "$hub_id" --expected-origin "$origin" --revoke-node "$node_a" --revoke-node "$node_a"
+babojubus --config "$isolated_config" hub restore --from "$recovered_hub/snapshot" --stage "$isolated_stage" --expected-hub-id "$hub_id" --expected-origin "$origin" --revoke-node "$node_a"
 ```
 
-Reconcile notifications, accepted work, pending invitations and rotations after the snapshot before activation. A node revoked after the snapshot is not resurrected by restoring the archive: apply every recorded revocation, check the result, and keep unresolved access fenced rather than granting blanket trust. For a Dispatcher, restore only the validated config, pin and public CA at their verified paths, keep the original config path binding, provision a fresh dedicated SSH key and server rotation, reclaim/rotate the same node credential through the operator path, and revalidate profiles and transport secrets. Run `doctor` and `remote status`; a copied archive is not an impersonation kit. Never start a service or sender during unpack or staging.
+Inspect `maintenance.json`, node states/generations and retained node access. Wrong live key, wrong Hub ID/origin, corrupt manifest or existing unknown output fails closed and leaves live and snapshot data unchanged. Reconcile notifications, accepted work, pending invitations and rotations after the snapshot before activation; never resurrect a revoked node, apply every recorded revocation and keep unresolved access fenced.
+
+For a Dispatcher, restore only the validated config, pin and public CA at their verified paths, keep the original config path binding, provision a fresh dedicated SSH key and server rotation, then reclaim or rotate the same node credential through the operator path. Revalidate profiles and transport secrets, run `doctor` and `remote status`, and never start a service or sender during unpack or staging. A copied archive is not an impersonation kit.
 
 #### What a ciphertext checksum proves
 
