@@ -277,18 +277,30 @@ def _wait_ready(
 
 
 def _write_record(path: Path, data: bytes) -> None:
+    temp = path.parent / f".{path.name}.tmp"
     try:
         descriptor = os.open(
-            path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW | _CLOEXEC, 0o600,
+            temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _NOFOLLOW | _CLOEXEC, 0o600,
         )
         try:
             os.fchmod(descriptor, 0o600)
-            os.write(descriptor, data)
+            offset = 0
+            while offset < len(data):
+                written = os.write(descriptor, data[offset:])
+                if written <= 0:
+                    raise OSError("short write")
+                offset += written
             os.fsync(descriptor)
         finally:
             os.close(descriptor)
+        # run_window holds the exclusive lock and has checked both names are absent.
+        os.rename(temp, path)
         _sync_dir(path.parent)
     except OSError:
+        try:
+            os.unlink(temp)
+        except OSError:
+            pass
         raise _fail("state", "io", EXIT_IO) from None
 
 

@@ -1577,6 +1577,26 @@ class WindowTests(unittest.TestCase):
                 self.assertFalse((self.runtime / window.OWNED_NAME).exists())
                 self.assertFalse((self.runtime / window.FENCE_NAME).exists())
 
+    def test_killed_record_write_leaves_no_record_and_next_runs_succeed(self):
+        script, _state, _log = self.make_systemctl({"hub": "active"})
+
+        class Killed(BaseException):
+            pass
+
+        with mock.patch.object(window.os, "fsync", side_effect=Killed()):
+            with self.assertRaises(Killed):
+                self.run_window("run", script)
+        self.assertFalse((self.runtime / window.OWNED_NAME).exists())
+        self.assertFalse((self.runtime / window.FENCE_NAME).exists())
+        code, output = self.run_window("resume-if-owned", script)
+        self.assertEqual(code, window.EXIT_OK, output)
+        self.assertIn("step=resume result=ok", output)
+        code, output = self.run_window("run", script)
+        self.assertEqual(code, window.EXIT_OK, output)
+        self.assertIn("step=capture result=ok", output)
+        self.assertFalse((self.runtime / window.OWNED_NAME).exists())
+        self.assertFalse((self.runtime / window.FENCE_NAME).exists())
+
     def test_resume_does_not_run_while_capture_is_active(self):
         script, _state, log = self.make_systemctl({
             "hub": "active", "capture_stuck": True,
