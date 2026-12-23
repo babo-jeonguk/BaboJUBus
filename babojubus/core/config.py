@@ -317,6 +317,7 @@ class RemoteSettings(BaseModel):
     origin: str
     ca_file: str | None = None
     credential_file: str
+    default_worker: str | None = None
 
     @field_validator("origin")
     @classmethod
@@ -336,6 +337,11 @@ class RemoteSettings(BaseModel):
         if not value.strip() or "\x00" in value:
             raise ValueError("Remote credential_file must be a non-blank path without NUL characters.")
         return value
+
+    @field_validator("default_worker")
+    @classmethod
+    def validate_default_worker(cls, value: str | None) -> str | None:
+        return None if value is None else identifier(value)
 
 
 class Config(BaseModel):

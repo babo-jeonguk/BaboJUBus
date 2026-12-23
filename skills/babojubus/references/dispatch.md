@@ -1,6 +1,6 @@
 # Submit a prepared batch
 
-Confirm [bindings](bindings.md) and [review scope](prepare.md). Choose a fresh non-sensitive batch ID and keep the same interface and queue throughout.
+Set `$worker` to the ID from [bindings](bindings.md) and confirm [review scope](prepare.md). Choose a fresh non-sensitive batch ID and keep the same interface and queue throughout.
 
 - `auto` uses configured SMTP, otherwise MCP Events. Select `smtp` or `events` to require a specific transport. There is no failover after an attempt.
 - `none` suppresses only the initial notice. Submission still shares the task.

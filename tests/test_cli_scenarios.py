@@ -20,8 +20,9 @@ from babojubus.notify import _notifications
 from babojubus.__main__ import dispatch, main
 from babojubus.storage._storage import _Store
 from babojubus.notify._subscriptions import EventSubscriptions
-from babojubus.core.config import Config
+from babojubus.core.config import MAX_CONFIG_BYTES, Config
 from babojubus.dispatch.dispatcher import Dispatcher
+from babojubus.dispatch.remote import _persist_credential
 from babojubus.notify.doorbell import Doorbell
 from babojubus.prepare.manifest import MAX_TASK_BYTES
 from babojubus.core.model_catalog import parse_model_catalog
@@ -132,14 +133,14 @@ class CliScenarios(unittest.TestCase):
         for path, mode, code in [(self.config, 0o644, "CONFIG_PERMISSIONS"),
                                  (self.root, 0o755, "DIRECTORY_PERMISSIONS")]:
             path.chmod(mode)
-            with patch("babojubus.doctor.Config.load", side_effect=AssertionError):
+            with patch("babojubus.doctor.Config.load_verified", side_effect=AssertionError):
                 report = self.cli("doctor", "--json", exit_code=1)
             self.assertIn({"code": code, "status": "failed"}, report["checks"])
             self.assertEqual(report["workers"], [])
             self.assertEqual(report["oauth_workers"], [])
             path.chmod(0o600 if path == self.config else 0o700)
         with patch("babojubus.doctor.os.geteuid", return_value=os.geteuid() + 1), \
-                patch("babojubus.doctor.Config.load", side_effect=AssertionError):
+                patch("babojubus.doctor.Config.load_verified", side_effect=AssertionError):
             report = self.cli("doctor", "--json", exit_code=1)
             self.assertEqual(report["workers"], [])
             self.assertEqual([c["status"] for c in report["checks"]], ["failed", "failed"])
@@ -158,8 +159,8 @@ class CliScenarios(unittest.TestCase):
             ({"dot": {"oauth_subject": "hidden"}, "local": {"token_env": "KEY"}}, ["dot"], "OAUTH_PARTIAL"),
         ]:
             fixture = json.dumps({"workers": workers, "oauth": endpoints})
-            with patch.object(Path, "read_text", return_value=fixture), \
-                    patch("socket.socket.connect", side_effect=AssertionError("Unexpected network operation")), \
+            self.config.write_text(fixture, encoding="utf-8")
+            with patch("socket.socket.connect", side_effect=AssertionError("Unexpected network operation")), \
                     patch("babojubus.runtime._Store", side_effect=AssertionError("Doctor opened the queue")):
                 report = self.cli("doctor", "--json", exit_code=0 if ids else 1)
                 text = io.StringIO()
@@ -195,7 +196,8 @@ class CliScenarios(unittest.TestCase):
         ):
             with self.subTest(code=code, supplied=tuple(env)):
                 fixture = json.dumps({"workers": workers, "smtp": {**smtp, "password_env_by_sender": senders}})
-                with patch.object(Path, "read_text", return_value=fixture), patch.dict(os.environ, env, clear=True):
+                self.config.write_text(fixture, encoding="utf-8")
+                with patch.dict(os.environ, env, clear=True):
                     report = self.cli("doctor", "--json", exit_code=exit_code)
                 self.assertIn(code, [check["code"] for check in report["checks"]])
                 for secret in ("secret-sentinel", "Sender@Example.com", "example.com", "TEST_PASSWORD"):
@@ -1284,6 +1286,88 @@ class CliScenarios(unittest.TestCase):
             self.write_config(workers={"dot": {}})
             self.assertEqual(self.cli(*common, exit_code=2, json_errors=False), "Read at most one task from stdin.\n")
         self.assertFalse(self.database.exists())
+
+    def write_remote(self, *, enrolled=True, **settings):
+        os.chmod(self.root, 0o700)
+        self.write_config(mode="remote", remote={
+            "origin": "https://hub.example.test", "credential_file": "credential.json", **settings,
+        })
+        if enrolled:
+            _persist_credential(
+                Config.load(self.config), self.config, origin="https://hub.example.test",
+                hub_id="hub_one", node_id="node_one", credential="cred_" + "A" * 43,
+                replacing=(self.root / "credential.json").exists(),
+            )
+
+    @unittest.skipUnless(os.name == "posix", "POSIX remote credentials")
+    def test_raw_dispatch_requires_a_worker_after_destination_and_before_input(self):
+        raw = ("dispatch", "batch", "--task", "-", "--task", "-")
+        with patch("babojubus.__main__._read_wire_source", side_effect=AssertionError("Read a task")), \
+                patch("babojubus.runtime.select_dispatcher", side_effect=AssertionError("Selected a dispatcher")), \
+                patch("babojubus.dispatch.remote.httpx.Client", side_effect=AssertionError("Opened HTTP client")):
+            self.assertEqual(self.cli(*raw, exit_code=2)["error"]["code"], "CONFIG_INVALID")
+            for workers in ({"dot": {}}, {"dot": {}, "other": {}}):
+                self.write_config(workers=workers)
+                self.assertEqual(self.cli(*raw, exit_code=2), {"error": {"code": "WORKER_REQUIRED", "retryable": False}})
+            self.assertEqual(
+                self.cli(*raw, exit_code=2, json_errors=False), "Pass --worker ID for this submission.\n",
+            )
+
+            self.write_config(mode="hub", workers={"dot": {}}, hub={
+                "origin": "https://hub.example.test", "key_file": "hub.key",
+                "listen": {"mode": "ingress", "trusted_upstream": True},
+            })
+            self.assertEqual(self.cli(*raw, exit_code=2)["error"]["code"], "HUB_LOCAL_UNAVAILABLE")
+            self.write_remote(enrolled=False)
+            self.assertEqual(self.cli(*raw, exit_code=2)["error"]["code"], "REMOTE_DISPATCH_UNAVAILABLE")
+
+            for settings in ({}, {"default_worker": None}):
+                self.write_remote(**settings)
+                self.assertEqual(self.cli(*raw, exit_code=2)["error"]["code"], "WORKER_REQUIRED")
+                self.assertIn("remote.default_worker", self.cli(*raw, exit_code=2, json_errors=False))
+
+            # A configured default lets input checks proceed. An invalid explicit ID never falls back to it.
+            self.write_remote(default_worker="dot")
+            self.assertEqual(self.cli(*raw, exit_code=2, json_errors=False), "Read at most one task from stdin.\n")
+            for invalid in ("", " dot", "a/b"):
+                self.assertIn("for IDs", self.cli(*raw, "--worker", invalid, exit_code=2, json_errors=False))
+        self.assertFalse(self.database.exists())
+
+    @unittest.skipUnless(os.name == "posix", "POSIX permissions")
+    def test_doctor_reports_only_a_valid_remote_default_worker_offline(self):
+        os.chmod(self.root, 0o700)
+        with patch("babojubus.runtime._Store", side_effect=AssertionError), \
+                patch("socket.socket.connect", side_effect=AssertionError), \
+                patch("babojubus.dispatch.remote._read_credential", side_effect=AssertionError):
+            for settings, expected in (({}, None), ({"default_worker": None}, None), ({"default_worker": "dot"}, "dot")):
+                with self.subTest(settings=settings):
+                    self.write_remote(enrolled=False, **settings)
+                    report = self.cli("doctor", "--json")
+                    self.assertIn("remote_default_worker", report)
+                    self.assertEqual(report["remote_default_worker"], expected)
+                    self.assertEqual((report["workers"], report["oauth_workers"]), ([], []))
+            self.config.chmod(0o644)
+            self.assertNotIn("remote_default_worker", self.cli("doctor", "--json", exit_code=1))
+            self.write_remote(enrolled=False, default_worker="hidden worker")
+            invalid = self.cli("doctor", "--json", exit_code=1)
+            self.assertNotIn("remote_default_worker", invalid)
+            self.assertNotIn("hidden", str(invalid))
+
+            # Doctor must not pass a config that submission commands would refuse to read.
+            self.write_remote(enrolled=False, default_worker="dot")
+            valid = self.config.read_text(encoding="utf-8")
+            for name, text in (
+                ("duplicate", valid.replace('"default_worker": "dot"', '"default_worker": "other", "default_worker": "dot"')),
+                ("oversize", valid + " " * MAX_CONFIG_BYTES),
+            ):
+                with self.subTest(config=name):
+                    self.assertNotEqual(text, valid)
+                    self.config.write_text(text, encoding="utf-8")
+                    report = self.cli("doctor", "--json", exit_code=1)
+                    self.assertIn({"code": "CONFIG_INVALID", "status": "failed"}, report["checks"])
+                    self.assertNotIn("remote_default_worker", report)
+            self.write_config(workers={"dot": {}})
+            self.assertNotIn("remote_default_worker", self.cli("doctor", "--json"))
 
     def test_dispatch_helper_admits_file_input_once_and_uses_explicit_tasks(self):
         self.write_config(workers={"dot": {}})

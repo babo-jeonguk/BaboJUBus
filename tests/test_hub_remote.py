@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import io
 import json
 import os
 import socket
@@ -11,7 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import asynccontextmanager, closing
+from contextlib import asynccontextmanager, closing, redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,6 +22,7 @@ import httpx2
 from mcp import Client, StdioServerParameters
 from mcp.client.streamable_http import streamable_http_client
 
+from babojubus.__main__ import main as cli_main
 from babojubus.notify import _notifications
 from babojubus.dispatch import remote
 from babojubus import runtime
@@ -1753,10 +1755,56 @@ class RemoteWorkClientTests(unittest.TestCase):
         self.assertIn("invalid status response", str(caught.exception))
         self.assertEqual([request[0] for request in self.server.requests], ["GET", "POST"])
 
+    def test_raw_dispatch_sends_once_to_the_explicit_or_default_worker(self):
+        settings = {"origin": self.server.origin, "ca_file": "ca.crt", "credential_file": "credential.json"}
+        _, task_path = make_work(self.root, "raw", make_task("raw"))
+        raw = ("--json-errors", "dispatch", "b", "--channel", "none", "--task", str(task_path))
+
+        def run(*args):
+            out, err = io.StringIO(), io.StringIO()
+            code = 0
+            with patch.object(sys, "argv", ["babojubus", "--config", str(self.config_path), *args]), \
+                    redirect_stdout(out), redirect_stderr(err):
+                try:
+                    cli_main()
+                except SystemExit as error:
+                    code = error.code or 0
+            return code, out.getvalue(), err.getvalue()
+
+        for default, worker, expected in (
+            (None, (), None), ("dot", (), "dot"), ("dot", ("--worker", "other"), "other"),
+        ):
+            with self.subTest(default=default, worker=worker):
+                _write_config(self.config_path, {"mode": "remote", "remote": {**settings, "default_worker": default}})
+                self.server.requests.clear()
+                code, out, err = run(*raw, *worker)
+                if expected is None:
+                    self.assertEqual((code, out), (2, ""))
+                    self.assertEqual(json.loads(err)["error"]["code"], "WORKER_REQUIRED")
+                    self.assertEqual(self.server.requests, [])
+                    continue
+                self.assertEqual(code, 0, err)
+                self.assertEqual([request[0] for request in self.server.requests], ["GET", "POST"])
+                body = json.loads(self.server.requests[-1][3])
+                self.assertEqual(body["worker"], expected)
+                self.assertEqual(set(body), {"destination", "batch_id", "worker", "channel", "tasks"})
+
+        # The default is no part of the credential binding, and disconnecting leaves the config alone.
+        self.assertEqual(remote.bound_destination(Config.load(self.config_path), self.config_path), self.destination)
+        before = self.config_path.read_bytes()
+        self.assertEqual(run("remote", "disconnect")[0], 0)
+        self.assertEqual(self.config_path.read_bytes(), before)
+        self.assertFalse((self.root / "credential.json").exists())
+
     def test_remote_mcp_batch_send_schema_and_destination_check(self):
         from babojubus.hub.server import dispatcher_server
 
-        dispatcher = RemoteDispatcher(self.config, self.config_path, self.destination)
+        # MCP tools stay explicit even when the config names a default worker.
+        _write_config(self.config_path, {"mode": "remote", "remote": {
+            "origin": self.server.origin, "ca_file": "ca.crt", "credential_file": "credential.json",
+            "default_worker": "dot",
+        }})
+        dispatcher = RemoteDispatcher(Config.load(self.config_path), self.config_path, self.destination)
         task = make_task("client")
 
         async def exercise():
@@ -1764,6 +1812,15 @@ class RemoteWorkClientTests(unittest.TestCase):
                 tools = {tool.name: tool for tool in (await client.list_tools()).tools}
                 schema = tools["bridge_batch_send"].input_schema
                 self.assertIn("destination", schema["properties"])
+                self.server.requests.clear()
+                for name, arguments in (
+                    ("bridge_batch_send", {"batch_id": "b", "tasks": [task.model_dump(mode="json")], "channel": "none"}),
+                    ("bridge_ring_doorbell", {"batch_id": "b", "request_id": "r", "channel": "none"}),
+                    ("bridge_reassign_task", {"task_id": "b:1", "request_id": "r"}),
+                ):
+                    self.assertIn("worker", tools[name].input_schema["required"])
+                    self.assertTrue((await client.call_tool(name, arguments)).is_error)
+                self.assertEqual(self.server.requests, [])
                 self.assertNotIn("destination", schema.get("required", []))
                 self.server.requests.clear()
                 mismatched = await client.call_tool("bridge_batch_send", {

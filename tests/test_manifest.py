@@ -17,6 +17,7 @@ from mcp import Client
 from babojubus import __main__ as cli
 from babojubus import runtime
 from babojubus.core.config import MAX_CONFIG_BYTES, Config
+from babojubus.core.errors import BridgeError
 from babojubus.dispatch.dispatcher import Dispatcher
 from babojubus.prepare.manifest import (
     MANIFEST_NAME,
@@ -216,6 +217,36 @@ class ManifestTests(unittest.TestCase):
         with patch("babojubus.prepare.manifest.POSIX", False):
             with self.assertRaisesRegex(ValueError, "only supported on POSIX"):
                 self.load(created["sha256"])
+
+    def test_omitted_worker_and_unapproved_worker_values_are_rejected(self):
+        with self.assertRaises(BridgeError) as error:
+            self.create(worker=None)
+        self.assertEqual(error.exception.code, "WORKER_REQUIRED")
+        self.assertFalse((self.work / MANIFEST_NAME).exists())
+
+        created = self.create()
+        with self.assertRaises(BridgeError) as error:
+            self.load(created["sha256"], worker=None)
+        self.assertEqual(error.exception.code, "WORKER_REQUIRED")
+        for value in (None, 7, "", ["personal-dot"]):
+            with self.subTest(value=value):
+                digest = self.rewrite_manifest(lambda data: data.update(worker=value))
+                with self.assertRaisesRegex(ValueError, "Approved worker does not match"):
+                    self.load(digest)
+
+    def test_config_is_read_once_and_only_after_the_approval_matches(self):
+        with patch.object(Config, "load_verified", wraps=Config.load_verified) as read:
+            created = self.create()
+            read.assert_called_once()
+        with patch.object(Config, "load_verified", wraps=Config.load_verified) as read:
+            self.load(created["sha256"])
+            read.assert_called_once()
+        other = self.tmp / "other.json"
+        other.write_text("{}\n", encoding="utf-8")
+        with patch.object(Config, "load_verified", side_effect=AssertionError("Read the config")):
+            for digest, overrides in (("0" * 64, {}), (created["sha256"], {"config": str(other)})):
+                with self.subTest(overrides=overrides), self.assertRaisesRegex(ValueError, "does not match"):
+                    self.load(digest, worker=None, **overrides)
 
     def test_rejects_byte_malformed_and_schema_invalid_manifests(self):
         self.create()

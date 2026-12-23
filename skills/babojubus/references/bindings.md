@@ -17,7 +17,7 @@ For CLI discovery, omit the config option to check the environment or platform d
 "$cli" --json-errors --config "$config" doctor --json
 ```
 
-Require passing static checks. Resolve the worker for submissions by config mode.
+Resolve any failed static checks before proceeding. Resolve the worker for submissions by config mode.
 
 - **Standalone** (default) — choose the requested or sole registered worker. For OAuth verify membership in `oauth_workers`.
 - **Remote** — resolve the Worker ID below. Match the approved origin, Hub and node to the manifest destination. For live identity checks use `remote status` and require `server_confirmed`.
@@ -27,7 +27,10 @@ Ask if the destination remains ambiguous.
 
 ## Remote Worker ID
 
-1. Use the Worker ID the user specifies for this destination. If their instructions conflict, ask for clarification.
-2. If the user omits the ID, use the Worker ID from current operator-approved setup records for the same HTTPS origin, Hub ID and submitting node ID. Unless they identify exactly one Worker, ask the operator before creating the manifest.
+1. Use the Worker ID the user specifies for this destination.
+2. Otherwise use `remote_default_worker` from the successful `doctor --json` check for the intended `$config`.
+3. If the value is `null`, ask the user for the Worker ID.
 
-Never guess from Hub metadata, task content or previous batches. If the selected Worker is unavailable, obtain explicit approval before switching.
+If an older CLI omits the field, use an explicit ID from the operator or upgrade the CLI. Never guess from raw config, credentials, metadata or previous batches.
+
+Clarify conflicting instructions or a Worker outside the delegation. Obtain explicit approval before switching Workers.

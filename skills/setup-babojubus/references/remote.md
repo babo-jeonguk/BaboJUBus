@@ -24,7 +24,13 @@ For a private CA set `remote.ca_file` to its verified certificate path. Run the 
 
 Require exit 0 and `server_confirmed: true`. Match `origin` and `hub_id` to operator records. Confirm the newly assigned `node_id` with the operator before sending work.
 
-To reuse a Worker for future submissions, record its operator-approved ID alongside the verified origin, Hub ID and node ID in your setup notes.
+To set an optional default Worker, keep passing `--worker` until setup is complete.
+
+1. Upgrade every CLI, stdio launcher and automation that reads this config. Update the skills. Older versions reject the key even when set to `null`.
+2. Run `doctor --json` with the intended launcher and config. Require exit 0 and check for `remote_default_worker`.
+3. Have the operator confirm the Worker ID for the verified origin, Hub and node and set `remote.default_worker` in that config. Repeat the check and match `remote_default_worker` to the approved ID.
+
+To roll back, restore explicit `--worker` arguments and remove the key before downgrading the CLI and skills.
 
 For agent use, [register the stdio Dispatcher](connection.md#register-stdio-dot-bridge-dispatcher-mcp-server) with the verified config.
 
@@ -34,4 +40,4 @@ For agent use, [register the stdio Dispatcher](connection.md#register-stdio-dot-
 "$cli" --config "$config" remote disconnect
 ```
 
-This removes the bound local credential. Config, server access and accepted work persist. After an outage, run `remote status` with the existing credential. After disconnect or uncertain enrollment, have the operator inspect `hub nodes` and issue a rotation for the same node to retain batch access. Redeem once with connect and repeat identity verification. A new node gets its own queue view. For device loss, request revocation.
+This removes the bound local credential. Config, server access and accepted work persist. After an outage, run `remote status` with the existing credential. After disconnect or uncertain enrollment, have the operator inspect `hub nodes` and issue a rotation for the same node to retain batch access. Redeem once with connect and repeat identity verification. A new node gets its own queue view. If the origin, Hub or node changes, have the operator reconfirm or remove `remote.default_worker` before use. For device loss, request revocation.
