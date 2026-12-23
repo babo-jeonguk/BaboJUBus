@@ -4,7 +4,7 @@ Use local storage supporting atomic no-replace directory publication and directo
 
 ## Back up
 
-Drain active claims. Stop writers, Workers and notification senders on every affected queue. Disable automatic restarts. Confirm they are stopped before passing `--stopped`. Keep the matching Hub key in separate custody.
+Drain active claims. Stop writers, Workers and notification senders on every affected queue. Disable automatic restarts. Confirm they are stopped before passing `--stopped`. Keep the matching Hub key in separate custody. For a hardened Hub, run this as `bb-hub` under the operation lock and owned check described in [manual changes and the operation lock](recovery.md#manual-changes-and-the-operation-lock):
 
 ```sh
 "$cli" --config "$config" hub backup --out "$snapshot" --config-out "$saved_config" --stopped
@@ -94,11 +94,12 @@ The Hub live store key (`hub.key_file`, 32 bytes, `0600` under the service ident
 
 ### Install on the Hub host
 
-Set `kit` to the installed `setup-babojubus-hub` skill directory. Install the Hub policy, shared helper scripts, units and only the Hub timer:
+Set `kit` to the installed `setup-babojubus-hub` skill directory. Both fetch accounts use `usermod -p '*'` below: `useradd --system` leaves a locked `!` password that `sshd` with `UsePAM no` rejects even for key authentication, while `*` has no matchable password and allows public-key login. Install the Hub policy, shared helper scripts, units and only the Hub timer:
 
 ```sh
 groupadd --system bb-read-hub
 useradd --system --no-create-home --shell /usr/sbin/nologin bb-fetch-hub
+usermod -p '*' bb-fetch-hub
 usermod -a -G bb-read-hub bb-fetch-hub
 install -d -m 0755 -o root -g root /etc/ssh/bb-authorized
 install -m 0644 -o root -g root /secure/keys/fetch-hub.pub /etc/ssh/bb-authorized/bb-fetch-hub
@@ -135,6 +136,7 @@ Install only the Dispatcher policy, helper script, capture unit, timer and rende
 ```sh
 groupadd --system bb-read-dispatcher
 useradd --system --no-create-home --shell /usr/sbin/nologin bb-fetch-dispatcher
+usermod -p '*' bb-fetch-dispatcher
 usermod -a -G bb-read-dispatcher bb-fetch-dispatcher
 install -d -m 0755 -o root -g root /etc/ssh/bb-authorized
 install -m 0644 -o root -g root /secure/keys/fetch-dispatcher.pub /etc/ssh/bb-authorized/bb-fetch-dispatcher
@@ -145,7 +147,7 @@ install -m 0755 -o root -g root "$kit/assets/phase1/archive.py" /usr/local/libex
 install -m 0644 -o root -g root "$kit/assets/phase1/capture@.service" /etc/systemd/system/bb-capture@.service
 install -m 0644 -o root -g root "$kit/assets/phase1/dispatcher-capture.timer" /etc/systemd/system/bb-capture@dispatcher.timer
 install -d -m 0755 -o root -g root /etc/systemd/system/bb-capture@dispatcher.service.d
-install -m 0644 -o root -g root "$kit/assets/phase1/capture@dispatcher.conf" /etc/systemd/system/bb-capture@dispatcher.service.d/override.conf
+install -m 0644 -o root -g root <rendered-dispatcher-dropin> /etc/systemd/system/bb-capture@dispatcher.service.d/override.conf
 install -d -m 0755 -o root -g root /srv/bb-export/dispatcher
 install -d -m 0700 -o <dispatcher-user> -g <dispatcher-group> /srv/bb-stage/dispatcher
 install -d -m 2750 -o <dispatcher-user> -g bb-read-dispatcher /srv/bb-export/dispatcher/published /srv/bb-export/dispatcher/published/objects
@@ -200,7 +202,7 @@ Keep the lock descriptor open for the whole command; do not remove the lock file
 
 ### Unpack and restore
 
-Run unpack only on an offline or isolated recovery principal with the exact role identity in private `0600` custody. `--out` must be new; success publishes atomically and failure publishes nothing.
+Run unpack only on an offline or isolated recovery principal with the exact role identity in private `0600` custody. `--out` must be new. Success publishes atomically. Exit 6 means the complete output is visible but its durability is unconfirmed: keep the destination, inspect it in isolation, and do not retry the same path. Other failures publish nothing.
 
 ```sh
 python3 -I /usr/local/libexec/bb/archive.py unpack hub \
@@ -209,7 +211,7 @@ python3 -I /usr/local/libexec/bb/archive.py unpack dispatcher \
   --archive /secure/recovery/dispatcher-object.age --identity /secure/offline/dispatcher-identity.txt --out "$recovered_dispatcher"
 ```
 
-Check independent recorded role, generation and digest first. Wrong role or identity, modified ciphertext and unexpected, duplicate, link or extension members fail closed. Hub members are `snapshot/hub.sqlite3`, `snapshot/manifest.json`, `hub-config.json` and `shared-profiles.json` only when configured. Dispatcher members are `node-config.json`, `ssh-known-hosts`, optional `profiles.json` and `node-ca.pem` only when configured. Public metadata, pins and certificates are validated as public data.
+Check independent recorded role, generation and digest first. Wrong role or identity, modified ciphertext and unexpected, duplicate, link or extension members fail closed. Hub members are `snapshot/hub.sqlite3`, `snapshot/manifest.json`, `hub-config.json` and `shared-profiles.json` only when configured. Dispatcher members are `node-config.json`, `ssh-known-hosts`, optional `profiles.json` and `node-ca.pem` only when configured. Public metadata, pins and certificates are validated as public data. Unpack checks `profiles.json` and `shared-profiles.json` only structurally; validate them with `doctor --profiles` on the recovery host before use.
 
 For a Hub, compare `hub-config.json` with the saved digest privately and keep the exact semantic binding (mode, workers, SMTP mapping, OAuth, lease, retention, origin). Point only isolated database/key/listener paths at the disposable copy and provide the separate matching live store key as the isolated owner (`0600`). Confirm no alias to the live database, stage, snapshot or lock. Check-only creates no stage or config output:
 
