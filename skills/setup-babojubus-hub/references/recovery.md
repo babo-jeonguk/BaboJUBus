@@ -30,7 +30,7 @@ The Hub, Dispatcher and mirror are separate machines. Install only the role's ow
 
 ### Policy files and recipients
 
-Root owns `/etc/bb/backup` and its root-owned `0600` policy files; capture, service, mirror and node identities cannot write them. Both policies carry the same two distinct lowercase native age X25519 public recipients. Missing, malformed or equal recipients fail before capture. The role selects one recipient for `age -r`; no routine script accepts an identity, plugin, SSH recipient or extra age flag.
+Root owns `/etc/bb/backup` and its root-owned `0640` group-readable policy files (`root:bb-hub`, `root:<dispatcher-group>` or `root:bb-mirror`); capture, service, mirror and node identities cannot write them. Both policies carry the same two distinct lowercase native age X25519 public recipients. Missing, malformed or equal recipients fail before capture. The role selects one recipient for `age -r`; no routine script accepts an identity, plugin, SSH recipient or extra age flag.
 
 | Field | Hub | Dispatcher | Mirror | Rule |
 | --- | --- | --- | --- | --- |
@@ -103,7 +103,7 @@ usermod -a -G bb-read-hub bb-fetch-hub
 install -d -m 0755 -o root -g root /etc/ssh/bb-authorized
 install -m 0644 -o root -g root /secure/keys/fetch-hub.pub /etc/ssh/bb-authorized/bb-fetch-hub
 install -d -m 0755 -o root -g root /usr/local/libexec/bb /etc/bb/backup
-install -m 0600 -o root -g root <rendered-hub-policy> /etc/bb/backup/hub.json
+install -m 0640 -o root -g bb-hub <rendered-hub-policy> /etc/bb/backup/hub.json
 install -m 0644 -o root -g root <rendered-export-sshd-hub> /etc/ssh/bb-export-hub.conf
 install -m 0755 -o root -g root "$kit/assets/phase1/archive.py" /usr/local/libexec/bb/archive.py
 install -m 0755 -o root -g root "$kit/assets/phase1/window" /usr/local/libexec/bb/window
@@ -117,7 +117,7 @@ install -d -m 0700 -o bb-hub -g bb-hub /srv/bb-stage/hub
 install -d -m 2750 -o bb-hub -g bb-read-hub /srv/bb-export/hub/published /srv/bb-export/hub/published/objects
 ```
 
-Only `bb-hub` and `bb-fetch-hub` belong to `bb-read-hub`; tunnel, node and mirror identities do not. The base capture unit runs as `bb-hub` with supplementary group `bb-read-hub`. Render `assets/phase1/export.sshd.conf` for `bb-fetch-hub` and `/srv/bb-export/hub`, include it in the dedicated export listener and verify `sshd -t` plus effective `sshd -T` policy before reload; authorized keys are root-owned and not writable by the fetch account. The preflight drop-in removes all writable paths. Create `/etc/bb/backup/window-enabled` only after checks pass:
+Only `bb-fetch-hub` is a member of `bb-read-hub`; the Hub capture unit receives the group through `SupplementaryGroups=bb-read-hub`. Tunnel, node and mirror identities are not members. Keep `/etc/bb/hub` owned `bb-hub:bb-hub` `0700` with `config.json`, `store.key` and any configured `shared-profiles.json` regular `0600`; keep `/var/lib/bb-hub` `0700` with state files `0600`. Render `assets/phase1/export.sshd.conf` for `bb-fetch-hub` and `/srv/bb-export/hub`, include it in the dedicated export listener and verify `sshd -t` plus effective `sshd -T` policy before reload; authorized keys are root-owned and not writable by the fetch account. The preflight drop-in removes all writable paths. Create `/etc/bb/backup/window-enabled` only after checks pass:
 
 ```sh
 install -m 0600 -o root -g root /dev/null /etc/bb/backup/window-enabled
@@ -139,7 +139,7 @@ usermod -a -G bb-read-dispatcher bb-fetch-dispatcher
 install -d -m 0755 -o root -g root /etc/ssh/bb-authorized
 install -m 0644 -o root -g root /secure/keys/fetch-dispatcher.pub /etc/ssh/bb-authorized/bb-fetch-dispatcher
 install -d -m 0755 -o root -g root /usr/local/libexec/bb /etc/bb/backup
-install -m 0600 -o root -g root <rendered-dispatcher-policy> /etc/bb/backup/dispatcher.json
+install -m 0640 -o root -g <dispatcher-group> <rendered-dispatcher-policy> /etc/bb/backup/dispatcher.json
 install -m 0644 -o root -g root <rendered-export-sshd-dispatcher> /etc/ssh/bb-export-dispatcher.conf
 install -m 0755 -o root -g root "$kit/assets/phase1/archive.py" /usr/local/libexec/bb/archive.py
 install -m 0644 -o root -g root "$kit/assets/phase1/capture@.service" /etc/systemd/system/bb-capture@.service
@@ -151,7 +151,7 @@ install -d -m 0700 -o <dispatcher-user> -g <dispatcher-group> /srv/bb-stage/disp
 install -d -m 2750 -o <dispatcher-user> -g bb-read-dispatcher /srv/bb-export/dispatcher/published /srv/bb-export/dispatcher/published/objects
 ```
 
-Only the Dispatcher capture user and `bb-fetch-dispatcher` belong to `bb-read-dispatcher`; tunnel, node and mirror identities do not. Render `/etc/ssh/bb-export-dispatcher.conf` from `assets/phase1/export.sshd.conf` for `bb-fetch-dispatcher`, jail `/srv/bb-export/dispatcher` and the Dispatcher user, then include it in the dedicated export listener and verify `sshd -t` and effective `sshd -T`. Render `capture@dispatcher.conf` with the enrolled user/group, uid/gid and approved absolute input paths. It replaces the read group with `bb-read-dispatcher`; `ProtectHome=tmpfs` plus the private `TemporaryFileSystem` parent and read-only binds expose only the approved inputs. Never bind the credential, agent socket or whole home. Enable and initialize:
+Only `bb-fetch-dispatcher` is a member of `bb-read-dispatcher`; the Dispatcher capture drop-in sets `SupplementaryGroups=bb-read-dispatcher`. Tunnel, node and mirror identities are not members. For the example paths under `/etc/bb/dispatcher`, keep the directory `<dispatcher-user>:<dispatcher-group>` `0700`, `config.json` owned `<dispatcher-user>` `0600`, and `ssh-known-hosts`, optional `profiles.json` and `node-ca.pem` owned by `<dispatcher-user>` or root with no group/world write (`0644` or `0600`); the drop-in binds only these approved files read-only at their original absolute names. Render `/etc/ssh/bb-export-dispatcher.conf` from `assets/phase1/export.sshd.conf` for `bb-fetch-dispatcher`, jail `/srv/bb-export/dispatcher` and the Dispatcher user, then include it in the dedicated export listener and verify `sshd -t` and effective `sshd -T`. Render `capture@dispatcher.conf` with the enrolled user/group, uid/gid and approved absolute input paths. It replaces the read group with `bb-read-dispatcher`; `ProtectHome=tmpfs` plus the private `TemporaryFileSystem` parent and read-only binds expose only the approved inputs. Never bind the credential, agent socket or whole home. Enable and initialize:
 
 ```sh
 systemctl daemon-reload
@@ -166,7 +166,8 @@ The first successful run writes sequence `00000000000000000001` and `/srv/bb-sta
 Render `assets/phase1/mirror.ssh_config` by replacing only the source hostnames and ports; pin each source host key from an independent channel, writing `bb-export-hub <pinned-host-key>` to `hub.known_hosts` and `bb-export-dispatcher <pinned-host-key>` to `dispatcher.known_hosts`. Put only each mirror public key in the matching source's root-owned authorized-key file. Install the mirror policy, helper script, units and both mirror timers. Initialize each role store explicitly with its empty-state marker; pull never treats an uninitialized head as empty.
 
 ```sh
-useradd --system --no-create-home --shell /usr/sbin/nologin bb-mirror
+groupadd --system bb-mirror
+useradd --system --no-create-home --shell /usr/sbin/nologin -g bb-mirror bb-mirror
 install -d -m 0750 -o root -g bb-mirror /etc/bb/mirror
 install -m 0600 -o bb-mirror -g bb-mirror /secure/keys/mirror-hub.key /etc/bb/mirror/hub.key
 install -m 0600 -o bb-mirror -g bb-mirror /secure/keys/mirror-dispatcher.key /etc/bb/mirror/dispatcher.key
@@ -174,11 +175,11 @@ install -m 0644 -o root -g root <rendered-known-hosts-hub> /etc/bb/mirror/hub.kn
 install -m 0644 -o root -g root <rendered-known-hosts-dispatcher> /etc/bb/mirror/dispatcher.known_hosts
 install -m 0644 -o root -g root <rendered-mirror-ssh-config> /etc/bb/mirror/ssh_config
 install -d -m 0755 -o root -g root /usr/local/libexec/bb /etc/bb/backup
-install -m 0600 -o root -g root <rendered-mirror-policy> /etc/bb/backup/mirror.json
+install -m 0640 -o root -g bb-mirror <rendered-mirror-policy> /etc/bb/backup/mirror.json
 install -m 0755 -o root -g root "$kit/assets/phase1/archive.py" /usr/local/libexec/bb/archive.py
 install -m 0644 -o root -g root "$kit/assets/phase1/mirror@.service" /etc/systemd/system/bb-mirror@.service
 install -m 0644 -o root -g root "$kit/assets/phase1/mirror@.timer" /etc/systemd/system/bb-mirror@.timer
-install -d -m 0700 -o bb-mirror -g bb-mirror /var/lib/bb-mirror/hub /var/lib/bb-mirror/hub/objects /var/lib/bb-mirror/hub/history /var/lib/bb-mirror/dispatcher /var/lib/bb-mirror/dispatcher/objects /var/lib/bb-mirror/dispatcher/history
+install -d -m 0700 -o bb-mirror -g bb-mirror /var/lib/bb-mirror /var/lib/bb-mirror/hub /var/lib/bb-mirror/hub/objects /var/lib/bb-mirror/hub/history /var/lib/bb-mirror/dispatcher /var/lib/bb-mirror/dispatcher/objects /var/lib/bb-mirror/dispatcher/history
 printf 'v1\n' > /var/lib/bb-mirror/hub/empty
 printf 'v1\n' > /var/lib/bb-mirror/dispatcher/empty
 chown bb-mirror:bb-mirror /var/lib/bb-mirror/hub/empty /var/lib/bb-mirror/dispatcher/empty
@@ -189,11 +190,10 @@ systemctl enable --now bb-mirror@hub.timer bb-mirror@dispatcher.timer
 
 ### Manual changes and the operation lock
 
-All sanctioned local mutators, including manual backup, revoke, upgrade and retirement, serialize with the stable root lock and refuse while a window owns the Hub:
+All sanctioned local mutators, including manual backup, revoke, upgrade and retirement, take the stable root lock and check window ownership while holding it:
 
 ```sh
-test ! -e /run/bb-window/owned || { echo "backup window owns the Hub" >&2; exit 1; }
-flock -n /run/lock/bb-ops.lock <operator-command>
+flock -n /run/lock/bb-ops.lock sh -c 'test ! -e /run/bb-window/owned || { echo "backup window owns the Hub" >&2; exit 1; }; exec "$@"' sh <operator-command>
 ```
 
 Keep the lock descriptor open for the whole command; do not remove the lock file between jobs.
