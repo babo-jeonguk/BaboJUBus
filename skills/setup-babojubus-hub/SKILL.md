@@ -12,6 +12,8 @@ Get explicit approval for authentication or access changes, public exposure, sav
 
 Use absolute paths for `$cli` (installed launcher) and `$config` (Hub JSON). Preserve existing state.
 
+Use the [hardened deployment profile](references/deploy.md#hardened-deployment-profile) and the phase 1 kit in `assets/phase1/` for least-privilege service and ingress deployment.
+
 - [Deploy](references/deploy.md) a fresh Hub or verify HTTPS, Worker OAuth and notifications. Use the [Dot template](references/dot-instructions.md) on owner request.
 - [Administer](references/operations.md) nodes, retention, upgrades or removal.
 - [Recover](references/recovery.md) from backup or migrate a standalone queue.
