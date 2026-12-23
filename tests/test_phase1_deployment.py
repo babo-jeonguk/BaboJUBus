@@ -114,6 +114,34 @@ def _next_port(ports: set[int]) -> int:
 
 _HOME_BASE = Path("/") / "home"
 _DISPATCHER_HOME = _HOME_BASE / "bb-dispatcher"
+_BASE_FIXTURE_PATHS = (
+    Path("/etc/bb"),
+    Path("/etc/bb-test-fixture"),
+    Path("/var/lib/bb-hub"),
+    Path("/var/lib/bb-mirror"),
+    Path("/opt/bb"),
+    Path("/usr/local/libexec/bb"),
+    Path("/srv/bb-export"),
+    Path("/srv/bb-stage"),
+    _DISPATCHER_HOME,
+    Path("/etc/ssh/bb-authorized"),
+    Path("/etc/ssh/bb-node-a.conf"),
+    Path("/etc/ssh/bb-node-b.conf"),
+    Path("/etc/ssh/bb-node-host-key"),
+    Path("/etc/ssh/bb-node-host-key.pub"),
+    Path("/etc/ssh/bb-export-sshd.conf"),
+    Path("/etc/ssh/bb-export-host-key"),
+    Path("/etc/ssh/bb-export-host-key.pub"),
+    Path("/run/bb-window"),
+    Path("/run/lock/bb-ops.lock"),
+    Path("/run/bb-sshd-node-a.pid"),
+    Path("/run/bb-sshd-node-b.pid"),
+    Path("/run/bb-export-sshd.pid"),
+)
+_HOST_ALIASES = {
+    "oauth.example.invalid": "127.0.0.1",
+    "hub.example.invalid": "127.0.0.2",
+}
 
 DISPOSABLE_ENV = "BB_PHASE1_DISPOSABLE"
 DISPOSABLE_MARKER = Path("/etc/babojubus-disposable")
@@ -133,15 +161,17 @@ class DisposablePrerequisiteFailure(AssertionError):
 
 def disposable_lane_guard(
     *, environment=None, bb_accounts=(), bb_units=(), etc_bb_exists=False,
-    github_actions=False, marker_exists=False, prerequisites=None,
+    fixture_paths=(), hosts_aliases=(), github_actions=False, marker_exists=False,
+    prerequisites=None,
 ) -> None:
     """Decide whether the destructive disposable lane may start."""
     env = os.environ if environment is None else environment
     if env.get(DISPOSABLE_ENV) != "required":
         raise unittest.SkipTest(DISPOSABLE_SKIP_MESSAGE)
-    if bb_accounts or bb_units or etc_bb_exists:
+    if bb_accounts or bb_units or etc_bb_exists or fixture_paths or hosts_aliases:
         raise DisposableHostRefusal(
-            "Refusing the disposable lane: existing bb-* accounts, bb-* units or /etc/bb were found."
+            "Refusing the disposable lane: existing bb-* accounts, bb-* units, /etc/bb, "
+            "fixture paths or hosts aliases were found."
         )
     if not (github_actions or marker_exists):
         raise DisposableHostRefusal(
@@ -155,7 +185,25 @@ def disposable_lane_guard(
         )
 
 
-def _disposable_host_state() -> tuple[list[str], list[str], bool, bool, bool]:
+def _existing_hosts_aliases() -> tuple[str, ...]:
+    try:
+        text = Path("/etc/hosts").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ()
+    found = []
+    for name in _HOST_ALIASES:
+        pattern = re.compile(rf"(^|\s){re.escape(name)}(\s|$)")
+        if any(
+            pattern.search(line.split("#", 1)[0])
+            for line in text.splitlines()
+        ):
+            found.append(name)
+    return tuple(found)
+
+
+def _disposable_host_state() -> tuple[
+    list[str], list[str], bool, tuple[str, ...], tuple[str, ...], bool, bool,
+]:
     accounts = sorted({
         entry.pw_name for entry in pwd.getpwall() if entry.pw_name.startswith("bb-")
     } | {
@@ -185,8 +233,13 @@ def _disposable_host_state() -> tuple[list[str], list[str], bool, bool, bool]:
             and not (stat.S_IMODE(marker_status.st_mode) & 0o022)
         )
     return (
-        accounts, sorted(units), os.path.lexists("/etc/bb"),
-        os.environ.get("GITHUB_ACTIONS") == "true", marker,
+        accounts,
+        sorted(units),
+        os.path.lexists("/etc/bb"),
+        tuple(str(path) for path in _BASE_FIXTURE_PATHS if os.path.lexists(path)),
+        _existing_hosts_aliases(),
+        os.environ.get("GITHUB_ACTIONS") == "true",
+        marker,
     )
 
 
@@ -330,6 +383,8 @@ def _disposable_prerequisite_problems() -> list[str]:
         problems.append("/usr/bin/python3 with SQLite WAL preservation support is required")
     if shutil.which("runuser") is None:
         problems.append("runuser is required")
+    if shutil.which("iptables") is None or shutil.which("ip6tables") is None:
+        problems.append("iptables and ip6tables are required")
     if not _local_fs_publication_supported():
         problems.append("Linux local filesystem no-replace publication with renameat2 is required")
     loopback_ok = True
@@ -487,6 +542,7 @@ def _root_command(
         argv,
         stdin=subprocess.DEVNULL if input_text is None else subprocess.PIPE,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
+        cwd="/",
     )
     try:
         try:
@@ -1757,6 +1813,8 @@ class DisposableGuardTests(unittest.TestCase):
             {"bb_accounts": ("bb-hub",), "github_actions": True},
             {"bb_units": ("bb-hub.service",), "github_actions": True},
             {"etc_bb_exists": True, "github_actions": True},
+            {"fixture_paths": ("/srv/bb-export",), "github_actions": True},
+            {"hosts_aliases": ("hub.example.invalid",), "github_actions": True},
             {"github_actions": False, "marker_exists": False},
         )
         for case in cases:
@@ -1782,16 +1840,45 @@ class DisposableGuardTests(unittest.TestCase):
             environment={DISPOSABLE_ENV: "required"}, marker_exists=True, prerequisites=(),
         )
 
+    def test_setup_refusal_registers_no_cleanup(self):
+        before = list(getattr(Phase1DisposableTests, "_class_cleanups", ()))
+        dirty_states = (
+            ((), (), False, ("/srv/bb-export",), (), True, False),
+            ((), (), False, (), ("hub.example.invalid",), True, False),
+        )
+        for state in dirty_states:
+            with self.subTest(state=state):
+                with (
+                    patch.dict(os.environ, {DISPOSABLE_ENV: "required"}),
+                    patch.object(
+                        sys.modules[__name__], "_disposable_host_state", return_value=state,
+                    ),
+                    patch.object(
+                        Phase1DisposableTests, "_prepare_base_fixture",
+                        side_effect=AssertionError("fixture preparation ran after refusal"),
+                    ),
+                ):
+                    with self.assertRaises(DisposableHostRefusal):
+                        Phase1DisposableTests.setUpClass()
+                self.assertEqual(
+                    list(getattr(Phase1DisposableTests, "_class_cleanups", ())), before,
+                )
+
 
 class Phase1DisposableTests(unittest.TestCase):
     """Root-only disposable VM lane. Never run this on a real machine."""
 
     @classmethod
     def setUpClass(cls):
-        accounts, units, etc_bb, github_actions, marker = _disposable_host_state()
+        (
+            accounts, units, etc_bb, fixture_paths, hosts_aliases,
+            github_actions, marker,
+        ) = _disposable_host_state()
         disposable_lane_guard(
             environment=os.environ, bb_accounts=accounts, bb_units=units,
-            etc_bb_exists=etc_bb, github_actions=github_actions, marker_exists=marker,
+            etc_bb_exists=etc_bb, fixture_paths=fixture_paths,
+            hosts_aliases=hosts_aliases, github_actions=github_actions,
+            marker_exists=marker,
         )
         cls._base_created_run_sshd = False
         cls._created_usr_local_libexec = False
@@ -1823,18 +1910,7 @@ class Phase1DisposableTests(unittest.TestCase):
         if server is not None:
             server.stop()
             cls._oauth_server = None
-        for path in (
-            Path("/etc/bb"), Path("/etc/bb-test-fixture"), Path("/var/lib/bb-hub"),
-            Path("/var/lib/bb-mirror"), Path("/opt/bb"), Path("/usr/local/libexec/bb"),
-            Path("/srv/bb-export"), Path("/srv/bb-stage"), _DISPATCHER_HOME,
-            Path("/etc/ssh/bb-authorized"), Path("/etc/ssh/bb-node-a.conf"),
-            Path("/etc/ssh/bb-node-b.conf"), Path("/etc/ssh/bb-node-host-key"),
-            Path("/etc/ssh/bb-node-host-key.pub"), Path("/etc/ssh/bb-export-sshd.conf"),
-            Path("/etc/ssh/bb-export-host-key"), Path("/etc/ssh/bb-export-host-key.pub"),
-            Path("/run/bb-window"), Path("/run/lock/bb-ops.lock"),
-            Path("/run/bb-sshd-node-a.pid"), Path("/run/bb-sshd-node-b.pid"),
-            Path("/run/bb-export-sshd.pid"),
-        ):
+        for path in _BASE_FIXTURE_PATHS:
             _remove_path_quiet(path)
         try:
             for entry in Path("/etc/systemd/system").glob("bb-*"):
@@ -1845,7 +1921,7 @@ class Phase1DisposableTests(unittest.TestCase):
             "bb-hub", "bb-tun-a", "bb-tun-b", "bb-tunnel", "bb-fetch-hub",
             "bb-fetch-dispatcher", "bb-mirror", "bb-dispatcher",
         ):
-            _root_command(["userdel", account], timeout=20)
+            cls._delete_fixture_account(account)
         for group in (
             "bb-hub", "bb-tun-a", "bb-tun-b", "bb-tunnel", "bb-fetch-hub",
             "bb-fetch-dispatcher", "bb-mirror", "bb-dispatcher", "bb-tunnels",
@@ -1883,6 +1959,30 @@ class Phase1DisposableTests(unittest.TestCase):
             cls._base_created_run_sshd = True
 
     @classmethod
+    def _enable_fixture_firewall(cls, uid: int) -> None:
+        tools = (shutil.which("iptables"), shutil.which("ip6tables"))
+        if any(tool is None for tool in tools):
+            raise AssertionError("Fixture firewall tools are missing.")
+        for tool in tools:
+            result = _root_command([
+                tool, "-A", "OUTPUT", "!", "-o", "lo", "-m", "owner",
+                "--uid-owner", str(uid), "-j", "REJECT",
+            ], timeout=30)
+            if result.returncode != 0:
+                cls._disable_fixture_firewall(uid)
+                raise AssertionError("Could not isolate a fixture account.")
+
+    @classmethod
+    def _disable_fixture_firewall(cls, uid: int) -> None:
+        for tool in (shutil.which("iptables"), shutil.which("ip6tables")):
+            if tool is None:
+                continue
+            _root_command([
+                tool, "-D", "OUTPUT", "!", "-o", "lo", "-m", "owner",
+                "--uid-owner", str(uid), "-j", "REJECT",
+            ], timeout=30)
+
+    @classmethod
     def _create_account(cls, name: str, *, home: str = "/nonexistent") -> None:
         result = _root_command([
             "useradd", "--system", "--user-group", "--no-create-home",
@@ -1893,6 +1993,11 @@ class Phase1DisposableTests(unittest.TestCase):
         entry = pwd.getpwnam(name)
         if entry.pw_uid == 0 or entry.pw_gid == 0:
             raise AssertionError(f"Fixture account {name} has an invalid UID or GID.")
+        try:
+            cls._enable_fixture_firewall(entry.pw_uid)
+        except AssertionError:
+            cls._delete_fixture_account(name)
+            raise
 
     @classmethod
     def _create_group(cls, name: str) -> None:
@@ -1902,6 +2007,12 @@ class Phase1DisposableTests(unittest.TestCase):
 
     @classmethod
     def _delete_fixture_account(cls, name: str) -> None:
+        try:
+            uid: int | None = pwd.getpwnam(name).pw_uid
+        except KeyError:
+            uid = None
+        if uid is not None:
+            cls._disable_fixture_firewall(uid)
         _root_command(["userdel", name], timeout=20)
         _root_command(["groupdel", name], timeout=20)
 
@@ -1911,16 +2022,6 @@ class Phase1DisposableTests(unittest.TestCase):
 
     @classmethod
     def _prepare_base_fixture(cls) -> None:
-        for path in (
-            Path("/etc/bb"), Path("/etc/bb-test-fixture"), Path("/var/lib/bb-hub"),
-            Path("/var/lib/bb-mirror"), Path("/opt/bb"), Path("/usr/local/libexec/bb"),
-            Path("/srv/bb-export"), Path("/srv/bb-stage"), _DISPATCHER_HOME,
-            Path("/etc/ssh/bb-authorized"), Path("/run/bb-window"),
-        ):
-            if os.path.lexists(path):
-                raise DisposableHostRefusal(
-                    "Refusing the disposable lane: a fixture path already exists."
-                )
         fixture = Path("/etc/bb-test-fixture")
         _make_root_dir(fixture, mode=0o700)
         cls.fixture_root = fixture
@@ -1982,10 +2083,7 @@ class Phase1DisposableTests(unittest.TestCase):
         oauth_port = cls._oauth_server.start()
         cls.oauth_issuer_url = f"https://oauth.example.invalid:{oauth_port}"
         cls.oauth_resource_url = "https://hub.example.invalid/mcp"
-        cls._append_hosts_entries({
-            "oauth.example.invalid": "127.0.0.1",
-            "hub.example.invalid": "127.0.0.2",
-        })
+        cls._append_hosts_entries()
         _write_root_file(
             Path("/etc/bb/hub/config.json"),
             json.dumps({
@@ -2055,18 +2153,14 @@ class Phase1DisposableTests(unittest.TestCase):
         cls.dispatcher_age_recipient = recipients["dispatcher"]
 
     @classmethod
-    def _append_hosts_entries(cls, entries: dict[str, str]) -> None:
+    def _append_hosts_entries(cls) -> None:
         hosts = Path("/etc/hosts")
         original = hosts.read_bytes()
         mode = stat.S_IMODE(os.stat(hosts).st_mode)
         cls._hosts_original = (original, mode)
-        text = original.decode("utf-8", errors="replace")
-        for name in entries:
-            if re.search(rf"(^|\s){re.escape(name)}(\s|$)", text, flags=re.MULTILINE):
-                raise DisposableHostRefusal(
-                    "Refusing the disposable lane: a fixture host alias already exists."
-                )
-        addition = "".join(f"{address} {name}\n" for name, address in entries.items())
+        addition = "".join(
+            f"{address} {name}\n" for name, address in _HOST_ALIASES.items()
+        )
         hosts.write_bytes(original + addition.encode("ascii"))
 
     @classmethod
@@ -2311,8 +2405,7 @@ HubQueue(store, 1800, enrollment.node_id).enqueue({batch_id!r}, 'dot', [task], '
         ):
             _remove_path_quiet(path)
         for account in ("bb-tun-a", "bb-tun-b", "bb-tunnel"):
-            _root_command(["userdel", account], timeout=20)
-            _root_command(["groupdel", account], timeout=20)
+            cls._delete_fixture_account(account)
         _root_command(["groupdel", "bb-tunnels"], timeout=20)
         _systemctl_quiet("daemon-reload", timeout=30)
 
@@ -2554,8 +2647,7 @@ HubQueue(store, 1800, enrollment.node_id).enqueue({batch_id!r}, 'dot', [task], '
         ):
             _remove_path_quiet(path)
         for account in ("bb-fetch-hub", "bb-fetch-dispatcher", "bb-mirror"):
-            _root_command(["userdel", account], timeout=20)
-            _root_command(["groupdel", account], timeout=20)
+            cls._delete_fixture_account(account)
         for group in ("bb-read-hub", "bb-read-dispatcher"):
             _root_command(["groupdel", group], timeout=20)
         _systemctl_quiet("daemon-reload", timeout=30)
@@ -2936,8 +3028,8 @@ HubQueue(store, 1800, enrollment.node_id).enqueue({batch_id!r}, 'dot', [task], '
             _DISPATCHER_HOME, Path("/run/bb-window"), Path("/run/lock/bb-ops.lock"),
         ):
             _remove_path_quiet(path)
-        _root_command(["userdel", "bb-dispatcher"], timeout=20)
-        for group in ("bb-dispatcher", "bb-read-hub", "bb-read-dispatcher"):
+        cls._delete_fixture_account("bb-dispatcher")
+        for group in ("bb-read-hub", "bb-read-dispatcher"):
             _root_command(["groupdel", group], timeout=20)
         _systemctl_quiet("daemon-reload", timeout=30)
 
@@ -3120,7 +3212,7 @@ if len(claims) != 1:
             uid=0, gid=dispatcher_gid,
         )
         window_enabled = backup_dir / "window-enabled"
-        _write_root_file(window_enabled, b"v1\n", mode=0o600)
+        _write_root_file(window_enabled, b"", mode=0o600)
 
         systemd_dir = Path("/etc/systemd/system")
         _write_root_file(
@@ -3145,33 +3237,37 @@ if len(claims) != 1:
             preflight_dir / "override.conf",
             (ASSETS / "capture@hub-preflight.conf").read_text(encoding="utf-8"), mode=0o644,
         )
-        hub_capture_dir = systemd_dir / "bb-capture@hub.service.d"
-        _make_root_dir(hub_capture_dir, mode=0o755)
-        _write_root_file(
-            hub_capture_dir / "supplementary.conf",
-            "[Service]\nSupplementaryGroups=bb-read-hub\n", mode=0o644,
-        )
         dispatcher_dir = systemd_dir / "bb-capture@dispatcher.service.d"
         _make_root_dir(dispatcher_dir, mode=0o755)
         rendered_override = (ASSETS / "capture@dispatcher.conf").read_text(encoding="utf-8")
         for source, replacement in (
             ("<dispatcher-user>", "bb-dispatcher"),
             ("<dispatcher-group>", "bb-dispatcher"),
+            ("<dispatcher-uid>", str(dispatcher_entry.pw_uid)),
+            ("<dispatcher-gid>", str(dispatcher_gid)),
+            ("<config-dir>", str(dispatcher_config_dir)),
             ("<absolute-config>", str(dispatcher_config)),
             ("<absolute-known-hosts>", str(dispatcher_known_hosts)),
+            ("<absolute-profiles>", str(dispatcher_profiles)),
         ):
             if source not in rendered_override:
                 raise AssertionError("Shipped Dispatcher capture drop-in lost a placeholder.")
             rendered_override = rendered_override.replace(source, replacement)
+        profiles_bind = f"# BindReadOnlyPaths={dispatcher_profiles}:{dispatcher_profiles}"
+        if profiles_bind not in rendered_override:
+            raise AssertionError("Shipped Dispatcher capture drop-in lost its profiles bind.")
+        rendered_override = rendered_override.replace(
+            profiles_bind,
+            f"BindReadOnlyPaths={dispatcher_profiles}:{dispatcher_profiles}",
+        )
+        for line in rendered_override.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if "<" in stripped or ">" in stripped:
+                raise AssertionError("Dispatcher capture drop-in has an unrendered placeholder.")
         _write_root_file(
             dispatcher_dir / "override.conf", rendered_override, mode=0o644,
-        )
-        _write_root_file(
-            dispatcher_dir / "test-home.conf",
-            "[Service]\n"
-            "SupplementaryGroups=bb-read-dispatcher\n"
-            f"BindReadOnlyPaths={dispatcher_config_dir}:{dispatcher_config_dir}\n",
-            mode=0o644,
         )
         window_dropin = systemd_dir / "bb-hub-window.timer.d"
         _make_root_dir(window_dropin, mode=0o755)
@@ -3233,7 +3329,7 @@ if len(claims) != 1:
         self.assertEqual(
             Path("/srv/bb-export/hub/published/current").read_bytes(), current_before_missing,
         )
-        _write_root_file(window_enabled, b"v1\n", mode=0o600)
+        _write_root_file(window_enabled, b"", mode=0o600)
 
         capture_lock = Path("/srv/bb-stage/hub/capture.lock")
         lock_fd = os.open(capture_lock, os.O_RDWR)
@@ -3250,6 +3346,7 @@ if len(claims) != 1:
             os.close(lock_fd)
 
         delay_dir = systemd_dir / "bb-capture@hub.service.d"
+        _make_root_dir(delay_dir, mode=0o755)
         delay_dropin = delay_dir / "test-delay.conf"
         _write_root_file(
             delay_dropin, "[Service]\nExecStartPre=/bin/sleep 30\n", mode=0o644,
