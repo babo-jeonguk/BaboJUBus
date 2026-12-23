@@ -1,0 +1,25 @@
+# bb-mirror@.service
+[Unit]
+Description=Fetch verified BaboJUBus ciphertext %i
+Wants=network-online.target
+After=network-online.target
+[Service]
+Type=oneshot
+User=bb-mirror
+Group=bb-mirror
+UMask=0077
+StateDirectory=bb-mirror
+StateDirectoryMode=0700
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/bb/archive.py pull %i
+TimeoutStartSec=10min
+KillMode=control-group
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ReadWritePaths=/var/lib/bb-mirror
+LimitCORE=0
+StandardOutput=journal
+StandardError=null
