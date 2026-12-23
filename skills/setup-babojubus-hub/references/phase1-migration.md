@@ -27,7 +27,7 @@ Migrate an existing Hub in reviewed stages without creating a second queue, chan
 - Split administrative, node, transfer, service and recovery accounts.
 - In the blank private checklist, record launchers and config paths; independently checked N (`hub.origin`), W (`oauth.resource_url`), protocol and Hub ID; node IDs and generations; per-node batch and task IDs, revisions, claims, outcomes and queued or uncertain notices; external catalog and retention; ingress, socket and route inventory; live-key generation and escrow custodians or contacts, not key bytes; SSH host pins and fingerprints; current authorities; and the retained-copy-to-recovery map.
 - Confirm a prior recoverable backup, test an isolated restore, identify every writer and supervisor, and drain or fence capture activity. Record independent revocations, including later changes.
-- If versions are mixed or rollout is unknown, keep the review to supplied snapshots only.
+- Until the CLI, Worker, Dispatcher sessions and installed skills run the same version, use only supplied snapshots for review work and do not start the cutover.
 - Run later steps on isolated copies first; do not expose production publicly or notify real people during the drill.
 
 **Verification.** Every checklist field has positive evidence; backup, restore and writer inventory agree. Unsupported versions, unknown inventory or missing escrow means stop with the original unchanged.
@@ -140,7 +140,7 @@ The architecture and security guide owns the compromise impact table. Use that t
 
 **Actions.** At the planned cutover, deny the old routine key or forward, public node ingress and obsolete transfer identity, and terminate active transports. Confirm old credentials are denied after rotation or revocation, the replacement or unaffected node and Worker still operate, and no stale writer or sender remains. Keep escrow, old readers and mapped keys for all retained generations until verified rewrap or approved expiry; retiring stale routine authorization never destroys archival decryption material.
 
-**Verification.** No old access path, routine credential, key or backup copy is retired until every check below has positive evidence. A skipped, missing or unexplained check is a failure and means HOLD. Include all sixteen Phase 1 acceptance checks. Manual operator signoff is required; no script deletes keys or grants completion. Record results privately, including what passed, failed and remains host-specific.
+**Verification.** No old access path, routine credential, key or backup copy is retired until every gate check below has positive evidence. A skipped, missing or unexplained check is a failure and means HOLD. Manual operator signoff is required; no script deletes keys or grants completion. Record results privately, including what passed, failed and remains host-specific.
 
 **Failure.** If a denial test fails, fence old and new conflicting access and correct it before declaring completion. Any failed, missing or skipped gate check keeps all old access and recovery material in place.
 
@@ -157,7 +157,7 @@ The architecture and security guide owns the compromise impact table. Use that t
 | Rollback rehearsal | Both pre-write reversal and post-write reconciliation/HOLD recorded. | Missing or failed rehearsal. |
 | Old access denial | Old routine key, forward, public node ingress and obsolete transfer identity denied; unaffected node and Worker operate. | Any denial failure or stale writer. |
 | Retained recovery material | Every retained generation maps to working escrow, reader and restore evidence. | Missing or unverified recovery input. |
-| Signoff | Independent private operator approval records all sixteen acceptance rows and host-specific limits. | Missing signoff or any unexplained skip. |
+| Signoff | Independent private operator approval records every gate check and host-specific limits. | Missing signoff or any unexplained skip. |
 
 ## Private operator checklist
 
@@ -188,5 +188,5 @@ Copy this blank checklist to the access-controlled operator vault outside the ch
 | Old routine key, forward, public node ingress and transfer identity denied |  |  |
 | Unaffected node and Worker still operate; no stale writer or sender |  |  |
 | Retained generations mapped to escrow, readers and working restore evidence |  |  |
-| All sixteen Phase 1 acceptance checks evidenced; no unexplained skip |  |  |
+| All retirement gate checks evidenced; no unexplained skip |  |  |
 | Independent operator signoff: HOLD or PROCEED |  |  |

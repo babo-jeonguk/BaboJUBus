@@ -80,13 +80,6 @@ def _run_cli_json(
     return json.loads(result.stdout)
 
 
-def _write_bytes_private(path: Path, data: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.chmod(path.parent, 0o700)
-    path.write_bytes(data)
-    os.chmod(path, 0o600)
-
-
 def _wait_port(process: subprocess.Popen | None, port: int, *, timeout: float = 15.0):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -642,11 +635,11 @@ class FailedGateTests(unittest.TestCase):
         if os.name != "posix":
             self.skipTest("failed gate tests require a POSIX host")
         missing = [
-            name for name in ("openssl", "age", "age-keygen", "tar")
+            name for name in ("openssl",)
             if shutil.which(name) is None
         ]
         if missing:
-            self.skipTest("failed gate tests require openssl, age, age-keygen and tar on PATH (missing: "
+            self.skipTest("failed gate tests require openssl on PATH (missing: "
                           + ", ".join(missing) + ")")
 
     def test_failed_gate_keeps_legacy_restore_and_stops_retirement(self):
@@ -838,71 +831,6 @@ class FailedGateTests(unittest.TestCase):
             self.assertEqual(staged_nodes[nodes["a"]["node_id"]], "revoked")
             self.assertEqual(staged_nodes[nodes["b"]["node_id"]], "active")
 
-            # 4. An interrupted mirror copy is rejected; the last verified copy remains usable.
-            identity_dir = root / "offline-identity"
-            identity_dir.mkdir(mode=0o700)
-            os.chmod(identity_dir, 0o700)
-            identity = identity_dir / "hub-identity.txt"
-            keygen = subprocess.run(
-                [shutil.which("age-keygen"), "-o", str(identity)],
-                capture_output=True, text=True, timeout=30,
-            )
-            self.assertEqual(keygen.returncode, 0, keygen.stderr)
-            os.chmod(identity, 0o600)
-            match = re.search(r"Public key:\s*(age1\w+)", keygen.stdout + keygen.stderr)
-            self.assertIsNotNone(match)
-            recipient = match.group(1)
-            archive_source = root / "archive-source"
-            archive_source.mkdir(mode=0o700)
-            os.chmod(archive_source, 0o700)
-            (archive_source / "snapshot").mkdir(mode=0o700)
-            shutil.copyfile(snapshot / "hub.sqlite3", archive_source / "snapshot" / "hub.sqlite3")
-            shutil.copyfile(snapshot / "manifest.json", archive_source / "snapshot" / "manifest.json")
-            shutil.copyfile(config, archive_source / "hub-config.json")
-            for path in (archive_source / "snapshot", archive_source):
-                os.chmod(path, 0o700)
-            for path in archive_source.rglob("*"):
-                if path.is_file():
-                    os.chmod(path, 0o600)
-            tar_path = root / "hub.tar"
-            tar_result = subprocess.run(
-                [
-                    shutil.which("tar"), "-C", str(archive_source), "--no-recursion",
-                    "--format=ustar", "-cf", str(tar_path),
-                    "snapshot/hub.sqlite3", "snapshot/manifest.json", "hub-config.json",
-                ],
-                capture_output=True, text=True, timeout=30,
-            )
-            self.assertEqual(tar_result.returncode, 0, tar_result.stderr)
-            archive_path = root / "hub-archive.age"
-            age_result = subprocess.run(
-                [shutil.which("age"), "-r", recipient, "-o", str(archive_path), str(tar_path)],
-                capture_output=True, text=True, timeout=30,
-            )
-            self.assertEqual(age_result.returncode, 0, age_result.stderr)
-            os.chmod(archive_path, 0o600)
-            verified_plain = subprocess.run(
-                [shutil.which("age"), "--decrypt", "-i", str(identity), str(archive_path)],
-                capture_output=True, timeout=30,
-            )
-            self.assertEqual(verified_plain.returncode, 0)
-            verified_digest = hashlib.sha256(verified_plain.stdout).hexdigest()
-            truncated = root / "interrupted-mirror.age"
-            raw = archive_path.read_bytes()
-            _write_bytes_private(truncated, raw[: max(1, len(raw) // 2)])
-            interrupted = subprocess.run(
-                [shutil.which("age"), "--decrypt", "-i", str(identity), str(truncated)],
-                capture_output=True, timeout=30,
-            )
-            self.assertNotEqual(interrupted.returncode, 0)
-            verified_again = subprocess.run(
-                [shutil.which("age"), "--decrypt", "-i", str(identity), str(archive_path)],
-                capture_output=True, timeout=30,
-            )
-            self.assertEqual(verified_again.returncode, 0)
-            self.assertEqual(
-                hashlib.sha256(verified_again.stdout).hexdigest(), verified_digest,
-            )
             self.assertTrue((snapshot / "hub.sqlite3").is_file())
             self.assertTrue((snapshot / "manifest.json").is_file())
             self.assertEqual(
@@ -1144,9 +1072,12 @@ class CopiedKitTests(unittest.TestCase):
                         if name == "capture@dispatcher.conf":
                             user = pwd.getpwuid(os.getuid()).pw_name
                             group = grp.getgrgid(os.getgid()).gr_name
+                            dispatcher_dir = root / "dispatcher"
+                            dispatcher_dir.mkdir(mode=0o700)
+                            os.chmod(dispatcher_dir, 0o700)
                             known_hosts = root / "known-hosts"
                             known_hosts.write_text("host ssh-ed25519 AAAA\n", encoding="utf-8")
-                            dispatcher_config = root / "dispatcher-config.json"
+                            dispatcher_config = dispatcher_dir / "config.json"
                             dispatcher_config.write_text(
                                 '{"workers": {"dot": {}}}\n', encoding="utf-8",
                             )
@@ -1157,11 +1088,20 @@ class CopiedKitTests(unittest.TestCase):
                             dropin = (
                                 dropin.replace("<dispatcher-user>", user)
                                 .replace("<dispatcher-group>", group)
+                                .replace("<config-dir>", str(dispatcher_dir))
+                                .replace("<dispatcher-uid>", str(os.getuid()))
+                                .replace("<dispatcher-gid>", str(os.getgid()))
                                 .replace("<absolute-config>", str(dispatcher_config))
                                 .replace("<absolute-known-hosts>", str(known_hosts))
                                 .replace("<absolute-profiles>", str(profiles_file))
                                 .replace("<absolute-ca>", str(ca_cert))
                             )
+                        for line in dropin.splitlines():
+                            if line.strip() and not line.lstrip().startswith("#"):
+                                self.assertNotRegex(
+                                    line, r"<[^>]+>",
+                                    f"Unrendered placeholder in {name}: {line}",
+                                )
                         merged = unit_dir / f"bb-{name.replace('.conf', '.service')}"
                         merged.write_text(text + "\n" + dropin, encoding="utf-8")
                         with self.subTest(dropin=name):

@@ -46,14 +46,14 @@ The disposable root lane runs the same behavioral cases under `BB_PHASE1_DISPOSA
 BB_PHASE1_DISPOSABLE=required python -B -m unittest tests.test_phase1_deployment -v
 ```
 
-Run it only from a separate manual `workflow_dispatch` on the protected default branch at the reviewed SHA, using a fresh GitHub-hosted Ubuntu VM with `permissions: {contents: read}` and checkout `persist-credentials: false`. Do not add a pull-request privileged job, self-hosted runner, production endpoint, secret, deployment environment or OIDC. Install the reviewed project plus distro age, OpenSSH and nginx, with a Python/SQLite pair whose WAL support is tested. Require working systemd as PID 1, root, local filesystem publication and isolated networking; use fixture-only identities, units, temporary authorities and networks, and block external fixture traffic after setup. Missing prerequisites or any skipped required case must fail. Bound duration, clean up, emit only redacted case statuses, tested SHA and versions, and retain no keys, logs or databases. Ordinary CI stays unchanged.
+Start it only from a separate manual `workflow_dispatch` on the protected default branch at the reviewed SHA, on a fresh GitHub-hosted throwaway Ubuntu VM; never run it on a machine in use. Missing prerequisites or a skipped required case fail. Ordinary CI stays unchanged.
 
 | Tier | Needs | Proves |
 | --- | --- | --- |
 | Ordinary suite | Python 3.11+, Git, temporary keys; optional `nginx`, `sshd`/`ssh-keygen`/`sftp`, `age`/`age-keygen` on `PATH`. | Parser, policy, local transport, CLI and some real tool positive paths. |
 | Disposable root lane | Root, working systemd as PID 1, Linux local filesystem, tested Python/SQLite WAL support, distro nginx, OpenSSH, age, isolated networking, `sudo`. | Fixture units, timers, SSH/nginx boundaries, both restores and CLI/stdio on the exercised guest. |
 
-A missing prerequisite skips with a precise reason in the ordinary suite; a skipped check is never a pass. The root lane fails preflight or a skipped required case. It proves only the exercised guest, synthetic identities and topology, not a production host's ingress, revocation, host isolation, operator escrow or rollback records.
+A missing prerequisite skips with a precise reason in the ordinary suite; a skipped check is never a pass. The root lane proves only the exercised guest, synthetic identities and topology, not a production host's ingress, revocation, host isolation, operator escrow or rollback records.
 
 ## Module dependencies
 
