@@ -1346,6 +1346,11 @@ class WindowTests(unittest.TestCase):
             "state_path.write_text(json.dumps(state))\n"
             "cmd = args[0] if args else ''\n"
             "svc = args[1] if len(args) > 1 else ''\n"
+            "if cmd == 'show' and args[1:4] == ['-p', 'ControlGroup', '--value']:\n"
+            "    if plan.get('show_control_group_fail'):\n"
+            "        sys.exit(1)\n"
+            "    print(plan.get('control_groups', {}).get(args[4], ''))\n"
+            "    sys.exit(0)\n"
             "if cmd == 'is-active':\n"
             "    key = 'hub' if svc == 'bb-hub.service' else (\n"
             "        'capture' if svc == 'bb-capture@hub.service' else None)\n"
@@ -1501,6 +1506,27 @@ class WindowTests(unittest.TestCase):
         self.assertIn("start bb-hub.service", calls)
         self.assertTrue((self.runtime / "owned").exists())
         self.assertFalse((self.runtime / "fence").exists())
+
+    def test_record_write_failure_after_creation_removes_both_records(self):
+        for record in (window.OWNED_NAME, window.FENCE_NAME):
+            with self.subTest(record=record):
+                script, _state, _log = self.make_systemctl({"hub": "active"})
+                original = window._sync_dir
+                failed = {"done": False}
+
+                def faulty_sync(path):
+                    if not failed["done"] and path == self.runtime and (self.runtime / record).exists():
+                        failed["done"] = True
+                        raise OSError("directory sync failed")
+                    return original(path)
+
+                with mock.patch.object(window, "_sync_dir", side_effect=faulty_sync):
+                    code, output = self.run_window("run", script)
+                self.assertTrue(failed["done"], output)
+                self.assertEqual(code, window.EXIT_IO, output)
+                self.assertIn("step=state result=io", output)
+                self.assertFalse((self.runtime / window.OWNED_NAME).exists())
+                self.assertFalse((self.runtime / window.FENCE_NAME).exists())
 
     def test_resume_does_not_run_while_capture_is_active(self):
         script, _state, log = self.make_systemctl({

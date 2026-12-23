@@ -7,6 +7,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import select
 import signal
 import stat
 import subprocess
@@ -16,7 +17,7 @@ import time
 RUNTIME_DIR = Path("/run/bb-window")
 LOCK_PATH = Path("/run/lock/bb-ops.lock")
 ENABLED_PATH = Path("/etc/bb/backup/window-enabled")
-CGROUP_ROOT = Path("/sys/fs/cgroup/system.slice")
+CGROUP_ROOT = Path("/sys/fs/cgroup")
 SYSTEMCTL = "/usr/bin/systemctl"
 HUB_SERVICE = "bb-hub.service"
 PREFLIGHT_SERVICE = "bb-capture@hub-preflight.service"
@@ -132,23 +133,45 @@ def _service_state(systemctl: str, service: str) -> str:
     return "unknown"
 
 
-def _cgroup_busy(cgroup_root: Path, service: str) -> bool:
-    directory = cgroup_root / service
-    try:
-        info = os.lstat(directory)
-    except FileNotFoundError:
-        return False
-    except OSError:
-        return True
-    if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
-        return True
-    try:
-        content = (directory / "cgroup.procs").read_text(encoding="ascii").strip()
-    except FileNotFoundError:
-        return False
-    except OSError:
-        return True
-    return bool(content)
+def _cgroup_state(systemctl: str, service: str, cgroup_root: Path) -> str:
+    returncode, output, timed_out = _systemctl(
+        systemctl, "show", "-p", "ControlGroup", "--value", service, timeout=15.0,
+    )
+    if timed_out or returncode != 0:
+        return "uncertain"
+    value = output.strip()
+    if not value:
+        return "empty"
+    parts = Path(value.lstrip("/")).parts
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        return "uncertain"
+    stack = [cgroup_root.joinpath(*parts)]
+    while stack:
+        directory = stack.pop()
+        try:
+            info = os.lstat(directory)
+        except OSError:
+            return "uncertain"
+        if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
+            return "uncertain"
+        try:
+            content = (directory / "cgroup.procs").read_text(encoding="ascii").strip()
+        except OSError:
+            return "uncertain"
+        if content:
+            return "busy"
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    try:
+                        child = os.lstat(entry.path)
+                    except OSError:
+                        return "uncertain"
+                    if stat.S_ISDIR(child.st_mode) and not stat.S_ISLNK(child.st_mode):
+                        stack.append(Path(entry.path))
+        except OSError:
+            return "uncertain"
+    return "empty"
 
 
 def _wait_inactive(
@@ -157,11 +180,11 @@ def _wait_inactive(
     deadline = time.monotonic() + timeout
     while True:
         state = _service_state(systemctl, service)
-        if state in ("inactive", "failed") and not _cgroup_busy(cgroup_root, service):
+        cgroup = _cgroup_state(systemctl, service, cgroup_root)
+        if state in ("inactive", "failed") and cgroup == "empty":
             return True
-        if state in ("unknown", "activating", "deactivating") and not _cgroup_busy(cgroup_root, service):
-            if state == "unknown":
-                return False
+        if state == "unknown" and cgroup != "uncertain":
+            return False
         if time.monotonic() >= deadline:
             return False
         time.sleep(0.05)
@@ -185,9 +208,35 @@ def _status_ready(
         )
     except (OSError, ValueError):
         return False
+    deadline = time.monotonic() + timeout
     try:
+        output = bytearray()
+        while len(output) <= 65536:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                _kill_group(process)
+                return False
+            try:
+                ready, _, _ = select.select([process.stdout], [], [], remaining)
+                if not ready:
+                    _kill_group(process)
+                    return False
+                chunk = os.read(process.stdout.fileno(), min(65537 - len(output), 4096))
+            except OSError:
+                _kill_group(process)
+                return False
+            if not chunk:
+                break
+            output.extend(chunk)
+        if len(output) > 65536:
+            _kill_group(process)
+            return False
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            _kill_group(process)
+            return False
         try:
-            output, _ = process.communicate(timeout=timeout)
+            returncode = process.wait(timeout=remaining)
         except subprocess.TimeoutExpired:
             _kill_group(process)
             return False
@@ -199,10 +248,10 @@ def _status_ready(
                 process.stdout.close()
             except OSError:
                 pass
-    if process.returncode != 0 or len(output) > 65536:
+    if returncode != 0:
         return False
     try:
-        report = json.loads(output.decode("utf-8"))
+        report = json.loads(bytes(output).decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
         return False
     return isinstance(report, dict) and report.get("ready") is True
@@ -366,7 +415,11 @@ def _resume_owned(
     budget = min(stop_timeout, remaining())
     if budget <= 0:
         return False, True
-    _systemctl(systemctl, "stop", CAPTURE_SERVICE, timeout=budget)
+    returncode, _, timed_out = _systemctl(
+        systemctl, "stop", CAPTURE_SERVICE, timeout=budget,
+    )
+    if timed_out or returncode != 0:
+        return False, True
     budget = remaining()
     if budget <= 0 or not _wait_inactive(systemctl, CAPTURE_SERVICE, budget, cgroup_root):
         return False, True
@@ -411,18 +464,16 @@ def _run_when_owned(
     if timed_out or returncode != 0:
         _record("preflight", "deferred")
         return EXIT_DEFERRED
-    owned_created = False
-    fence_created = False
     try:
         _write_record(runtime_dir / OWNED_NAME, OWNED_ACTIVE)
-        owned_created = True
         _write_record(runtime_dir / FENCE_NAME, FENCE_BYTES)
-        fence_created = True
     except WindowFailure as error:
-        if fence_created:
-            _remove_record(runtime_dir / FENCE_NAME)
-        if owned_created:
-            _remove_record(runtime_dir / OWNED_NAME)
+        if not _remove_record(runtime_dir / FENCE_NAME):
+            _record("state", "uncertain")
+            return EXIT_UNCERTAIN
+        if not _remove_record(runtime_dir / OWNED_NAME):
+            _record("state", "uncertain")
+            return EXIT_UNCERTAIN
         _record(error.step, error.result)
         return error.code
 
@@ -443,15 +494,12 @@ def _run_when_owned(
                 systemctl, "start", CAPTURE_SERVICE, timeout=capture_timeout,
             )
             if timed_out or returncode != 0:
-                if timed_out:
-                    _systemctl(systemctl, "stop", CAPTURE_SERVICE, timeout=stop_timeout)
                 _record("capture", "failed")
                 primary_code = EXIT_IO
             else:
                 _record("capture", "ok")
     except BaseException:
         try:
-            _systemctl(systemctl, "stop", CAPTURE_SERVICE, timeout=stop_timeout)
             _resume_owned(
                 runtime_dir=runtime_dir, systemctl=systemctl, cgroup_root=cgroup_root,
                 stop_timeout=stop_timeout, resume_timeout=resume_timeout,
