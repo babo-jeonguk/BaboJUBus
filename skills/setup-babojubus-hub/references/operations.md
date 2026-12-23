@@ -13,7 +13,30 @@ Run the relevant command locally as the operator. Set `$invite` to a fresh priva
 
 - **Join** — invite once per environment. Give the developer the HTTPS origin, CA trust information, recorded Hub ID and Worker ID. Transfer the expiring single-use file privately. After redemption, compare the new entry in `hub nodes` with the developer’s server-confirmed node ID. On the node, use `/setup-babojubus` (install with `npx skills add babo-jeonguk/BaboJUBus --skill setup-babojubus`).
 - **Replace** — after a lost response inspect nodes first. Rotate an enrolled node to preserve ownership. The old credential remains valid until redemption. Confirm the new generation in the list and matching server-confirmed identity on the node.
-- **Compromise** — revoke immediately. Check revoked state. This invalidates access and pending rotations while retaining accepted work.
+- **Compromise** — revoke immediately. Check revoked state. This invalidates access and pending rotations while retaining accepted work. For a restricted tunnel node, also [revoke its SSH access and live session](operations.md#revoke-a-node).
+
+## Node tunnels
+
+Provision a separate SSH identity for each enrolled node. On the Hub host create the `bb-tunnels` group and one noninteractive, nonlogin server account per node, for example `bb-tun-a`, with no shared account, supplementary/admin access or user-writable home. Keep its authorized keys under the root-owned `/etc/ssh/bb-authorized` directory (`0755`, files `0644` named by account `%u`), never writable by the node account. Do not reuse an administrator key or another node's key.
+
+Generate one dedicated client key on the Dispatcher for that node and install its public key as the node's authorized-key line (replace the default permit port when the canonical Hub origin uses another port):
+
+```text
+restrict,port-forwarding,permitopen="127.0.0.1:8743",command="/usr/bin/false" ssh-ed25519 <public-key> node-a
+```
+
+Apply the [server fragment](../assets/phase1/tunnel.sshd.conf) after rendering the authorized-keys path and permit port. Keep host keys (provisioned separately from all client keys) under root control.
+
+Check the rendered config before reload or start. Require exit 0 from `sshd -t -f <sshd-config>` and confirm from `sshd -T -f <sshd-config> -C user=bb-tun-a,host=<ssh-host>,addr=<client-address>` that effective authentication is `publickey` only (including no PAM/account-expiry bypass, `AuthorizedKeysCommand none`, `TrustedUserCAKeys none` or another route admitting keys), with `allowtcpforwarding local`, `permitopen 127.0.0.1:<permit-port>`, `permitlisten none`, `allowstreamlocalforwarding no`, `allowagentforwarding no`, `x11forwarding no`, `permittty no`, `permittunnel no`, `permituserrc no`, `gatewayports no`, `maxsessions 0` and `forcecommand /usr/bin/false`. Preserve independent administrator login.
+
+By default give each node its own `sshd` instance so its live transports can be stopped alone: run as root `sshd -D -e -f /etc/ssh/bb-node-a.conf` in a root-only systemd service with `KillMode=control-group`, a separate `ListenAddress`/`Port` assigned to that node's client, a host-key chain, `UsePAM no`, `AllowUsers bb-tun-a` and the rendered Match block with no other UID admitted. Verify all session and forwarding processes remain in that instance's cgroup and stopping it closes A's existing channel without affecting B; fail commissioning if any process migrates elsewhere. A shared `sshd` is acceptable only where reliable per-UID session termination is demonstrated first.
+
+### Revoke a node
+
+Record the node ID and generation, then deny both layers under the same operator change lock:
+
+1. **SSH** — remove `bb-tun-a`'s authorized-key lines, including pending replacements. Removing the key alone leaves an established tunnel open. Stop A's own `sshd` instance (or, on a qualified shared instance, terminate all A sessions and its monitor using verified sshd/session/cgroup records). Confirm A's forward no longer connects and reauthentication fails. Do not stop the global daemon, match arbitrary UIDs or affect B.
+2. **Hub** — in the same change freeze run `"$cli" --config "$config" hub revoke "$node"` as `bb-hub` with the original config, inspect `hub nodes` for `revoked` and invalidated rotations, and confirm the old A bearer is denied even through an independently authorized path. Preserve B's access and A's accepted work. Record the revocation privately; replace a lost key with a fresh key and same-node rotation, and never un-revoke a stolen credential.
 
 ## Retention
 
