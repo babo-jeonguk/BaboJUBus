@@ -163,6 +163,24 @@ systemctl start bb-capture@dispatcher.service
 
 The first successful run writes sequence `00000000000000000001` and `/srv/bb-stage/dispatcher/initialized`.
 
+#### Change captured Dispatcher files
+
+Before changing any approved input (config, SSH host pins, profiles or public CA) or its path in the policy or drop-in, stop the timer and any running capture. A running capture keeps reading the file bound into its mount, so replacing the path while it runs could publish the old settings as the newest generation. A stopped capture leaves the previous generation current unless it had already completed publication of a complete new generation. Run `systemctl daemon-reload` before the capture if a policy or drop-in path changed.
+
+```sh
+systemctl stop bb-capture@dispatcher.timer bb-capture@dispatcher.service
+# change the files, keeping the owner and mode above
+# if a policy or drop-in path changed:
+systemctl daemon-reload
+systemctl start bb-capture@dispatcher.service
+```
+
+Confirm that the capture succeeded and that the sequence in `/srv/bb-export/dispatcher/published/current` increased. If it failed, leave the timer stopped until the cause is fixed. Then start the timer once:
+
+```sh
+systemctl start bb-capture@dispatcher.timer
+```
+
 ### Install on the mirror host
 
 Render `assets/phase1/mirror.ssh_config` by replacing only the source hostnames and ports; pin each source host key from an independent channel, writing `bb-export-hub <pinned-host-key>` to `hub.known_hosts` and `bb-export-dispatcher <pinned-host-key>` to `dispatcher.known_hosts`. Put only each mirror public key in the matching source's root-owned authorized-key file. Install the mirror policy, helper script, units and both mirror timers. Initialize each role store explicitly with its empty-state marker; pull never treats an uninitialized head as empty.
