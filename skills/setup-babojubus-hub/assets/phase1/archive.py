@@ -405,6 +405,39 @@ def _ensure_dir(path: Path, mode: int, group: int | None) -> None:
         os.chown(path, -1, group)
 
 
+def _ensure_staging_dir(published_dir: Path, *, step: str) -> Path:
+    staging = published_dir / ".staging"
+    try:
+        status = os.lstat(staging)
+    except FileNotFoundError:
+        os.mkdir(staging, 0o700)
+        os.chmod(staging, 0o700)
+        status = os.lstat(staging)
+    if (
+        not stat.S_ISDIR(status.st_mode)
+        or stat.S_ISLNK(status.st_mode)
+        or status.st_uid != os.geteuid()
+        or stat.S_IMODE(status.st_mode) != 0o700
+    ):
+        raise _fail(step, "integrity", EXIT_INTEGRITY)
+    return staging
+
+
+def _prepare_capture_staging(export_root: Path, stage_root: Path) -> Path:
+    published = export_root / "published"
+    _ensure_dir(published, 0o750, os.lstat(stage_root).st_gid)
+    staging = _ensure_staging_dir(published, step="capture")
+    with os.scandir(staging) as entries:
+        paths = [entry.path for entry in entries]
+    for raw in paths:
+        info = os.lstat(raw)
+        if not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
+            raise _fail("capture", "integrity", EXIT_INTEGRITY)
+        os.unlink(raw)
+    _sync_dir(staging)
+    return staging
+
+
 def _install_generation(
     staged: Path,
     *,
@@ -564,9 +597,10 @@ def publish_ciphertext(
                     required_gid=target_gid,
                 )
                 return old
+        staging = _ensure_staging_dir(published, step="publish")
         _install_generation(
             staged,
-            stage_dir=staged.parent,
+            stage_dir=staging,
             objects_dir=objects_dir,
             current_dir=published,
             descriptor=new,
@@ -1524,6 +1558,7 @@ def _capture_hub_preflight(
     policy_path: Path,
     cli: str,
     age_bin: str,
+    export_root: Path,
     stage_root: Path,
     runtime_dir: Path,
     window_enabled: Path,
@@ -1541,7 +1576,7 @@ def _capture_hub_preflight(
         _preflight_database(database, time.time() if now is None else now)
         image = _preflight_image_size(database)
         _check_preflight_space(runtime_dir, 2 * image)
-        _check_preflight_space(stage_root, image)
+        _check_preflight_space(export_root / "published", image)
 
 
 def _member_total(members: list[tuple[str, bytes | Path]]) -> int:
@@ -1584,7 +1619,7 @@ def _add_tar(archive: tarfile.TarFile, name: str, source: bytes | Path, max_byte
 
 
 def _encrypt_members(
-    stage_root: Path,
+    staging_dir: Path,
     age_bin: str,
     recipient: str,
     members: list[tuple[str, bytes | Path]],
@@ -1594,7 +1629,7 @@ def _encrypt_members(
 ) -> Path:
     if _member_total(members) > max_bytes:
         raise _fail("capture", "integrity", EXIT_INTEGRITY)
-    fd, name = tempfile.mkstemp(prefix=".cipher-", dir=stage_root)
+    fd, name = tempfile.mkstemp(prefix=".cipher-", dir=staging_dir)
     path = Path(name)
     try:
         os.fchmod(fd, 0o600)
@@ -1691,6 +1726,7 @@ def _capture_hub(
         work = ciphertext = None
         try:
             sequence = _next_sequence(export_root / "published", "hub", stage_root)
+            staging_dir = _prepare_capture_staging(export_root, stage_root)
             work = Path(tempfile.mkdtemp(prefix="hub-", dir=runtime_dir))
             os.chmod(work, 0o700)
             snapshot, config_copy, unused_stage = (
@@ -1807,7 +1843,7 @@ def _capture_hub(
             if shared_bytes is not None:
                 members.append(("shared-profiles.json", shared_bytes))
             ciphertext = _encrypt_members(
-                stage_root,
+                staging_dir,
                 age_bin,
                 policy["hub_recipient"],
                 members,
@@ -1850,6 +1886,7 @@ def _capture_dispatcher(
         ciphertext = None
         try:
             sequence = _next_sequence(export_root / "published", "dispatcher", stage_root)
+            staging_dir = _prepare_capture_staging(export_root, stage_root)
             if (
                 _read_file(
                     policy["config_file"],
@@ -1875,7 +1912,7 @@ def _capture_dispatcher(
                 if name in inputs:
                     members.append((name, inputs[name][1]))
             ciphertext = _encrypt_members(
-                stage_root,
+                staging_dir,
                 age_bin,
                 policy["dispatcher_recipient"],
                 members,
@@ -1926,6 +1963,7 @@ def run_capture(
                     policy_path=policy_path,
                     cli=cli,
                     age_bin=age_bin,
+                    export_root=export_root,
                     stage_root=stage_root,
                     runtime_dir=runtime_dir,
                     window_enabled=window_enabled,
