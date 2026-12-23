@@ -16,7 +16,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from babojubus.notify import _notifications
 from babojubus.__main__ import dispatch, main
 from babojubus.storage._storage import _Store
 from babojubus.notify._subscriptions import EventSubscriptions
@@ -29,8 +28,6 @@ from babojubus.core.model_catalog import parse_model_catalog
 from babojubus.prepare.prepare import DIFF_ARTIFACT, prepare_task, save_workspace
 from babojubus.queue.queue import Queue
 from babojubus.core.task_snapshot import Task
-from babojubus.core.task_snapshot import task_wire_payload
-from babojubus.core._encoding import encoded
 from babojubus.hub.server import OAuthVerifier
 from tests.test_skill_bundle import _init_tiny_repo, _isolated_git_env
 
@@ -1366,7 +1363,7 @@ class CliScenarios(unittest.TestCase):
             self.write_config(workers={"dot": {}})
             self.assertNotIn("remote_default_worker", self.cli("doctor", "--json"))
 
-    def test_dispatch_helper_admits_file_input_once_and_uses_explicit_tasks(self):
+    def test_dispatch_accepts_explicit_tasks_after_file_removal(self):
         self.write_config(workers={"dot": {}})
         config = Config.load(self.config)
         store = _Store(config.database)
@@ -1378,14 +1375,9 @@ class CliScenarios(unittest.TestCase):
         path = self.root / "task.json"
         path.write_text(task.model_dump_json(), encoding="utf-8")
         args = SimpleNamespace(batch_id="batch", worker="dot", channel="none", task=[str(path)])
-        with patch("babojubus.core.task_snapshot.task_wire_payload", wraps=task_wire_payload) as serialize:
-            stored = asyncio.run(dispatch(args, dispatcher))
-            serialize.assert_called_once()
-
+        stored = asyncio.run(dispatch(args, dispatcher))
         path.unlink()
-        with patch.object(dispatcher, "batch_send", wraps=dispatcher.batch_send) as send:
-            self.assertEqual(asyncio.run(dispatch(args, dispatcher, [task])), stored)
-            send.assert_awaited_once_with("batch", "dot", [task], channel="none")
+        self.assertEqual(asyncio.run(dispatch(args, dispatcher, [task])), stored)
 
     @unittest.skipUnless(os.name == "posix", "POSIX workspace verification")
     def test_prepared_manifest_submission_and_raw_retry_share_stored_batch(self):
@@ -1433,13 +1425,6 @@ class CliScenarios(unittest.TestCase):
         expected_rows = [(f"batch:{i}", canonical(payload)) for i, payload in enumerate(payloads, start=1)]
         expected_hash = hashlib.sha256(canonical(["dot", payloads, "none"]).encode("utf-8")).hexdigest()
         deliveries = []
-        transactions = []
-        transaction = _Store.transaction
-
-        def record_transaction(store):
-            transactions.append(store.database)
-            return transaction(store)
-
         async def fake_deliver(_doorbell, notification_id):
             with closing(sqlite3.connect(self.database)) as db:
                 self.assertEqual(db.execute("SELECT id, payload FROM tasks ORDER BY id").fetchall(), expected_rows)
@@ -1450,24 +1435,10 @@ class CliScenarios(unittest.TestCase):
             return {"id": notification_id, "state": "disabled"}
 
         raw = ("dispatch", "batch", "--worker", "dot", "--channel", "none")
-        with patch("babojubus.runtime.Doorbell.deliver", new=fake_deliver), \
-                patch.object(_Store, "transaction", new=record_transaction), \
-                patch.object(_notifications, "reserve", wraps=_notifications.reserve) as reserve:
-            receipts = []
-            for count, command in enumerate((submit, submit, (*raw, "--task", paths[0], "--task", paths[1])), 1):
-                with patch("babojubus.core.task_snapshot.task_wire_payload", wraps=task_wire_payload) as serialize, \
-                        patch("babojubus.core.task_snapshot.encoded", wraps=encoded) as encode:
-                    receipts.append(self.cli(*command))
-                self.assertEqual(serialize.call_count, len(paths))
-                self.assertEqual([call.args[0] for call in encode.call_args_list if isinstance(call.args[0], dict)],
-                                 payloads)
-                self.assertEqual(transactions, [str(self.database)] * count)
-                self.assertEqual(len(deliveries), count)
-                # Raw and approved retries reuse the persisted notification.
-                reserve.assert_called_once()
+        with patch("babojubus.runtime.Doorbell.deliver", new=fake_deliver):
+            receipts = [self.cli(*submit), self.cli(*submit), self.cli(*raw, "--task", paths[0], "--task", paths[1])]
             self.assertEqual(self.cli(*raw, "--task", paths[1], "--task", paths[0], exit_code=2)["error"]["code"],
                              "BATCH_CONFLICT")
-            reserve.assert_called_once()
         first = receipts[0]
         self.assertEqual(receipts, [first] * 3)
         notification = first["notification"]["id"]

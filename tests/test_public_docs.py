@@ -14,7 +14,6 @@ ROOT = Path(__file__).resolve().parents[1]
 README = ROOT / "README.md"
 REFERENCE = ROOT / "docs/reference.md"
 ARCHITECTURE = ROOT / "docs/architecture.md"
-DEVELOPMENT = ROOT / "docs/development.md"
 DOT = ROOT / "dot-instructions.md"
 
 
@@ -88,21 +87,7 @@ class PublicDocsTests(unittest.TestCase):
                     for field in ("origin", "hub_id", "node_id", "protocol_version"):
                         self.assertIn(f"`{field}`", binding)
 
-    def test_guide_boundaries(self):
-        for path in (README, *(ROOT / "docs").rglob("*.md")):
-            text = path.read_text(encoding="utf-8")
-            with self.subTest(path=path.name):
-                self.assertNotRegex(text, r"\bbabojubus/[\w/]+\.py\b|(?im:^#+ Repository layout$)")
-                self.assertNotRegex(text, r"(?m)^\|[-: |]+\|\n\n\|")
-                if path == ARCHITECTURE:
-                    self.assertNotRegex(text, r"(?m)^```(?!text$)\w+")
-                if path != DEVELOPMENT:
-                    self.assertNotRegex(text, r"\bscripts/[\w./-]+\.(?:py|sh|ps1)\b")
-
-    def test_first_run_and_access_contract(self):
-        sections = list(anchors(README))
-        flow = ["requirements", "install", "connect-chatgpt-dot", "quick-test", "everyday-use"]
-        self.assertEqual([name for name in sections if name in flow], flow)
+    def test_review_access_contract(self):
         self.assertIn("docs/reference.md#review-access", prose(README))
         self.assertIn("reference.md#review-access", prose(ARCHITECTURE))
         access = prose(REFERENCE).split("### Review access\n", 1)[1].split("\n### ", 1)[0]

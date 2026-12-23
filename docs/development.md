@@ -1,5 +1,7 @@
 # Development
 
+Use the [coding standards](../CODING_STANDARDS.md) when implementing and reviewing changes. The [quality gates](#quality-gates) cover automated checks.
+
 ## First setup
 
 Install Python 3.11+, Git and Bash. From the repository root run `./scripts/setup-dev.sh` on Linux or WSL, or `./scripts/setup-dev.ps1` in PowerShell. This installs an editable checkout in `.venv` and enables the commit hook. For the hook alone run `git config core.hooksPath .githooks`.
@@ -8,15 +10,31 @@ Install Python 3.11+, Git and Bash. From the repository root run `./scripts/setu
 
 | Reader’s question | Where to edit | What to check |
 | --- | --- | --- |
-| How do I get a first answer? | [README](../README.md) | Run the documented CLI examples with a temporary repository. Keep manual and automatic tests separate. |
+| How do I get a first answer? | [README](../README.md) | Walk from installation to the first result. Keep manual and automatic tests separate. Link to implementation details elsewhere. |
 | Who owns the work and sees the data? | [Architecture](architecture.md) | Trace both modes through expiry. Leave implementation details with the code. |
 | Which options work and how do I recover? | [Reference](reference.md) | Check public settings, mode differences and failure decisions. Preserve existing links such as [residual reminders](residual-reminder.md). |
 | How do I verify a change? | This guide | Keep contributor commands, compatibility checks and release procedures current. |
-| How does an installed agent act? | [Skills](../skills/) | Keep principles and routing in each SKILL.md. Put recipes in local references and test each bundle independently. |
+| When should an agent use a skill? | [Skills](../skills/) | Keep scope, decisions and the workflow in each `SKILL.md`. Link to local references for commands, examples and recovery. |
+| What should the Worker do? | [Dot instructions](../dot-instructions.md) | Check access limits, task handling and how the Worker reports results. |
 
-Edit [Dot instructions](../dot-instructions.md) at the root and synchronize both setup templates. Changing a template does not authorize changing a user's saved instructions.
+Keep each rule in one public guide and link to it from the others. Organize longer explanations around the decisions readers face. Use tables when readers need to compare options or look up outcomes.
 
-Keep each rule in one public guide and link to it from the others. Split long explanations by the decision the reader needs to make. Check links and decision tables with `tests.test_public_docs`. The skill and manifest tests exercise isolated examples and approvals. Live OAuth, TLS and transport delivery need separately authorized checks.
+Each installed skill must work without the checkout. Edit Dot instructions at the root and synchronize both setup templates. Changing a template does not authorize changing a user's saved instructions.
+
+### Review checklist
+
+After editing, review the rendered changes against the applicable questions below and run the [automated checks](#automated-checks). Keep wording, heading order and paragraph layout flexible.
+
+- Can the intended reader find the next step and tell whether it worked? Check navigation, tables and code blocks in the rendered guide.
+- Does the change duplicate or contradict guidance elsewhere? Follow links from the affected guides.
+- Are permissions, approvals and consequences clear before a command shares data or changes state?
+- Can someone follow the skill with only its installed files and the documented prerequisites?
+
+When changing access guidance, review the installed skills alongside [review access](reference.md#review-access). Walk through two upgrades separately, one with mixed versions and one with unknown rollout status. In each case the instructions must keep the review within the supplied snapshot. Also check that preparing a snapshot alone never implies approval to share it or switch workers.
+
+### Automated checks
+
+Run `.venv/bin/python -B -m unittest tests.test_public_docs` for links, decision tables and configuration examples. For changes to commands or skills, run the relevant modules from `tests.test_skill_bundle`, `tests.test_setup_skill_bundle` and `tests.test_setup_modes`. These exercise copied bundles and CLI examples with temporary state. Live OAuth, TLS and transport delivery need separate authorization.
 
 ## Module dependencies
 
@@ -24,7 +42,7 @@ Put each module in the folder that owns its job. From the bottom up they are `co
 
 Imports inside `babojubus` form no cycles, and lower modules never reach the ones that assemble them. `tests/test_import_boundaries.py` checks imports in every scope, including local and type-only ones, and rejects dynamic imports. From `importlib` take only `resources` or `metadata`, as in `from importlib import resources` or `from importlib.resources import files`. Keep `__init__.py` empty apart from comments and a docstring, and import each name from the module that owns it. When it fails, move the shared rule to the module that owns it. Change a listed rule only for a real second user, and say why in the commit.
 
-Test through a module's interface. Pass a scripted work call to `RemoteDispatcher` for decoded Hub replies, and keep the HTTPS tests for identity, TLS and transport failures.
+For [test design](../CODING_STANDARDS.md#tests-that-catch-regressions), pass a scripted work call to `RemoteDispatcher` for decoded Hub replies, and keep the HTTPS tests for identity, TLS and transport failures.
 
 ## Commit convention
 
