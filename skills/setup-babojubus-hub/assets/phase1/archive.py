@@ -428,12 +428,23 @@ def _prepare_capture_staging(export_root: Path, stage_root: Path) -> Path:
     published = export_root / "published"
     _ensure_dir(published, 0o750, os.lstat(stage_root).st_gid)
     staging = _ensure_staging_dir(published, step="capture")
+    euid = os.geteuid()
+    paths = []
     with os.scandir(staging) as entries:
-        paths = [entry.path for entry in entries]
+        for entry in entries:
+            try:
+                info = os.lstat(entry.path)
+            except OSError:
+                raise _fail("capture", "integrity", EXIT_INTEGRITY) from None
+            if (
+                not entry.name.startswith((".cipher-", ".tmp-"))
+                or not stat.S_ISREG(info.st_mode)
+                or stat.S_ISLNK(info.st_mode)
+                or info.st_uid != euid
+            ):
+                raise _fail("capture", "integrity", EXIT_INTEGRITY)
+            paths.append(entry.path)
     for raw in paths:
-        info = os.lstat(raw)
-        if not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
-            raise _fail("capture", "integrity", EXIT_INTEGRITY)
         os.unlink(raw)
     _sync_dir(staging)
     return staging

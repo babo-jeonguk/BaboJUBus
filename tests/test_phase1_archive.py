@@ -1279,6 +1279,52 @@ class EnvironmentBackupTests(unittest.TestCase):
         self.assertEqual(code, archive.EXIT_INVALID, output)
         self.assertFalse((export / "published").exists())
 
+    def test_capture_staging_removes_only_producer_leftovers(self):
+        self.require_age()
+        hub = self.make_hub_fixture(shared=False)
+        policy = self.write_policy("staging-hub", {
+            "role": "hub",
+            "hub_recipient": self.hub_recipient,
+            "dispatcher_recipient": self.dispatcher_recipient,
+            "config_file": str(hub["config"]),
+            "expected_hub_id": hub["hub_id"],
+            "expected_origin": hub["origin"],
+        })
+        export = self.root / "staging-export" / "hub"
+        (self.root / "staging-export").mkdir(mode=0o700)
+        (self.root / "staging-export").chmod(0o700)
+        export.mkdir(mode=0o755)
+        stage = self.root / "staging-stage" / "hub"
+        (self.root / "staging-stage").mkdir(mode=0o700)
+        (self.root / "staging-stage").chmod(0o700)
+        stage.mkdir(mode=0o700)
+        runtime = self.root / "staging-run" / "bb-capture-hub"
+        (self.root / "staging-run").mkdir(mode=0o700)
+        (self.root / "staging-run").chmod(0o700)
+        runtime.mkdir(mode=0o700)
+        published = export / "published"
+        published.mkdir(mode=0o750)
+        staging = published / ".staging"
+        staging.mkdir(mode=0o700)
+        staging.chmod(0o700)
+        cipher = staging / ".cipher-leftover"
+        temp = staging / ".tmp-leftover"
+        unexpected = staging / "unexpected"
+        for path in (cipher, temp, unexpected):
+            _write_private(path, b"leftover")
+        code, output = self.run_capture("hub", policy, export, stage, runtime)
+        self.assertEqual(code, archive.EXIT_INTEGRITY, output)
+        self.assertEqual(output, "role=hub step=capture result=integrity\n")
+        for path in (cipher, temp, unexpected):
+            self.assertTrue(path.exists(), path)
+        self.assertFalse((published / "current").exists())
+        unexpected.unlink()
+        code, output = self.run_capture("hub", policy, export, stage, runtime)
+        self.assertEqual(code, archive.EXIT_OK, output)
+        self.assertFalse(cipher.exists())
+        self.assertFalse(temp.exists())
+        self.assertEqual(list(staging.iterdir()), [])
+
     def test_hostile_archive_trailing_data_and_extension_header_rejected(self):
         self.require_age()
         root = self.root / "hostile-archive"
