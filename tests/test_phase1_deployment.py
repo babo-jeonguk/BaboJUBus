@@ -2819,16 +2819,6 @@ HubQueue(store, 1800, enrollment.node_id).enqueue({batch_id!r}, 'dot', [task], '
             ),
             mode=0o644,
         )
-        for config_path in (tunnel_dir / "ssh_config", tunnel_dir / "ssh_config-b"):
-            denied = _root_command([
-                shutil.which("ssh") or "ssh", "-F", str(config_path),
-                "-o", "PreferredAuthentications=password",
-                "-o", "PubkeyAuthentication=no",
-                "-o", "KbdInteractiveAuthentication=no",
-                "-o", "BatchMode=yes", "-T", "bb-node-path",
-            ], timeout=15)
-            if denied.returncode == 0:
-                raise AssertionError("sshd accepted password authentication for a node account.")
         service_asset = (ASSETS / "tunnel.service").read_text(encoding="utf-8")
         _write_root_file(
             Path("/etc/systemd/system/bb-tunnel.service"), service_asset, mode=0o644,
@@ -2857,6 +2847,30 @@ HubQueue(store, 1800, enrollment.node_id).enqueue({batch_id!r}, 'dot', [task], '
                 lambda label=label: _port_open("127.0.0.1", node_ports[label]),
                 timeout=15.0, message=f"sshd node-{label} did not listen.",
             )
+        for config_path in (tunnel_dir / "ssh_config", tunnel_dir / "ssh_config-b"):
+            denied = _root_command([
+                "env", "LC_ALL=C", shutil.which("ssh") or "ssh",
+                "-F", str(config_path),
+                "-o", "PreferredAuthentications=password",
+                "-o", "PubkeyAuthentication=no",
+                "-o", "KbdInteractiveAuthentication=no",
+                "-o", "BatchMode=yes", "-T", "bb-node-path",
+            ], timeout=15)
+            if denied.returncode == 0:
+                raise AssertionError("sshd accepted password authentication for a node account.")
+            if "Permission denied" not in denied.stderr:
+                raise AssertionError(
+                    "Password-denial probe did not reach the node sshd authentication refusal: "
+                    + denied.stderr.strip()
+                )
+            methods = re.search(r"Permission denied \(([^)]*)\)", denied.stderr)
+            if methods is None:
+                raise AssertionError("Password-denial probe did not report offered server methods.")
+            offered = {method.strip() for method in methods.group(1).split(",") if method.strip()}
+            if offered & {"password", "keyboard-interactive"}:
+                raise AssertionError(
+                    f"Node sshd offered password-capable methods: {sorted(offered)}"
+                )
         _wait_until(
             lambda: self._probe_tunnel_tls("127.0.0.2", 443),
             timeout=25.0, message="bb-tunnel.service did not forward 127.0.0.2:443.",
@@ -3130,11 +3144,23 @@ HubQueue(store, 1800, enrollment.node_id).enqueue({batch_id!r}, 'dot', [task], '
             if not output.is_dir():
                 raise AssertionError(f"Unpacked {role} directory is missing.")
         unpacked_dispatcher = recovery_root / "unpacked-dispatcher"
-        for required in ("node-config.json", "ssh-known-hosts", "profiles.json"):
-            path = unpacked_dispatcher / required
+        expected_dispatcher = {
+            "node-config.json": self.dispatcher_config,
+            "ssh-known-hosts": self.dispatcher_known_hosts,
+            "profiles.json": self.dispatcher_profiles,
+        }
+        unpacked_entries = {
+            path.relative_to(unpacked_dispatcher).as_posix()
+            for path in unpacked_dispatcher.rglob("*")
+        }
+        self.assertEqual(unpacked_entries, set(expected_dispatcher))
+        for name, source in expected_dispatcher.items():
+            path = unpacked_dispatcher / name
             if not path.is_file():
                 raise AssertionError("Unpacked Dispatcher archive is missing an approved file.")
-            self.assertNotIn(b"SYNTHETIC-DISPATCHER-CREDENTIAL-SENTINEL", path.read_bytes())
+            restored = path.read_bytes()
+            self.assertEqual(restored, source.read_bytes(), f"Unpacked Dispatcher {name} differs from source.")
+            self.assertNotIn(b"SYNTHETIC-DISPATCHER-CREDENTIAL-SENTINEL", restored)
         unpacked_hub = recovery_root / "unpacked-hub"
         for required in ("snapshot/hub.sqlite3", "snapshot/manifest.json", "hub-config.json"):
             if not (unpacked_hub / required).is_file():
