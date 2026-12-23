@@ -1,0 +1,23 @@
+[Unit]
+Description=BaboJUBus backup capture %i
+[Service]
+Type=oneshot
+User=bb-hub
+Group=bb-hub
+UMask=0077
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/bb/archive.py capture %i
+RuntimeDirectory=bb-capture-%i
+RuntimeDirectoryMode=0700
+TimeoutStartSec=10min
+KillMode=control-group
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateDevices=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/bb-hub /srv/bb-stage/hub /srv/bb-export/hub/published
+LimitCORE=0
+StandardOutput=journal
+StandardError=null

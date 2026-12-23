@@ -1,0 +1,472 @@
+#!/usr/bin/python3 -I
+"""Orchestrate one bounded offline Hub capture window."""
+
+from __future__ import annotations
+
+import fcntl
+import os
+from pathlib import Path
+import signal
+import stat
+import subprocess
+import sys
+import time
+
+RUNTIME_DIR = Path("/run/bb-window")
+LOCK_PATH = Path("/run/lock/bb-ops.lock")
+ENABLED_PATH = Path("/etc/bb/backup/window-enabled")
+CGROUP_ROOT = Path("/sys/fs/cgroup/system.slice")
+SYSTEMCTL = "/usr/bin/systemctl"
+HUB_SERVICE = "bb-hub.service"
+PREFLIGHT_SERVICE = "bb-capture@hub-preflight.service"
+CAPTURE_SERVICE = "bb-capture@hub.service"
+OWNED_NAME = "owned"
+FENCE_NAME = "fence"
+OWNED_ACTIVE = b"active\n"
+OWNED_INACTIVE = b"inactive\n"
+FENCE_BYTES = b"fence\n"
+
+EXIT_OK = 0
+EXIT_INVALID = 2
+EXIT_DEFERRED = 3
+EXIT_IO = 4
+EXIT_UNCERTAIN = 6
+
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+
+
+class WindowFailure(Exception):
+    def __init__(self, step: str, result: str, code: int):
+        super().__init__(f"{step}:{result}")
+        self.step = step
+        self.result = result
+        self.code = code
+
+
+def _fail(step: str, result: str, code: int) -> WindowFailure:
+    return WindowFailure(step, result, code)
+
+
+def _record(step: str, result: str) -> None:
+    sys.stdout.write(f"role=hub step={step} result={result}\n")
+
+
+def _env() -> dict[str, str]:
+    return {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "LANG": "C"}
+
+
+def _sync_dir(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY | _DIRECTORY | _NOFOLLOW | _CLOEXEC)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _systemctl(systemctl: str, *arguments: str, timeout: float) -> tuple[int | None, str, bool]:
+    try:
+        process = subprocess.Popen(
+            [systemctl, *arguments], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, env=_env(), start_new_session=True, close_fds=True,
+        )
+    except OSError:
+        return None, "", False
+    try:
+        try:
+            output, _ = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_group(process)
+            return None, "", True
+    finally:
+        if process.poll() is None:
+            _kill_group(process)
+        if process.stdout is not None and not process.stdout.closed:
+            try:
+                process.stdout.close()
+            except OSError:
+                pass
+    return process.returncode, output[:4096].decode("utf-8", "replace"), False
+
+
+def _kill_group(process: subprocess.Popen) -> None:
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        try:
+            process.kill()
+        except OSError:
+            pass
+        try:
+            process.wait(timeout=5)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+
+
+def _service_state(systemctl: str, service: str) -> str:
+    returncode, output, timed_out = _systemctl(systemctl, "is-active", service, timeout=15.0)
+    if timed_out or returncode is None:
+        return "unknown"
+    value = output.strip()
+    if returncode == 0 and value == "active":
+        return "active"
+    if value in ("inactive", "failed", "activating", "deactivating"):
+        return value
+    if returncode == 3:
+        return "inactive"
+    return "unknown"
+
+
+def _cgroup_busy(cgroup_root: Path, service: str) -> bool:
+    directory = cgroup_root / service
+    try:
+        info = os.lstat(directory)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
+        return True
+    try:
+        content = (directory / "cgroup.procs").read_text(encoding="ascii").strip()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return bool(content)
+
+
+def _wait_inactive(
+    systemctl: str, service: str, timeout: float, cgroup_root: Path,
+) -> bool:
+    deadline = time.monotonic() + timeout
+    while True:
+        state = _service_state(systemctl, service)
+        if state in ("inactive", "failed") and not _cgroup_busy(cgroup_root, service):
+            return True
+        if state in ("unknown", "activating", "deactivating") and not _cgroup_busy(cgroup_root, service):
+            if state == "unknown":
+                return False
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+
+
+def _wait_ready(systemctl: str, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while True:
+        state = _service_state(systemctl, HUB_SERVICE)
+        if state == "active":
+            return True
+        if state == "failed":
+            return False
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+
+
+def _write_record(path: Path, data: bytes) -> None:
+    try:
+        descriptor = os.open(
+            path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW | _CLOEXEC, 0o600,
+        )
+        try:
+            os.fchmod(descriptor, 0o600)
+            os.write(descriptor, data)
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        _sync_dir(path.parent)
+    except OSError:
+        raise _fail("state", "io", EXIT_IO) from None
+
+
+def _remove_record(path: Path) -> bool:
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    try:
+        _sync_dir(path.parent)
+    except OSError:
+        return False
+    return True
+
+
+def _path_exists(path: Path) -> bool:
+    try:
+        os.lstat(path)
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+
+def _read_owned(runtime_dir: Path) -> str | None:
+    path = runtime_dir / OWNED_NAME
+    try:
+        status = os.lstat(path)
+        if (
+            not stat.S_ISREG(status.st_mode) or stat.S_ISLNK(status.st_mode)
+            or status.st_nlink != 1 or status.st_uid not in (0, os.geteuid())
+            or stat.S_IMODE(status.st_mode) & 0o077
+        ):
+            return None
+        descriptor = os.open(path, os.O_RDONLY | _NOFOLLOW | _CLOEXEC)
+        try:
+            data = os.read(descriptor, 64)
+        finally:
+            os.close(descriptor)
+    except OSError:
+        return None
+    if data == OWNED_ACTIVE:
+        return "active"
+    if data == OWNED_INACTIVE:
+        return "inactive"
+    return None
+
+
+def _require_runtime(runtime_dir: Path) -> None:
+    try:
+        status = os.lstat(runtime_dir)
+    except OSError:
+        raise _fail("state", "invalid", EXIT_INVALID) from None
+    if (
+        not stat.S_ISDIR(status.st_mode) or stat.S_ISLNK(status.st_mode)
+        or status.st_uid not in (0, os.geteuid())
+        or stat.S_IMODE(status.st_mode) & 0o077
+    ):
+        raise _fail("state", "invalid", EXIT_INVALID)
+
+
+def _require_enabled(path: Path) -> None:
+    try:
+        status = os.lstat(path)
+    except FileNotFoundError:
+        raise _fail("preflight", "inhibited", EXIT_DEFERRED) from None
+    except OSError:
+        raise _fail("preflight", "io", EXIT_IO) from None
+    if (
+        not stat.S_ISREG(status.st_mode) or stat.S_ISLNK(status.st_mode)
+        or status.st_nlink != 1 or status.st_uid not in (0, os.geteuid())
+        or stat.S_IMODE(status.st_mode) & 0o022
+    ):
+        raise _fail("preflight", "invalid", EXIT_INVALID)
+
+
+def _acquire_lock(lock_path: Path) -> int | None:
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        descriptor = os.open(
+            lock_path, os.O_RDWR | os.O_CREAT | _NOFOLLOW | _CLOEXEC, 0o600,
+        )
+    except OSError:
+        raise _fail("lock", "io", EXIT_IO) from None
+    try:
+        status = os.fstat(descriptor)
+        if not stat.S_ISREG(status.st_mode) or status.st_nlink != 1:
+            raise _fail("lock", "integrity", EXIT_INVALID)
+        os.fchmod(descriptor, 0o600)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(descriptor)
+            return None
+        except OSError:
+            raise _fail("lock", "io", EXIT_IO) from None
+        return descriptor
+    except BaseException:
+        try:
+            os.close(descriptor)
+        except OSError:
+            pass
+        raise
+
+
+def _resume_owned(
+    *, runtime_dir: Path, systemctl: str, cgroup_root: Path,
+    stop_timeout: float, resume_timeout: float,
+) -> tuple[bool, bool]:
+    owned_path = runtime_dir / OWNED_NAME
+    if not _path_exists(owned_path):
+        return True, False
+    previous = _read_owned(runtime_dir)
+    if previous is None:
+        return False, True
+    fence = runtime_dir / FENCE_NAME
+    _systemctl(systemctl, "stop", CAPTURE_SERVICE, timeout=stop_timeout)
+    if not _wait_inactive(systemctl, CAPTURE_SERVICE, stop_timeout, cgroup_root):
+        return False, True
+    if _path_exists(fence) and not _remove_record(fence):
+        return False, True
+    if previous == "active":
+        returncode, _, timed_out = _systemctl(
+            systemctl, "start", HUB_SERVICE, timeout=resume_timeout,
+        )
+        if timed_out or returncode != 0 or not _wait_ready(systemctl, resume_timeout):
+            return False, True
+    if not _remove_record(owned_path):
+        return False, True
+    return True, True
+
+
+def _run_when_owned(
+    *, runtime_dir: Path, enabled_path: Path, systemctl: str, cgroup_root: Path,
+    stop_timeout: float, preflight_timeout: float, capture_timeout: float,
+    resume_timeout: float,
+) -> int:
+    if _path_exists(runtime_dir / OWNED_NAME) or _path_exists(runtime_dir / FENCE_NAME):
+        _record("state", "busy")
+        return EXIT_DEFERRED
+    try:
+        _require_enabled(enabled_path)
+    except WindowFailure as error:
+        _record(error.step, error.result)
+        return error.code
+    if _service_state(systemctl, HUB_SERVICE) != "active":
+        _record("preflight", "inhibited")
+        return EXIT_DEFERRED
+    returncode, _, timed_out = _systemctl(
+        systemctl, "start", PREFLIGHT_SERVICE, timeout=preflight_timeout,
+    )
+    if timed_out or returncode != 0:
+        _record("preflight", "deferred")
+        return EXIT_DEFERRED
+    owned_created = False
+    fence_created = False
+    try:
+        _write_record(runtime_dir / OWNED_NAME, OWNED_ACTIVE)
+        owned_created = True
+        _write_record(runtime_dir / FENCE_NAME, FENCE_BYTES)
+        fence_created = True
+    except WindowFailure as error:
+        if fence_created:
+            _remove_record(runtime_dir / FENCE_NAME)
+        if owned_created:
+            _remove_record(runtime_dir / OWNED_NAME)
+        _record(error.step, error.result)
+        return error.code
+
+    primary_code = EXIT_OK
+    try:
+        returncode, _, timed_out = _systemctl(
+            systemctl, "stop", HUB_SERVICE, timeout=stop_timeout,
+        )
+        stopped = (
+            not timed_out and returncode == 0
+            and _wait_inactive(systemctl, HUB_SERVICE, stop_timeout, cgroup_root)
+        )
+        if not stopped:
+            _record("stop", "failed")
+            primary_code = EXIT_IO
+        else:
+            returncode, _, timed_out = _systemctl(
+                systemctl, "start", CAPTURE_SERVICE, timeout=capture_timeout,
+            )
+            if timed_out or returncode != 0:
+                if timed_out:
+                    _systemctl(systemctl, "stop", CAPTURE_SERVICE, timeout=stop_timeout)
+                _record("capture", "failed")
+                primary_code = EXIT_IO
+            else:
+                _record("capture", "ok")
+    except BaseException:
+        try:
+            _systemctl(systemctl, "stop", CAPTURE_SERVICE, timeout=stop_timeout)
+            _resume_owned(
+                runtime_dir=runtime_dir, systemctl=systemctl, cgroup_root=cgroup_root,
+                stop_timeout=stop_timeout, resume_timeout=resume_timeout,
+            )
+        except Exception:
+            pass
+        raise
+    resumed, owned = _resume_owned(
+        runtime_dir=runtime_dir, systemctl=systemctl, cgroup_root=cgroup_root,
+        stop_timeout=stop_timeout, resume_timeout=resume_timeout,
+    )
+    if not resumed:
+        _record("resume", "failed")
+        return EXIT_UNCERTAIN
+    if owned:
+        _record("resume", "ok")
+    return primary_code
+
+
+def run_window(
+    verb: str, *, runtime_dir: Path = RUNTIME_DIR, lock_path: Path = LOCK_PATH,
+    enabled_path: Path = ENABLED_PATH, systemctl: str = SYSTEMCTL,
+    cgroup_root: Path = CGROUP_ROOT, stop_timeout: float = 30.0,
+    preflight_timeout: float = 60.0, capture_timeout: float = 600.0,
+    resume_timeout: float = 60.0,
+) -> int:
+    if verb not in ("run", "resume-if-owned"):
+        _record("args", "invalid")
+        return EXIT_INVALID
+    try:
+        _require_runtime(runtime_dir)
+    except WindowFailure as error:
+        _record(error.step, error.result)
+        return error.code
+    try:
+        lock_descriptor = _acquire_lock(lock_path)
+    except WindowFailure as error:
+        _record(error.step, error.result)
+        return error.code
+    if lock_descriptor is None:
+        _record("lock", "deferred")
+        return EXIT_DEFERRED
+    try:
+        if verb == "resume-if-owned":
+            owned = _path_exists(runtime_dir / OWNED_NAME)
+            if not owned:
+                _record("resume", "ok")
+                return EXIT_OK
+            resumed, _ = _resume_owned(
+                runtime_dir=runtime_dir, systemctl=systemctl, cgroup_root=cgroup_root,
+                stop_timeout=stop_timeout, resume_timeout=resume_timeout,
+            )
+            _record("resume", "ok" if resumed else "failed")
+            return EXIT_OK if resumed else EXIT_UNCERTAIN
+        return _run_when_owned(
+            runtime_dir=runtime_dir, enabled_path=enabled_path, systemctl=systemctl,
+            cgroup_root=cgroup_root, stop_timeout=stop_timeout,
+            preflight_timeout=preflight_timeout, capture_timeout=capture_timeout,
+            resume_timeout=resume_timeout,
+        )
+    finally:
+        try:
+            os.close(lock_descriptor)
+        except OSError:
+            pass
+
+
+def main(argv: list[str] | None = None) -> int:
+    os.umask(0o077)
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    if len(arguments) != 1 or arguments[0] not in ("run", "resume-if-owned"):
+        _record("args", "invalid")
+        return EXIT_INVALID
+
+    def interrupted(signum, frame):
+        raise KeyboardInterrupt
+
+    previous = signal.signal(signal.SIGTERM, interrupted)
+    try:
+        return run_window(arguments[0])
+    except KeyboardInterrupt:
+        _record("window", "interrupted")
+        return EXIT_IO
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

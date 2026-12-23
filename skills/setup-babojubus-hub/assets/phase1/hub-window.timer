@@ -1,0 +1,9 @@
+# bb-hub-window.timer
+[Unit]
+Description=Scheduled offline Hub capture
+[Timer]
+OnCalendar=*-*-* 03:15:00 UTC
+Persistent=false
+Unit=bb-hub-window.service
+[Install]
+WantedBy=timers.target

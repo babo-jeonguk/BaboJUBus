@@ -1,0 +1,19 @@
+# bb-hub-window.service
+[Unit]
+Description=Bounded offline Hub backup window
+[Service]
+Type=oneshot
+User=root
+UMask=0077
+RuntimeDirectory=bb-window
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+ExecStart=/usr/local/libexec/bb/window run
+ExecStopPost=/usr/local/libexec/bb/window resume-if-owned
+TimeoutStartSec=15min
+TimeoutStopSec=2min
+PrivateTmp=yes
+ProtectHome=yes
+NoNewPrivileges=yes
+StandardOutput=journal
+StandardError=null

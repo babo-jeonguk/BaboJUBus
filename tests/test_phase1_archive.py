@@ -1,7 +1,10 @@
 """Unprivileged checks for backup publication and the read-only mirror pull."""
 
 from contextlib import redirect_stdout
+import base64
+import fcntl
 import hashlib
+import importlib.machinery
 import importlib.util
 import io
 import json
@@ -11,9 +14,11 @@ import pwd
 import signal
 import shutil
 import socket
+import sqlite3
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import unittest
@@ -22,16 +27,25 @@ from unittest import mock
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ASSETS = REPO_ROOT / "skills" / "setup-babojubus-hub" / "assets" / "phase1"
 ARCHIVE_PATH = ASSETS / "archive.py"
+WINDOW_PATH = ASSETS / "window"
 EXPORT_SSHD_CONF = ASSETS / "export.sshd.conf"
 MIRROR_SSH_CONFIG = ASSETS / "mirror.ssh_config"
 _SPEC = importlib.util.spec_from_file_location("phase1_archive_asset", ARCHIVE_PATH)
 archive = importlib.util.module_from_spec(_SPEC)
 sys.modules[_SPEC.name] = archive
 _SPEC.loader.exec_module(archive)
+_WINDOW_LOADER = importlib.machinery.SourceFileLoader("phase1_window_asset", str(WINDOW_PATH))
+_WINDOW_SPEC = importlib.util.spec_from_loader(_WINDOW_LOADER.name, _WINDOW_LOADER)
+window = importlib.util.module_from_spec(_WINDOW_SPEC)
+sys.modules[_WINDOW_LOADER.name] = window
+_WINDOW_LOADER.exec_module(window)
 
 SSHD = shutil.which("sshd")
 SFTP = shutil.which("sftp")
 SSH_KEYGEN = shutil.which("ssh-keygen")
+AGE = shutil.which("age")
+AGE_KEYGEN = shutil.which("age-keygen")
+OPENSSL = shutil.which("openssl")
 
 
 def _free_port() -> int:
@@ -597,12 +611,844 @@ class Phase1ArchiveTests(unittest.TestCase):
                         len(list((case_published / "objects").iterdir())), 3,
                     )
 
-            for arguments in (["capture", "hub"], ["unpack", "hub"], ["pull", "hub", "extra"]):
+            for arguments in (
+                ["capture"], ["capture", "bogus"], ["unpack", "hub", "--archive"],
+                ["pull", "hub", "extra"], ["pull"],
+            ):
                 output = io.StringIO()
                 with redirect_stdout(output):
                     code = archive.main(arguments)
                 self.assertEqual(code, archive.EXIT_INVALID)
                 self.assertRegex(output.getvalue(), r"^role=hub step=args result=invalid\n$")
+
+
+def _write_private(path: Path, data: bytes | str, mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if isinstance(data, str):
+        data = data.encode("utf-8")
+    path.write_bytes(data)
+    path.chmod(mode)
+
+
+def _make_age_identity(root: Path, name: str) -> tuple[Path, str]:
+    directory = root / f"identity-{name}"
+    directory.mkdir(mode=0o700)
+    directory.chmod(0o700)
+    key = directory / "identity.txt"
+    result = subprocess.run(
+        [AGE_KEYGEN, "-o", str(key)], capture_output=True, text=True, check=True,
+    )
+    key.chmod(0o600)
+    output = result.stdout + result.stderr
+    match = __import__("re").search(r"Public key:\s*(age1\w+)", output)
+    if match is None:
+        raise AssertionError("age-keygen did not print a public key")
+    return key, match.group(1)
+
+
+def _write_cli_launcher(root: Path) -> Path:
+    launcher = root / "babojubus-cli"
+    launcher.write_text(
+        f"#!{sys.executable}\n"
+        "from babojubus.__main__ import main\n"
+        "import sys\n"
+        "sys.exit(main())\n",
+        encoding="utf-8",
+    )
+    launcher.chmod(0o700)
+    return launcher
+
+
+def _run_cli(cli: Path, *arguments: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [str(cli), *arguments], capture_output=True, text=True,
+        env={**os.environ, "GIT_CONFIG_NOSYSTEM": "1"},
+    )
+
+
+def _decrypt_archive(archive_path: Path, identity: Path) -> tuple[list[tarfile.TarInfo], dict[str, bytes]]:
+    result = subprocess.run(
+        [AGE, "--decrypt", "-i", str(identity), str(archive_path)],
+        capture_output=True, check=True,
+    )
+    members: list[tarfile.TarInfo] = []
+    contents: dict[str, bytes] = {}
+    with tarfile.open(fileobj=io.BytesIO(result.stdout)) as tar:
+        for info in tar.getmembers():
+            members.append(info)
+            extracted = tar.extractfile(info)
+            contents[info.name] = extracted.read() if extracted is not None else b""
+    return members, contents
+
+
+class EnvironmentBackupTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root.chmod(0o700)
+        self.cli = _write_cli_launcher(self.root)
+        self.hub_identity, self.hub_recipient = _make_age_identity(self.root, "hub") if AGE_KEYGEN else (None, None)
+        self.dispatcher_identity, self.dispatcher_recipient = (
+            _make_age_identity(self.root, "dispatcher") if AGE_KEYGEN else (None, None)
+        )
+
+    def require_age(self):
+        missing = [
+            name for name, value in (("age", AGE), ("age-keygen", AGE_KEYGEN))
+            if value is None
+        ]
+        if missing:
+            self.skipTest("requires " + ", ".join(missing) + " on PATH")
+
+    def require_openssl(self):
+        if OPENSSL is None:
+            self.skipTest("requires openssl on PATH for a public CA fixture")
+
+    def make_hub_fixture(
+        self, *, smtp: bool = False, mapping: bool = True, nodes: int = 1,
+        shared: bool = True, task: bool = True,
+    ) -> dict:
+        from babojubus.core._retention_policy import DEFAULT_COMPLETED_RETENTION
+        from babojubus.core.task_snapshot import Task
+        from babojubus.hub._hub_nodes import HubNodes
+        from babojubus.queue.queue import HubQueue
+        from babojubus.storage._hub_storage import generate_hub_key
+        from babojubus.storage._storage import open_hub
+
+        directory = self.root / "hub-fixture"
+        directory.mkdir(mode=0o700)
+        directory.chmod(0o700)
+        key = directory / "hub.key"
+        generate_hub_key(key)
+        database = directory / "hub.sqlite3"
+        clock = lambda: 10_000
+        store = open_hub(
+            str(database), key_source=str(key),
+            completed_retention=DEFAULT_COMPLETED_RETENTION, clock=clock,
+        )
+        hub_nodes = HubNodes(store, origin="https://hub.example.test", clock=clock)
+        enrollments = [
+            hub_nodes.redeem(hub_nodes.issue_invite(ttl=3600).invitation)
+            for _ in range(nodes)
+        ]
+        workers = {"dot": {}}
+        if smtp:
+            workers = {"dot": {"dot_email": "dot@dotmail.com", "owner_email": "owner@example.com"}}
+        document = {
+            "mode": "hub",
+            "database": "hub.sqlite3",
+            "workers": workers,
+            "hub": {
+                "origin": "https://hub.example.test",
+                "key_file": "hub.key",
+                "listen": {
+                    "mode": "ingress", "trusted_upstream": True,
+                    "host": "127.0.0.1", "port": 8743,
+                },
+            },
+        }
+        if smtp:
+            mapping_value = {"owner@example.com": "TEST_SMTP_PASSWORD"} if mapping else {}
+            document["smtp"] = {
+                "host": "smtp.example.com", "port": 465, "implicit_tls": True,
+                "password_env_by_sender": mapping_value,
+            }
+        shared_path = None
+        if shared:
+            shared_path = directory / "shared-profiles.json"
+            _write_private(shared_path, json.dumps({
+                "version": 2,
+                "profiles": {"review": {"model": "custom-model-v2", "effort": "high"}},
+            }))
+            document["hub"]["shared_profiles_file"] = "shared-profiles.json"
+        if task:
+            task_value = Task(
+                task_version=2, project="Envelope project marker",
+                instruction="Envelope task marker.", model="gpt-6.3-astra",
+                effort="high", allowed_paths=["main.py"],
+                artifacts={"main.py": "ENVELOPE-TASK-MARKER\n"},
+            )
+            HubQueue(store, 1800, enrollments[0].node_id, clock=clock).enqueue(
+                "envelope-batch", "dot", [task_value], "none",
+            )
+            with sqlite3.connect(database) as connection:
+                connection.execute("UPDATE notifications SET state = 'disabled'")
+                connection.commit()
+        config_path = directory / "config.json"
+        _write_private(config_path, json.dumps(document))
+        secret_sentinel = directory / "unrelated-secret.txt"
+        _write_private(secret_sentinel, "HUB-KEY-MATERIAL-SENTINEL")
+        return {
+            "directory": directory, "config": config_path, "key": key,
+            "database": database, "store": store, "nodes": hub_nodes,
+            "enrollments": enrollments, "shared": shared_path,
+            "sentinel": b"HUB-KEY-MATERIAL-SENTINEL",
+            "origin": "https://hub.example.test", "hub_id": store.store_id,
+            "document": document,
+        }
+
+    def make_dispatcher_fixture(self) -> dict:
+        self.require_openssl()
+        directory = self.root / "dispatcher-fixture"
+        directory.mkdir(mode=0o700)
+        directory.chmod(0o700)
+        secret_directory = self.root / "fixture-secrets"
+        secret_directory.mkdir(mode=0o700)
+        secret_directory.chmod(0o700)
+        ca_path = directory / "node-ca.pem"
+        ca_key = secret_directory / "ca-key.pem"
+        subprocess.run(
+            [
+                OPENSSL, "req", "-x509", "-newkey", "ed25519", "-keyout", str(ca_key),
+                "-out", str(ca_path), "-days", "1", "-nodes",
+                "-subj", "/CN=test-ca.invalid",
+                "-addext", "basicConstraints=critical,CA:TRUE",
+            ],
+            capture_output=True, check=True,
+        )
+        ca_path.chmod(0o600)
+        profiles_path = directory / "enrolled-profiles.json"
+        profiles_bytes = json.dumps({
+            "version": 2,
+            "profiles": {"dispatcher-review": {"model": "custom-model-v2", "effort": "medium"}},
+        }).encode("utf-8")
+        _write_private(profiles_path, profiles_bytes)
+        known_path = directory / "ssh-known-hosts"
+        known_bytes = (
+            "hub.example.invalid ssh-ed25519 "
+            + base64.b64encode(b"synthetic-public-host-key").decode("ascii") + "\n"
+        ).encode("ascii")
+        _write_private(known_path, known_bytes)
+        credential_path = directory / "credential.json"
+        credential_marker = b"REMOTE-CREDENTIAL-SECRET-SENTINEL"
+        _write_private(credential_path, credential_marker)
+        document = {
+            "mode": "remote",
+            "remote": {
+                "origin": "https://hub.example.test",
+                "ca_file": "node-ca.pem",
+                "credential_file": "credential.json",
+            },
+        }
+        config_path = directory / "config.json"
+        config_bytes = json.dumps(document).encode("utf-8")
+        _write_private(config_path, config_bytes)
+        return {
+            "directory": directory, "config": config_path, "config_bytes": config_bytes,
+            "known": known_path, "known_bytes": known_bytes,
+            "profiles": profiles_path, "profiles_bytes": profiles_bytes,
+            "ca": ca_path, "ca_bytes": ca_path.read_bytes(),
+            "ca_key": ca_key, "credential": credential_path,
+            "credential_sentinel": credential_marker,
+        }
+
+    def write_policy(self, name: str, payload: dict) -> Path:
+        path = self.root / f"{name}-policy.json"
+        _write_private(path, json.dumps(payload))
+        return path
+
+    def run_capture(self, instance: str, policy: Path, export: Path, stage: Path, runtime: Path) -> tuple[int, str]:
+        output = io.StringIO()
+        with redirect_stdout(output):
+            code = archive.run_capture(
+                instance, policy_path=policy, cli=str(self.cli), age_bin=AGE,
+                export_root=export, stage_root=stage, runtime_dir=runtime,
+                window_enabled=self.root / "window-enabled",
+            )
+        return code, output.getvalue()
+
+    def run_unpack(self, role: str, archive_path: Path, identity: Path, out: Path) -> tuple[int, str]:
+        output = io.StringIO()
+        with redirect_stdout(output):
+            code = archive.run_unpack(
+                ["unpack", role, "--archive", str(archive_path),
+                 "--identity", str(identity), "--out", str(out)],
+                age_bin=AGE,
+            )
+        return code, output.getvalue()
+
+    def test_environment_specific_envelopes(self):
+        self.require_age()
+        hub = self.make_hub_fixture(smtp=True)
+        dispatcher = self.make_dispatcher_fixture()
+        hub_policy = self.write_policy("hub", {
+            "role": "hub",
+            "hub_recipient": self.hub_recipient,
+            "dispatcher_recipient": self.dispatcher_recipient,
+            "config_file": str(hub["config"]),
+            "expected_hub_id": hub["hub_id"],
+            "expected_origin": hub["origin"],
+            "shared_profiles_file": str(hub["shared"]),
+        })
+        dispatcher_policy = self.write_policy("dispatcher", {
+            "role": "dispatcher",
+            "hub_recipient": self.hub_recipient,
+            "dispatcher_recipient": self.dispatcher_recipient,
+            "config_file": str(dispatcher["config"]),
+            "known_hosts_file": str(dispatcher["known"]),
+            "profiles_file": str(dispatcher["profiles"]),
+            "ca_file": str(dispatcher["ca"]),
+        })
+
+        # Invalid sender mapping and wrong mode fail before any publication.
+        invalid_document = json.loads(json.dumps(hub["document"]))
+        invalid_document["smtp"]["password_env_by_sender"] = {}
+        invalid_document["database"] = str(hub["database"])
+        invalid_document["hub"]["key_file"] = str(hub["key"])
+        invalid_document["hub"]["shared_profiles_file"] = str(hub["shared"])
+        invalid_config = self.root / "invalid-smtp.json"
+        _write_private(invalid_config, json.dumps(invalid_document))
+        invalid_policy = self.write_policy("invalid-smtp", {
+            "role": "hub",
+            "hub_recipient": self.hub_recipient,
+            "dispatcher_recipient": self.dispatcher_recipient,
+            "config_file": str(invalid_config),
+            "expected_hub_id": hub["hub_id"],
+            "expected_origin": hub["origin"],
+            "shared_profiles_file": str(hub["shared"]),
+        })
+        export = self.root / "export" / "hub"
+        (self.root / "export").mkdir(mode=0o700)
+        (self.root / "export").chmod(0o700)
+        export.mkdir(mode=0o755)
+        stage = self.root / "stage" / "hub"
+        (self.root / "stage").mkdir(mode=0o700)
+        (self.root / "stage").chmod(0o700)
+        stage.mkdir(mode=0o700)
+        runtime = self.root / "run" / "bb-capture-hub"
+        (self.root / "run").mkdir(mode=0o700)
+        (self.root / "run").chmod(0o700)
+        runtime.mkdir(mode=0o700)
+        code, output = self.run_capture("hub", invalid_policy, export, stage, runtime)
+        self.assertEqual(code, archive.EXIT_INVALID, output)
+        self.assertFalse((export / "published").exists())
+
+        wrong_mode_document = {
+            "mode": "standalone", "database": str(hub["database"]),
+            "workers": {"dot": {}},
+        }
+        wrong_config = self.root / "wrong-mode.json"
+        _write_private(wrong_config, json.dumps(wrong_mode_document))
+        wrong_policy = self.write_policy("wrong-mode", {
+            "role": "hub",
+            "hub_recipient": self.hub_recipient,
+            "dispatcher_recipient": self.dispatcher_recipient,
+            "config_file": str(wrong_config),
+            "expected_hub_id": hub["hub_id"],
+            "expected_origin": hub["origin"],
+        })
+        code, output = self.run_capture("hub", wrong_policy, export, stage, runtime)
+        self.assertEqual(code, archive.EXIT_INVALID, output)
+        self.assertFalse((export / "published").exists())
+
+        code, output = self.run_capture("hub", hub_policy, export, stage, runtime)
+        self.assertEqual(code, archive.EXIT_OK, output)
+        self.assertEqual(output, "role=hub step=capture result=ok\n")
+        hub_head = (export / "published" / "current").read_bytes()
+        hub_descriptor = archive.parse_descriptor(hub_head, role="hub")
+        hub_archive = export / "published" / "objects" / f"{hub_descriptor.digest}.age"
+        self.assertNotIn(b"ENVELOPE-TASK-MARKER", hub_archive.read_bytes())
+
+        members, hub_contents = _decrypt_archive(hub_archive, self.hub_identity)
+        self.assertEqual(
+            sorted(info.name for info in members),
+            ["hub-config.json", "shared-profiles.json", "snapshot/hub.sqlite3",
+             "snapshot/manifest.json"],
+        )
+        self.assertTrue(all(info.isfile() and not info.issym() and not info.isdir() for info in members))
+        self.assertEqual(hub_contents["hub-config.json"], hub["config"].read_bytes())
+        self.assertEqual(hub_contents["shared-profiles.json"], hub["shared"].read_bytes())
+        self.assertNotIn(hub["sentinel"], b"".join(hub_contents.values()))
+        self.assertNotIn(hub["key"].read_bytes(), b"".join(hub_contents.values()))
+        self.assertTrue(hub_contents["snapshot/hub.sqlite3"].startswith(b"SQLite format 3\x00"))
+
+        # Archive alone, opposite role identity and wrong live key fail at their layers.
+        no_identity = subprocess.run(
+            [AGE, "--decrypt", str(hub_archive)], capture_output=True,
+        )
+        self.assertNotEqual(no_identity.returncode, 0)
+        recovered_root = self.root / "recovered"
+        recovered_root.mkdir(mode=0o700)
+        wrong_role_out = recovered_root / "hub-wrong-role"
+        code, output = self.run_unpack("hub", hub_archive, self.dispatcher_identity, wrong_role_out)
+        self.assertEqual(code, archive.EXIT_INTEGRITY, output)
+        self.assertFalse(wrong_role_out.exists())
+        hub_out = recovered_root / "hub"
+        code, output = self.run_unpack("hub", hub_archive, self.hub_identity, hub_out)
+        self.assertEqual(code, archive.EXIT_OK, output)
+        self.assertEqual(
+            sorted(path.relative_to(hub_out).as_posix() for path in hub_out.rglob("*") if path.is_file()),
+            ["hub-config.json", "shared-profiles.json",
+             "snapshot/hub.sqlite3", "snapshot/manifest.json"],
+        )
+        self.assertEqual((hub_out / "snapshot" / "hub.sqlite3").read_bytes(),
+                         hub_contents["snapshot/hub.sqlite3"])
+
+        isolated = self.root / "isolated-restore"
+        isolated.mkdir(mode=0o700)
+        _write_private(isolated / "hub.key", hub["key"].read_bytes())
+        wrong_key = isolated / "wrong.key"
+        from babojubus.core.errors import BridgeError
+        from babojubus.maintenance import hub_maintenance
+        from babojubus.storage._hub_storage import generate_hub_key
+        generate_hub_key(wrong_key)
+        configs = {}
+        for label, key_file in (
+            ("correct", isolated / "hub.key"),
+            ("wrong", wrong_key),
+            ("absent", isolated / "absent.key"),
+        ):
+            document = dict(hub["document"])
+            document["database"] = str(isolated / "restored.sqlite3")
+            document["hub"] = dict(document["hub"], key_file=str(key_file))
+            config_path = isolated / ("config.json" if label == "correct" else f"{label}.json")
+            _write_private(config_path, json.dumps(document))
+            configs[label] = config_path
+        target = isolated / "stage-correct"
+        result = _run_cli(
+            self.cli, "--config", str(configs["correct"]), "hub", "restore",
+            "--from", str(hub_out / "snapshot"), "--stage", str(target),
+            "--expected-hub-id", hub["hub_id"], "--expected-origin", hub["origin"],
+            "--check-only",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(json.loads(result.stdout)["status"], "checked")
+        self.assertFalse(target.exists())
+        for label in ("wrong", "absent"):
+            bad_target = isolated / f"stage-{label}"
+            with self.subTest(key=label), self.assertRaises((BridgeError, ValueError, OSError)):
+                hub_maintenance.stage_restore(
+                    configs[label], hub_out / "snapshot", bad_target,
+                    check_only=True, expected_hub_id=hub["hub_id"],
+                    expected_origin=hub["origin"],
+                )
+            self.assertFalse(bad_target.exists())
+
+        dispatcher_export = self.root / "export" / "dispatcher"
+        dispatcher_export.mkdir(mode=0o755)
+        dispatcher_stage = self.root / "stage" / "dispatcher"
+        dispatcher_stage.mkdir(mode=0o700)
+        code, output = self.run_capture(
+            "dispatcher", dispatcher_policy, dispatcher_export, dispatcher_stage, runtime,
+        )
+        self.assertEqual(code, archive.EXIT_OK, output)
+        self.assertEqual(output, "role=dispatcher step=capture result=ok\n")
+        dispatcher_head = (dispatcher_export / "published" / "current").read_bytes()
+        dispatcher_descriptor = archive.parse_descriptor(dispatcher_head, role="dispatcher")
+        dispatcher_archive = (
+            dispatcher_export / "published" / "objects" / f"{dispatcher_descriptor.digest}.age"
+        )
+        members, dispatcher_contents = _decrypt_archive(
+            dispatcher_archive, self.dispatcher_identity,
+        )
+        self.assertEqual(
+            sorted(info.name for info in members),
+            ["node-ca.pem", "node-config.json", "profiles.json", "ssh-known-hosts"],
+        )
+        self.assertTrue(all(info.isfile() for info in members))
+        self.assertEqual(dispatcher_contents["node-config.json"], dispatcher["config_bytes"])
+        self.assertEqual(dispatcher_contents["ssh-known-hosts"], dispatcher["known_bytes"])
+        self.assertEqual(dispatcher_contents["profiles.json"], dispatcher["profiles_bytes"])
+        self.assertEqual(dispatcher_contents["node-ca.pem"], dispatcher["ca_bytes"])
+        combined = b"".join(dispatcher_contents.values())
+        self.assertNotIn(dispatcher["credential_sentinel"], combined)
+        self.assertNotIn(b"PRIVATE KEY", combined)
+        self.assertNotIn(dispatcher["ca_key"].read_bytes(), combined)
+
+        dispatcher_wrong_out = recovered_root / "dispatcher-wrong-role"
+        code, output = self.run_unpack(
+            "dispatcher", dispatcher_archive, self.hub_identity, dispatcher_wrong_out,
+        )
+        self.assertEqual(code, archive.EXIT_INTEGRITY, output)
+        self.assertFalse(dispatcher_wrong_out.exists())
+        dispatcher_out = recovered_root / "dispatcher"
+        code, output = self.run_unpack(
+            "dispatcher", dispatcher_archive, self.dispatcher_identity, dispatcher_out,
+        )
+        self.assertEqual(code, archive.EXIT_OK, output)
+        self.assertEqual(
+            (dispatcher_out / "node-config.json").read_bytes(), dispatcher["config_bytes"],
+        )
+        self.assertEqual(
+            (dispatcher_out / "ssh-known-hosts").read_bytes(), dispatcher["known_bytes"],
+        )
+        self.assertEqual(
+            (dispatcher_out / "profiles.json").read_bytes(), dispatcher["profiles_bytes"],
+        )
+        self.assertEqual((dispatcher_out / "node-ca.pem").read_bytes(), dispatcher["ca_bytes"])
+
+    def test_missing_or_identical_recipients_leaves_head(self):
+        export = self.root / "export" / "hub" / "published"
+        export.mkdir(parents=True, mode=0o750)
+        (self.root / "export").chmod(0o700)
+        (self.root / "export" / "hub").chmod(0o700)
+        export.chmod(0o750)
+        object_bytes = b"existing published object\n"
+        digest = hashlib.sha256(object_bytes).hexdigest()
+        objects = export / "objects"
+        objects.mkdir(mode=0o750)
+        (objects / f"{digest}.age").write_bytes(object_bytes)
+        head = archive.format_descriptor("hub", 1, len(object_bytes), digest)
+        (export / "current").write_bytes(head)
+        object_before = (objects / f"{digest}.age").read_bytes()
+        stage = self.root / "stage" / "hub"
+        (self.root / "stage").mkdir(mode=0o700)
+        (self.root / "stage") .chmod(0o700)
+        stage.mkdir(mode=0o700)
+        runtime = self.root / "run" / "bb-capture-hub"
+        (self.root / "run").mkdir(mode=0o700)
+        (self.root / "run").chmod(0o700)
+        runtime.mkdir(mode=0o700)
+        _write_private(self.root / "window-enabled", b"v1\n")
+        config = self.root / "unused-config.json"
+        base = {
+            "role": "hub",
+            "config_file": str(config),
+            "expected_hub_id": "hub-example",
+            "expected_origin": "https://hub.example.test",
+        }
+        for label, recipients in (
+            ("missing", {"hub_recipient": self.hub_recipient}),
+            ("identical", {"hub_recipient": self.hub_recipient,
+                           "dispatcher_recipient": self.hub_recipient}),
+        ):
+            with self.subTest(case=label):
+                policy = self.write_policy(label, {**base, **recipients})
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    code = archive.run_capture(
+                        "hub-preflight", policy_path=policy, cli=str(self.cli),
+                        age_bin=AGE or "age", export_root=self.root / "export" / "hub",
+                        stage_root=stage, runtime_dir=runtime,
+                        window_enabled=self.root / "window-enabled",
+                    )
+                self.assertEqual(code, archive.EXIT_INVALID, output.getvalue())
+                self.assertEqual((export / "current").read_bytes(), head)
+                self.assertEqual((objects / f"{digest}.age").read_bytes(), object_before)
+
+    def test_existing_hub_restore_identity_and_revocation(self):
+        self.require_age()
+        hub = self.make_hub_fixture(nodes=2, shared=False)
+        node_a, node_b = hub["enrollments"]
+        hub_policy = self.write_policy("restore-hub", {
+            "role": "hub",
+            "hub_recipient": self.hub_recipient,
+            "dispatcher_recipient": self.dispatcher_recipient,
+            "config_file": str(hub["config"]),
+            "expected_hub_id": hub["hub_id"],
+            "expected_origin": hub["origin"],
+        })
+        export = self.root / "restore-export" / "hub"
+        (self.root / "restore-export").mkdir(mode=0o700)
+        (self.root / "restore-export").chmod(0o700)
+        export.mkdir(mode=0o755)
+        stage_root = self.root / "restore-stage" / "hub"
+        (self.root / "restore-stage").mkdir(mode=0o700)
+        (self.root / "restore-stage").chmod(0o700)
+        stage_root.mkdir(mode=0o700)
+        runtime = self.root / "restore-run" / "bb-capture-hub"
+        (self.root / "restore-run").mkdir(mode=0o700)
+        (self.root / "restore-run").chmod(0o700)
+        runtime.mkdir(mode=0o700)
+        code, output = self.run_capture("hub", hub_policy, export, stage_root, runtime)
+        self.assertEqual(code, archive.EXIT_OK, output)
+        head = (export / "published" / "current").read_bytes()
+        descriptor = archive.parse_descriptor(head, role="hub")
+        archive_path = export / "published" / "objects" / f"{descriptor.digest}.age"
+        recovered_root = self.root / "restore-recovered"
+        recovered_root.mkdir(mode=0o700)
+        recovered = recovered_root / "hub"
+        code, output = self.run_unpack("hub", archive_path, self.hub_identity, recovered)
+        self.assertEqual(code, archive.EXIT_OK, output)
+        snapshot = recovered / "snapshot"
+        snapshot_db_bytes = (snapshot / "hub.sqlite3").read_bytes()
+        snapshot_manifest_bytes = (snapshot / "manifest.json").read_bytes()
+        live_bytes = hub["database"].read_bytes()
+
+        isolated = self.root / "restore-isolated"
+        isolated.mkdir(mode=0o700)
+        _write_private(isolated / "hub.key", hub["key"].read_bytes())
+        document = dict(hub["document"])
+        document["database"] = str(isolated / "hub.sqlite3")
+        document["hub"] = dict(document["hub"], key_file=str(isolated / "hub.key"))
+        config_path = isolated / "config.json"
+        _write_private(config_path, json.dumps(document))
+
+        check_target = isolated / "checked"
+        checked = _run_cli(
+            self.cli, "--config", str(config_path), "hub", "restore",
+            "--from", str(snapshot), "--stage", str(check_target),
+            "--expected-hub-id", hub["hub_id"], "--expected-origin", hub["origin"],
+            "--check-only",
+        )
+        self.assertEqual(checked.returncode, 0, checked.stderr + checked.stdout)
+        self.assertEqual(json.loads(checked.stdout)["status"], "checked")
+        self.assertFalse(check_target.exists())
+
+        from babojubus.core.errors import BridgeError
+        from babojubus.maintenance import hub_maintenance
+        for label, expected_hub_id, expected_origin in (
+            ("wrong-id", "wrong-hub-id", hub["origin"]),
+            ("wrong-origin", hub["hub_id"], "https://other.example.test"),
+        ):
+            target = isolated / f"bad-{label}"
+            with self.subTest(case=label), self.assertRaises(BridgeError):
+                hub_maintenance.stage_restore(
+                    config_path, snapshot, target, check_only=True,
+                    expected_hub_id=expected_hub_id, expected_origin=expected_origin,
+                )
+            self.assertFalse(target.exists())
+
+        existing = isolated / "existing"
+        existing.mkdir(mode=0o700)
+        _write_private(existing / "sentinel.txt", b"KEEP-EXISTING")
+        with self.assertRaises(BridgeError):
+            hub_maintenance.stage_restore(
+                config_path, snapshot, existing,
+                expected_hub_id=hub["hub_id"], expected_origin=hub["origin"],
+            )
+        self.assertEqual((existing / "sentinel.txt").read_bytes(), b"KEEP-EXISTING")
+
+        stage = isolated / "staged"
+        restored = _run_cli(
+            self.cli, "--config", str(config_path), "hub", "restore",
+            "--from", str(snapshot), "--stage", str(stage),
+            "--expected-hub-id", hub["hub_id"], "--expected-origin", hub["origin"],
+            "--revoke-node", node_a.node_id, "--revoke-node", node_a.node_id,
+        )
+        self.assertEqual(restored.returncode, 0, restored.stderr + restored.stdout)
+        self.assertEqual(json.loads(restored.stdout)["status"], "staged")
+        self.assertTrue((stage / "maintenance.json").is_file())
+        self.assertEqual((snapshot / "hub.sqlite3").read_bytes(), snapshot_db_bytes)
+        self.assertEqual((snapshot / "manifest.json").read_bytes(), snapshot_manifest_bytes)
+        self.assertEqual(hub["database"].read_bytes(), live_bytes)
+
+        from babojubus.storage._storage import open_hub
+        staged_store = open_hub(
+            str(stage / "hub.sqlite3"), key_source=str(isolated / "hub.key"),
+        )
+        from babojubus.hub._hub_nodes import HubNodes
+        staged_nodes = HubNodes(staged_store, origin=hub["origin"])
+        with self.assertRaises(ValueError):
+            staged_nodes.authenticate(node_a.credential)
+        principal_b = staged_nodes.authenticate(node_b.credential)
+        self.assertEqual(principal_b.node_id, node_b.node_id)
+
+
+class WindowTests(unittest.TestCase):
+    # Real systemd, cgroups, timers, separate UIDs and chroot coverage belongs
+    # to the root-only deployment lane (tests/test_phase1_deployment.py). These
+    # tests replace only systemctl with a recording executable; they do not
+    # claim a real-systemd pass.
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root.chmod(0o700)
+        self.runtime = self.root / "run" / "bb-window"
+        (self.root / "run").mkdir(mode=0o700)
+        (self.root / "run").chmod(0o700)
+        self.runtime.mkdir(mode=0o700)
+        self.lock_parent = self.root / "lock"
+        self.lock_parent.mkdir(mode=0o700)
+        self.lock_parent.chmod(0o700)
+        self.lock = self.lock_parent / "bb-ops.lock"
+        self.enabled = self.root / "window-enabled"
+        _write_private(self.enabled, b"v1\n")
+
+    def make_systemctl(self, plan: dict) -> tuple[Path, Path, Path]:
+        plan_path = self.root / "plan.json"
+        state_path = self.root / "systemctl-state.json"
+        log_path = self.root / "systemctl.log"
+        for stale in (state_path, log_path):
+            try:
+                stale.unlink()
+            except FileNotFoundError:
+                pass
+        _write_private(plan_path, json.dumps(plan))
+        script = self.root / "systemctl"
+        script.write_text(
+            f"#!{sys.executable}\n"
+            "import json, pathlib, sys\n"
+            f"plan = json.loads(pathlib.Path({str(plan_path)!r}).read_text())\n"
+            f"state_path = pathlib.Path({str(state_path)!r})\n"
+            f"log_path = pathlib.Path({str(log_path)!r})\n"
+            "state = json.loads(state_path.read_text()) if state_path.exists() else {\n"
+            "    'hub': plan.get('hub', 'active'), 'capture': plan.get('capture', 'inactive')}\n"
+            "args = sys.argv[1:]\n"
+            "with log_path.open('a') as handle:\n"
+            "    handle.write(' '.join(args) + '\\n')\n"
+            "state_path.write_text(json.dumps(state))\n"
+            "cmd = args[0] if args else ''\n"
+            "svc = args[1] if len(args) > 1 else ''\n"
+            "if cmd == 'is-active':\n"
+            "    key = 'hub' if svc == 'bb-hub.service' else (\n"
+            "        'capture' if svc == 'bb-capture@hub.service' else None)\n"
+            "    if key is None:\n"
+            "        sys.exit(3)\n"
+            "    value = state.get(key, 'inactive')\n"
+            "    print(value)\n"
+            "    sys.exit(0 if value == 'active' else 3)\n"
+            "if cmd == 'start' and svc == 'bb-capture@hub-preflight.service':\n"
+            "    sys.exit(1 if plan.get('fail_preflight') else 0)\n"
+            "if cmd == 'start' and svc == 'bb-hub.service':\n"
+            "    if 'start bb-hub.service' in plan.get('fail', []):\n"
+            "        state['hub'] = 'failed'\n"
+            "        state_path.write_text(json.dumps(state))\n"
+            "        sys.exit(1)\n"
+            "    state['hub'] = 'active'\n"
+            "    state_path.write_text(json.dumps(state))\n"
+            "    sys.exit(0)\n"
+            "if cmd == 'stop' and svc == 'bb-hub.service':\n"
+            "    if 'stop bb-hub.service' in plan.get('fail', []):\n"
+            "        sys.exit(1)\n"
+            "    state['hub'] = 'inactive'\n"
+            "    state_path.write_text(json.dumps(state))\n"
+            "    sys.exit(0)\n"
+            "if cmd == 'start' and svc == 'bb-capture@hub.service':\n"
+            "    if 'start bb-capture@hub.service' in plan.get('fail', []):\n"
+            "        sys.exit(1)\n"
+            "    state['capture'] = 'active' if plan.get('capture_stuck') else 'inactive'\n"
+            "    state_path.write_text(json.dumps(state))\n"
+            "    sys.exit(0)\n"
+            "if cmd == 'stop' and svc == 'bb-capture@hub.service':\n"
+            "    if not plan.get('capture_stuck'):\n"
+            "        state['capture'] = 'inactive'\n"
+            "        state_path.write_text(json.dumps(state))\n"
+            "    sys.exit(0)\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        script.chmod(0o700)
+        return script, state_path, log_path
+
+    def run_window(self, verb: str, script: Path, *, stop_timeout: float = 1.0) -> tuple[int, str]:
+        output = io.StringIO()
+        with redirect_stdout(output):
+            code = window.run_window(
+                verb, runtime_dir=self.runtime, lock_path=self.lock,
+                enabled_path=self.enabled, systemctl=str(script),
+                cgroup_root=self.root / "cgroups", stop_timeout=stop_timeout,
+                capture_timeout=2.0, resume_timeout=1.0,
+            )
+        return code, output.getvalue()
+
+    def test_happy_path_order_and_cleanup(self):
+        script, _state, log = self.make_systemctl({"hub": "active"})
+        code, output = self.run_window("run", script)
+        self.assertEqual(code, window.EXIT_OK, output)
+        self.assertIn("step=capture result=ok", output)
+        self.assertIn("step=resume result=ok", output)
+        calls = log.read_text(encoding="utf-8").splitlines()
+        expected_order = [
+            "is-active bb-hub.service",
+            "start bb-capture@hub-preflight.service",
+            "stop bb-hub.service",
+            "start bb-capture@hub.service",
+            "stop bb-capture@hub.service",
+            "start bb-hub.service",
+        ]
+        positions = [calls.index(call) for call in expected_order]
+        self.assertEqual(positions, sorted(positions))
+        self.assertFalse((self.runtime / "owned").exists())
+        self.assertFalse((self.runtime / "fence").exists())
+
+    def test_busy_or_missing_opt_in_never_stops_hub(self):
+        script, _state, log = self.make_systemctl({"hub": "active"})
+        self.enabled.unlink()
+        code, output = self.run_window("run", script)
+        self.assertEqual(code, window.EXIT_DEFERRED, output)
+        self.assertFalse(log.exists())
+
+        _write_private(self.enabled, b"v1\n")
+        descriptor = os.open(self.lock, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            code, output = self.run_window("run", script)
+            self.assertEqual(code, window.EXIT_DEFERRED, output)
+        finally:
+            os.close(descriptor)
+        self.assertFalse(log.exists())
+
+        failing_script, _state, failing_log = self.make_systemctl({
+            "hub": "active", "fail_preflight": True,
+        })
+        code, output = self.run_window("run", failing_script)
+        self.assertEqual(code, window.EXIT_DEFERRED, output)
+        calls = failing_log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(calls, [
+            "is-active bb-hub.service",
+            "start bb-capture@hub-preflight.service",
+        ])
+        self.assertFalse((self.runtime / "owned").exists())
+        self.assertFalse((self.runtime / "fence").exists())
+
+    def test_capture_failure_and_restart_failure_are_reported(self):
+        script, _state, _log = self.make_systemctl({
+            "hub": "active", "fail": ["start bb-capture@hub.service"],
+        })
+        code, output = self.run_window("run", script)
+        self.assertEqual(code, window.EXIT_IO, output)
+        self.assertIn("step=capture result=failed", output)
+        self.assertIn("step=resume result=ok", output)
+        self.assertFalse((self.runtime / "owned").exists())
+
+        script, _state, _log = self.make_systemctl({
+            "hub": "active", "fail": ["start bb-hub.service"],
+        })
+        code, output = self.run_window("run", script)
+        self.assertEqual(code, window.EXIT_UNCERTAIN, output)
+        self.assertIn("step=capture result=ok", output)
+        self.assertIn("step=resume result=failed", output)
+        self.assertTrue((self.runtime / "owned").exists())
+        self.assertFalse((self.runtime / "fence").exists())
+        (self.runtime / "owned").unlink()
+
+        script, _state, _log = self.make_systemctl({
+            "hub": "active",
+            "fail": ["start bb-capture@hub.service", "start bb-hub.service"],
+        })
+        code, output = self.run_window("run", script)
+        self.assertEqual(code, window.EXIT_UNCERTAIN, output)
+        self.assertIn("step=capture result=failed", output)
+        self.assertIn("step=resume result=failed", output)
+
+    def test_previously_inactive_hub_is_never_started(self):
+        script, _state, log = self.make_systemctl({"hub": "inactive"})
+        code, output = self.run_window("run", script)
+        self.assertEqual(code, window.EXIT_DEFERRED, output)
+        calls = log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(calls, ["is-active bb-hub.service"])
+        self.assertFalse((self.runtime / "owned").exists())
+        self.assertFalse((self.runtime / "fence").exists())
+
+        inactive_runtime = self.root / "inactive-owned"
+        inactive_runtime.mkdir(mode=0o700)
+        _write_private(inactive_runtime / "owned", b"inactive\n")
+        _write_private(inactive_runtime / "fence", b"fence\n")
+        script, _state, log = self.make_systemctl({"hub": "inactive"})
+        output = io.StringIO()
+        with redirect_stdout(output):
+            code = window.run_window(
+                "resume-if-owned", runtime_dir=inactive_runtime, lock_path=self.lock,
+                enabled_path=self.enabled, systemctl=str(script),
+                cgroup_root=self.root / "cgroups", stop_timeout=1.0,
+                capture_timeout=2.0, resume_timeout=1.0,
+            )
+        self.assertEqual(code, window.EXIT_OK, output.getvalue())
+        calls = log.read_text(encoding="utf-8").splitlines()
+        self.assertNotIn("start bb-hub.service", calls)
+        self.assertFalse((inactive_runtime / "owned").exists())
+        self.assertFalse((inactive_runtime / "fence").exists())
+
+    def test_resume_does_not_run_while_capture_is_active(self):
+        script, _state, log = self.make_systemctl({
+            "hub": "active", "capture_stuck": True,
+        })
+        code, output = self.run_window("run", script, stop_timeout=0.15)
+        self.assertEqual(code, window.EXIT_UNCERTAIN, output)
+        calls = log.read_text(encoding="utf-8").splitlines()
+        self.assertIn("stop bb-capture@hub.service", calls)
+        self.assertNotIn("start bb-hub.service", calls)
+        self.assertTrue((self.runtime / "owned").exists())
+        self.assertTrue((self.runtime / "fence").exists())
 
 
 if __name__ == "__main__":

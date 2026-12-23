@@ -202,7 +202,7 @@ babojubus --config /absolute/private/remote.json remote connect < /absolute/priv
 
 If enrollment loses its response or the credential cannot be saved, inspect `hub nodes` and rotate or revoke. Never replay the invitation.
 
-For offline operations follow [hub backup](#prepare-and-back-up), [hub restore](#test-restore-and-reconciliation) or [hub migrate-standalone](#migrate-a-stopped-standalone-queue).
+For offline operations follow [hub backup](#prepare-and-back-up), [hub restore](#test-restore-and-reconciliation), [hub migrate-standalone](#migrate-a-stopped-standalone-queue) or [encrypted environment backups](../skills/setup-babojubus-hub/references/recovery.md#encrypted-environment-backups).
 
 ### `remote`
 
