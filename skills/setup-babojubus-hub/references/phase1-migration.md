@@ -25,7 +25,7 @@ Migrate an existing Hub in reviewed stages without creating a second queue, chan
 
 **Actions**
 - Split administrative, node, transfer, service and recovery accounts.
-- In the blank private checklist, record launchers and config paths; independently checked N (`hub.origin`), W (`oauth.resource_url`), protocol and Hub ID; node IDs and generations; per-node batch and task IDs, revisions, claims, outcomes and queued or uncertain notices; external catalog and retention; ingress, socket and route inventory; live-key generation and escrow custodians or contacts, not key bytes; SSH host pins and fingerprints; current authorities; and the retained-copy-to-recovery map.
+- In the blank private checklist, record launchers and config paths; independently checked N (`hub.origin`), W (`oauth.resource_url`), protocol and Hub ID; node IDs and generations; per-node batch and task IDs, revisions, claims, outcomes and queued or uncertain notices; configured shared profile catalog and retention; ingress, socket and route inventory; live-key generation and escrow custodians or contacts, not key bytes; SSH host pins and fingerprints; current authorities; and the retained-copy-to-recovery map.
 - Confirm a prior recoverable backup, test an isolated restore, identify every writer and supervisor, and drain or fence capture activity. Record independent revocations, including later changes.
 - Until the CLI, Worker, Dispatcher sessions and installed skills run the same version, use only supplied snapshots for review work and do not start the cutover.
 - Run later steps on isolated copies first; do not expose production publicly or notify real people during the drill.
@@ -60,7 +60,7 @@ Migrate an existing Hub in reviewed stages without creating a second queue, chan
 - Put one Hub under `bb-hub` with the correct files and live key. Start one sender only after reconciliation.
 - Keep N and W pinned independently: node Host, node identity and destination, and restore `--expected-origin` use N; OAuth audience, discovery, front certificate and public ingress use W. Do not rewrite either authority. Keep one loopback backend and use the [deploy verification](deploy.md#what-to-verify).
 
-**Verification.** Confirm verified discovery and the unauthenticated `401` challenge, a valid Worker bearer claim and report, guarded Origin and Host, public node routes denied with zero upstream deliveries, the permitted private node path, service ownership and readiness through a restart. Start and restart checks are in [deploy](deploy.md#start-and-verify-the-service).
+**Verification.** Confirm verified discovery and the unauthenticated `401` challenge, a valid Worker bearer claim and report, guarded Origin and Host, public node routes denied with zero upstream deliveries, the permitted private node path, service ownership and readiness through a restart. Start and restart checks are in the [hardened deployment verification](deploy.md#what-to-verify), not the generic foreground-start alternative.
 
 **Failure.** Stop the new writer and fence both routes. Record the failing check before any further action.
 
@@ -88,8 +88,8 @@ Migrate an existing Hub in reviewed stages without creating a second queue, chan
 **Actions**
 - Observe a timer-triggered Hub offline backup and Dispatcher capture, confirm the Hub resumes, perform a real mirror pull, and preserve the last verified copies across a failed fetch. Map both current synthetic generations and digests to independent receipts.
 - Revoke disposable node A after the snapshot and record that revocation independently, including SSH keys, outstanding invitations, rotations and post-snapshot events.
-- On an isolated recovery principal, block inbound, outbound and external effects before first open. Unpack with the matching role identity using [unpack and restore](recovery.md#unpack-and-restore), restore exact authorized config bytes and any external catalog, provide the separate matching live store key as a `0600` file under the restoring UID, and repoint only key, database and listener paths while preserving config binding fields. Check the saved raw config digest privately and confirm no alias to production data.
-- Apply the [recovery restore checks](recovery.md#restore): `--check-only` with the recorded Hub ID and origin first, then with repeated `--revoke-node A` from the ledger and approved retention options, check first and then stage. Check-only authenticates and inspects a temporary copy and creates no stage or receipt; only the approved non-check run creates the staged database and receipt.
+- On an isolated recovery principal, block inbound, outbound and external effects before first open. Unpack with the matching role identity using [unpack and restore](recovery.md#unpack-and-restore), restore exact authorized config bytes and any configured shared profile catalog, provide the separate matching live store key as a `0600` file under the restoring UID, and repoint only key, database and listener paths while preserving config binding fields. Check the saved raw config digest privately and confirm no alias to production data.
+- Apply the [recovery restore checks](recovery.md#restore): run `--check-only` with the recorded Hub ID and origin first; it authenticates and inspects a temporary copy without applying revocations or retention and creates no stage or receipt. Then stage into a new sibling path with one `--revoke-node` option per recorded node from the ledger and approved retention options; only that approved non-check run creates the staged database and receipt.
 - Inspect `maintenance.json`, node states and generations, receipt inventory, stale invitations and rotations, retention, pending or uncertain deliveries, post-snapshot submissions and externally observed deliveries. Rebuild SSH authorization files from the current ledger, not old archives.
 - Start one isolated sender on the disposable stage only for synthetic delivery. Verify A is denied, B is unaffected, B's accepted result is retrievable and A's accepted work is retained.
 - Restore the Dispatcher settings, pins and public CA at their verified paths using [recovery](recovery.md#unpack-and-restore). Check the original config path and destination, provision a fresh dedicated SSH key, reconfirm the pinned host independently, rotate or redeem the same node credential where necessary as disaster recovery, and revalidate profiles and transport secrets before activation.
@@ -104,7 +104,7 @@ Migrate an existing Hub in reviewed stages without creating a second queue, chan
 
 | Situation | Required handling |
 | --- | --- |
-| Node A revoked after the snapshot | Apply every recorded `--revoke-node A` to the staged copy and verify `revoked`; keep A's accepted work. |
+| Node A revoked after the snapshot | Stage with a `--revoke-node` option for every recorded node revoked after the snapshot and verify `revoked`; keep A's accepted work. |
 | Pending invitation or rotation existed at the snapshot | Wait out or disallow redemption, or revoke or replace the affected node under private control. |
 | Old credential appears valid on a restore | Treat it as stale; do not start a sender. Revoke or rotate the node and rebuild authorization from the ledger. |
 | Revocation history cannot be established precisely | Keep access fenced and escalate. Do not perform a blanket trust reset. |

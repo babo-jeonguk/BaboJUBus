@@ -91,23 +91,23 @@ runuser -u bb-hub -- /opt/bb/bin/babojubus --config /etc/bb/hub/config.json doct
 
 ### Live key and TLS files
 
+Provision the Hub direct-TLS certificate and private key as a separate restricted copy readable only by the service: certificate `/etc/bb/hub/tls.crt` and key `/etc/bb/hub/tls.key` (`bb-hub:bb-hub`, `0600`), with no CA issuing key on the host. The direct Hub certificate carries the canonical DNS name and a trusted chain. Provision public-proxy TLS separately from the Hub service. Set `hub.listen` to `{"mode":"direct-tls","host":"127.0.0.1","port":8743,"tls":{"cert_file":"/etc/bb/hub/tls.crt","key_file":"/etc/bb/hub/tls.key"}}`. Do not expose port 8743 on a wildcard address, LAN or NAT; check IPv4, IPv6 and other ingress. Use a dedicated machine or trusted local principals only.
+
 Keep an existing live store key unchanged. For a new installation only, before the first start, run init-key once as `bb-hub` outside the unit. `hub init-key` writes to `hub.key_file` from the configuration, so with `/etc/bb/hub` owned `bb-hub:bb-hub` (`0700`) it creates `/etc/bb/hub/store.key` in place as an exclusive regular `0600` file owned by `bb-hub`; no temporary directory is needed. It rejects an existing key or conflicting path, and refuses with `HUB_DATABASE_EXISTS` when the database or sidecars already exist, so recover the original key for existing state instead of generating a replacement. Keep an independent offline escrow copy separately from database backups. Do not pass `store.key` through `LoadCredential=`: systemd may set an ownership or mode the CLI's operator-key check rejects. The service opens the encrypted store with its live key and needs no backup recovery keys.
 
 ```sh
 runuser -u bb-hub -- /opt/bb/bin/babojubus --config /etc/bb/hub/config.json hub init-key
 ```
 
-Provision the Hub direct-TLS certificate and private key as a separate restricted copy readable only by the service: certificate `/etc/bb/hub/tls.crt` and key `/etc/bb/hub/tls.key` (`bb-hub:bb-hub`, `0600`), with no CA issuing key on the host. The direct Hub certificate carries the canonical DNS name and a trusted chain. Provision public-proxy TLS separately from the Hub service. Set `hub.listen` to `{"mode":"direct-tls","host":"127.0.0.1","port":8743,"tls":{"cert_file":"/etc/bb/hub/tls.crt","key_file":"/etc/bb/hub/tls.key"}}`. Do not expose port 8743 on a wildcard address, LAN or NAT; check IPv4, IPv6 and other ingress. Use a dedicated machine or trusted local principals only.
+### Initialize the store
 
-### Install the service unit
-
-Install the reviewed [hub.service](../assets/phase1/hub.service) as `/etc/systemd/system/bb-hub.service` (`root:root`, `0644`). The unit runs as `bb-hub:bb-hub` with `UMask=0077`, a fixed launcher and config path, `StateDirectory=bb-hub`, `ProtectSystem=strict` with only `/var/lib/bb-hub` writable, no capabilities, and no writable projection or remount of `/etc`. Keep generic service failure and exit status in systemd; take private, short-lived diagnostics by explicit operator action and never share raw output or request bodies.
+With the service still stopped, create the empty store once as `bb-hub`.
 
 ```sh
-install -o root -g root -m 0644 <skill>/assets/phase1/hub.service /etc/systemd/system/bb-hub.service
-systemctl daemon-reload
-systemctl enable --now bb-hub.service
+runuser -u bb-hub -- /opt/bb/bin/babojubus --config /etc/bb/hub/config.json hub nodes
 ```
+
+Expect an empty node list. While still stopped, [back up and verify the empty Hub](recovery.md#back-up). Keep the verified `hub_id` and origin as the operator record for enrollment.
 
 ### Pin both authorities
 
@@ -141,11 +141,23 @@ Use the reviewed [public.nginx.conf](../assets/phase1/public.nginx.conf) in its 
 - Keep the Worker body limit at 1 MiB by setting `client_max_body_size 1m` when it is inherited differently. If offering IPv6, repeat both listen declarations with `[::]:<W-port>` and keep `default_server` only on the default server; otherwise listen on no IPv6 address.
 - Validate the rendered private configuration with `nginx -t` before reload and take runtime status from the actual edge.
 
+### Install the service unit
+
+Install the unit and enable it only after the key, empty store and verified stopped backup exist.
+
+Install the reviewed [hub.service](../assets/phase1/hub.service) as `/etc/systemd/system/bb-hub.service` (`root:root`, `0644`). The unit runs as `bb-hub:bb-hub` with `UMask=0077`, a fixed launcher and config path, `StateDirectory=bb-hub`, `ProtectSystem=strict` with only `/var/lib/bb-hub` writable, no capabilities, and no writable projection or remount of `/etc`. Keep generic service failure and exit status in systemd; take private, short-lived diagnostics by explicit operator action and never share raw output or request bodies.
+
+```sh
+install -o root -g root -m 0644 <skill>/assets/phase1/hub.service /etc/systemd/system/bb-hub.service
+systemctl daemon-reload
+systemctl enable --now bb-hub.service
+```
+
 ### What to verify
 
 - Confirm OAuth is configured, `hub.origin` is N, `oauth.resource_url` is W ending in `/mcp`, and the operator origin is pinned; fail preflight on mismatch. An unauthenticated loopback bearer or standalone profile is not the public deployment.
 - Verify the service account, ownership and modes above. Confirm the service cannot write `/etc`, including by replacement under its sandbox, and that same-UID files cannot select a privileged operation. Confirm the live key opens the store without backup recovery keys.
-- Start the unit and poll `hub status` as `bb-hub` until `ready` is true, then complete real identity and Worker protocol checks; an active PID is not ready status. Confirm an authenticated Worker claim and report survive a restart while nodes are offline.
+- With the unit enabled, poll `hub status` as `bb-hub` until `ready` is true, then complete real identity and Worker protocol checks; an active PID is not ready status. Confirm an authenticated Worker claim and report survive a restart while nodes are offline.
 
 ```sh
 runuser -u bb-hub -- /opt/bb/bin/babojubus --config /etc/bb/hub/config.json hub status
@@ -155,6 +167,8 @@ runuser -u bb-hub -- /opt/bb/bin/babojubus --config /etc/bb/hub/config.json hub 
 - Check IPv4, IPv6 and other ingress paths, the listener address and port, and the absence of older full-route forwarding. Report only sanitized results.
 
 ## Initialize a new Hub
+
+**Alternative for a Hub without the hardened deployment profile above.** Use this section and the next only as that alternative, never after the hardened profile: they initialize another key and store and start a second foreground Hub.
 
 Run doctor in the service environment. Require `ok` and the intended ID in `oauth_workers`.
 
@@ -177,6 +191,8 @@ After `created`, back up the key separately and initialize the store. Expect an 
 While the service is still stopped, [back up and verify the empty Hub](recovery.md#back-up). Keep the verified `hub_id` and origin as the operator record for enrollment.
 
 ## Start and verify the service
+
+**Alternative for a Hub without the hardened deployment profile above; do not run after it.** Use the hardened [service unit and verification](deploy.md#install-the-service-unit) instead.
 
 After approval for public exposure or restart, start one supervised Hub. Check status from a second shell with the same absolute paths.
 
