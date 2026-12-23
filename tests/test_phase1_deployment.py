@@ -48,7 +48,10 @@ from babojubus.core._node_protocol import WHOAMI_PATH
 from babojubus.core.config import Config
 from babojubus.core.task_snapshot import Task
 from babojubus.dispatch import remote
+from babojubus.hub._hub_nodes import HubNodes
+from babojubus.queue.queue import HubQueue, Queue
 from babojubus.storage._hub_storage import generate_hub_key
+from babojubus.storage._storage import open_hub
 from tests.test_hub_nodes import (
     ROOT, WORKER_TOKEN, _certificates, _free_port, _write_config, _write_private,
 )
@@ -134,9 +137,30 @@ _BASE_FIXTURE_PATHS = (
     Path("/etc/ssh/bb-export-host-key.pub"),
     Path("/run/bb-window"),
     Path("/run/lock/bb-ops.lock"),
+    Path("/run/bb-capture-hub"),
+    Path("/run/bb-capture-dispatcher"),
+    Path("/run/bb-capture-hub-preflight"),
     Path("/run/bb-sshd-node-a.pid"),
     Path("/run/bb-sshd-node-b.pid"),
     Path("/run/bb-export-sshd.pid"),
+    Path("/etc/systemd/system/bb-hub.service"),
+    Path("/etc/systemd/system/bb-hub.service.d"),
+    Path("/etc/systemd/system/bb-hub-window.service"),
+    Path("/etc/systemd/system/bb-hub-window.timer"),
+    Path("/etc/systemd/system/bb-hub-window.timer.d"),
+    Path("/etc/systemd/system/bb-capture@.service"),
+    Path("/etc/systemd/system/bb-capture@dispatcher.timer"),
+    Path("/etc/systemd/system/bb-capture@hub-preflight.service.d"),
+    Path("/etc/systemd/system/bb-capture@dispatcher.service.d"),
+    Path("/etc/systemd/system/bb-capture@hub.service.d"),
+    Path("/etc/systemd/system/bb-mirror@.service"),
+    Path("/etc/systemd/system/bb-mirror@.timer"),
+    Path("/etc/systemd/system/bb-mirror@.timer.d"),
+    Path("/etc/systemd/system/bb-sshd-node-a.service"),
+    Path("/etc/systemd/system/bb-sshd-node-b.service"),
+    Path("/etc/systemd/system/bb-tunnel.service"),
+    Path("/etc/systemd/system/bb-tunnel-b.service"),
+    Path("/etc/systemd/system/bb-export-sshd.service"),
 )
 _HOST_ALIASES = {
     "oauth.example.invalid": "127.0.0.1",
@@ -161,21 +185,28 @@ class DisposablePrerequisiteFailure(AssertionError):
 
 def disposable_lane_guard(
     *, environment=None, bb_accounts=(), bb_units=(), etc_bb_exists=False,
-    fixture_paths=(), hosts_aliases=(), github_actions=False, marker_exists=False,
-    prerequisites=None,
+    fixture_paths=(), hosts_aliases=(), host_state_errors=(),
+    github_actions=False, marker_exists=False, prerequisites=None,
 ) -> None:
     """Decide whether the destructive disposable lane may start."""
     env = os.environ if environment is None else environment
     if env.get(DISPOSABLE_ENV) != "required":
         raise unittest.SkipTest(DISPOSABLE_SKIP_MESSAGE)
+    if host_state_errors:
+        raise DisposableHostRefusal(
+            "Refusing the disposable lane: host state could not be fully inspected."
+        )
     if bb_accounts or bb_units or etc_bb_exists or fixture_paths or hosts_aliases:
         raise DisposableHostRefusal(
             "Refusing the disposable lane: existing bb-* accounts, bb-* units, /etc/bb, "
             "fixture paths or hosts aliases were found."
         )
+    if "GITHUB_ACTIONS" in env or "RUNNER_ENVIRONMENT" in env:
+        github_actions = _github_hosted_environment(env)
     if not (github_actions or marker_exists):
         raise DisposableHostRefusal(
-            "Refusing the disposable lane: require GITHUB_ACTIONS=true or /etc/babojubus-disposable."
+            "Refusing the disposable lane: require GITHUB_ACTIONS=true with "
+            "RUNNER_ENVIRONMENT=github-hosted, or /etc/babojubus-disposable."
         )
     if prerequisites is None:
         prerequisites = _disposable_prerequisite_problems()
@@ -185,11 +216,15 @@ def disposable_lane_guard(
         )
 
 
-def _existing_hosts_aliases() -> tuple[str, ...]:
-    try:
-        text = Path("/etc/hosts").read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return ()
+def _github_hosted_environment(environment=None) -> bool:
+    env = os.environ if environment is None else environment
+    return (
+        env.get("GITHUB_ACTIONS") == "true"
+        and env.get("RUNNER_ENVIRONMENT") == "github-hosted"
+    )
+
+
+def _hosts_aliases_from_text(text: str) -> tuple[str, ...]:
     found = []
     for name in _HOST_ALIASES:
         pattern = re.compile(rf"(^|\s){re.escape(name)}(\s|$)")
@@ -201,8 +236,16 @@ def _existing_hosts_aliases() -> tuple[str, ...]:
     return tuple(found)
 
 
+def _remove_hosts_additions(current: bytes, additions: tuple[bytes, ...]) -> bytes:
+    for addition in additions:
+        index = current.find(addition)
+        if index != -1:
+            current = current[:index] + current[index + len(addition):]
+    return current
+
+
 def _disposable_host_state() -> tuple[
-    list[str], list[str], bool, tuple[str, ...], tuple[str, ...], bool, bool,
+    list[str], list[str], bool, tuple[str, ...], tuple[str, ...], bool, bool, tuple[str, ...],
 ]:
     accounts = sorted({
         entry.pw_name for entry in pwd.getpwall() if entry.pw_name.startswith("bb-")
@@ -210,6 +253,7 @@ def _disposable_host_state() -> tuple[
         entry.gr_name for entry in grp.getgrall() if entry.gr_name.startswith("bb-")
     })
     units: set[str] = set()
+    errors: list[str] = []
     for directory in (
         Path("/etc/systemd/system"), Path("/run/systemd/system"),
         Path("/usr/local/lib/systemd/system"), Path("/lib/systemd/system"),
@@ -217,7 +261,10 @@ def _disposable_host_state() -> tuple[
     ):
         try:
             entries = list(directory.iterdir())
+        except FileNotFoundError:
+            continue
         except OSError:
+            errors.append("a systemd unit directory could not be listed")
             continue
         units.update(entry.name for entry in entries if entry.name.startswith("bb-"))
     marker = False
@@ -232,14 +279,23 @@ def _disposable_host_state() -> tuple[
             and marker_status.st_uid == 0
             and not (stat.S_IMODE(marker_status.st_mode) & 0o022)
         )
+    hosts_aliases: tuple[str, ...] = ()
+    try:
+        hosts_text = Path("/etc/hosts").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        errors.append("the hosts file could not be read")
+    else:
+        hosts_aliases = _hosts_aliases_from_text(hosts_text)
+    github_hosted = _github_hosted_environment()
     return (
         accounts,
         sorted(units),
         os.path.lexists("/etc/bb"),
         tuple(str(path) for path in _BASE_FIXTURE_PATHS if os.path.lexists(path)),
-        _existing_hosts_aliases(),
-        os.environ.get("GITHUB_ACTIONS") == "true",
+        hosts_aliases,
+        github_hosted,
         marker,
+        tuple(dict.fromkeys(errors)),
     )
 
 
@@ -1815,6 +1871,10 @@ class DisposableGuardTests(unittest.TestCase):
             {"etc_bb_exists": True, "github_actions": True},
             {"fixture_paths": ("/srv/bb-export",), "github_actions": True},
             {"hosts_aliases": ("hub.example.invalid",), "github_actions": True},
+            {"host_state_errors": ("a systemd unit directory could not be listed",),
+             "github_actions": True},
+            {"host_state_errors": ("the hosts file could not be read",),
+             "github_actions": True},
             {"github_actions": False, "marker_exists": False},
         )
         for case in cases:
@@ -1823,6 +1883,57 @@ class DisposableGuardTests(unittest.TestCase):
                     disposable_lane_guard(
                         environment=environment, prerequisites=(), **case,
                     )
+
+    def test_host_state_refuses_unreadable_units_or_hosts(self):
+        with patch.object(Path, "iterdir", side_effect=PermissionError("denied")):
+            state = _disposable_host_state()
+            self.assertTrue(
+                any("unit directory" in error for error in state[7]), state[7],
+            )
+        with patch.object(Path, "read_text", side_effect=PermissionError("denied")):
+            state = _disposable_host_state()
+            self.assertIn("the hosts file could not be read", state[7])
+
+    def test_hosts_cleanup_removes_only_added_lines(self):
+        original = b"127.0.0.1 localhost\n::1 localhost\n"
+        additions = (
+            b"127.0.0.1 oauth.example.invalid\n",
+            b"127.0.0.2 hub.example.invalid\n",
+        )
+        edited = original + b"".join(additions) + b"192.0.2.1 retained.invalid\n"
+        self.assertEqual(
+            _remove_hosts_additions(edited, additions),
+            original + b"192.0.2.1 retained.invalid\n",
+        )
+
+    def test_hosted_runner_environment_contract(self):
+        for environment, expected in (
+            ({"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted"}, True),
+            ({"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "self-hosted"}, False),
+            ({"GITHUB_ACTIONS": "true"}, False),
+            ({"GITHUB_ACTIONS": "false", "RUNNER_ENVIRONMENT": "github-hosted"}, False),
+            ({}, False),
+        ):
+            with self.subTest(environment=environment):
+                with patch.dict(os.environ, {}, clear=False):
+                    for key in ("GITHUB_ACTIONS", "RUNNER_ENVIRONMENT"):
+                        os.environ.pop(key, None)
+                    os.environ.update(environment)
+                    state = _disposable_host_state()
+                    self.assertEqual(state[5], expected)
+                    with patch.dict(os.environ, {DISPOSABLE_ENV: "required"}):
+                        guard_environment = {
+                            DISPOSABLE_ENV: "required", **environment,
+                        }
+                        if expected:
+                            disposable_lane_guard(
+                                environment=guard_environment, prerequisites=(),
+                            )
+                        else:
+                            with self.assertRaises(DisposableHostRefusal):
+                                disposable_lane_guard(
+                                    environment=guard_environment, prerequisites=(),
+                                )
 
     def test_required_missing_prerequisite_fails_instead_of_skipping(self):
         with self.assertRaises(DisposablePrerequisiteFailure) as caught:
@@ -1843,8 +1954,9 @@ class DisposableGuardTests(unittest.TestCase):
     def test_setup_refusal_registers_no_cleanup(self):
         before = list(getattr(Phase1DisposableTests, "_class_cleanups", ()))
         dirty_states = (
-            ((), (), False, ("/srv/bb-export",), (), True, False),
-            ((), (), False, (), ("hub.example.invalid",), True, False),
+            ((), (), False, ("/srv/bb-export",), (), True, False, ()),
+            ((), (), False, (), ("hub.example.invalid",), True, False, ()),
+            ((), (), False, (), (), True, False, ("the hosts file could not be read",)),
         )
         for state in dirty_states:
             with self.subTest(state=state):
@@ -1872,17 +1984,17 @@ class Phase1DisposableTests(unittest.TestCase):
     def setUpClass(cls):
         (
             accounts, units, etc_bb, fixture_paths, hosts_aliases,
-            github_actions, marker,
+            github_actions, marker, host_state_errors,
         ) = _disposable_host_state()
         disposable_lane_guard(
             environment=os.environ, bb_accounts=accounts, bb_units=units,
             etc_bb_exists=etc_bb, fixture_paths=fixture_paths,
-            hosts_aliases=hosts_aliases, github_actions=github_actions,
-            marker_exists=marker,
+            hosts_aliases=hosts_aliases, host_state_errors=host_state_errors,
+            github_actions=github_actions, marker_exists=marker,
         )
         cls._base_created_run_sshd = False
         cls._created_usr_local_libexec = False
-        cls._hosts_original: tuple[bytes, int] | None = None
+        cls._hosts_additions: tuple[bytes, ...] = ()
         cls._oauth_server: _DisposableOAuthIssuer | None = None
         cls.addClassCleanup(cls._cleanup_base_fixture)
         cls._prepare_base_fixture()
@@ -1912,11 +2024,6 @@ class Phase1DisposableTests(unittest.TestCase):
             cls._oauth_server = None
         for path in _BASE_FIXTURE_PATHS:
             _remove_path_quiet(path)
-        try:
-            for entry in Path("/etc/systemd/system").glob("bb-*"):
-                _remove_path_quiet(entry)
-        except OSError:
-            pass
         for account in (
             "bb-hub", "bb-tun-a", "bb-tun-b", "bb-tunnel", "bb-fetch-hub",
             "bb-fetch-dispatcher", "bb-mirror", "bb-dispatcher",
@@ -1928,14 +2035,14 @@ class Phase1DisposableTests(unittest.TestCase):
             "bb-read-hub", "bb-read-dispatcher",
         ):
             _root_command(["groupdel", group], timeout=20)
-        if cls._hosts_original is not None:
-            original, mode = cls._hosts_original
+        if cls._hosts_additions:
             try:
-                Path("/etc/hosts").write_bytes(original)
-                os.chmod("/etc/hosts", mode)
+                hosts = Path("/etc/hosts")
+                current = hosts.read_bytes()
+                hosts.write_bytes(_remove_hosts_additions(current, cls._hosts_additions))
             except OSError:
                 pass
-            cls._hosts_original = None
+            cls._hosts_additions = ()
         if getattr(cls, "_base_created_run_sshd", False):
             try:
                 Path("/run/sshd").rmdir()
@@ -2004,6 +2111,12 @@ class Phase1DisposableTests(unittest.TestCase):
         result = _root_command(["groupadd", "--system", name])
         if result.returncode != 0:
             raise AssertionError(f"Could not create fixture group {name}.")
+
+    @classmethod
+    def _allow_ssh_login(cls, name: str) -> None:
+        result = _root_command(["usermod", "-p", "*", name], timeout=20)
+        if result.returncode != 0:
+            raise AssertionError(f"Could not set the SSH login password marker for {name}.")
 
     @classmethod
     def _delete_fixture_account(cls, name: str) -> None:
@@ -2129,6 +2242,188 @@ class Phase1DisposableTests(unittest.TestCase):
         )
         cls._wait_hub_ready()
         cls.hub_id = cls._read_hub_id()
+        cls._install_capture_fixture()
+
+    @classmethod
+    def _install_capture_fixture(cls) -> None:
+        hub_entry = pwd.getpwnam("bb-hub")
+        hub_gid = hub_entry.pw_gid
+        cls._create_group("bb-read-hub")
+        cls._create_group("bb-read-dispatcher")
+        cls._create_account("bb-dispatcher", home=str(_DISPATCHER_HOME))
+        dispatcher_entry = pwd.getpwnam("bb-dispatcher")
+        dispatcher_gid = dispatcher_entry.pw_gid
+        read_hub_gid = grp.getgrnam("bb-read-hub").gr_gid
+        read_dispatcher_gid = grp.getgrnam("bb-read-dispatcher").gr_gid
+        _make_root_dir(Path("/srv/bb-export"), mode=0o755)
+        _make_root_dir(Path("/srv/bb-export/hub"), mode=0o755)
+        _make_root_dir(Path("/srv/bb-export/dispatcher"), mode=0o755)
+        _make_root_dir(
+            Path("/srv/bb-stage/hub"), mode=0o700,
+            uid=hub_entry.pw_uid, gid=hub_gid,
+        )
+        _make_root_dir(
+            Path("/srv/bb-stage/dispatcher"), mode=0o700,
+            uid=dispatcher_entry.pw_uid, gid=dispatcher_gid,
+        )
+        for role, role_uid, _role_gid, read_gid in (
+            ("hub", hub_entry.pw_uid, hub_gid, read_hub_gid),
+            ("dispatcher", dispatcher_entry.pw_uid, dispatcher_gid, read_dispatcher_gid),
+        ):
+            published = Path("/srv/bb-export") / role / "published"
+            for directory in (published, published / "objects"):
+                _make_root_dir(directory, mode=0o2750, uid=role_uid, gid=read_gid)
+
+        dispatcher_home = _DISPATCHER_HOME
+        dispatcher_config_dir = dispatcher_home / "config"
+        dispatcher_private_dir = dispatcher_home / "private"
+        _make_root_dir(
+            dispatcher_home, mode=0o700,
+            uid=dispatcher_entry.pw_uid, gid=dispatcher_gid,
+        )
+        _make_root_dir(
+            dispatcher_config_dir, mode=0o700,
+            uid=dispatcher_entry.pw_uid, gid=dispatcher_gid,
+        )
+        _make_root_dir(
+            dispatcher_private_dir, mode=0o700,
+            uid=dispatcher_entry.pw_uid, gid=dispatcher_gid,
+        )
+        dispatcher_config = dispatcher_config_dir / "config.json"
+        dispatcher_credential = dispatcher_private_dir / "credential.json"
+        _write_root_file(
+            dispatcher_credential,
+            b"SYNTHETIC-DISPATCHER-CREDENTIAL-SENTINEL\n", mode=0o600,
+            uid=dispatcher_entry.pw_uid, gid=dispatcher_gid,
+        )
+        _write_root_file(
+            dispatcher_config,
+            json.dumps({
+                "mode": "remote",
+                "remote": {
+                    "origin": "https://hub.example.invalid",
+                    "credential_file": str(dispatcher_credential),
+                },
+            }),
+            mode=0o600, uid=dispatcher_entry.pw_uid, gid=dispatcher_gid,
+        )
+        dispatcher_known_hosts = dispatcher_config_dir / "ssh-known-hosts"
+        known_key_path = Path("/etc/bb-test-fixture/dispatcher-known-host-key")
+        _, known_blob = cls._generate_root_key(known_key_path)
+        _write_root_file(
+            dispatcher_known_hosts,
+            f"hub.example.invalid ssh-ed25519 {known_blob}\n",
+            mode=0o644, uid=dispatcher_entry.pw_uid, gid=dispatcher_gid,
+        )
+        dispatcher_profiles = dispatcher_config_dir / "profiles.json"
+        _write_root_file(
+            dispatcher_profiles,
+            json.dumps({
+                "version": 2,
+                "profiles": {"synthetic-review": {"model": "gpt-6.3-astra", "effort": "high"}},
+            }),
+            mode=0o600, uid=dispatcher_entry.pw_uid, gid=dispatcher_gid,
+        )
+        cls.dispatcher_home = dispatcher_home
+        cls.dispatcher_config_dir = dispatcher_config_dir
+        cls.dispatcher_config = dispatcher_config
+        cls.dispatcher_known_hosts = dispatcher_known_hosts
+        cls.dispatcher_profiles = dispatcher_profiles
+
+        backup_dir = Path("/etc/bb/backup")
+        _make_root_dir(backup_dir, mode=0o755)
+        hub_policy = {
+            "role": "hub",
+            "hub_recipient": cls.hub_age_recipient,
+            "dispatcher_recipient": cls.dispatcher_age_recipient,
+            "config_file": "/etc/bb/hub/config.json",
+            "expected_hub_id": cls.hub_id,
+            "expected_origin": "https://hub.example.invalid",
+            "max_bytes": 64 * 1024 * 1024,
+        }
+        dispatcher_policy = {
+            "role": "dispatcher",
+            "hub_recipient": cls.hub_age_recipient,
+            "dispatcher_recipient": cls.dispatcher_age_recipient,
+            "config_file": str(dispatcher_config),
+            "known_hosts_file": str(dispatcher_known_hosts),
+            "profiles_file": str(dispatcher_profiles),
+            "max_bytes": 16 * 1024 * 1024,
+        }
+        _write_root_file(
+            backup_dir / "hub.json", json.dumps(hub_policy), mode=0o640,
+            uid=0, gid=hub_gid,
+        )
+        _write_root_file(
+            backup_dir / "dispatcher.json", json.dumps(dispatcher_policy), mode=0o640,
+            uid=0, gid=dispatcher_gid,
+        )
+        window_enabled = backup_dir / "window-enabled"
+        _write_root_file(window_enabled, b"", mode=0o600)
+        cls.window_enabled_path = window_enabled
+
+        systemd_dir = Path("/etc/systemd/system")
+        _write_root_file(
+            systemd_dir / "bb-hub-window.service",
+            (ASSETS / "hub-window.service").read_text(encoding="utf-8"), mode=0o644,
+        )
+        _write_root_file(
+            systemd_dir / "bb-hub-window.timer",
+            (ASSETS / "hub-window.timer").read_text(encoding="utf-8"), mode=0o644,
+        )
+        _write_root_file(
+            systemd_dir / "bb-capture@.service",
+            (ASSETS / "capture@.service").read_text(encoding="utf-8"), mode=0o644,
+        )
+        _write_root_file(
+            systemd_dir / "bb-capture@dispatcher.timer",
+            (ASSETS / "dispatcher-capture.timer").read_text(encoding="utf-8"), mode=0o644,
+        )
+        preflight_dir = systemd_dir / "bb-capture@hub-preflight.service.d"
+        _make_root_dir(preflight_dir, mode=0o755)
+        _write_root_file(
+            preflight_dir / "override.conf",
+            (ASSETS / "capture@hub-preflight.conf").read_text(encoding="utf-8"), mode=0o644,
+        )
+        dispatcher_dir = systemd_dir / "bb-capture@dispatcher.service.d"
+        _make_root_dir(dispatcher_dir, mode=0o755)
+        rendered_override = (ASSETS / "capture@dispatcher.conf").read_text(encoding="utf-8")
+        for source, replacement in (
+            ("<dispatcher-user>", "bb-dispatcher"),
+            ("<dispatcher-group>", "bb-dispatcher"),
+            ("<dispatcher-uid>", str(dispatcher_entry.pw_uid)),
+            ("<dispatcher-gid>", str(dispatcher_gid)),
+            ("<config-dir>", str(dispatcher_config_dir)),
+            ("<absolute-config>", str(dispatcher_config)),
+            ("<absolute-known-hosts>", str(dispatcher_known_hosts)),
+            ("<absolute-profiles>", str(dispatcher_profiles)),
+        ):
+            if source not in rendered_override:
+                raise AssertionError("Shipped Dispatcher capture drop-in lost a placeholder.")
+            rendered_override = rendered_override.replace(source, replacement)
+        profiles_bind = f"# BindReadOnlyPaths={dispatcher_profiles}:{dispatcher_profiles}"
+        if profiles_bind not in rendered_override:
+            raise AssertionError("Shipped Dispatcher capture drop-in lost its profiles bind.")
+        rendered_override = rendered_override.replace(
+            profiles_bind,
+            f"BindReadOnlyPaths={dispatcher_profiles}:{dispatcher_profiles}",
+        )
+        for line in rendered_override.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if "<" in stripped or ">" in stripped:
+                raise AssertionError("Dispatcher capture drop-in has an unrendered placeholder.")
+        _write_root_file(
+            dispatcher_dir / "override.conf", rendered_override, mode=0o644,
+        )
+        window_dropin = systemd_dir / "bb-hub-window.timer.d"
+        _make_root_dir(window_dropin, mode=0o755)
+        _write_root_file(
+            window_dropin / "test-schedule.conf",
+            "[Timer]\nOnCalendar=\nOnActiveSec=1s\nAccuracySec=100ms\n", mode=0o644,
+        )
+        cls._require_ok(_systemctl_command("daemon-reload"), "systemd daemon-reload")
 
     @classmethod
     def _generate_age_identities(cls) -> None:
@@ -2155,13 +2450,12 @@ class Phase1DisposableTests(unittest.TestCase):
     @classmethod
     def _append_hosts_entries(cls) -> None:
         hosts = Path("/etc/hosts")
-        original = hosts.read_bytes()
-        mode = stat.S_IMODE(os.stat(hosts).st_mode)
-        cls._hosts_original = (original, mode)
-        addition = "".join(
-            f"{address} {name}\n" for name, address in _HOST_ALIASES.items()
-        )
-        hosts.write_bytes(original + addition.encode("ascii"))
+        current = hosts.read_bytes()
+        added = [f"{address} {name}\n".encode("ascii") for name, address in _HOST_ALIASES.items()]
+        if current and not current.endswith(b"\n"):
+            added[0] = b"\n" + added[0]
+        cls._hosts_additions = tuple(added)
+        hosts.write_bytes(current + b"".join(cls._hosts_additions))
 
     @classmethod
     def _require_ok(cls, result: subprocess.CompletedProcess, label: str) -> None:
@@ -2416,6 +2710,8 @@ HubQueue(store, 1800, enrollment.node_id).enqueue({batch_id!r}, 'dot', [task], '
         for account in ("bb-tun-a", "bb-tun-b", "bb-tunnel"):
             self._create_account(account)
         for account in ("bb-tun-a", "bb-tun-b"):
+            self._allow_ssh_login(account)
+        for account in ("bb-tun-a", "bb-tun-b"):
             result = _root_command(["usermod", "-aG", "bb-tunnels", account])
             self._require_ok(result, f"add {account} to bb-tunnels")
         tunnel_entry = pwd.getpwnam("bb-tunnel")
@@ -2523,6 +2819,16 @@ HubQueue(store, 1800, enrollment.node_id).enqueue({batch_id!r}, 'dot', [task], '
             ),
             mode=0o644,
         )
+        for config_path in (tunnel_dir / "ssh_config", tunnel_dir / "ssh_config-b"):
+            denied = _root_command([
+                shutil.which("ssh") or "ssh", "-F", str(config_path),
+                "-o", "PreferredAuthentications=password",
+                "-o", "PubkeyAuthentication=no",
+                "-o", "KbdInteractiveAuthentication=no",
+                "-o", "BatchMode=yes", "-T", "bb-node-path",
+            ], timeout=15)
+            if denied.returncode == 0:
+                raise AssertionError("sshd accepted password authentication for a node account.")
         service_asset = (ASSETS / "tunnel.service").read_text(encoding="utf-8")
         _write_root_file(
             Path("/etc/systemd/system/bb-tunnel.service"), service_asset, mode=0o644,
@@ -2633,23 +2939,33 @@ HubQueue(store, 1800, enrollment.node_id).enqueue({batch_id!r}, 'dot', [task], '
             _systemctl_quiet("disable", "--now", unit, timeout=20)
             _systemctl_quiet("stop", unit, timeout=20)
             _systemctl_quiet("reset-failed", unit, timeout=20)
+        for unit in (
+            "bb-hub-window.timer", "bb-hub-window.service",
+            "bb-capture@hub-preflight.service", "bb-capture@hub.service",
+            "bb-capture@dispatcher.service",
+        ):
+            _systemctl_quiet("stop", unit, timeout=20)
+            _systemctl_quiet("reset-failed", unit, timeout=20)
         for path in (
             Path("/etc/systemd/system/bb-mirror@.service"),
             Path("/etc/systemd/system/bb-mirror@.timer"),
             Path("/etc/systemd/system/bb-mirror@.timer.d"),
             Path("/etc/systemd/system/bb-export-sshd.service"),
-            Path("/etc/bb/mirror"), Path("/etc/bb/backup"),
-            Path("/srv/bb-export"), Path("/srv/bb-stage"),
-            Path("/var/lib/bb-mirror"), Path("/etc/ssh/bb-authorized"),
+            Path("/etc/bb/mirror"),
+            Path("/etc/bb/backup/mirror.json"),
+            Path("/var/lib/bb-mirror"),
+            Path("/etc/ssh/bb-authorized"),
             Path("/etc/ssh/bb-export-sshd.conf"),
-            Path("/etc/ssh/bb-export-host-key"), Path("/etc/ssh/bb-export-host-key.pub"),
+            Path("/etc/ssh/bb-export-host-key"),
+            Path("/etc/ssh/bb-export-host-key.pub"),
             Path("/run/bb-export-sshd.pid"),
+            Path("/srv/bb-export/hub-outside-sentinel"),
+            Path("/srv/bb-export/dispatcher-outside-sentinel"),
+            Path("/etc/bb-test-fixture/recovery"),
         ):
             _remove_path_quiet(path)
         for account in ("bb-fetch-hub", "bb-fetch-dispatcher", "bb-mirror"):
             cls._delete_fixture_account(account)
-        for group in ("bb-read-hub", "bb-read-dispatcher"):
-            _root_command(["groupdel", group], timeout=20)
         _systemctl_quiet("daemon-reload", timeout=30)
 
     def _assert_export_restrictions(
@@ -2668,6 +2984,11 @@ HubQueue(store, 1800, enrollment.node_id).enqueue({batch_id!r}, 'dot', [task], '
                 [sftp, "-q", "-F", "/etc/bb/mirror/ssh_config", "-b", "-", alias],
                 home="/var/lib/bb-mirror", timeout=timeout, input_text=batch,
             )
+
+        staging = jail / "published" / ".staging"
+        self.assertTrue(staging.is_dir(), "Capture staging directory is missing.")
+        self.assertEqual(stat.S_IMODE(staging.stat().st_mode), 0o700)
+        self.assertNotEqual(sftp_batch("ls /published/.staging\n").returncode, 0)
 
         allowed_local = probe / f"{alias}-allowed"
         _remove_path_quiet(allowed_local)
@@ -2703,6 +3024,15 @@ HubQueue(store, 1800, enrollment.node_id).enqueue({batch_id!r}, 'dot', [task], '
         self.assertNotEqual(sftp_batch("mkdir /published/new-directory\n").returncode, 0)
         self.assertFalse((jail / "published" / "new-directory").exists())
 
+        denied_password = _run_as_user(
+            "bb-mirror",
+            [ssh, "-F", "/etc/bb/mirror/ssh_config", "-o", "PreferredAuthentications=password",
+             "-o", "PubkeyAuthentication=no", "-o", "KbdInteractiveAuthentication=no",
+             "-o", "BatchMode=yes", "-T", alias],
+            home="/var/lib/bb-mirror", timeout=15.0,
+        )
+        if denied_password.returncode == 0:
+            raise AssertionError("Forced-command SSH account accepted password authentication.")
         shell_target = jail / "published" / "shell-sentinel"
         _remove_path_quiet(shell_target)
         try:
@@ -2771,13 +3101,131 @@ HubQueue(store, 1800, enrollment.node_id).enqueue({batch_id!r}, 'dot', [task], '
                     process.wait(timeout=2.0)
         self.assertEqual(sentinel_tcp.connections, [], "SSH local forwarding reached a sentinel.")
 
+    def _restore_mirrored_backups(self, capture_ids: dict[str, str]) -> None:
+        recovery_root = self.fixture_root / "recovery"
+        _remove_path_quiet(recovery_root)
+        _make_root_dir(recovery_root, mode=0o700)
+        for role, identity in (
+            ("hub", self.hub_age_identity),
+            ("dispatcher", self.dispatcher_age_identity),
+        ):
+            mirror_dir = Path("/var/lib/bb-mirror") / role
+            descriptor = (mirror_dir / "current").read_bytes()
+            fields = descriptor.decode("ascii").strip().split()
+            if len(fields) != 5 or fields[0] != "v1" or fields[1] != role:
+                raise AssertionError("Mirror descriptor is invalid for offline recovery.")
+            digest = fields[4]
+            binary = (mirror_dir / "objects" / f"{digest}.age").read_bytes()
+            if hashlib.sha256(binary).hexdigest() != digest:
+                raise AssertionError("Mirror object digest does not match its descriptor.")
+            archive_copy = recovery_root / f"{role}-mirror.age"
+            _write_root_file(archive_copy, binary, mode=0o600)
+            output = recovery_root / f"unpacked-{role}"
+            result = _root_command([
+                "/usr/bin/python3", "-I", "/usr/local/libexec/bb/archive.py",
+                "unpack", role, "--archive", str(archive_copy),
+                "--identity", str(identity), "--out", str(output),
+            ], timeout=60)
+            self._require_ok(result, f"archive.py unpack {role}")
+            if not output.is_dir():
+                raise AssertionError(f"Unpacked {role} directory is missing.")
+        unpacked_dispatcher = recovery_root / "unpacked-dispatcher"
+        for required in ("node-config.json", "ssh-known-hosts", "profiles.json"):
+            path = unpacked_dispatcher / required
+            if not path.is_file():
+                raise AssertionError("Unpacked Dispatcher archive is missing an approved file.")
+            self.assertNotIn(b"SYNTHETIC-DISPATCHER-CREDENTIAL-SENTINEL", path.read_bytes())
+        unpacked_hub = recovery_root / "unpacked-hub"
+        for required in ("snapshot/hub.sqlite3", "snapshot/manifest.json", "hub-config.json"):
+            if not (unpacked_hub / required).is_file():
+                raise AssertionError("Unpacked Hub archive is missing a required file.")
+        manifest = json.loads((unpacked_hub / "snapshot" / "manifest.json").read_text(encoding="utf-8"))
+        raw_config = (unpacked_hub / "hub-config.json").read_bytes()
+        self.assertEqual(hashlib.sha256(raw_config).hexdigest(), manifest["config_sha256"])
+
+        isolated = recovery_root / "hub-restore"
+        _make_root_dir(isolated, mode=0o700)
+        live_key = isolated / "isolated-live.key"
+        shutil.copyfile("/etc/bb/hub/store.key", live_key)
+        os.chown(live_key, 0, 0)
+        os.chmod(live_key, 0o600)
+        tls_cert = isolated / "tls.crt"
+        tls_key = isolated / "tls.key"
+        shutil.copyfile("/etc/bb/hub/tls.crt", tls_cert)
+        shutil.copyfile("/etc/bb/hub/tls.key", tls_key)
+        for path in (tls_cert, tls_key):
+            os.chown(path, 0, 0)
+            os.chmod(path, 0o600)
+        settings = json.loads(raw_config)
+        settings["database"] = str(isolated / "hub.sqlite3")
+        settings["hub"]["key_file"] = str(live_key)
+        settings["hub"]["listen"]["port"] = self._free_high_port()
+        settings["hub"]["listen"]["tls"] = {
+            "cert_file": str(tls_cert), "key_file": str(tls_key),
+        }
+        isolated_config = isolated / "config.json"
+        _write_root_file(isolated_config, json.dumps(settings), mode=0o600)
+        origin = "https://hub.example.invalid"
+        base_command = [
+            "/opt/bb/bin/babojubus", "--config", str(isolated_config), "hub", "restore",
+            "--from", str(unpacked_hub / "snapshot"),
+            "--expected-hub-id", self.hub_id, "--expected-origin", origin,
+        ]
+        check_stage = isolated / "check-stage"
+        checked = _root_command([
+            *base_command, "--stage", str(check_stage), "--check-only",
+        ], timeout=60)
+        self._require_ok(checked, "Hub restore check-only from mirrored archive")
+        checked_report = json.loads(checked.stdout)
+        self.assertEqual(checked_report["status"], "checked")
+        self.assertTrue(checked_report["check_only"])
+        self.assertEqual(checked_report["hub_id"], self.hub_id)
+        self.assertEqual(checked_report["origin"], origin)
+        self.assertFalse(check_stage.exists())
+
+        stage = isolated / "stage"
+        staged = _root_command([
+            *base_command, "--stage", str(stage),
+            "--revoke-node", capture_ids["node_a"],
+        ], timeout=60)
+        self._require_ok(staged, "Hub staged restore from mirrored archive")
+        staged_report = json.loads(staged.stdout)
+        self.assertEqual(staged_report["status"], "staged")
+        report_states = {row["node_id"]: row["state"] for row in staged_report["nodes"]}
+        self.assertEqual(report_states[capture_ids["node_a"]], "revoked")
+        self.assertEqual(report_states[capture_ids["node_b"]], "active")
+        self.assertTrue((stage / "hub.sqlite3").is_file())
+        self.assertTrue((stage / "maintenance.json").is_file())
+
+        store = open_hub(
+            str(stage / "hub.sqlite3"), key_source=str(live_key),
+            completed_retention=None,
+        )
+        restored_nodes = HubNodes(store, origin=origin)
+        node_states = {row["node_id"]: row["state"] for row in restored_nodes.list_nodes()}
+        self.assertEqual(node_states[capture_ids["node_a"]], "revoked")
+        self.assertEqual(node_states[capture_ids["node_b"]], "active")
+        b_status = HubQueue(store, 1800, capture_ids["node_b"]).status("accepted-b")
+        b_tasks = [task for task in b_status["tasks"] if task["task_id"] == capture_ids["task_b"]]
+        self.assertEqual(len(b_tasks), 1)
+        self.assertEqual(b_tasks[0]["state"], "queued")
+        queue = Queue(store, 1800)
+        claim = next(
+            (item for item in queue.claim("dot", 6) if item["task_id"] == capture_ids["task_b"]),
+            None,
+        )
+        if claim is None:
+            raise AssertionError("The accepted task was not retained in the restored stage.")
+        view = queue.get_task("dot", claim["task_id"], claim["claim_token"])
+        self.assertIn("node-b-accepted", view["instruction"])
+
     def test_mirror_timer_chroot_and_readonly(self):
         self.addCleanup(self._cleanup_s3_fixture)
         self._ensure_run_sshd()
-        self._create_group("bb-read-hub")
-        self._create_group("bb-read-dispatcher")
         for account in ("bb-fetch-hub", "bb-fetch-dispatcher", "bb-mirror"):
             self._create_account(account)
+        for account in ("bb-fetch-hub", "bb-fetch-dispatcher"):
+            self._allow_ssh_login(account)
         for account, group in (
             ("bb-fetch-hub", "bb-read-hub"),
             ("bb-fetch-dispatcher", "bb-read-dispatcher"),
@@ -2786,9 +3234,34 @@ HubQueue(store, 1800, enrollment.node_id).enqueue({batch_id!r}, 'dot', [task], '
                 _root_command(["usermod", "-aG", group, account]),
                 f"add {account} to {group}",
             )
+        self._require_ok(
+            _systemctl_command("stop", "bb-hub.service"), "stop Hub to seed capture fixtures",
+        )
+        _wait_unit_state(
+            "bb-hub.service", {"inactive", "failed"}, timeout=20.0,
+            message="Hub did not stop to seed capture fixtures.",
+        )
+        capture_ids = self._seed_capture_nodes_and_task("node-b-accepted")
+        self._require_ok(
+            _systemctl_command("start", "bb-hub.service"), "start Hub after capture fixture seed",
+        )
+        happy_pid = self._wait_hub_ready()
+        state, result, exit_status = self._trigger_window_timer()
+        self.assertEqual((state, result, exit_status), ("inactive", "success", "0"))
+        self.assertNotEqual(self._wait_hub_ready(), happy_pid)
+        hub_source_object, hub_payload = self._descriptor_object("hub")
+        hub_source_descriptor = Path("/srv/bb-export/hub/published/current").read_bytes()
+        hub_source_digest = hashlib.sha256(hub_payload).hexdigest()
+        self._require_ok(
+            _systemctl_command("start", "bb-capture@dispatcher.service", timeout=90),
+            "start bb-capture@dispatcher.service",
+        )
+        self.assertEqual(_systemctl_show("bb-capture@dispatcher.service", "Result"), "success")
+        dispatcher_source_object, dispatcher_payload = self._descriptor_object("dispatcher")
+        dispatcher_source_descriptor = Path("/srv/bb-export/dispatcher/published/current").read_bytes()
+        dispatcher_source_digest = hashlib.sha256(dispatcher_payload).hexdigest()
+
         mirror_entry = pwd.getpwnam("bb-mirror")
-        read_hub_gid = grp.getgrnam("bb-read-hub").gr_gid
-        read_dispatcher_gid = grp.getgrnam("bb-read-dispatcher").gr_gid
         mirror_dir = Path("/etc/bb/mirror")
         _make_root_dir(mirror_dir, mode=0o750, uid=0, gid=mirror_entry.pw_gid)
         hub_key_path = mirror_dir / "hub.key"
@@ -2841,12 +3314,6 @@ HubQueue(store, 1800, enrollment.node_id).enqueue({batch_id!r}, 'dot', [task], '
             ]) + "\n",
             mode=0o600,
         )
-        _make_root_dir(Path("/srv/bb-export"), mode=0o755)
-        for role, gid in (("hub", read_hub_gid), ("dispatcher", read_dispatcher_gid)):
-            jail = Path("/srv/bb-export") / role
-            _make_root_dir(jail, mode=0o755)
-            for directory in (jail / "published", jail / "published" / "objects"):
-                _make_root_dir(directory, mode=0o2750, uid=0, gid=gid)
         self._require_ok(
             _root_command(["/usr/sbin/sshd", "-t", "-f", str(export_config)]),
             "sshd -t export",
@@ -2878,22 +3345,6 @@ HubQueue(store, 1800, enrollment.node_id).enqueue({batch_id!r}, 'dot', [task], '
             "KillMode=control-group\nRestart=no\n",
             mode=0o644,
         )
-
-        def publish_source(role: str, data: bytes) -> tuple[bytes, bytes]:
-            digest = hashlib.sha256(data).hexdigest()
-            descriptor = f"v1 {role} {1:020d} {len(data)} {digest}\n".encode("ascii")
-            gid = read_hub_gid if role == "hub" else read_dispatcher_gid
-            published = Path("/srv/bb-export") / role / "published"
-            _write_root_file(published / "current", descriptor, mode=0o640, uid=0, gid=gid)
-            _write_root_file(
-                published / "objects" / f"{digest}.age", data, mode=0o640, uid=0, gid=gid,
-            )
-            return descriptor, digest
-
-        hub_payload = b"PHASE1-SYNTHETIC-HUB-CIPHERTEXT\n"
-        dispatcher_payload = b"PHASE1-SYNTHETIC-DISPATCHER-CIPHERTEXT\n"
-        hub_descriptor, hub_digest = publish_source("hub", hub_payload)
-        dispatcher_descriptor, dispatcher_digest = publish_source("dispatcher", dispatcher_payload)
         marker = b"OUTSIDE-JAIL-SENTINEL-MARKER"
         outside_hub = Path("/srv/bb-export/hub-outside-sentinel")
         outside_dispatcher = Path("/srv/bb-export/dispatcher-outside-sentinel")
@@ -2911,10 +3362,9 @@ HubQueue(store, 1800, enrollment.node_id).enqueue({batch_id!r}, 'dot', [task], '
             mirror_config = mirror_config.replace(source, replacement)
         _write_root_file(mirror_dir / "ssh_config", mirror_config, mode=0o644)
         backup_dir = Path("/etc/bb/backup")
-        _make_root_dir(backup_dir, mode=0o755)
         _write_root_file(
             backup_dir / "mirror.json",
-            json.dumps({"role": "mirror", "max_bytes": 1024 * 1024}),
+            json.dumps({"role": "mirror", "max_bytes": 64 * 1024 * 1024}),
             mode=0o640, uid=0, gid=mirror_entry.pw_gid,
         )
         mirror_root = Path("/var/lib/bb-mirror")
@@ -2962,12 +3412,13 @@ HubQueue(store, 1800, enrollment.node_id).enqueue({batch_id!r}, 'dot', [task], '
             ),
             "start mirror timers",
         )
+        expected_sources = (
+            ("hub", hub_source_descriptor, hub_source_digest, hub_payload),
+            ("dispatcher", dispatcher_source_descriptor, dispatcher_source_digest, dispatcher_payload),
+        )
 
         def both_pulled() -> bool:
-            for role, descriptor, digest, payload in (
-                ("hub", hub_descriptor, hub_digest, hub_payload),
-                ("dispatcher", dispatcher_descriptor, dispatcher_digest, dispatcher_payload),
-            ):
+            for role, descriptor, digest, payload in expected_sources:
                 role_dir = mirror_root / role
                 try:
                     if (role_dir / "current").read_bytes() != descriptor:
@@ -3004,33 +3455,26 @@ HubQueue(store, 1800, enrollment.node_id).enqueue({batch_id!r}, 'dot', [task], '
             "bb-export-dispatcher", Path("/srv/bb-export/dispatcher"), outside_dispatcher,
             marker, sentinel_tcp, self.dispatcher_age_identity,
         )
+        self._restore_mirrored_backups(capture_ids)
 
     @classmethod
     def _cleanup_s4_fixture(cls) -> None:
+        delay_dropin = Path("/etc/systemd/system/bb-capture@hub.service.d/test-delay.conf")
+        _remove_path_quiet(delay_dropin)
+        try:
+            delay_dropin.parent.rmdir()
+        except OSError:
+            pass
         for unit in (
             "bb-hub-window.timer", "bb-hub-window.service",
             "bb-capture@hub-preflight.service", "bb-capture@hub.service",
-            "bb-capture@dispatcher.service", "bb-capture@dispatcher.timer",
+            "bb-capture@dispatcher.service",
         ):
-            _systemctl_quiet("disable", "--now", unit, timeout=20)
             _systemctl_quiet("stop", unit, timeout=20)
             _systemctl_quiet("reset-failed", unit, timeout=20)
-        for path in (
-            Path("/etc/systemd/system/bb-hub-window.service"),
-            Path("/etc/systemd/system/bb-hub-window.timer"),
-            Path("/etc/systemd/system/bb-hub-window.timer.d"),
-            Path("/etc/systemd/system/bb-capture@.service"),
-            Path("/etc/systemd/system/bb-capture@dispatcher.timer"),
-            Path("/etc/systemd/system/bb-capture@hub-preflight.service.d"),
-            Path("/etc/systemd/system/bb-capture@dispatcher.service.d"),
-            Path("/etc/systemd/system/bb-capture@hub.service.d"),
-            Path("/etc/bb/backup"), Path("/srv/bb-export"), Path("/srv/bb-stage"),
-            _DISPATCHER_HOME, Path("/run/bb-window"), Path("/run/lock/bb-ops.lock"),
-        ):
-            _remove_path_quiet(path)
-        cls._delete_fixture_account("bb-dispatcher")
-        for group in ("bb-read-hub", "bb-read-dispatcher"):
-            _root_command(["groupdel", group], timeout=20)
+        window_enabled = getattr(cls, "window_enabled_path", None)
+        if window_enabled is not None and not os.path.lexists(window_enabled):
+            _write_root_file(window_enabled, b"", mode=0o600)
         _systemctl_quiet("daemon-reload", timeout=30)
 
     @staticmethod
@@ -3040,9 +3484,13 @@ HubQueue(store, 1800, enrollment.node_id).enqueue({batch_id!r}, 'dot', [task], '
         text = descriptor.decode("ascii").strip().split()
         if len(text) != 5 or text[0] != "v1" or text[1] != export_role:
             raise AssertionError("Fixture publication descriptor is invalid.")
-        if text[2] != f"{1:020d}":
-            raise AssertionError("Fixture publication did not start at generation one.")
-        size, digest = int(text[3]), text[4]
+        try:
+            sequence = int(text[2])
+            size, digest = int(text[3]), text[4]
+        except ValueError:
+            raise AssertionError("Fixture publication descriptor is invalid.") from None
+        if sequence < 1:
+            raise AssertionError("Fixture publication descriptor is invalid.")
         object_path = published / "objects" / f"{digest}.age"
         data = object_path.read_bytes()
         if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
@@ -3079,6 +3527,54 @@ HubQueue(store, 1800, enrollment.node_id).enqueue({batch_id!r}, 'dot', [task], '
         )
 
     @classmethod
+    def _seed_capture_nodes_and_task(cls, marker: str) -> dict[str, str]:
+        script = f"""
+import json
+import sqlite3
+from babojubus.storage._storage import open_hub
+from babojubus.hub._hub_nodes import HubNodes
+from babojubus.queue.queue import HubQueue
+from babojubus.core.task_snapshot import Task
+store = open_hub('/var/lib/bb-hub/hub.sqlite3', key_source='/etc/bb/hub/store.key', completed_retention=None)
+nodes = HubNodes(store, origin='https://hub.example.invalid')
+node_a = nodes.redeem(nodes.issue_invite(ttl=300).invitation)
+node_b = nodes.redeem(nodes.issue_invite(ttl=300).invitation)
+task = Task(
+    task_version=2, project='Phase 1 disposable',
+    instruction='Synthetic accepted task {marker}.',
+    model='gpt-6.3-astra', effort='high', allowed_paths=['main.py'],
+    artifacts={{'main.py': 'VALUE = 1\\n'}},
+)
+queue = HubQueue(store, 1800, node_b.node_id)
+queue.enqueue('accepted-b', 'dot', [task], 'none')
+with sqlite3.connect('/var/lib/bb-hub/hub.sqlite3') as connection:
+    row = connection.execute(
+        'SELECT ref FROM dispatcher_batches WHERE owner = ? AND local_id = ?',
+        (node_b.node_id, 'accepted-b'),
+    ).fetchone()
+    connection.execute(
+        "UPDATE notifications SET state = 'disabled' WHERE batch = ? AND state = 'pending'",
+        (row[0],),
+    )
+    connection.commit()
+status = queue.status('accepted-b')
+print(json.dumps({{
+    'node_a': node_a.node_id,
+    'node_b': node_b.node_id,
+    'task_b': status['tasks'][0]['task_id'],
+}}))
+"""
+        result = cls._run_hub_script(script)
+        cls._require_ok(result, "seed capture node and accepted task fixture")
+        lines = [line for line in result.stdout.splitlines() if line.strip()]
+        if not lines:
+            raise AssertionError("Could not read the capture fixture identity output.")
+        document = json.loads(lines[-1])
+        if set(document) != {"node_a", "node_b", "task_b"}:
+            raise AssertionError("Capture fixture identity output is invalid.")
+        return document
+
+    @classmethod
     def _seed_active_claim(cls, batch_id: str, marker: str) -> None:
         script = f"""
 from babojubus.storage._storage import open_hub
@@ -3103,180 +3599,8 @@ if len(claims) != 1:
 
     def test_window_restores_only_previous_active_service(self):
         self.addCleanup(self._cleanup_s4_fixture)
-        self._ensure_run_sshd()
-        hub_entry = pwd.getpwnam("bb-hub")
-        self._create_group("bb-read-hub")
-        self._create_group("bb-read-dispatcher")
-        self._create_account("bb-dispatcher", home=str(_DISPATCHER_HOME))
-        dispatcher_entry = pwd.getpwnam("bb-dispatcher")
-        dispatcher_gid = dispatcher_entry.pw_gid
-        hub_gid = hub_entry.pw_gid
-        read_hub_gid = grp.getgrnam("bb-read-hub").gr_gid
-        read_dispatcher_gid = grp.getgrnam("bb-read-dispatcher").gr_gid
-        _make_root_dir(Path("/srv/bb-export"), mode=0o755)
-        _make_root_dir(Path("/srv/bb-export/hub"), mode=0o755)
-        _make_root_dir(Path("/srv/bb-export/dispatcher"), mode=0o755)
-        _make_root_dir(
-            Path("/srv/bb-stage/hub"), mode=0o700,
-            uid=hub_entry.pw_uid, gid=hub_gid,
-        )
-        _make_root_dir(
-            Path("/srv/bb-stage/dispatcher"), mode=0o700,
-            uid=dispatcher_entry.pw_uid, gid=dispatcher_gid,
-        )
-        for role, role_uid, role_gid, read_gid in (
-            ("hub", hub_entry.pw_uid, hub_gid, read_hub_gid),
-            ("dispatcher", dispatcher_entry.pw_uid, dispatcher_gid, read_dispatcher_gid),
-        ):
-            published = Path("/srv/bb-export") / role / "published"
-            for directory in (published, published / "objects"):
-                _make_root_dir(directory, mode=0o2750, uid=role_uid, gid=read_gid)
-
-        dispatcher_home = _DISPATCHER_HOME
-        dispatcher_config_dir = dispatcher_home / "config"
-        dispatcher_private_dir = dispatcher_home / "private"
-        _make_root_dir(
-            dispatcher_home, mode=0o700,
-            uid=dispatcher_entry.pw_uid, gid=dispatcher_gid,
-        )
-        _make_root_dir(
-            dispatcher_config_dir, mode=0o700,
-            uid=dispatcher_entry.pw_uid, gid=dispatcher_gid,
-        )
-        _make_root_dir(
-            dispatcher_private_dir, mode=0o700,
-            uid=dispatcher_entry.pw_uid, gid=dispatcher_gid,
-        )
-        dispatcher_config = dispatcher_config_dir / "config.json"
-        dispatcher_credential = dispatcher_private_dir / "credential.json"
-        _write_root_file(
-            dispatcher_credential,
-            b"SYNTHETIC-DISPATCHER-CREDENTIAL-SENTINEL\n", mode=0o600,
-            uid=dispatcher_entry.pw_uid, gid=dispatcher_gid,
-        )
-        _write_root_file(
-            dispatcher_config,
-            json.dumps({
-                "mode": "remote",
-                "remote": {
-                    "origin": "https://hub.example.invalid",
-                    "credential_file": str(dispatcher_credential),
-                },
-            }),
-            mode=0o600, uid=dispatcher_entry.pw_uid, gid=dispatcher_gid,
-        )
-        dispatcher_known_hosts = dispatcher_config_dir / "ssh-known-hosts"
-        known_key_path = Path("/etc/bb-test-fixture/dispatcher-known-host-key")
-        _, known_blob = self._generate_root_key(known_key_path)
-        _write_root_file(
-            dispatcher_known_hosts,
-            f"hub.example.invalid ssh-ed25519 {known_blob}\n",
-            mode=0o644, uid=dispatcher_entry.pw_uid, gid=dispatcher_gid,
-        )
-        dispatcher_profiles = dispatcher_config_dir / "profiles.json"
-        _write_root_file(
-            dispatcher_profiles,
-            json.dumps({
-                "version": 2,
-                "profiles": {"synthetic-review": {"model": "gpt-6.3-astra", "effort": "high"}},
-            }),
-            mode=0o600, uid=dispatcher_entry.pw_uid, gid=dispatcher_gid,
-        )
-
-        backup_dir = Path("/etc/bb/backup")
-        _make_root_dir(backup_dir, mode=0o755)
-        hub_policy = {
-            "role": "hub",
-            "hub_recipient": self.hub_age_recipient,
-            "dispatcher_recipient": self.dispatcher_age_recipient,
-            "config_file": "/etc/bb/hub/config.json",
-            "expected_hub_id": self.hub_id,
-            "expected_origin": "https://hub.example.invalid",
-            "max_bytes": 64 * 1024 * 1024,
-        }
-        dispatcher_policy = {
-            "role": "dispatcher",
-            "hub_recipient": self.hub_age_recipient,
-            "dispatcher_recipient": self.dispatcher_age_recipient,
-            "config_file": str(dispatcher_config),
-            "known_hosts_file": str(dispatcher_known_hosts),
-            "profiles_file": str(dispatcher_profiles),
-            "max_bytes": 16 * 1024 * 1024,
-        }
-        _write_root_file(
-            backup_dir / "hub.json", json.dumps(hub_policy), mode=0o640,
-            uid=0, gid=hub_gid,
-        )
-        _write_root_file(
-            backup_dir / "dispatcher.json", json.dumps(dispatcher_policy), mode=0o640,
-            uid=0, gid=dispatcher_gid,
-        )
-        window_enabled = backup_dir / "window-enabled"
-        _write_root_file(window_enabled, b"", mode=0o600)
-
+        window_enabled = self.window_enabled_path
         systemd_dir = Path("/etc/systemd/system")
-        _write_root_file(
-            systemd_dir / "bb-hub-window.service",
-            (ASSETS / "hub-window.service").read_text(encoding="utf-8"), mode=0o644,
-        )
-        _write_root_file(
-            systemd_dir / "bb-hub-window.timer",
-            (ASSETS / "hub-window.timer").read_text(encoding="utf-8"), mode=0o644,
-        )
-        _write_root_file(
-            systemd_dir / "bb-capture@.service",
-            (ASSETS / "capture@.service").read_text(encoding="utf-8"), mode=0o644,
-        )
-        _write_root_file(
-            systemd_dir / "bb-capture@dispatcher.timer",
-            (ASSETS / "dispatcher-capture.timer").read_text(encoding="utf-8"), mode=0o644,
-        )
-        preflight_dir = systemd_dir / "bb-capture@hub-preflight.service.d"
-        _make_root_dir(preflight_dir, mode=0o755)
-        _write_root_file(
-            preflight_dir / "override.conf",
-            (ASSETS / "capture@hub-preflight.conf").read_text(encoding="utf-8"), mode=0o644,
-        )
-        dispatcher_dir = systemd_dir / "bb-capture@dispatcher.service.d"
-        _make_root_dir(dispatcher_dir, mode=0o755)
-        rendered_override = (ASSETS / "capture@dispatcher.conf").read_text(encoding="utf-8")
-        for source, replacement in (
-            ("<dispatcher-user>", "bb-dispatcher"),
-            ("<dispatcher-group>", "bb-dispatcher"),
-            ("<dispatcher-uid>", str(dispatcher_entry.pw_uid)),
-            ("<dispatcher-gid>", str(dispatcher_gid)),
-            ("<config-dir>", str(dispatcher_config_dir)),
-            ("<absolute-config>", str(dispatcher_config)),
-            ("<absolute-known-hosts>", str(dispatcher_known_hosts)),
-            ("<absolute-profiles>", str(dispatcher_profiles)),
-        ):
-            if source not in rendered_override:
-                raise AssertionError("Shipped Dispatcher capture drop-in lost a placeholder.")
-            rendered_override = rendered_override.replace(source, replacement)
-        profiles_bind = f"# BindReadOnlyPaths={dispatcher_profiles}:{dispatcher_profiles}"
-        if profiles_bind not in rendered_override:
-            raise AssertionError("Shipped Dispatcher capture drop-in lost its profiles bind.")
-        rendered_override = rendered_override.replace(
-            profiles_bind,
-            f"BindReadOnlyPaths={dispatcher_profiles}:{dispatcher_profiles}",
-        )
-        for line in rendered_override.splitlines():
-            stripped = line.strip()
-            if not stripped or stripped.startswith("#"):
-                continue
-            if "<" in stripped or ">" in stripped:
-                raise AssertionError("Dispatcher capture drop-in has an unrendered placeholder.")
-        _write_root_file(
-            dispatcher_dir / "override.conf", rendered_override, mode=0o644,
-        )
-        window_dropin = systemd_dir / "bb-hub-window.timer.d"
-        _make_root_dir(window_dropin, mode=0o755)
-        _write_root_file(
-            window_dropin / "test-schedule.conf",
-            "[Timer]\nOnCalendar=\nOnActiveSec=1s\nAccuracySec=100ms\n", mode=0o644,
-        )
-        self._require_ok(_systemctl_command("daemon-reload"), "systemd daemon-reload")
-
         self._require_ok(
             _systemctl_command("start", "bb-capture@dispatcher.service", timeout=90),
             "start bb-capture@dispatcher.service",
@@ -3284,7 +3608,7 @@ if len(claims) != 1:
         self.assertEqual(
             _systemctl_show("bb-capture@dispatcher.service", "Result"), "success",
         )
-        dispatcher_object, protector_ciphertext = self._descriptor_object("dispatcher")
+        dispatcher_object, _dispatcher_ciphertext = self._descriptor_object("dispatcher")
         decrypt = subprocess.run(
             [self.age_bin, "--decrypt", "-i", str(self.dispatcher_age_identity), str(dispatcher_object)],
             stdin=subprocess.DEVNULL, capture_output=True, timeout=30,

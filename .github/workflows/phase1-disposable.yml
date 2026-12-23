@@ -98,6 +98,7 @@ jobs:
               def __init__(self):
                   super().__init__()
                   self.ran = set()
+                  self.passed = set()
                   self.skipped_cases = set()
 
               def _record(self, label, test, err=None):
@@ -113,6 +114,7 @@ jobs:
 
               def addSuccess(self, test):
                   super().addSuccess(test)
+                  self.passed.add(test.id())
                   self._record("PASS", test)
 
               def addFailure(self, test, err):
@@ -156,18 +158,34 @@ jobs:
               f"errors={len(result.errors)} skipped={len(result.skipped)}",
               flush=True,
           )
-          missing = []
+          missing_cases = []
           if any(argument.endswith(".Phase1DisposableTests") for argument in arguments):
-              missing = [
+              missing_cases = [
                   name for name in REQUIRED_DISPOSABLE_CASES
                   if not any(
                       test_id.endswith(f".Phase1DisposableTests.{name}")
-                      for test_id in result.ran
+                      for test_id in result.passed
                   )
               ]
-          if missing:
-              print("missing required disposable cases: " + ", ".join(missing), flush=True)
-          if result.testsRun == 0 or not result.wasSuccessful() or result.skipped_cases or missing:
+          missing_targets = [
+              argument for argument in arguments
+              if not any(
+                  test_id == argument or test_id.startswith(f"{argument}.")
+                  for test_id in result.passed
+              )
+          ]
+          if missing_cases:
+              print("missing passed disposable cases: " + ", ".join(missing_cases), flush=True)
+          if missing_targets:
+              print("targets without passed tests: " + ", ".join(missing_targets), flush=True)
+          if (
+              result.testsRun == 0
+              or not result.wasSuccessful()
+              or result.expectedFailures
+              or result.skipped_cases
+              or missing_cases
+              or missing_targets
+          ):
               raise SystemExit(1)
           PY
 
@@ -194,6 +212,7 @@ jobs:
           sudo -n env \
             BB_PHASE1_DISPOSABLE=required \
             GITHUB_ACTIONS=true \
+            "RUNNER_ENVIRONMENT=$RUNNER_ENVIRONMENT" \
             "PATH=$PATH" \
             "PYTHONPATH=$PWD" \
             "$PYTHON" -B "$RUNNER_TEMP/phase1_runner.py" \
