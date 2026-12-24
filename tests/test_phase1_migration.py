@@ -194,6 +194,7 @@ class _JwksServer:
         self.server.daemon_threads = True
         self.port = self.server.server_address[1]
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.load_cert_chain(certfile=str(cert), keyfile=str(key))
         self.server.socket = context.wrap_socket(self.server.socket, server_side=True)
         self.thread = threading.Thread(
@@ -510,6 +511,7 @@ class StagedCutoverTests(unittest.TestCase):
 
             async def worker_round_trip():
                 ssl_context = ssl.create_default_context(cafile=str(case.ca_cert))
+                ssl_context.minimum_version = ssl.TLSVersion.TLSv1_2
 
                 @asynccontextmanager
                 async def transport():

@@ -567,6 +567,7 @@ class _DisposableOAuthIssuer:
         self.httpd = _QuietHTTPServer(("127.0.0.1", 0), Handler)
         self.port = int(self.httpd.server_address[1])
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.load_cert_chain(certfile=str(self.cert_path), keyfile=str(self.key_path))
         self.httpd.socket = context.wrap_socket(self.httpd.socket, server_side=True)
         self.thread = threading.Thread(
@@ -731,6 +732,7 @@ def _threaded_worker_transport(url: str, ca_file: Path, token: str):
     @asynccontextmanager
     async def transport():
         context = ssl.create_default_context(cafile=str(ca_file))
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
         base_url = url.rsplit("/mcp", 1)[0]
         async with httpx2.AsyncClient(
             base_url=base_url, verify=context, trust_env=False, follow_redirects=False,
@@ -1569,6 +1571,7 @@ class Phase1TunnelTests(unittest.TestCase):
             (node["dir"] / "credential.json").read_text(encoding="utf-8"),
         )["credential"]
         tls_context = ssl.create_default_context(cafile=str(self.hub_root / "ca.crt"))
+        tls_context.minimum_version = ssl.TLSVersion.TLSv1_2
         with socket.create_connection(("127.0.0.2", shared_port), timeout=5.0) as raw:
             with tls_context.wrap_socket(raw, server_hostname="127.0.0.1") as secure:
                 request = (
@@ -1830,6 +1833,7 @@ class Phase1TunnelTests(unittest.TestCase):
             (node_a["dir"] / "credential.json").read_text(encoding="utf-8"),
         )["credential"]
         tls_context = ssl.create_default_context(cafile=str(self.hub_root / "ca.crt"))
+        tls_context.minimum_version = ssl.TLSVersion.TLSv1_2
         with httpx2.Client(
             verify=tls_context, trust_env=False, follow_redirects=False, timeout=10.0,
         ) as client:
@@ -1995,7 +1999,7 @@ class Phase1DisposableTests(unittest.TestCase):
         cls._base_created_run_sshd = False
         cls._created_usr_local_libexec = False
         cls._hosts_additions: tuple[bytes, ...] = ()
-        cls._oauth_server: _DisposableOAuthIssuer | None = None
+        cls._issuer_server: _DisposableOAuthIssuer | None = None
         cls.addClassCleanup(cls._cleanup_base_fixture)
         cls._prepare_base_fixture()
 
@@ -2018,10 +2022,10 @@ class Phase1DisposableTests(unittest.TestCase):
             _systemctl_quiet("disable", "--now", unit, timeout=20)
             _systemctl_quiet("stop", unit, timeout=20)
             _systemctl_quiet("reset-failed", unit, timeout=20)
-        server = getattr(cls, "_oauth_server", None)
+        server = getattr(cls, "_issuer_server", None)
         if server is not None:
             server.stop()
-            cls._oauth_server = None
+            cls._issuer_server = None
         for path in _BASE_FIXTURE_PATHS:
             _remove_path_quiet(path)
         for account in (
@@ -2190,11 +2194,11 @@ class Phase1DisposableTests(unittest.TestCase):
         cls._oauth_private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(cls._oauth_private_key.public_key()))
         jwk.update({"kid": "phase1-test", "use": "sig", "alg": "RS256"})
-        cls._oauth_server = _DisposableOAuthIssuer(
+        cls._issuer_server = _DisposableOAuthIssuer(
             oauth_cert_path, oauth_key_path, {"keys": [jwk]},
         )
-        oauth_port = cls._oauth_server.start()
-        cls.oauth_issuer_url = f"https://oauth.example.invalid:{oauth_port}"
+        issuer_port = cls._issuer_server.start()
+        cls.oauth_issuer_url = f"https://oauth.example.invalid:{issuer_port}"
         cls.oauth_resource_url = "https://hub.example.invalid/mcp"
         cls._append_hosts_entries()
         _write_root_file(
@@ -2545,6 +2549,7 @@ HubQueue(store, 1800, enrollment.node_id).enqueue({batch_id!r}, 'dot', [task], '
     @classmethod
     def _https_post_mcp(cls, token: str):
         context = ssl.create_default_context(cafile=str(cls.ca_cert_path))
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
         with httpx2.Client(
             verify=context, trust_env=False, follow_redirects=False, timeout=10.0,
         ) as client:
@@ -2635,6 +2640,7 @@ HubQueue(store, 1800, enrollment.node_id).enqueue({batch_id!r}, 'dot', [task], '
     @classmethod
     def _probe_tunnel_tls(cls, address: str, port: int) -> bool:
         context = ssl.create_default_context(cafile=str(cls.ca_cert_path))
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
         try:
             with socket.create_connection((address, port), timeout=3.0) as raw:
                 with context.wrap_socket(raw, server_hostname="hub.example.invalid") as secure:
@@ -2657,6 +2663,7 @@ HubQueue(store, 1800, enrollment.node_id).enqueue({batch_id!r}, 'dot', [task], '
     @classmethod
     def _open_tunnel_tls(cls, address: str, port: int) -> ssl.SSLSocket:
         context = ssl.create_default_context(cafile=str(cls.ca_cert_path))
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
         raw = socket.create_connection((address, port), timeout=5.0)
         secure = context.wrap_socket(raw, server_hostname="hub.example.invalid")
         secure.settimeout(1.0)

@@ -164,6 +164,7 @@ def _request_bytes(method: str, target: str, host: str, headers: dict[str, str] 
 def _tls_exchange(port: int, server_hostname: str | None, cafile: Path,
                   request: bytes) -> _Response:
     context = ssl.create_default_context(cafile=str(cafile))
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
     with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
         with context.wrap_socket(sock, server_hostname=server_hostname) as tls:
             tls.sendall(request)
@@ -223,6 +224,7 @@ class _RecordingBackend:
         self.server.daemon_threads = True
         self.port = self.server.server_address[1]
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.load_cert_chain(certfile=str(cert), keyfile=str(key))
         self.server.socket = context.wrap_socket(self.server.socket, server_side=True)
         self.thread = threading.Thread(
@@ -587,6 +589,7 @@ class Phase1IngressTests(unittest.TestCase):
             ):
                 with self.subTest(layout=layout, nondefault=nondefault, sni_case=label):
                     context = ssl.create_default_context(cafile=str(case.ca_cert))
+                    context.minimum_version = ssl.TLSVersion.TLSv1_2
                     context.check_hostname = False
 
                     def handshake(sni=sni, context=context):
