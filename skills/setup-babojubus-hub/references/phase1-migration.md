@@ -12,6 +12,17 @@ Migrate an existing Hub in reviewed stages without creating a second queue, chan
 | 6. CLI and stdio round trip | Prove approved work, offline completion and retrieval. | Synthetic batches only. |
 | 7. Retire | Remove old routine access only on positive evidence. | No retirement without signoff. |
 
+## Managed release adoption order
+
+For an existing installation that will run unattended managed operation, adopt releases in this order and do not skip the order:
+
+1. **Two approved lease-enforcing releases first.** Independently approve and verify two compatible releases with compatibility epoch `lease-v1` for each role: the minimal compatible baseline and a compatible successor or approved fallback. Follow [releases](releases.md) for the independent custodian approval, exact signed approval, verifier, install and host profile. A single build or two pointers to one build is not enough. Keep both approved artifacts available before changing a host.
+2. **Hub first.** Switch the Hub through the approved release procedure to the lease-enforcing baseline. Verify the active release, identity, queue and compatibility, and keep the compatible approved fallback. Enabling the lease-enforcing Hub does not require a new sign-in or enrollment; legacy node credentials stay usable until their first successful exchange.
+3. **Dispatchers second.** Switch each Dispatcher to its approved lease-enforcing release with its verified operations kit. Confirm `remote credential-health` and the configured timer on the node; legacy warnings are expected until each node exchanges. Keep one approved compatible fallback for each role.
+4. **Managed renewal last.** Let each capable Dispatcher exchange its credential on its first live `remote maintain` or work preflight, or run `remote maintain` as operator. Confirm the node ID and owner stay the same, generation advances once, the finite expiry is present and the old credential is rejected. Enable and verify the daily Dispatcher timers and Hub guarded timer; then inventory remaining legacy nodes with `hub credential-health` and retire only after every node is managed or revoked.
+
+Once managed operation begins, a Phase 1 build is never an accepted fallback on either role, even if no local renewal state file exists. Managed admission requires the two independently approved `lease-v1` builds, and switch/rollback/reject refuse a Phase 1 predecessor. If no compatible approved fallback exists, defer rollout. Do not remove configuration keys, delete journal files or drop credentials to pass the gate. A Phase 1 Hub can still parse and serve an old config only before managed changes, and old clients can still send only while the Hub authenticates them; neither provides expiry enforcement or pending-renewal recovery.
+
 ## Rollback rules
 
 | When | Action |
@@ -41,7 +52,7 @@ Migrate an existing Hub in reviewed stages without creating a second queue, chan
 **Preconditions.** Stage 1 evidence is complete and the reviewed build, identities, recipients and host prerequisites are approved.
 
 **Actions**
-- Root-install the reviewed pinned launcher, new service and config paths with the [hardened deployment profile](deploy.md#hardened-deployment-profile), the staged proxy, the same canonical origin, new bounded tunnel and transfer accounts, separate backup recipients, restore station and read-only export.
+- Root-install the reviewed pinned launcher, new service and config paths with the [hardened deployment profile](deploy.md#hardened-deployment-profile), the staged proxy, the same canonical origin, new bounded tunnel and transfer accounts, separate backup recipients, restore station and read-only export. Kit and unit copies come only from an independently verified release kit (see [releases](releases.md)), never from an arbitrary checkout.
 - Use synthetic work against a disposable instance. Check that restricted identities cannot read administrator or each other's files and have no sudo, agent socket or write tokens. Ensure no two active senders share one queue.
 - If needed, allow only the identified migration operator to use the legacy path before replacing it. Do not disable independent administrator rescue.
 
@@ -88,11 +99,11 @@ Migrate an existing Hub in reviewed stages without creating a second queue, chan
 **Actions**
 - Observe a timer-triggered Hub offline backup and Dispatcher capture, confirm the Hub resumes, perform a real mirror pull, and preserve the last verified copies across a failed fetch. Map both current synthetic generations and digests to independent receipts.
 - Revoke disposable node A after the snapshot and record that revocation independently, including SSH keys, outstanding invitations, rotations and post-snapshot events.
-- On an isolated recovery principal, block inbound, outbound and external effects before first open. Unpack with the matching role identity using [unpack and restore](recovery.md#unpack-and-restore), restore exact authorized config bytes and any configured shared profile catalog, provide the separate matching live store key as a `0600` file under the restoring UID, and repoint only key, database and listener paths while preserving config binding fields. Check the saved raw config digest privately and confirm no alias to production data.
-- Apply the [recovery restore checks](recovery.md#restore): run `--check-only` with the recorded Hub ID and origin first; it authenticates and inspects a temporary copy without applying revocations or retention and creates no stage or receipt. Then stage into a new sibling path with one `--revoke-node` option per recorded node from the ledger and approved retention options; only that approved non-check run creates the staged database and receipt.
+- On an isolated recovery principal, block inbound, outbound and external effects before first open. Unpack with the matching role identity using [unpack and restore](recovery.md#unpack-and-restore), restore exact authorized config bytes and any configured shared profile catalog, provide the separate matching live store key as a `0600` file under the restoring UID, and repoint only key, database and listener paths while preserving config binding fields. Check the saved raw config digest privately and confirm no alias to production data. Restoring a Dispatcher settings backup restores only settings, pins and public CA; it cannot restore the items listed under [backup exclusions](recovery.md#backup-exclusions).
+- Apply the [recovery restore checks](recovery.md#restore): run `--check-only` with the recorded Hub ID and origin first; it authenticates and inspects a temporary copy without applying revocations or retention and creates no stage or receipt. Then stage into a new sibling path with one `--revoke-node` option per recorded node from the ledger and approved retention options; only that approved non-check run creates the staged database and receipt. For a snapshot whose surviving credentials, invitations or generations may be stale, continue with [stale Hub backup restore](recovery.md#stale-hub-backup-restore). Reading a stopped database can leave empty `-wal`/`-shm` files owned by the Hub user.
 - Inspect `maintenance.json`, node states and generations, receipt inventory, stale invitations and rotations, retention, pending or uncertain deliveries, post-snapshot submissions and externally observed deliveries. Rebuild SSH authorization files from the current ledger, not old archives.
 - Start one isolated sender on the disposable stage only for synthetic delivery. Verify A is denied, B is unaffected, B's accepted result is retrievable and A's accepted work is retained.
-- Restore the Dispatcher settings, pins and public CA at their verified paths using [recovery](recovery.md#unpack-and-restore). Check the original config path and destination, provision a fresh dedicated SSH key, reconfirm the pinned host independently, rotate or redeem the same node credential where necessary as disaster recovery, and revalidate profiles and transport secrets before activation.
+- Restore the Dispatcher settings, pins and public CA at their verified paths using [recovery](recovery.md#unpack-and-restore). Check the original config path and destination, provision a fresh dedicated SSH key, reconfirm the pinned host independently, issue a same-node rotation only after verifying the node is active, and complete the explicit restore ceremony for stale Hub state. Revalidate profiles and transport secrets before activation.
 
 **Verification.** Hub capture, resume, pull and restore commands report success within their documented exit codes; failed fetch leaves the prior verified copy; staged revocation removes A while preserving B. Any wrong role, key, identity, origin, alias, member set or unsupported input fails closed.
 
@@ -105,8 +116,8 @@ Migrate an existing Hub in reviewed stages without creating a second queue, chan
 | Situation | Required handling |
 | --- | --- |
 | Node A revoked after the snapshot | Stage with a `--revoke-node` option for every recorded node revoked after the snapshot and verify `revoked`; keep A's accepted work. |
-| Pending invitation or rotation existed at the snapshot | Wait out or disallow redemption, or revoke or replace the affected node under private control. |
-| Old credential appears valid on a restore | Treat it as stale; do not start a sender. Revoke or rotate the node and rebuild authorization from the ledger. |
+| Pending invitation or rotation existed at the snapshot | Wait until the invitation has expired, or revoke the affected node. Never reuse the invitation. |
+| Old credential appears valid on a restore | Treat it as stale; do not start a sender. Follow the [stale Hub backup restore](recovery.md#stale-hub-backup-restore) ceremony to replace every surviving credential. |
 | Revocation history cannot be established precisely | Keep access fenced and escalate. Do not perform a blanket trust reset. |
 | SSH key changed or was removed after the snapshot | Rebuild SSH authorization from the current ledger; never restore old authorized keys. |
 
@@ -119,7 +130,7 @@ Migrate an existing Hub in reviewed stages without creating a second queue, chan
 - Save the queue acceptance receipt, task IDs, revisions, assigned Worker and notice state separately.
 - Close and restart the MCP client and stop the tunnel or Dispatcher. Do not use `remote disconnect`, which removes the local credential. Restart the Hub under its service identity while nodes are offline.
 - Through public Worker OAuth over HTTPS on W, claim the intended batches, fetch tasks, report progress and submit a uniquely recognizable terminal answer using the current revision and claim token. Report `unverified` when execution evidence is missing.
-- Restore the private files and start the Dispatcher CLI and a fresh stdio process with no stdin prompts and no agent or human authentication. Retrieve the same task IDs and answers through CLI `status` and `bridge_batch_status`, with the same Worker and origin.
+- Restore the private files and start the Dispatcher CLI and a fresh stdio process with no stdin prompts and no agent or human authentication. Retrieve the same task IDs and answers through CLI `status` and `bridge_batch_status`, with the same Worker and origin. In managed operation, the offline interval may cross the renewal window: the next live call or `remote maintain` exchanges the credential automatically, preserving the node ID, owner and accepted work. A stale intent recovers before work is sent; if it remains pending, keep the credential files and follow the installed Dispatcher guide's `references/remote.md` warning guidance when available.
 - Replay the identical uncertain submission with the same approved payload and identity. Verify one queue task and no duplicate notice or delivery, not just an HTTP `200`. Repeat only with identical identity and approved bytes.
 - Test a changed Worker, changed destination and changed approved bytes; each must queue nothing and leave the original work untouched.
 - As a separate de-registration drill, `remote disconnect` removes only the local binding and auto-enrollment does not occur. After owner-approved rotation for the same node, reconnect using the original config identity and recover the same accepted record.

@@ -8,6 +8,8 @@ Choose where the queue will run.
 - **Existing Hub** — [install the CLI](#install) and [join as a Dispatcher](skills/setup-babojubus/references/remote.md).
 - **New Hub** — [install the CLI](#install) and [deploy the service](skills/setup-babojubus-hub/references/deploy.md).
 
+On a managed (unattended) Hub or Dispatcher host, install only an independently approved, verified release as described in [release approval and offline install](skills/setup-babojubus-hub/references/releases.md). The local tool and checkout installs below are for a single machine and development use; they are not sufficient for an unattended host, and managed hosts have no in-place upgrade.
+
 ## Requirements
 
 The standalone walkthrough requires the following tools and services.
@@ -20,7 +22,7 @@ The standalone walkthrough requires the following tools and services.
 
 ### Option A: Install without cloning
 
-Choose one installer. For a pinned installation append `@<commit-or-tag>` to the Git URL.
+Choose one installer. For a pinned local installation append `@<commit-or-tag>` to the Git URL.
 
 ```bash
 uv tool install git+https://github.com/babo-jeonguk/BaboJUBus.git
@@ -32,7 +34,7 @@ Or run `pipx install git+https://github.com/babo-jeonguk/BaboJUBus.git`. Ensure 
 cli="$(command -v babojubus)"
 ```
 
-### Option B: Install from a local checkout
+### Option B: Install from a local checkout (development only)
 
 ```bash
 git clone https://github.com/babo-jeonguk/BaboJUBus.git
@@ -217,7 +219,8 @@ Keep the worker and HTTPS proxy or tunnel running while Dot works. Once the test
 
 ## Update and remove
 
-- **Update** with `uv tool upgrade babojubus` or `pipx upgrade babojubus`. Reinstall pinned versions at the new Git ref. For a checkout, run `git pull --ff-only` and `.venv/bin/pip install -e .`. Update the worker, agent connections, skills and Dot instructions together. Repeat the manual test.
+- **Managed (unattended) hosts** — do not upgrade in place and do not use `uv`, `pipx`, `git+` or a checkout as the update path. Follow [release approval and offline install](skills/setup-babojubus-hub/references/releases.md) to verify, install and switch to an independently approved release. Keep the previous release usable if a candidate is refused.
+- **Local or development installs** — update with `uv tool upgrade babojubus` or `pipx upgrade babojubus`. Reinstall pinned versions at the new Git ref. For a checkout, run `git pull --ff-only` and `.venv/bin/pip install -e .`. Update the worker, agent connections, skills and Dot instructions together. Repeat the manual test.
 - **Remove** by unsubscribing Dot, disconnecting both MCP servers, stopping services and removing installed skills. Back up private data before deleting a checkout. See [removal](docs/reference.md#removal).
 
 ## Known limits

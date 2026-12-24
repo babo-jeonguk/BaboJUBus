@@ -1,6 +1,6 @@
 # Offline maintenance
 
-Use local storage supporting atomic no-replace directory publication and directory sync (Linux with `renameat2`). Existing WAL files require Python 3.12+ and SQLite `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE`. Choose distinct absolute paths without aliases, fresh outputs under private directories and enough memory for a database copy.
+Use local storage supporting atomic no-replace directory publication and directory sync (Linux with `renameat2`). Existing WAL files require Python 3.12+ and SQLite `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE`. Choose distinct absolute paths without aliases, fresh outputs under private directories and enough memory for a database copy. Reading a stopped Hub's database can leave empty `-wal` and `-shm` files owned by the Hub user; that is expected inspection residue and is not evidence of a current writer.
 
 ## Back up
 
@@ -12,6 +12,18 @@ Drain active claims. Stop writers, Workers and notification senders on every aff
 
 Keep the config outside the snapshot. Record the Hub ID, origin and redacted inventory. For a partial output preserve the protected config and retry with fresh paths. Verify the snapshot with the restore check.
 
+### Backup exclusions
+
+Backups do not contain:
+
+- the Hub live key;
+- TLS and service keys;
+- release approvals, high-water marks, hold and transition state;
+- on a Dispatcher, the node credential, renewal journal (pending intent and ready state), credential lock, tunnel key, agent or home;
+- release and signer policy files, which are provisioned separately from independent custody and never restored from an archive.
+
+A Dispatcher settings backup cannot restore the renewal journal or approvals.
+
 For the separate age-encrypted Hub and Dispatcher archives, mirrors and isolated recovery, follow [encrypted environment backups](recovery.md#encrypted-environment-backups).
 
 ## Restore
@@ -22,11 +34,97 @@ Use the matching configuration and recovered key. Pin the independently recorded
 "$cli" --config "$config" hub restore --from "$snapshot" --stage "$stage" --expected-hub-id "$hub_id" --expected-origin "$origin" --check-only
 ```
 
-Review claims, outstanding notices and retention due at first open. Reconcile later invitations, rotations, revocations and accepted changes against independent records. Apply known revocations with repeated `--revoke-node ID` and resolve stale invitations and credentials before reopening access. Use `--apply-retention` for approved staged expiry.
+Review claims, outstanding notices and retention due at first open. Reconcile later invitations, rotations, revocations and accepted changes against independent records. Apply known revocations with repeated `--revoke-node ID` and resolve stale invitations and credentials before reopening access. Use `--apply-retention` for approved staged expiry. For an older snapshot whose surviving node credentials, invitations or generations are stale, do not reopen directly: follow [stale Hub backup restore](recovery.md#stale-hub-backup-restore).
+
+## Stale Hub backup restore
+
+Use this ceremony when restoring a Hub backup whose surviving node credentials,
+generations, invitations or approvals may be stale. Generation is a counter, not proof of
+a secret's identity. Never trust an archived credential or the absence of a deny entry as
+clear authorization. Reuse the same node ID with a fresh credential. Never copy an old
+bearer into the restored stage.
+
+Set these private values from independently recorded operator evidence: `$isolated_config`,
+`$recovered_hub`, `$stage`, `$hub_id`, `$origin` and each `$node_id`. `$isolated_config`
+is an isolated Hub config whose `database` is `$stage/hub.sqlite3` and whose
+`hub.key_file` is the matching recovered live key. Keep all stages and clients fenced
+until the last step passes.
+
+1. **Fence and inventory**
+
+   - Fence old and staged Hubs, work, deliveries, client launches and established tunnels, including after reboot.
+   - Prove the old Hub cannot return.
+   - Take the operation lock and check the Phase 1 markers and release state as in [manual changes and the operation lock](recovery.md#manual-changes-and-the-operation-lock).
+   - Freeze approvals.
+   - Obtain independently the expected Hub ID and origin `N`, owner-to-node bindings in force, device and SSH identity, withdrawals and supersessions.
+   - An archived credential or absence from a deny list proves no authorization.
+
+2. **Check, then stage a fresh copy**
+
+   - Validate without staging first.
+   - Stage into a fresh sibling path with a `--revoke-node` option for every **present** node not positively authorized.
+   - Keep already-revoked nodes revoked. Absent or later-revoked IDs remain independently denied and are not created.
+   - Rebuild SSH admission only from current records.
+   - Missing identities enrolled after the backup, or post-backup work, need independent reconciliation, never reassignment.
+
+   ```sh
+   babojubus --config "$isolated_config" hub restore --from "$recovered_hub/snapshot" --stage "$stage" --expected-hub-id "$hub_id" --expected-origin "$origin" --check-only
+   babojubus --config "$isolated_config" hub restore --from "$recovered_hub/snapshot" --stage "$stage" --expected-hub-id "$hub_id" --expected-origin "$origin" --revoke-node NODE_ID
+   ```
+
+3. **Wait out all unused invitations**
+
+   - With admissions shut and no invitations issued, run `hub credential-health` against the staged copy with the isolated config.
+   - Read the authenticated `last_unused_invite_expires_at` from the full report. `--summary` omits it.
+   - Wait until trustworthy UTC is at or after that instant, including untargeted enrollment invitations, then recheck.
+   - If the wait is impossible, do not activate this image.
+
+   ```sh
+   babojubus --config "$isolated_config" hub credential-health
+   ```
+
+   Reading the stopped staged database can leave empty `-wal` and `-shm` files owned by the Hub user. Keep them under the staging owner. Do not skip this check because they exist.
+
+4. **Replace every surviving node credential**
+
+   - For every remaining independently approved node, including one whose generation already equals the snapshot, privately authenticate its current operator and device.
+   - Issue one fresh same-ID rotation.
+   - Redeem it on the isolated TLS path at canonical `N`.
+   - Expose enrollment and credential verification only to the authorized recovery process. Never expose them to ordinary work, other nodes or the public Worker route `W`.
+   - Issuance alone does not remove the restored bearer. A successful redemption replaces it in one transaction.
+   - Confirm the expected Hub ID, node ID and owner. Confirm the credential's live `whoami`.
+   - If the restored image was legacy, complete a capable exchange on the same restricted path and verify a finite lease before ordinary use.
+   - Close the path when finished.
+   - A lost reply leaves the image stale. Inspect it and rotate again if unconfirmed, or revoke. Keep an unreachable node fenced, or revoke or exclude it before reopening. Never reuse an invitation.
+
+   ```sh
+   babojubus --config "$isolated_config" hub rotate NODE_ID --output "$invitation"
+   babojubus --config "$config" remote connect --restore-node NODE_ID --expect-hub-id HUB_ID
+   ```
+
+   Supply the one-time invitation on protected stdin, for example by redirecting a private invitation file. `< "$invitation"` may be appended to that command.
+
+5. **Use the explicit restore option only in this ceremony**
+
+   - Use `remote connect --restore-node NODE_ID --expect-hub-id HUB_ID` only after the operator independently confirms this stale restore, the node is active and the pairing is authorized. Never use it for ordinary connection or renewal.
+   - The command replaces the old local credential and any pending renewal. It is allowed even when the replacement generation is equal to or lower than the local one.
+   - Compare the expected Hub ID and node ID from step 1, plus the expected owner and device binding, with the replacement binding. Compare the replacement `whoami` with those independent values, not just the enrollment reply.
+   - Success means the command reports connected and server-confirmed for the same node ID with the expected Hub ID, node ID and owner. Confirm the replacement credential is accepted and the old restored bearer is rejected. Keep clients gated until every node is confirmed.
+   - If the command crashes, fails or leaves an unclear result, keep clients and routes closed and keep the credential files. Repeat the confirmed ceremony with a fresh invitation or revoke the node. Never silently delete intent files, pump counters or use ordinary `remote connect`.
+
+6. **Verify, reconcile and reopen last**
+
+   - Verify every current credential is freshly confirmed or revoked.
+   - Verify all earlier invitations are expired, invalidated or consumed.
+   - Verify withdrawn transport is still denied.
+   - Reconcile claims, notices and work independently.
+   - Reopen one sender and the Hub last, then normal routes.
+   - Under these gates, restored stale bearers never work on a reopened route and revoked or superseded bindings are not resurrected.
+   - A compromised current identity or custodian, or an unfenced second Hub, invalidates this conclusion.
 
 ## Encrypted environment backups
 
-The Hub, Dispatcher and mirror are separate machines. Install only the role's own policy, directories, units and timer on each host. Routine capture and pull never receive a private age identity or recovery key; keep recovery identities offline in separate custody.
+The Hub, Dispatcher and mirror are separate machines. Install only the role's own policy, directories, units and timer on each host; install the kit helper files only from an independently verified release kit (see [releases](releases.md)), never from a checkout. Routine capture and pull never receive a private age identity or recovery key; keep recovery identities offline in separate custody.
 
 ### Policy files and recipients
 
@@ -90,7 +188,7 @@ age-keygen -o /secure/offline/dispatcher-identity.txt
 
 Copy only each printed public `age1...` key into the policies. Keep the private identities offline and separate from each other and from the Hub live store key escrow. One role cannot open the other role's archive; the mirror holds neither.
 
-The Hub live store key (`hub.key_file`, 32 bytes, `0600` under the service identity) is a third secret. Keep its online copy and a separately protected offline escrow for every key generation. It never enters an archive, identity file or mirror. Hub restore needs the matching live key in addition to the age identity; the identity alone decrypts the wrapper, config, catalog and manifest but cannot authenticate or open encrypted records. A Dispatcher archive restores settings, pins, catalog and public CA only. Provision fresh tunnel and node credentials, rotations and transport secrets separately; no node bearer, private tunnel key, agent or home is archived.
+The Hub live store key (`hub.key_file`, 32 bytes, `0600` under the service identity) is a third secret. Keep its online copy and a separately protected offline escrow for every key generation. It never enters an archive, identity file or mirror. Hub restore needs the matching live key in addition to the age identity. The identity alone decrypts the wrapper, config, catalog and manifest but cannot authenticate or open encrypted records. A Dispatcher archive restores settings, pins, catalog and public CA only. It does not restore the items listed under [backup exclusions](recovery.md#backup-exclusions). Provision fresh tunnel and node credentials, same-node rotations and transport secrets separately. Restoring settings alone does not restore access or current authorization.
 
 ### Install on the Hub host
 
@@ -210,13 +308,19 @@ systemctl enable --now bb-mirror@hub.timer bb-mirror@dispatcher.timer
 
 ### Manual changes and the operation lock
 
-All sanctioned local mutators, including manual backup, revoke, upgrade and retirement, take the stable root lock and check window ownership while holding it:
+All sanctioned local mutators, including manual backup, revoke, upgrade and retirement, take the stable root lock and check window ownership, markers and release state while holding it:
 
 ```sh
-flock -n /run/lock/bb-ops.lock sh -c 'test ! -e /run/bb-window/owned || { echo "backup window owns the Hub" >&2; exit 1; }; exec "$@"' sh <operator-command>
+flock -n /run/lock/bb-ops.lock sh -ec '
+  test ! -e /run/bb-window/owned || { echo "backup window owns the Hub" >&2; exit 1; }
+  test ! -e /run/bb-window/fence || { echo "Hub backup fence is set" >&2; exit 1; }
+  test ! -e /var/lib/bb-release/hold || { echo "release hold is active" >&2; exit 1; }
+  test ! -e /var/lib/bb-release/transition || { echo "release transition is open" >&2; exit 1; }
+  exec "$@"
+' sh <operator-command>
 ```
 
-Keep the lock descriptor open for the whole command; do not remove the lock file between jobs.
+Keep the lock descriptor open for the whole command; do not remove the lock file between jobs. Do not start `bb-hub-window.service` directly while a release hold or transition exists; release transition checks apply to every manual change, backup, revoke and restore command.
 
 ### Unpack and restore
 
@@ -237,7 +341,7 @@ For a Hub, compare `hub-config.json` with the saved digest privately and keep th
 babojubus --config "$isolated_config" hub restore --from "$recovered_hub/snapshot" --stage "$isolated_stage_check" --expected-hub-id "$hub_id" --expected-origin "$origin" --check-only
 ```
 
-Then stage with known post-snapshot revocations from the independent ledger, using one `--revoke-node` option per recorded node into a new sibling path:
+Then stage with known post-snapshot revocations from the independent ledger, using one `--revoke-node` option per recorded node into a fresh sibling path:
 
 ```sh
 babojubus --config "$isolated_config" hub restore --from "$recovered_hub/snapshot" --stage "$isolated_stage" --expected-hub-id "$hub_id" --expected-origin "$origin" --revoke-node "$node_a"
@@ -245,7 +349,7 @@ babojubus --config "$isolated_config" hub restore --from "$recovered_hub/snapsho
 
 Inspect `maintenance.json`, node states/generations and retained node access. Wrong live key, wrong Hub ID/origin, corrupt manifest or existing unknown output fails closed and leaves live and snapshot data unchanged. Reconcile notifications, accepted work, pending invitations and rotations after the snapshot before activation; never resurrect a revoked node, apply every recorded revocation and keep unresolved access fenced.
 
-For a Dispatcher, restore only the validated config, pin and public CA at their verified paths, keep the original config path binding, provision a fresh dedicated SSH key and server rotation, then reclaim or rotate the same node credential through the operator path. Revalidate profiles and transport secrets, run `doctor` and `remote status`, and never start a service or sender during unpack or staging. A copied archive is not an impersonation kit.
+For a Dispatcher, restore only the validated config, pin and public CA at their verified paths, keep the original config path binding, provision a fresh dedicated SSH key and server rotation, then issue a same-node rotation with `hub rotate NODE_ID --output FILE` and complete it through the explicit operator restore ceremony when the restored Hub state is stale; ordinary `remote connect` is only for a fresh enrollment or explicit local replacement. Never expect a Dispatcher settings backup to restore the renewal journal, pending intent or approvals. Revalidate profiles and transport secrets, run `doctor` and `remote status`, and never start a service or sender during unpack or staging. A copied archive is not an impersonation kit.
 
 #### What a ciphertext checksum proves
 

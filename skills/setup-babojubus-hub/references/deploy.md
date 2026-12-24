@@ -8,7 +8,9 @@ Set `umask 077` before creating files. Verify owner-only directories (`0700`) an
 
 ## Install
 
-Use an always-on Linux host with Git, Python 3.12+ and SQLite supporting WAL preservation for offline maintenance. Enter a new private directory. Set `ref` to the reviewed commit SHA or tag.
+**Managed (unattended) hosts:** install only an independently approved, verified release through [release approval and offline install](releases.md). `pipx`, `uv`, `git+` and a checkout at a pinned ref are not enough for managed operation and there is no in-place upgrade. Use the stable verified launcher `/opt/bb/bin/babojubus` and the verified kit files from that release.
+
+**Local or development install (not managed):** use an always-on Linux host with Git, Python 3.12+ and SQLite supporting WAL preservation for offline maintenance. Enter a new private directory. Set `ref` to a locally reviewed commit SHA or tag.
 
 ```sh
 python3 -m venv hub-env
@@ -89,6 +91,18 @@ Run doctor as `bb-hub` against the original absolute config path. It must succee
 runuser -u bb-hub -- /opt/bb/bin/babojubus --config /etc/bb/hub/config.json doctor --json
 ```
 
+### Boot prerequisites
+
+Provision the root-owned runtime directories and operation lock before the services or guard run. These paths are boot-volatile; use literal systemd-tmpfiles entries so a reboot recreates only safe empty directories and the lock inode, never replacing or deleting an existing lock inode:
+
+```
+d /run/bb-window 0700 root root -
+d /run/bb-release 0700 root root -
+f /run/lock/bb-ops.lock 0600 root root -
+```
+
+Verify `/run/bb-window` is a root-owned `0700` directory and `/run/lock/bb-ops.lock` is a root-owned regular single-link `0600` file; neither path may be substitutable by a service or node identity. The expiry guard requires `/run/bb-window` readable and searchable and checks for the `owned` and `fence` markers inside it. Keep the lock file in place across jobs; all manual Hub changes, backup windows and release switches share `/run/lock/bb-ops.lock`.
+
 ### Live key and TLS files
 
 Provision the Hub direct-TLS certificate and private key as a separate restricted copy readable only by the service: certificate `/etc/bb/hub/tls.crt` and key `/etc/bb/hub/tls.key` (`bb-hub:bb-hub`, `0600`), with no CA issuing key on the host. The direct Hub certificate carries the canonical DNS name and a trusted chain. Provision public-proxy TLS separately from the Hub service. Set `hub.listen` to `{"mode":"direct-tls","host":"127.0.0.1","port":8743,"tls":{"cert_file":"/etc/bb/hub/tls.crt","key_file":"/etc/bb/hub/tls.key"}}`. Do not expose port 8743 on a wildcard address, LAN or NAT; check IPv4, IPv6 and other ingress. Use a dedicated machine or trusted local principals only.
@@ -153,17 +167,41 @@ systemctl daemon-reload
 systemctl enable --now bb-hub.service
 ```
 
+### Install the expiry timer and guard
+
+Render the installed verified kit templates `assets/phase1/expiry@.service` and `assets/phase1/expiry@.timer` for the exact host role. The exact lines per role are in the comments of `assets/phase1/expiry@.service` and `assets/phase1/expiry@.timer`; replace every `<angle-bracket>` placeholder with the role values below and use them as shown; never use a generic unit, shell expansion of `%i` as arguments or root for the Hub check service.
+
+- **Hub** — `User=bb-hub`, `Group=bb-hub`, `ExecStart=/opt/bb/bin/babojubus --config /etc/bb/hub/config.json hub credential-health --public-cert <public-leaf-copy> --summary`, `ProtectHome=yes`, `PrivateNetwork=yes`. For the timer set `Unit=bb-expiry-hub-guard.service`. Install the reviewed `assets/phase1/expiry-hub-guard.service` unchanged as `/etc/systemd/system/bb-expiry-hub-guard.service`. The guard runs as root with no added capability and no arguments, holds `/run/lock/bb-ops.lock`, verifies `/run/bb-window` and checks for the `owned` and `fence` markers; it then starts only `bb-expiry@hub.service`.
+- **Dispatcher** — render the exact Dispatcher copy from the installed verified operations kit: `User=<enrolled-dispatcher-user>`, `Group=<enrolled-dispatcher-group>`, `ExecStart=/opt/bb/bin/babojubus --config <absolute-node-config> remote maintain --summary`, `ProtectHome=read-only`, `ReadWritePaths=<credential-dir>`. Its timer keeps `Unit=bb-expiry@%i.service` and is enabled as `bb-expiry@dispatcher.timer`; never use root for the Dispatcher check.
+
+Install the rendered Hub service and timer as `/etc/systemd/system/bb-expiry@.service` and `/etc/systemd/system/bb-expiry@.timer`, then enable the Hub timer instance:
+
+```sh
+install -o root -g root -m 0644 <skill>/assets/phase1/expiry-hub-guard.service /etc/systemd/system/bb-expiry-hub-guard.service
+install -o root -g root -m 0644 <rendered-expiry-service> /etc/systemd/system/bb-expiry@.service
+install -o root -g root -m 0644 <rendered-expiry-timer> /etc/systemd/system/bb-expiry@.timer
+systemctl daemon-reload
+systemctl enable --now bb-expiry@hub.timer
+```
+
+`<public-leaf-copy>` is a readable public certificate copy for the public ingress terminator; no TLS private key is read. The timer is daily, persistent across missed runs and randomized within 30 minutes. Systemd shows the guard's own status for lock or marker refusal: `5` for a busy lock or an `owned`/`fence` marker, `4` for an unavailable or unsafe `/run/bb-window` directory, and other nonzero values for setup or manager failures. A failed `systemctl start` does not reproduce the Hub check's numeric exit code. The Hub check's diagnostic `1`, `3`, `4` or `5` is the child service's `ExecMainStatus`, visible in journal output and with `systemctl show -p ExecMainStatus bb-expiry@hub.service`; use that for diagnostics and the guard status for scheduling. Never treat a busy or deferred result as success.
+
 ### What to verify
 
 - Confirm OAuth is configured, `hub.origin` is N, `oauth.resource_url` is W ending in `/mcp`, and the operator origin is pinned; fail preflight on mismatch. An unauthenticated loopback bearer or standalone profile is not the public deployment.
 - Verify the service account, ownership and modes above. Confirm the service cannot write `/etc`, including by replacement under its sandbox, and that same-UID files cannot select a privileged operation. Confirm the live key opens the store without backup recovery keys.
 - With the unit enabled, poll `hub status` as `bb-hub` until `ready` is true, then complete real identity and Worker protocol checks; an active PID is not ready status. Confirm an authenticated Worker claim and report survive a restart while nodes are offline.
 
+For an ingress terminator, set `$public_cert` to a readable public certificate copy without private key material before the check. The Hub never reads `tls.key_file` for date checks. Using the `hub_locked` guard defined under [Node access](operations.md#node-access), run the check as `bb-hub`:
+
 ```sh
-runuser -u bb-hub -- /opt/bb/bin/babojubus --config /etc/bb/hub/config.json hub status
+hub_locked runuser -u bb-hub -- /opt/bb/bin/babojubus --config /etc/bb/hub/config.json hub status
+hub_locked runuser -u bb-hub -- /opt/bb/bin/babojubus --config /etc/bb/hub/config.json hub credential-health --public-cert "$public_cert" --summary
 ```
+
+- Without public certificate evidence for an ingress terminator, the `public_tls` check reports `CERT_NOT_CHECKED`.
 - From the public edge verify W discovery returns the W resource, an unauthenticated `/mcp` request keeps its `401` and `WWW-Authenticate` challenge, an invalid browser `Origin` is denied, and only the two literal paths pass. Confirm every public node and work route returns `404` with zero backend deliveries, including with a valid disposable node credential. A plain `401` does not prove proxy denial.
-- From the private path verify whoami over verified direct TLS with Host N returns the original Hub and node IDs; wrong Host returns `421`; wrong backend SAN (including an absent IP SAN for an IP-node layout), wrong CA or another unverified certificate prevents application data from reaching the backend. Confirm the public proxy cannot reach node routes and the intended private route is the only node path.
+- From the private path verify whoami over verified direct TLS with Host N returns the original Hub and node IDs; wrong Host returns `421`; wrong backend SAN (including an absent IP SAN for an IP-node layout), wrong CA or another unverified certificate prevents application data from reaching the backend. Confirm the public proxy cannot reach node routes and the intended private route is the only node path. Confirm the daily `bb-expiry@hub.timer` fires the guard outside a backup window and that a nonzero child `ExecMainStatus` or guard deferral is visible to monitoring rather than reported as OK.
 - Check IPv4, IPv6 and other ingress paths, the listener address and port, and the absence of older full-route forwarding. Report only sanitized results.
 
 ## Initialize a new Hub
@@ -204,6 +242,6 @@ After approval for public exposure or restart, start one supervised Hub. Check s
 Check local `ready` and origin. From outside, verify certificate chain and hostname, discovery metadata for the configured resource and a 401 challenge for unauthenticated MCP requests. For 421 check Host forwarding.
 
 - **First deployment** — connect Dot to the resource URL via OAuth and [enroll a test node](operations.md#node-access).
-- **Upgrade** — reuse the existing Dot connection. If an enrolled node is available, run `remote status` there and require `server_confirmed: true`. Match the origin, Hub ID and node ID to operator records. Otherwise complete the local checks and report remote identity and delivery as unverified.
+- **Upgrade** — reuse the existing Dot connection. On a managed host, switch only through the approved [release procedure](releases.md). If an enrolled node is available, run `remote status` there and require `server_confirmed: true`. Match the origin, Hub ID and node ID to operator records. Identity confirmation proves only the current request; verify managed credential state with `remote credential-health` or `remote maintain` as well. Otherwise complete the local checks and report remote identity and delivery as unverified.
 
 Confirm the Worker tools appear. When a node is available for an approved synthetic batch, record queue acceptance, actual notice receipt, Worker claim and returned result separately. SMTP acceptance alone leaves delivery unverified.

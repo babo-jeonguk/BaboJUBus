@@ -46,12 +46,15 @@ Register both the absolute `.exe` launcher with `--config` and the HTTPS proxy/t
 
 ## 2. Upgrades and rollout order
 
-Before replacing a running installation, pause submissions, account for active work and verify a private backup as in section 3.
+On a managed (unattended) host, never upgrade in place and do not use `uv`, `pipx`, `git+` or a checkout as the update path. Use the independently approved release verify, install, switch and rollback procedure from the verified operations kit supplied by the operator. If the verified operations kit is absent, stop and ask the operator for it; do not install from `pipx` as a fallback. Keep the previous release usable if a candidate is refused.
 
-- For a pinned tool install, repeat the [installation](installation.md) with the new reviewed ref and `uv tool install --reinstall` or `pipx install --force`.
+Before replacing a local or development installation, pause submissions, account for active work and verify a private backup as in section 3.
+
+- For a pinned local tool install, repeat the [installation](installation.md) with the new reviewed ref and `uv tool install --reinstall` or `pipx install --force`.
 - For a clean development checkout, fetch the target, detach at the reviewed SHA, verify HEAD and reinstall in its existing environment.
 - Update the CLI, worker, dispatcher sessions, installed skills and authorized Dot instructions together. Reconnect clients and renew subscriptions. When versions are mixed or rollout is uncertain, keep to supplied snapshots.
 - Run an authorized [snapshot round trip](verification.md) before enabling notifications.
+- On a managed Dispatcher, `remote maintain` and the daily timer renew the node credential without an operator sign-in. Check `remote credential-health`, warnings and recovery steps in [remote](remote.md).
 
 If the database format is unsupported, reconcile or drain work on the original release. Stop writers, senders and automatic restarts. Verify the private backup including sidecars. Use a separate fresh database and new IDs. Never edit or overwrite old state. Reconnect subscriptions and test manual processing before automatic delivery.
 

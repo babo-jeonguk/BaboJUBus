@@ -7,17 +7,66 @@ import os
 from pathlib import Path
 import re
 import shlex
+import ssl
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
+import httpx
+
 from babojubus.__main__ import main
+from babojubus.core import _expiry
 from babojubus.core.config import Config
+from babojubus.dispatch import remote
 from babojubus.runtime import open_hub_nodes
 
+from tests.test_hub_nodes import _LocalTlsHub, _write_config
 from tests.test_setup_skill_bundle import JSON_BLOCK_PATTERN, SH_BLOCK_PATTERN
 from tests.test_skill_bundle import REPO_ROOT, _copy_skill
+
+
+def _guide_command(guide: str, expected: list[str]) -> list[str]:
+    for block in SH_BLOCK_PATTERN.findall(guide):
+        for line in block.splitlines():
+            stripped = line.strip()
+            if not stripped.startswith(('"$cli"', "babojubus ")):
+                continue
+            tokens = shlex.split(stripped)
+            if tokens == expected:
+                return tokens[1:]
+    raise AssertionError(f"Guide command not found: {expected}")
+
+
+def _run_guide_command(tokens: list[str], values: dict[str, str], stdin: str = ""):
+    args = [values.get(token, token) for token in tokens]
+    out, err = StringIO(), StringIO()
+    code = 0
+    with (
+        patch.object(sys, "argv", ["babojubus", *args]),
+        patch.object(sys, "stdin", StringIO(stdin)),
+        redirect_stdout(out),
+        redirect_stderr(err),
+    ):
+        try:
+            main()
+        except SystemExit as error:
+            code = error.code if isinstance(error.code, int) else (1 if error.code else 0)
+    return code, out.getvalue(), err.getvalue()
+
+
+def _credential_secret(config_path: Path) -> str:
+    return remote._read_credential(Config.load(config_path), config_path).credential
+
+
+def _whoami_status(hub: _LocalTlsHub, secret: str) -> int:
+    context = ssl.create_default_context(cafile=str(hub.ca_cert))
+    with httpx.Client(verify=context, trust_env=False, follow_redirects=False, timeout=10) as client:
+        return client.get(
+            hub.origin + "/hub/v1/nodes/whoami",
+            headers={"Authorization": f"Bearer {secret}"},
+        ).status_code
 
 
 class SetupModes(unittest.TestCase):
@@ -128,6 +177,225 @@ class SetupModes(unittest.TestCase):
         (root / "hub.sqlite3").touch()
         rejected("HUB_DATABASE_EXISTS")
         self.assertFalse((root / "new.key").exists())
+
+    def test_health_exit_precedence_for_warning_and_unverified(self):
+        warning_and_unverified = _expiry.build_report("hub", [
+            _expiry.make_check("node", "NODE_LEGACY", "warning"),
+            _expiry.make_check("public_tls", "CERT_NOT_CHECKED", "unverified"),
+        ])
+        self.assertEqual(warning_and_unverified["outcome"], "unverified")
+        self.assertEqual(_expiry.exit_code(warning_and_unverified), 4)
+
+        warning_and_retry = _expiry.build_report("dispatcher", [
+            _expiry.make_check("peer_tls", "TLS_EXPIRING", "warning", 20),
+            _expiry.make_check("node", "HUB_BUSY", "unverified"),
+        ])
+        self.assertEqual(warning_and_retry["outcome"], "unverified")
+        self.assertEqual(_expiry.exit_code(warning_and_retry), 5)
+
+    @unittest.skipUnless(os.name == "posix", "Credential guide examples use POSIX permissions")
+    def test_copied_guide_credential_health_and_maintain(self):
+        setup = self.install("setup-babojubus")
+        hub_bundle = self.install("setup-babojubus-hub")
+        remote_text = (setup / "references/remote.md").read_text(encoding="utf-8")
+        operations_text = (hub_bundle / "references/operations.md").read_text(encoding="utf-8")
+
+        connect_cmd = _guide_command(
+            remote_text, ["$cli", "--config", "$config", "remote", "connect"],
+        )
+        health_cmd = _guide_command(
+            remote_text, ["$cli", "--config", "$config", "remote", "credential-health"],
+        )
+        health_summary_cmd = _guide_command(
+            remote_text,
+            ["$cli", "--config", "$config", "remote", "credential-health", "--summary"],
+        )
+        maintain_summary_cmd = _guide_command(
+            remote_text,
+            ["$cli", "--config", "$config", "remote", "maintain", "--summary"],
+        )
+        status_cmd = _guide_command(
+            remote_text, ["$cli", "--config", "$config", "remote", "status"],
+        )
+        hub_health_cmd = _guide_command(
+            operations_text, ["$cli", "--config", "$config", "hub", "credential-health"],
+        )
+        hub_public_health_cmd = _guide_command(
+            operations_text,
+            ["$cli", "--config", "$config", "hub", "credential-health",
+             "--public-cert", "$public_cert", "--summary"],
+        )
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root.chmod(0o700)
+        hub = _LocalTlsHub(root / "hub", now=int(time.time()), leaf_seconds=60 * 86400).start()
+        self.addCleanup(hub.stop)
+        node_dir = root / "node"
+        node_dir.mkdir(mode=0o700)
+        config_path = node_dir / "config.json"
+        example = json.loads(JSON_BLOCK_PATTERN.findall(remote_text)[0])
+        example["remote"]["origin"] = hub.origin
+        example["remote"]["ca_file"] = str(hub.ca_cert)
+        example["remote"]["credential_file"] = "hub-node-credential.json"
+        _write_config(config_path, example)
+        values = {"$config": str(config_path)}
+
+        code, out, err = _run_guide_command(connect_cmd, values, stdin=hub.invite())
+        self.assertEqual(code, 0, err)
+        connected = json.loads(out)
+        self.assertTrue(connected["server_confirmed"])
+
+        code, out, err = _run_guide_command(health_summary_cmd, values)
+        self.assertEqual(code, 3, err)
+        legacy_summary = json.loads(out)
+        self.assertEqual(legacy_summary["role"], "dispatcher")
+        self.assertIn(
+            {"code": "NODE_LEGACY", "severity": "warning", "days_left": None, "count": 1},
+            legacy_summary["checks"],
+        )
+
+        code, out, err = _run_guide_command(maintain_summary_cmd, values)
+        self.assertEqual(code, 0, err)
+        self.assertIn("RENEWED generation=2", err)
+        maintained_summary = json.loads(out)
+        self.assertEqual(maintained_summary["outcome"], "ok")
+        self.assertEqual(
+            set(maintained_summary), {"version", "role", "outcome", "checks"},
+        )
+        self.assertNotIn(connected["node_id"], out + err)
+
+        code, out, err = _run_guide_command(health_cmd, values)
+        self.assertEqual(code, 0, err)
+        report = json.loads(out)
+        self.assertEqual(
+            set(report),
+            {"version", "role", "outcome", "checks", "last_unused_invite_expires_at"},
+        )
+        node_check = [check for check in report["checks"] if check["subject"] == "node"][0]
+        self.assertEqual(
+            (node_check["code"], node_check["node_id"], node_check["generation"]),
+            ("OK", connected["node_id"], 2),
+        )
+
+        old_secret = _credential_secret(config_path)
+        hub.now += 61 * 86400
+        before = {
+            path.name: path.read_bytes()
+            for path in sorted(node_dir.iterdir()) if path.is_file()
+        }
+        code, out, err = _run_guide_command(health_summary_cmd, values)
+        self.assertEqual(code, 3, err)
+        due_summary = json.loads(out)
+        self.assertIn("NODE_DUE", {entry["code"] for entry in due_summary["checks"]})
+        after = {
+            path.name: path.read_bytes()
+            for path in sorted(node_dir.iterdir()) if path.is_file()
+        }
+        self.assertEqual(after, before)
+        self.assertEqual(hub.nodes().list_nodes()[0]["generation"], 2)
+
+        code, out, err = _run_guide_command(maintain_summary_cmd, values)
+        self.assertEqual(code, 0, err)
+        self.assertIn("RENEWED generation=3", err)
+        new_secret = _credential_secret(config_path)
+        self.assertNotEqual(new_secret, old_secret)
+        self.assertEqual(hub.nodes().list_nodes()[0]["generation"], 3)
+        self.assertEqual(_whoami_status(hub, old_secret), 401)
+        self.assertEqual(_whoami_status(hub, new_secret), 200)
+
+        code, out, err = _run_guide_command(status_cmd, values)
+        self.assertEqual(code, 0, err)
+        status = json.loads(out)
+        self.assertEqual(
+            set(status),
+            {"origin", "local_credential", "hub_id", "node_id", "protocol_version",
+             "server_confirmed", "error"},
+        )
+        self.assertTrue(status["server_confirmed"])
+        self.assertEqual(status["node_id"], connected["node_id"])
+
+        unused = hub.nodes().issue_invite(ttl=120)
+        hub.stop()
+        code, out, err = _run_guide_command(hub_health_cmd, {"$config": str(hub.config_path)})
+        self.assertEqual(code, 0, err)
+        hub_report = json.loads(out)
+        self.assertEqual(hub_report["role"], "hub")
+        self.assertEqual(hub_report["last_unused_invite_expires_at"], unused.expires_at)
+        public_cert = root / "public-cert.pem"
+        public_cert.write_bytes((hub.root / "tls.crt").read_bytes())
+        code, out, err = _run_guide_command(
+            hub_public_health_cmd,
+            {"$config": str(hub.config_path), "$public_cert": str(public_cert)},
+        )
+        self.assertEqual(code, 0, err)
+        public_summary = json.loads(out)
+        self.assertEqual(public_summary["role"], "hub")
+        self.assertEqual(public_summary["outcome"], "ok")
+        self.assertNotIn("last_unused_invite_expires_at", public_summary)
+        for sentinel in (connected["node_id"], str(root), str(config_path), hub.origin):
+            self.assertNotIn(sentinel, out + err)
+
+    @unittest.skipUnless(os.name == "posix", "Restore-node guide example uses POSIX permissions")
+    def test_copied_recovery_restore_node_command(self):
+        setup = self.install("setup-babojubus")
+        hub_bundle = self.install("setup-babojubus-hub")
+        remote_text = (setup / "references/remote.md").read_text(encoding="utf-8")
+        recovery_text = (hub_bundle / "references/recovery.md").read_text(encoding="utf-8")
+        restore_cmd = _guide_command(
+            recovery_text,
+            ["babojubus", "--config", "$config", "remote", "connect",
+             "--restore-node", "NODE_ID", "--expect-hub-id", "HUB_ID"],
+        )
+        health_cmd = _guide_command(
+            remote_text, ["$cli", "--config", "$config", "remote", "credential-health"],
+        )
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root.chmod(0o700)
+        hub = _LocalTlsHub(root / "hub", leaf_seconds=60 * 86400).start()
+        self.addCleanup(hub.stop)
+        node_dir = root / "node"
+        node_dir.mkdir(mode=0o700)
+        config_path = node_dir / "config.json"
+        example = json.loads(JSON_BLOCK_PATTERN.findall(remote_text)[0])
+        example["remote"]["origin"] = hub.origin
+        example["remote"]["ca_file"] = str(hub.ca_cert)
+        example["remote"]["credential_file"] = "hub-node-credential.json"
+        _write_config(config_path, example)
+        connected = remote.connect(Config.load(config_path), config_path, hub.invite())
+        destination = remote.bound_destination(Config.load(config_path), config_path)
+        upgraded = remote.ensure_remote_identity(config_path, destination, maintain=True)
+        self.assertEqual(upgraded.generation, 2)
+        old_secret = _credential_secret(config_path)
+
+        invitation = hub.nodes().rotate(connected["node_id"], ttl=60).invitation
+        code, out, err = _run_guide_command(
+            restore_cmd,
+            {
+                "$config": str(config_path),
+                "NODE_ID": connected["node_id"],
+                "HUB_ID": connected["hub_id"],
+            },
+            stdin=invitation,
+        )
+        self.assertEqual(code, 0, err)
+        restored = json.loads(out)
+        self.assertTrue(restored["connected"])
+        self.assertEqual(restored["node_id"], connected["node_id"])
+        new_secret = _credential_secret(config_path)
+        self.assertNotEqual(new_secret, old_secret)
+        self.assertEqual(hub.nodes().list_nodes()[0]["generation"], 3)
+        self.assertEqual(_whoami_status(hub, old_secret), 401)
+        self.assertEqual(_whoami_status(hub, new_secret), 200)
+
+        code, out, err = _run_guide_command(health_cmd, {"$config": str(config_path)})
+        self.assertEqual(code, 0, err)
+        report = json.loads(out)
+        node_check = [check for check in report["checks"] if check["subject"] == "node"][0]
+        self.assertEqual(
+            (node_check["code"], node_check["generation"]),
+            ("OK", 3),
+        )
 
     def hub_fixture(self):
         bundle = self.install("setup-babojubus-hub")

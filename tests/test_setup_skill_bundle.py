@@ -69,6 +69,35 @@ class SetupSkillBundleTests(unittest.TestCase):
                         f"Windows checkout venv path should only appear in installation.md (found in {md_file.name})",
                     )
 
+    def test_installed_guide_links_resolve_without_checkout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            hub = _copy_skill(root, "setup-babojubus-hub")
+            dispatcher = _copy_skill(root, "setup-babojubus")
+            link_pattern = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
+
+            def anchors(path: Path) -> set[str]:
+                text = re.sub(r"^```.*?^```$", "", path.read_text(encoding="utf-8"),
+                              flags=re.M | re.S)
+                return {
+                    re.sub(r"[^\w -]", "", heading.lower()).replace(" ", "-")
+                    for heading in re.findall(r"^#+ (.+)$", text, re.M)
+                }
+
+            seen = 0
+            for bundle in (hub, dispatcher):
+                for md_file in bundle.rglob("*.md"):
+                    content = md_file.read_text(encoding="utf-8")
+                    for raw_target in link_pattern.findall(content):
+                        name, _, fragment = raw_target.partition("#")
+                        target = (md_file.parent / name).resolve() if name else md_file.resolve()
+                        self.assertTrue(target.is_file(), f"Missing installed target {raw_target} in {md_file.name}")
+                        self.assertTrue(target.is_relative_to(root), f"Link escapes installed tree: {raw_target}")
+                        if fragment:
+                            self.assertIn(fragment, anchors(target), f"Missing anchor {raw_target} in {md_file.name}")
+                        seen += 1
+            self.assertGreater(seen, 0)
+
     def test_setup_json_examples_validate_config_models_and_mcp_shape(self):
         connection_text = (SETUP_SKILL_SOURCE / "references" / "connection.md").read_text(encoding="utf-8")
         json_blocks = JSON_BLOCK_PATTERN.findall(connection_text)
