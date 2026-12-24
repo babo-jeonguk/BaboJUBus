@@ -844,6 +844,7 @@ class ReleaseApprovalTests(unittest.TestCase):
         systemctl_script = (
             "#!/bin/sh\n"
             "printf 'systemctl %s\\n' \"$*\" >> \"$CALLS_LOG\"\n"
+            "if [ -n \"${SYSTEMCTL_FAIL_MARKER:-}\" ] && [ -e \"$SYSTEMCTL_FAIL_MARKER\" ]; then exit 7; fi\n"
             "cmd=$1\n"
             "shift\n"
             "unit=\"\"\n"
@@ -853,6 +854,17 @@ class ReleaseApprovalTests(unittest.TestCase):
             "known=0\n"
             "if [ -e \"$active_file\" ] || [ -e \"$enabled_file\" ]; then known=1; fi\n"
             "case \"$cmd\" in\n"
+            "  show)\n"
+            "    if [ \"$known\" = 1 ]; then\n"
+            "      active_state=\"$(cat \"$active_file\" 2>/dev/null || true)\"\n"
+            "      [ -n \"$active_state\" ] || active_state=inactive\n"
+            "      enabled_state=\"$(cat \"$enabled_file\" 2>/dev/null || true)\"\n"
+            "      [ -n \"$enabled_state\" ] || enabled_state=disabled\n"
+            "      printf 'LoadState=loaded\\nActiveState=%s\\nUnitFileState=%s\\n' \"$active_state\" \"$enabled_state\"\n"
+            "    else\n"
+            "      printf 'LoadState=not-found\\nActiveState=inactive\\nUnitFileState=\\n'\n"
+            "    fi\n"
+            "    exit 0 ;;\n"
             "  is-active)\n"
             "    if [ \"$known\" = 1 ]; then\n"
             "      state=\"$(cat \"$active_file\" 2>/dev/null || true)\"\n"
@@ -1221,6 +1233,121 @@ class ReleaseApprovalTests(unittest.TestCase):
                 self.assertFalse(refuse_save.exists())
                 self.assertEqual(refuse_launcher.read_bytes(), b"original\n")
                 self.assertEqual(stat.S_IMODE(refuse_launcher.stat().st_mode), 0o750)
+
+        with self.subTest(case="save aborts on failed unit query"):
+            query_case = Path(tempfile.mkdtemp(dir=self.root, prefix="first-install-query-save-"))
+            query_root = query_case / "root"
+            query_root.mkdir(mode=0o700)
+            query_map = query_root / "etc/bb/release/renders" / f"{render_id}.json"
+            query_map.parent.mkdir(parents=True)
+            query_map.write_text("[]\n", encoding="ascii")
+            query_launcher = query_root / "opt/bb/bin/babojubus"
+            query_launcher.parent.mkdir(parents=True)
+            query_launcher.write_bytes(b"original\n")
+            query_launcher.chmod(0o750)
+            query_state = query_case / "state"
+            (query_state / "active").mkdir(parents=True)
+            (query_state / "enabled").mkdir(parents=True)
+            (query_state / "active" / "bb-hub.service").write_text(
+                "active\n", encoding="ascii",
+            )
+            (query_state / "enabled" / "bb-hub.service").write_text(
+                "enabled\n", encoding="ascii",
+            )
+            query_calls = query_case / "calls.log"
+            fail_marker = query_case / "fail"
+            fail_marker.write_text("", encoding="ascii")
+            query_save = query_case / "save"
+            query_env = {
+                **env,
+                "CALLS_LOG": str(query_calls),
+                "SYSTEMCTL_STATE": str(query_state),
+                "SYSTEMCTL_FAIL_MARKER": str(fail_marker),
+                "sysroot": str(query_root),
+                "phase1_save": str(query_save),
+                "render_map": str(query_map),
+                "commissioned_units": "bb-hub.service",
+            }
+            query_failed = subprocess.run(
+                ["bash", "-c", save_block], env=query_env,
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(query_failed.returncode, 0)
+            self.assertFalse(query_save.exists())
+            self.assertEqual(query_launcher.read_bytes(), b"original\n")
+            self.assertEqual(stat.S_IMODE(query_launcher.stat().st_mode), 0o750)
+
+        with self.subTest(case="return aborts on failed unit query"):
+            return_case = Path(tempfile.mkdtemp(dir=self.root, prefix="first-install-query-return-"))
+            return_root = return_case / "root"
+            return_root.mkdir(mode=0o700)
+            return_map = return_root / "etc/bb/release/renders" / f"{render_id}.json"
+            return_map.parent.mkdir(parents=True)
+            return_map.write_text(
+                json.dumps([{
+                    "source": "kit/kit/example",
+                    "source_sha256": "a" * 64,
+                    "dest": "/etc/systemd/system/bb-hub.service",
+                    "rendered_sha256": "b" * 64,
+                    "mode": "0644",
+                }]),
+                encoding="ascii",
+            )
+            return_unit = return_root / "etc/systemd/system/bb-hub.service"
+            return_unit.parent.mkdir(parents=True)
+            return_unit.write_bytes(b"old hub unit\n")
+            return_unit.chmod(0o640)
+            return_state = return_case / "state"
+            (return_state / "active").mkdir(parents=True)
+            (return_state / "enabled").mkdir(parents=True)
+            (return_state / "active" / "bb-hub.service").write_text(
+                "active\n", encoding="ascii",
+            )
+            (return_state / "enabled" / "bb-hub.service").write_text(
+                "enabled\n", encoding="ascii",
+            )
+            return_calls = return_case / "calls.log"
+            return_marker = return_case / "fail"
+            return_save = return_case / "save"
+            return_fail_env = {
+                **env,
+                "CALLS_LOG": str(return_calls),
+                "SYSTEMCTL_STATE": str(return_state),
+                "SYSTEMCTL_FAIL_MARKER": str(return_marker),
+                "sysroot": str(return_root),
+                "phase1_save": str(return_save),
+                "render_map": str(return_map),
+                "commissioned_units": "bb-hub.service",
+            }
+            saved_return = subprocess.run(
+                ["bash", "-c", save_block], env=return_fail_env,
+                capture_output=True, text=True,
+            )
+            self.assertEqual(saved_return.returncode, 0, saved_return.stderr)
+            return_unit.write_bytes(b"baseline hub unit\n")
+            return_unit.chmod(0o644)
+            (return_root / "opt/bb").mkdir(parents=True)
+            (return_root / "opt/bb/current").symlink_to("releases/" + render_id)
+            return_marker.write_text("", encoding="ascii")
+            return_calls.write_text("", encoding="ascii")
+            return_failed = subprocess.run(
+                ["bash", "-c", return_block], env=return_fail_env,
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(return_failed.returncode, 0)
+            self.assertEqual(return_unit.read_bytes(), b"baseline hub unit\n")
+            self.assertEqual(stat.S_IMODE(return_unit.stat().st_mode), 0o644)
+            self.assertTrue((return_root / "opt/bb/current").is_symlink())
+            self.assertEqual(
+                (return_state / "active" / "bb-hub.service").read_text(
+                    encoding="ascii",
+                ).strip(),
+                "active",
+            )
+            failed_calls = return_calls.read_text(encoding="ascii").splitlines()
+            self.assertFalse(
+                [line for line in failed_calls if line.startswith("systemctl stop ")],
+            )
 
     def test_kit_paths_required_by_verifier_exist_in_repository(self):
         for role, paths in VERIFY.KIT.items():
