@@ -15,6 +15,7 @@ Use absolute paths for `$cli` (installed launcher) and `$config` (Hub JSON). Pre
 Use the [hardened deployment profile](references/deploy.md#hardened-deployment-profile) and the phase 1 kit in `assets/phase1/` for least-privilege service and ingress deployment.
 
 - [Deploy](references/deploy.md) a fresh Hub or verify HTTPS, Worker OAuth and notifications. Use the [Dot template](references/dot-instructions.md) on owner request.
+- [Release approval and offline install](references/releases.md) independently approve, verify and stage releases.
 - [Administer](references/operations.md) nodes, retention, upgrades or removal.
 - [Recover](references/recovery.md) from backup or migrate a standalone queue.
 - [Migrate](references/phase1-migration.md) an existing Hub in staged isolation to least-privilege access and separate recovery keys.
