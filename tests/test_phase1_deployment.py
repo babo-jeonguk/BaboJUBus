@@ -1744,6 +1744,8 @@ class Phase1TunnelTests(unittest.TestCase):
                         os.killpg(child.pid, signal.SIGKILL)
                     except ProcessLookupError:
                         pass
+            child.stdout.close()
+            child.stderr.close()
         for sshd in self._sshd_instances:
             sshd.stop()
         for sentinel in self._sentinels:
