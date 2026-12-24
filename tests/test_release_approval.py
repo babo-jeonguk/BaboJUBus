@@ -1,7 +1,9 @@
 import base64
 import errno
+import fcntl
 import hashlib
 import importlib.util
+from importlib.machinery import SourceFileLoader
 import io
 import json
 import os
@@ -14,6 +16,7 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
+import types
 import unittest
 import zipfile
 from contextlib import redirect_stderr, redirect_stdout
@@ -22,6 +25,7 @@ from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 VERIFY_PATH = REPO_ROOT / "skills/setup-babojubus-hub/assets/release/verify.py"
+SWITCH_PATH = REPO_ROOT / "skills/setup-babojubus-hub/assets/release/switch"
 SSH_KEYGEN = "/usr/bin/ssh-keygen"
 CODE_NAMES = {2: "INVALID", 3: "UNVERIFIED", 4: "IO"}
 H = "kit/skills/setup-babojubus-hub/"
@@ -251,6 +255,15 @@ class ReleaseApprovalTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(stderr, "")
         self.assertEqual(stdout, f"VERIFIED {fixture['sequence']} {fixture['manifest_digest']}\n")
+
+    def test_cli_entrypoint_rejects_bad_arguments(self):
+        result = subprocess.run(
+            [sys.executable, "-I", str(VERIFY_PATH), "--bad"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(result.stderr, "bb-release-verify: INVALID\n")
 
     def test_verifies_roles_and_never_runs_candidates(self):
         for role in ("hub", "dispatcher"):
@@ -597,6 +610,46 @@ class ReleaseApprovalTests(unittest.TestCase):
                 }
                 self.assert_verified(verified)
 
+    def test_krl_update_with_dash_u_keeps_two_revoked_keys_refused(self):
+        first_key = self.root / "first_key"
+        second_key = self.root / "second_key"
+        for key in (first_key, second_key):
+            subprocess.run(
+                ["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)],
+                check=True, capture_output=True,
+            )
+        allowed = self.root / "allowed"
+        lines = []
+        for key in (first_key, second_key):
+            public = Path(str(key) + ".pub").read_text(encoding="ascii").split()
+            lines.append(
+                f'babojubus-release namespaces="babojubus-release-v1" {public[0]} {public[1]}\n'
+            )
+        allowed.write_text("".join(lines), encoding="ascii")
+        signatures = []
+        for key in (first_key, second_key):
+            directory = Path(tempfile.mkdtemp(dir=self.root, prefix="manifest-"))
+            (directory / "SHA256SUMS").write_bytes(b"data\n")
+            sign_manifest(directory, key)
+            signatures.append(directory)
+        krl = self.root / "revoked.krl"
+        subprocess.run(
+            ["/usr/bin/ssh-keygen", "-k", "-f", str(krl), str(first_key) + ".pub"],
+            check=True, capture_output=True,
+        )
+        subprocess.run(
+            ["/usr/bin/ssh-keygen", "-k", "-u", "-f", str(krl), str(second_key) + ".pub"],
+            check=True, capture_output=True,
+        )
+        for directory in signatures:
+            result = subprocess.run(
+                ["/usr/bin/ssh-keygen", "-Y", "verify", "-f", str(allowed),
+                 "-I", "babojubus-release", "-n", "babojubus-release-v1", "-r", str(krl),
+                 "-s", str(directory / "SHA256SUMS.sig")],
+                input=(directory / "SHA256SUMS").read_bytes(), capture_output=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
+
     def test_offline_install_at_final_path_using_trusted_pip(self):
         if importlib.util.find_spec("pip") is None or importlib.util.find_spec("ensurepip") is None:
             self.skipTest("SKIP — unverified: interpreter lacks pip and ensurepip for offline venv")
@@ -639,6 +692,1132 @@ class ReleaseApprovalTests(unittest.TestCase):
                                 capture_output=True, text=True, check=True)
         self.assertEqual(marker.stdout, "bb-release-marker-ok\n")
         self.assertTrue((stage / "kit/skills/setup-babojubus-hub/references/releases.md").is_file())
+
+
+
+def unit_file_name(unit):
+    if "@" not in unit:
+        return unit
+    prefix, rest = unit.split("@", 1)
+    return f"{prefix}@.{rest.rsplit('.', 1)[-1]}"
+
+
+def load_switch():
+    loader = SourceFileLoader(
+        "release_switch_under_test",
+        str(SWITCH_PATH),
+    )
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+SWITCH = load_switch()
+
+
+def reference_tree_digest(release_dir):
+    entries = []
+
+    def walk(directory, prefix):
+        for name in sorted(os.listdir(directory)):
+            path = directory / name
+            rel = f"{prefix}/{name}"
+            info = os.lstat(path)
+            if stat.S_ISLNK(info.st_mode):
+                entries.append((rel, f"link  {rel} -> {os.readlink(path)}\n"))
+            elif stat.S_ISDIR(info.st_mode):
+                walk(path, rel)
+            else:
+                entries.append((rel, f"{sha256_file(path)}  {rel}\n"))
+
+    for root_name in ("bundle", "venv"):
+        walk(release_dir / root_name, root_name)
+    entries.sort(key=lambda item: item[0].encode("utf-8", "surrogateescape"))
+    return sha256_bytes("".join(line for _, line in entries).encode("utf-8", "surrogateescape"))
+
+
+SYSTEMCTL_STANDIN = """#!/bin/sh
+dir=${0%/*}
+root="$dir/standin"
+printf 'systemctl %s\\n' "$*" >> "$root/calls"
+cmd=$1
+shift
+case "$cmd" in
+  is-active)
+    unit=$1
+    if [ -r "$root/active/$unit" ]; then read state < "$root/active/$unit"; else state=inactive; fi
+    printf '%s\\n' "$state"
+    if [ "$state" = active ]; then exit 0; else exit 3; fi
+    ;;
+  is-enabled)
+    unit=$1
+    if [ -r "$root/enabled/$unit" ]; then read state < "$root/enabled/$unit"; else state=disabled; fi
+    printf '%s\\n' "$state"
+    if [ "$state" = enabled ]; then exit 0; else exit 1; fi
+    ;;
+  start)
+    unit=$1
+    printf 'active\\n' > "$root/active/$unit"
+    printf '1234\\n' > "$root/pid/$unit"
+    if [ -e "$root/trigger-oneshot" ]; then
+      case "$unit" in
+        *.timer)
+          svc="${unit%.timer}.service"
+          printf 'active\\n' > "$root/active/$svc"
+          printf '4321\\n' > "$root/pid/$svc"
+          ;;
+      esac
+    fi
+    exit 0
+    ;;
+  stop)
+    unit=$1
+    printf 'inactive\\n' > "$root/active/$unit"
+    : > "$root/pid/$unit"
+    exit 0
+    ;;
+  show)
+    case "$*" in
+      *ControlGroup*)
+        printf '\\n'
+        exit 0
+        ;;
+    esac
+    for last do :; done
+    if [ -r "$root/pid/$last" ]; then read pid < "$root/pid/$last"; else pid=""; fi
+    printf '%s\\n' "$pid"
+    exit 0
+    ;;
+  daemon-reload)
+    exit 0
+    ;;
+  *)
+    exit 99
+    ;;
+esac
+"""
+
+LAUNCHER_STANDIN = """#!/bin/sh
+dir=${0%/*}
+root="$dir/standin"
+printf 'launcher %s\\n' "$*" >> "$root/calls"
+if [ -r "$root/fail-probes" ]; then
+  read count < "$root/fail-probes"
+  if [ "${count:-0}" -gt 0 ] 2>/dev/null; then
+    count=$((count - 1))
+    printf '%s\\n' "$count" > "$root/fail-probes"
+    exit 1
+  fi
+fi
+if [ -e "$root/fail-probe" ]; then exit 1; fi
+case "$*" in
+  *" hub status")
+    printf '{"ready":true,"origin":"https://hub.example.invalid","hub_id":"hub-1"}\\n'
+    ;;
+  *" remote status")
+    printf '{"server_confirmed":true,"origin":"https://hub.example.invalid","hub_id":"hub-1","node_id":"node-1"}\\n'
+    ;;
+  *" remote credential-health --summary")
+    exit 0
+    ;;
+  *)
+    exit 2
+    ;;
+esac
+"""
+
+
+class SwitchTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
+    def write_pinned(self, path, data):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        path.chmod(0o600)
+
+    def write_json(self, path, value):
+        self.write_pinned(
+            path,
+            (json.dumps(value, ensure_ascii=True, separators=(",", ":")) + "\n").encode("ascii"),
+        )
+
+    def make_fixture(self, *, role="hub", same_renders=True, active=None, enabled=None):
+        case = Path(tempfile.mkdtemp(dir=self.root, prefix="switch-"))
+        state_dir = case / "var/lib/bb-release"
+        state_dir.mkdir(parents=True)
+        state_dir.chmod(0o700)
+        window_dir = case / "run/bb-window"
+        window_dir.mkdir(parents=True)
+        window_dir.chmod(0o700)
+        probe_dir = case / "run/bb-release"
+        probe_dir.mkdir(parents=True)
+        probe_dir.chmod(0o700)
+        lock = case / "run/lock/bb-ops.lock"
+        lock.parent.mkdir(parents=True)
+        lock.write_bytes(b"")
+        lock.chmod(0o600)
+        etc_release = case / "etc/bb/release"
+        renders_dir = etc_release / "renders"
+        renders_dir.mkdir(parents=True)
+        host_profile = etc_release / "host.json"
+        approval = etc_release / "approval.json"
+        hub_config = case / "etc/bb/hub/config.json"
+        hub_config.parent.mkdir(parents=True)
+        hub_config.write_text("{}\n", encoding="ascii")
+        systemd_dir = case / "etc/systemd/system"
+        systemd_dir.mkdir(parents=True)
+        releases_dir = case / "opt/bb/releases"
+        releases_dir.mkdir(parents=True)
+        current_link = case / "opt/bb/current"
+        standin = case / "standin"
+        for name in ("active", "enabled", "pid"):
+            (standin / name).mkdir(parents=True)
+        systemctl = case / "systemctl"
+        systemctl.write_text(SYSTEMCTL_STANDIN, encoding="ascii")
+        systemctl.chmod(0o755)
+        launcher = case / "babojubus"
+        launcher.write_text(LAUNCHER_STANDIN, encoding="ascii")
+        launcher.chmod(0o755)
+        if role == "hub":
+            units = list(SWITCH.HUB_UNITS)
+            target = "hub-linux-x86_64-glibc2.39-cp312-cpython-312-x86_64-linux-gnu"
+            user = "bb-hub"
+            node_id = None
+            serving = "bb-hub.service"
+        else:
+            units = sorted(set(SWITCH.REQUIRED_DISPATCHER) | {"bb-tunnel.service"})
+            target = "dispatcher-linux-x86_64-glibc2.39-cp311-cpython-311-x86_64-linux-gnu"
+            user = "bb-dispatcher"
+            node_id = "node-1"
+            serving = "bb-tunnel.service"
+        if active is None:
+            timer = next(unit for unit in units if unit.endswith(".timer"))
+            active = {serving, timer}
+        active = set(active)
+        if enabled is None:
+            disabled = next(
+                (unit for unit in units if unit.endswith(".service") and unit not in active), None,
+            )
+            enabled = set(units) - ({disabled} if disabled else set())
+        enabled = set(enabled)
+        for unit in units:
+            directory = systemd_dir / f"{unit}.d"
+            directory.mkdir()
+            directory.chmod(0o755)
+            dropin = directory / "10-bb-release-hold.conf"
+            bytes_value = SWITCH.SERVING_DROPIN if unit == serving else SWITCH.HOLD_DROPIN
+            dropin.write_bytes(bytes_value)
+            dropin.chmod(0o644)
+            (standin / "active" / unit).write_text(
+                "active\n" if unit in active else "inactive\n", encoding="ascii",
+            )
+            (standin / "enabled" / unit).write_text(
+                "enabled\n" if unit in enabled else "disabled\n", encoding="ascii",
+            )
+            if unit in active:
+                (standin / "pid" / unit).write_text("1234\n", encoding="ascii")
+        fixture = {
+            "case": case,
+            "role": role,
+            "target": target,
+            "units": units,
+            "serving": serving,
+            "active": active,
+            "enabled": enabled,
+            "state_dir": state_dir,
+            "window_dir": window_dir,
+            "probe_path": probe_dir / "probe",
+            "lock": lock,
+            "renders_dir": renders_dir,
+            "host_profile": host_profile,
+            "approval": approval,
+            "releases_dir": releases_dir,
+            "current_link": current_link,
+            "systemd_dir": systemd_dir,
+            "cgroup_root": case / "sys/fs/cgroup",
+            "systemctl": systemctl,
+            "launcher": launcher,
+            "standin": standin,
+            "hub_config": hub_config,
+            "same_renders": same_renders,
+            "releases": {},
+            "paths": {
+                "state_dir": state_dir,
+                "ops_lock": lock,
+                "window_dir": window_dir,
+                "probe_path": probe_dir / "probe",
+                "host_profile": host_profile,
+                "approval": approval,
+                "renders_dir": renders_dir,
+                "releases_dir": releases_dir,
+                "current_link": current_link,
+                "systemd_dir": systemd_dir,
+                "cgroup_root": case / "sys/fs/cgroup",
+                "systemctl": str(systemctl),
+                "launcher": str(launcher),
+                "hub_config": str(hub_config),
+            },
+        }
+        profile = {
+            "v": 1,
+            "role": role,
+            "target": target,
+            "units": units,
+            "user": user,
+            "config": str(hub_config),
+            "expect": {
+                "origin": "https://hub.example.invalid",
+                "hub_id": "hub-1",
+                "node_id": node_id,
+            },
+        }
+        self.write_json(host_profile, profile)
+        fixture["profile"] = profile
+        self.add_switch_release(fixture, f"41-{'a' * 64}")
+        self.add_switch_release(fixture, f"42-{'b' * 64}")
+        fixture["from_id"] = f"41-{'a' * 64}"
+        fixture["to_id"] = f"42-{'b' * 64}"
+        from_info = fixture["releases"][fixture["from_id"]]
+        for row in from_info["rows"]:
+            dest = Path(row["dest"])
+            dest.write_bytes(from_info["rendered"][row["dest"]])
+            dest.chmod(0o644)
+        current_link.symlink_to("releases/" + fixture["from_id"])
+        self.write_json(
+            state_dir / "high-water",
+            {"v": 1, "role": role, "max": fixture["from_id"]},
+        )
+        self.write_approval(fixture, "forward", fixture["from_id"], fixture["to_id"])
+        return fixture
+
+    def add_switch_release(self, fixture, release_id, *, same_renders=None):
+        if same_renders is None:
+            same_renders = fixture["same_renders"]
+        release_dir = fixture["releases_dir"] / release_id
+        release_dir.mkdir()
+        source_rel = "skills/setup-babojubus-hub/assets/phase1/archive.py"
+        source_bytes = f"source {release_id}\n".encode("ascii")
+        source = release_dir / "bundle/kit" / source_rel
+        source.parent.mkdir(parents=True)
+        source.write_bytes(source_bytes)
+        (release_dir / "bundle/RELEASE.txt").write_bytes(f"release {release_id}\n".encode("ascii"))
+        venv_bin = release_dir / "venv/bin"
+        venv_bin.mkdir(parents=True)
+        (venv_bin / "marker").write_bytes(f"marker {release_id}\n".encode("ascii"))
+        (venv_bin / "python").symlink_to("/usr/bin/python3")
+        rows = []
+        rendered = {}
+        for unit in sorted({unit_file_name(unit) for unit in fixture["units"]}):
+            dest = str(fixture["systemd_dir"] / unit)
+            if same_renders:
+                content = f"unit {unit}\n".encode("ascii")
+            else:
+                content = f"unit {unit} {release_id}\n".encode("ascii")
+            rendered[dest] = content
+            rows.append({
+                "source": source_rel,
+                "source_sha256": sha256_bytes(source_bytes),
+                "dest": dest,
+                "rendered_sha256": sha256_bytes(content),
+                "mode": "0644",
+            })
+        render_file = fixture["renders_dir"] / f"{release_id}.json"
+        render_bytes = (
+            json.dumps(rows, ensure_ascii=True, separators=(",", ":")) + "\n"
+        ).encode("ascii")
+        self.write_pinned(render_file, render_bytes)
+        receipt = {
+            "v": 1,
+            "id": release_id,
+            "role": fixture["role"],
+            "target": fixture["target"],
+            "epoch": "lease-v1",
+            "renders_sha256": sha256_bytes(render_bytes),
+            "tree_sha256": reference_tree_digest(release_dir),
+        }
+        self.write_json(release_dir / "receipt.json", receipt)
+        info = {
+            "id": release_id,
+            "dir": release_dir,
+            "rows": rows,
+            "rendered": rendered,
+            "receipt": receipt,
+        }
+        fixture["releases"][release_id] = info
+        return info
+
+    def write_approval(self, fixture, mode, from_id, to_id):
+        self.write_json(
+            fixture["approval"],
+            {
+                "v": 1,
+                "mode": mode,
+                "from": from_id,
+                "to": to_id,
+                "role": fixture["role"],
+                "target": fixture["target"],
+                "epoch": "lease-v1",
+            },
+        )
+
+    def run_switch(self, fixture, *args, **overrides):
+        mapping = {
+            "state_dir": "STATE_DIR", "ops_lock": "OPS_LOCK", "window_dir": "WINDOW_DIR",
+            "probe_path": "PROBE_PATH", "host_profile": "HOST_PROFILE",
+            "approval": "APPROVAL", "renders_dir": "RENDERS_DIR",
+            "releases_dir": "RELEASES_DIR", "current_link": "CURRENT_LINK",
+            "systemd_dir": "SYSTEMD_DIR", "cgroup_root": "CGROUP_ROOT",
+            "systemctl": "SYSTEMCTL", "launcher": "LAUNCHER", "hub_config": "HUB_CONFIG",
+        }
+        patches = {constant: fixture["paths"][key] for key, constant in mapping.items()}
+        for key, constant in (("probe_timeout", "PROBE_TIMEOUT"),
+                              ("probe_interval", "PROBE_INTERVAL")):
+            if key in overrides:
+                patches[constant] = overrides.pop(key)
+        patches.update(overrides)
+        real_replace = SWITCH._replace_current
+        def logged_replace(release_id):
+            calls = fixture["standin"] / "calls"
+            with calls.open("a", encoding="ascii") as handle:
+                handle.write(f"pointer {release_id}\n")
+            return real_replace(release_id)
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.multiple(SWITCH, **patches), \
+                mock.patch.object(SWITCH, "_replace_current", logged_replace):
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                code = SWITCH.main(list(args))
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def calls(self, fixture):
+        path = fixture["standin"] / "calls"
+        return path.read_text(encoding="ascii").splitlines() if path.exists() else []
+
+    def state_bytes(self, fixture):
+        result = {}
+        for name in ("high-water", "hold", "transition"):
+            path = fixture["state_dir"] / name
+            result[name] = path.read_bytes() if path.exists() else None
+        link = fixture["current_link"]
+        result["current"] = os.readlink(link) if link.is_symlink() else None
+        result["probe"] = fixture["probe_path"].exists()
+        for name in ("active", "enabled"):
+            result[name] = {
+                path.name: path.read_text(encoding="ascii")
+                for path in sorted((fixture["standin"] / name).iterdir())
+            }
+        return result
+
+    def assert_unchanged(self, fixture, before, method, *args):
+        code, _, _ = self.run_switch(fixture, method, fixture["role"], *args)
+        self.assertEqual(code, 3)
+        self.assertEqual(self.state_bytes(fixture), before)
+
+    def test_hold_dropins_match_shipped_assets(self):
+        assets = REPO_ROOT / "skills/setup-babojubus-hub/assets/release"
+        self.assertEqual((assets / "hold.conf").read_bytes(), SWITCH.HOLD_DROPIN)
+        self.assertEqual((assets / "hold-serving.conf").read_bytes(), SWITCH.SERVING_DROPIN)
+
+    def test_cli_entrypoint_rejects_bad_arguments(self):
+        result = subprocess.run(
+            [sys.executable, "-I", str(SWITCH_PATH), "resume", "bogus-role"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "stage=args result=invalid\n")
+        self.assertEqual(result.stderr, "")
+
+    def test_missing_role_account_returns_fixed_probe_failure(self):
+        with mock.patch.object(SWITCH.os, "geteuid", return_value=0), \
+                mock.patch.object(SWITCH.pwd, "getpwnam", side_effect=KeyError("bb-hub")):
+            with self.assertRaises(SWITCH.Failure) as caught:
+                SWITCH._run(["cmd"], 5.0, account="bb-hub")
+        self.assertEqual(
+            (caught.exception.stage, caught.exception.result, caught.exception.code),
+            ("probe", "failed", 4),
+        )
+        self.assertEqual(str(caught.exception), "probe:failed")
+
+    def test_forward_switch_and_commit(self):
+        fixture = self.make_fixture()
+        code, output, _ = self.run_switch(
+            fixture, "begin", "hub", fixture["from_id"], fixture["to_id"],
+        )
+        self.assertEqual(code, 6, output)
+        self.assertEqual(os.readlink(fixture["current_link"]), "releases/" + fixture["to_id"])
+        transition = json.loads((fixture["state_dir"] / "transition").read_bytes())
+        self.assertEqual((transition["selected"], transition["phase"]), ("to", "testing"))
+        self.assertTrue((fixture["state_dir"] / "hold").exists())
+        self.assertTrue(fixture["probe_path"].exists())
+        self.assertTrue((fixture["standin"] / "active" / fixture["serving"]).read_text().strip() == "active")
+        self.assertTrue(
+            (fixture["standin"] / "active" / "bb-hub-window.timer").read_text().strip() == "inactive",
+        )
+        code, output, _ = self.run_switch(fixture, "commit", "hub")
+        self.assertEqual(code, 0, output)
+        self.assertEqual(os.readlink(fixture["current_link"]), "releases/" + fixture["to_id"])
+        self.assertEqual(sorted(p.name for p in fixture["state_dir"].iterdir()), ["high-water"])
+        highwater = json.loads((fixture["state_dir"] / "high-water").read_bytes())
+        self.assertEqual(highwater["max"], fixture["to_id"])
+        self.assertFalse(fixture["probe_path"].exists())
+        active_now = {
+            p.name for p in (fixture["standin"] / "active").iterdir()
+            if p.read_text().strip() == "active"
+        }
+        self.assertEqual(active_now, fixture["active"])
+        enabled_now = {
+            p.name for p in (fixture["standin"] / "enabled").iterdir()
+            if p.read_text().strip() == "enabled"
+        }
+        self.assertEqual(enabled_now, fixture["enabled"])
+        calls = self.calls(fixture)
+        self.assertFalse(any(" enable " in line or " disable " in line for line in calls))
+        starts = [line for line in calls if line.startswith("systemctl start ")]
+        for unit in fixture["active"]:
+            self.assertLessEqual(starts.count(f"systemctl start {unit}"), 1)
+        for unit in set(fixture["units"]) - fixture["active"]:
+            self.assertNotIn(f"systemctl start {unit}", starts)
+        code, output, _ = self.run_switch(
+            fixture, "begin", "hub", fixture["from_id"], fixture["to_id"],
+        )
+        self.assertEqual(code, 0, output)
+
+    def test_reject_returns_to_from_and_failed_from_stays_held(self):
+        fixture = self.make_fixture()
+        code, output, _ = self.run_switch(
+            fixture, "begin", "hub", fixture["from_id"], fixture["to_id"],
+        )
+        self.assertEqual(code, 6, output)
+        code, output, _ = self.run_switch(fixture, "reject", "hub")
+        self.assertEqual(code, 6, output)
+        self.assertEqual(os.readlink(fixture["current_link"]), "releases/" + fixture["from_id"])
+        transition = json.loads((fixture["state_dir"] / "transition").read_bytes())
+        self.assertEqual((transition["selected"], transition["phase"]), ("from", "testing"))
+        code, output, _ = self.run_switch(fixture, "commit", "hub")
+        self.assertEqual(code, 0, output)
+        highwater = json.loads((fixture["state_dir"] / "high-water").read_bytes())
+        self.assertEqual(highwater["max"], fixture["to_id"])
+        self.assertEqual(
+            {p.name for p in (fixture["standin"] / "active").iterdir()
+             if p.read_text().strip() == "active"},
+            fixture["active"],
+        )
+        failed = self.make_fixture()
+        code, output, _ = self.run_switch(
+            failed, "begin", "hub", failed["from_id"], failed["to_id"],
+        )
+        self.assertEqual(code, 6, output)
+        (failed["standin"] / "fail-probe").write_text("1\n", encoding="ascii")
+        code, output, _ = self.run_switch(
+            failed, "reject", "hub", probe_timeout=0.05, probe_interval=0.01,
+        )
+        self.assertEqual(code, 4, output)
+        self.assertEqual(os.readlink(failed["current_link"]), "releases/" + failed["from_id"])
+        self.assertTrue((failed["state_dir"] / "hold").exists())
+        transition = json.loads((failed["state_dir"] / "transition").read_bytes())
+        self.assertEqual((transition["selected"], transition["phase"]), ("from", "testing"))
+        self.assertTrue(failed["probe_path"].exists())
+
+    def test_rollback_needs_approval_and_keeps_high_water(self):
+        fixture = self.make_fixture()
+        code, output, _ = self.run_switch(
+            fixture, "begin", "hub", fixture["from_id"], fixture["to_id"],
+        )
+        self.assertEqual(code, 6, output)
+        code, output, _ = self.run_switch(fixture, "commit", "hub")
+        self.assertEqual(code, 0, output)
+        highwater_before = (fixture["state_dir"] / "high-water").read_bytes()
+        before = self.state_bytes(fixture)
+        code, _, _ = self.run_switch(
+            fixture, "rollback", "hub", fixture["to_id"], fixture["from_id"],
+        )
+        self.assertEqual(code, 3)
+        self.assertEqual(self.state_bytes(fixture), before)
+        self.write_approval(fixture, "rollback", fixture["to_id"], fixture["from_id"])
+        code, output, _ = self.run_switch(
+            fixture, "rollback", "hub", fixture["to_id"], fixture["from_id"],
+        )
+        self.assertEqual(code, 6, output)
+        self.assertEqual(os.readlink(fixture["current_link"]), "releases/" + fixture["from_id"])
+        code, output, _ = self.run_switch(fixture, "commit", "hub")
+        self.assertEqual(code, 0, output)
+        self.assertEqual((fixture["state_dir"] / "high-water").read_bytes(), highwater_before)
+        self.assertEqual(os.readlink(fixture["current_link"]), "releases/" + fixture["from_id"])
+
+    def test_refusals_leave_state_unchanged(self):
+        fixture = self.make_fixture()
+        before = self.state_bytes(fixture)
+        with self.subTest(case="changed installed unit"):
+            target = Path(fixture["releases"][fixture["from_id"]]["rows"][0]["dest"])
+            original = target.read_bytes()
+            target.write_bytes(b"changed unit\n")
+            self.assert_unchanged(
+                fixture, before, "begin", fixture["from_id"], fixture["to_id"],
+            )
+            target.write_bytes(original)
+            target.chmod(0o644)
+        with self.subTest(case="missing drop-in"):
+            dropin = fixture["systemd_dir"] / "bb-hub.service.d/10-bb-release-hold.conf"
+            original = dropin.read_bytes()
+            dropin.unlink()
+            self.assert_unchanged(
+                fixture, before, "begin", fixture["from_id"], fixture["to_id"],
+            )
+            dropin.write_bytes(original)
+            dropin.chmod(0o644)
+        with self.subTest(case="same sequence another digest"):
+            self.write_approval(fixture, "forward", fixture["from_id"], f"41-{'c' * 64}")
+            self.assert_unchanged(
+                fixture, before, "begin", fixture["from_id"], f"41-{'c' * 64}",
+            )
+            self.write_approval(fixture, "forward", fixture["from_id"], fixture["to_id"])
+        with self.subTest(case="same sequence high-water digest"):
+            self.add_switch_release(fixture, f"43-{'c' * 64}")
+            self.write_json(
+                fixture["state_dir"] / "high-water",
+                {"v": 1, "role": "hub", "max": f"43-{'c' * 64}"},
+            )
+            before_hw = self.state_bytes(fixture)
+            self.add_switch_release(fixture, f"43-{'d' * 64}")
+            self.write_approval(fixture, "forward", fixture["from_id"], f"43-{'d' * 64}")
+            self.assert_unchanged(
+                fixture, before_hw, "begin", fixture["from_id"], f"43-{'d' * 64}",
+            )
+            self.write_json(
+                fixture["state_dir"] / "high-water",
+                {"v": 1, "role": "hub", "max": fixture["from_id"]},
+            )
+            before = self.state_bytes(fixture)
+        with self.subTest(case="lower sequence"):
+            lower = f"40-{'e' * 64}"
+            self.add_switch_release(fixture, lower)
+            self.write_approval(fixture, "forward", fixture["from_id"], lower)
+            self.assert_unchanged(
+                fixture, before, "begin", fixture["from_id"], lower,
+            )
+            self.write_approval(fixture, "forward", fixture["from_id"], fixture["to_id"])
+        with self.subTest(case="below high-water sequence"):
+            self.add_switch_release(fixture, f"44-{'c' * 64}")
+            self.write_json(
+                fixture["state_dir"] / "high-water",
+                {"v": 1, "role": "hub", "max": f"44-{'c' * 64}"},
+            )
+            below = self.state_bytes(fixture)
+            code, _, _ = self.run_switch(
+                fixture, "begin", "hub", fixture["from_id"], fixture["to_id"],
+            )
+            self.assertEqual(code, 3)
+            self.assertEqual(self.state_bytes(fixture), below)
+            self.write_json(
+                fixture["state_dir"] / "high-water",
+                {"v": 1, "role": "hub", "max": fixture["from_id"]},
+            )
+            before = self.state_bytes(fixture)
+        with self.subTest(case="phase 1 predecessor lacks lease receipt"):
+            receipt_path = fixture["releases_dir"] / fixture["to_id"] / "receipt.json"
+            original = receipt_path.read_bytes()
+            receipt = json.loads(original)
+            receipt["epoch"] = "phase1"
+            self.write_json(receipt_path, receipt)
+            self.assert_unchanged(
+                fixture, before, "begin", fixture["from_id"], fixture["to_id"],
+            )
+            receipt_path.write_bytes(original)
+            receipt_path.chmod(0o600)
+        with self.subTest(case="busy lock"):
+            descriptor = os.open(fixture["lock"], os.O_RDWR)
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                code, _, _ = self.run_switch(
+                    fixture, "begin", "hub", fixture["from_id"], fixture["to_id"],
+                )
+                self.assertEqual(code, 5)
+                self.assertEqual(self.state_bytes(fixture), before)
+            finally:
+                os.close(descriptor)
+        with self.subTest(case="owned backup window"):
+            marker = fixture["window_dir"] / "owned"
+            marker.write_bytes(b"active\n")
+            code, _, _ = self.run_switch(
+                fixture, "begin", "hub", fixture["from_id"], fixture["to_id"],
+            )
+            self.assertEqual(code, 5)
+            self.assertEqual(self.state_bytes(fixture), before)
+            marker.unlink()
+        with self.subTest(case="changed approval"):
+            code, output, _ = self.run_switch(
+                fixture, "begin", "hub", fixture["from_id"], fixture["to_id"],
+            )
+            self.assertEqual(code, 6, output)
+            held_before = self.state_bytes(fixture)
+            approval = json.loads(fixture["approval"].read_bytes())
+            approval["target"] = "hub-linux-aarch64-glibc2.39-cp312-cpython-312-aarch64-linux-gnu"
+            self.write_json(fixture["approval"], approval)
+            code, _, _ = self.run_switch(fixture, "commit", "hub")
+            self.assertEqual(code, 3)
+            self.assertEqual(self.state_bytes(fixture), held_before)
+
+    def test_units_inactive_and_enablement_unchanged(self):
+        fixture = self.make_fixture()
+        inactive_unit = next(
+            unit for unit in fixture["units"]
+            if unit != fixture["serving"]
+            and unit not in fixture["active"]
+            and unit in fixture["enabled"]
+        )
+        disabled_unit = next(
+            unit for unit in fixture["units"]
+            if unit not in fixture["enabled"]
+        )
+        for unit in (inactive_unit, disabled_unit):
+            (fixture["standin"] / "active" / unit).write_text("inactive\n", encoding="ascii")
+        fixture["active"].discard(inactive_unit)
+        fixture["active"].discard(disabled_unit)
+        code, output, _ = self.run_switch(
+            fixture, "begin", "hub", fixture["from_id"], fixture["to_id"],
+        )
+        self.assertEqual(code, 6, output)
+        code, output, _ = self.run_switch(fixture, "commit", "hub")
+        self.assertEqual(code, 0, output)
+        for unit in fixture["units"]:
+            expected = "active" if unit in fixture["active"] else "inactive"
+            self.assertEqual(
+                (fixture["standin"] / "active" / unit).read_text(encoding="ascii").strip(),
+                expected,
+            )
+            expected_enabled = "enabled" if unit in fixture["enabled"] else "disabled"
+            self.assertEqual(
+                (fixture["standin"] / "enabled" / unit).read_text(encoding="ascii").strip(),
+                expected_enabled,
+            )
+        self.assertFalse(any(" enable " in line or " disable " in line for line in self.calls(fixture)))
+        self.assertNotIn(f"systemctl start {inactive_unit}", self.calls(fixture))
+        self.assertNotIn(f"systemctl start {disabled_unit}", self.calls(fixture))
+
+    def test_dispatcher_forward_switch_and_commit(self):
+        fixture = self.make_fixture(role="dispatcher")
+        code, output, _ = self.run_switch(
+            fixture, "begin", "dispatcher", fixture["from_id"], fixture["to_id"],
+        )
+        self.assertEqual(code, 6, output)
+        self.assertEqual(os.readlink(fixture["current_link"]), "releases/" + fixture["to_id"])
+        launcher_calls = [
+            line for line in self.calls(fixture) if line.startswith("launcher ")
+        ]
+        self.assertTrue(any(" remote status" in line for line in launcher_calls))
+        self.assertTrue(
+            any("remote credential-health --summary" in line for line in launcher_calls),
+        )
+        code, output, _ = self.run_switch(fixture, "commit", "dispatcher")
+        self.assertEqual(code, 0, output)
+        self.assertEqual(
+            {p.name for p in (fixture["standin"] / "active").iterdir()
+             if p.read_text().strip() == "active"},
+            fixture["active"],
+        )
+
+    def test_leftover_temporary_state_files_do_not_block_resume(self):
+        fixture = self.make_fixture()
+        for name in (
+            ".high-water.abcdef123456.tmp",
+            ".hold.abcdef123456.tmp",
+            ".transition.abcdef123456.tmp",
+        ):
+            (fixture["state_dir"] / name).write_bytes(b"leftover\n")
+        code, output, _ = self.run_switch(fixture, "resume", "hub")
+        self.assertEqual(code, 0, output)
+        code, output, _ = self.run_switch(
+            fixture, "begin", "hub", fixture["from_id"], fixture["to_id"],
+        )
+        self.assertEqual(code, 6, output)
+        code, output, _ = self.run_switch(fixture, "resume", "hub")
+        self.assertEqual(code, 6, output)
+        self.assertEqual(os.readlink(fixture["current_link"]), "releases/" + fixture["to_id"])
+
+    def test_probe_retries_until_ready(self):
+        fixture = self.make_fixture()
+        (fixture["standin"] / "fail-probes").write_text("2\n", encoding="ascii")
+        code, output, _ = self.run_switch(
+            fixture, "begin", "hub", fixture["from_id"], fixture["to_id"],
+            probe_interval=0.01,
+        )
+        self.assertEqual(code, 6, output)
+        probes = [
+            line for line in self.calls(fixture)
+            if line.startswith("launcher ") and " hub status" in line
+        ]
+        self.assertGreaterEqual(len(probes), 3)
+        self.assertEqual(os.readlink(fixture["current_link"]), "releases/" + fixture["to_id"])
+
+    def test_reentry_clears_permit_stops_and_restarts_serving_after_pointer(self):
+        fixture = self.make_fixture()
+        code, output, _ = self.run_switch(
+            fixture, "begin", "hub", fixture["from_id"], fixture["to_id"],
+        )
+        self.assertEqual(code, 6, output)
+        real_unlink = SWITCH._durable_unlink
+        real_write = SWITCH._atomic_write
+        def log_unlink(path):
+            result = real_unlink(path)
+            if Path(path) == fixture["probe_path"]:
+                with (fixture["standin"] / "calls").open("a", encoding="ascii") as handle:
+                    handle.write("unlink-probe\n")
+            return result
+        def log_write(path, data):
+            result = real_write(path, data)
+            if Path(path) == fixture["probe_path"]:
+                with (fixture["standin"] / "calls").open("a", encoding="ascii") as handle:
+                    handle.write("write-probe\n")
+            return result
+        with mock.patch.object(SWITCH, "_durable_unlink", log_unlink), \
+                mock.patch.object(SWITCH, "_atomic_write", log_write):
+            code, output, _ = self.run_switch(fixture, "resume", "hub")
+        self.assertEqual(code, 6, output)
+        calls = self.calls(fixture)
+        unlink_index = max(i for i, line in enumerate(calls) if line == "unlink-probe")
+        stop_index = max(
+            i for i, line in enumerate(calls)
+            if line == f"systemctl stop {fixture['serving']}"
+        )
+        write_index = max(i for i, line in enumerate(calls) if line == "write-probe")
+        start_index = max(
+            i for i, line in enumerate(calls)
+            if line == f"systemctl start {fixture['serving']}"
+        )
+        probe_index = max(
+            i for i, line in enumerate(calls)
+            if line.startswith("launcher ") and " hub status" in line
+        )
+        self.assertLess(unlink_index, stop_index)
+        self.assertLess(stop_index, write_index)
+        self.assertLess(write_index, start_index)
+        self.assertLess(start_index, probe_index)
+        pointer_index = max(
+            i for i, line in enumerate(calls)
+            if line == f"pointer {fixture['to_id']}"
+        )
+        self.assertLess(pointer_index, start_index)
+        starts = [line for line in calls if line.startswith("systemctl start ")]
+        self.assertEqual(set(starts), {f"systemctl start {fixture['serving']}"})
+        self.assertTrue(fixture["probe_path"].exists())
+
+    def test_commit_ignores_oneshot_started_by_restored_timer(self):
+        fixture = self.make_fixture(active={"bb-hub-window.timer"})
+        (fixture["standin"] / "trigger-oneshot").write_text("1\n", encoding="ascii")
+        code, output, _ = self.run_switch(
+            fixture, "begin", "hub", fixture["from_id"], fixture["to_id"],
+        )
+        self.assertEqual(code, 6, output)
+        code, output, _ = self.run_switch(fixture, "commit", "hub")
+        self.assertEqual(code, 0, output)
+        self.assertEqual(
+            (fixture["standin"] / "active" / "bb-hub-window.timer").read_text().strip(), "active",
+        )
+        self.assertEqual(
+            (fixture["standin"] / "active" / "bb-hub.service").read_text().strip(), "inactive",
+        )
+        self.assertEqual(
+            (fixture["standin"] / "active" / "bb-hub-window.service").read_text().strip(), "active",
+        )
+
+    def test_run_sets_account_supplementary_groups(self):
+        class Entry:
+            pw_uid = 111
+            pw_gid = 222
+        done = types.SimpleNamespace(returncode=0, stdout=b"ok")
+        with mock.patch.object(SWITCH.os, "geteuid", return_value=0), \
+                mock.patch.object(SWITCH.pwd, "getpwnam", return_value=Entry()), \
+                mock.patch.object(SWITCH.os, "getgrouplist", return_value=[222, 333]) as groups, \
+                mock.patch.object(SWITCH.subprocess, "run", return_value=done) as run:
+            result = SWITCH._run(["cmd"], 5.0, account="bb-hub")
+        self.assertEqual(result, (0, b"ok", False))
+        groups.assert_called_once_with("bb-hub", 222)
+        kwargs = run.call_args.kwargs
+        self.assertEqual(kwargs["user"], 111)
+        self.assertEqual(kwargs["group"], 222)
+        self.assertEqual(kwargs["extra_groups"], [222, 333])
+
+    def test_render_map_requires_every_commissioned_unit_file(self):
+        def add_extra_row(fixture, content):
+            extra_dest = Path(
+                fixture["systemd_dir"] / "bb-capture@hub-preflight.service.d" / "override.conf"
+            )
+            source_rel = "skills/setup-babojubus-hub/assets/phase1/capture@hub-preflight.conf"
+            for release_id in (fixture["from_id"], fixture["to_id"]):
+                release = fixture["releases_dir"] / release_id
+                source = release / "bundle/kit" / source_rel
+                source.parent.mkdir(parents=True, exist_ok=True)
+                source_bytes = content + b" source\n"
+                source.write_bytes(source_bytes)
+                source.chmod(0o644)
+                renders = fixture["renders_dir"] / f"{release_id}.json"
+                rows = json.loads(renders.read_bytes())
+                rows.append({
+                    "source": source_rel,
+                    "source_sha256": sha256_bytes(source_bytes),
+                    "dest": str(extra_dest),
+                    "rendered_sha256": sha256_bytes(content),
+                    "mode": "0644",
+                })
+                render_bytes = (json.dumps(rows, separators=(",", ":")) + "\n").encode("ascii")
+                self.write_pinned(renders, render_bytes)
+                receipt_path = release / "receipt.json"
+                receipt = {
+                    "v": 1,
+                    "id": release_id,
+                    "role": "hub",
+                    "target": fixture["target"],
+                    "epoch": "lease-v1",
+                    "renders_sha256": sha256_bytes(render_bytes),
+                    "tree_sha256": reference_tree_digest(release),
+                }
+                self.write_json(receipt_path, receipt)
+            extra_dest.parent.mkdir(parents=True, exist_ok=True)
+            extra_dest.write_bytes(content)
+            extra_dest.chmod(0o644)
+            return extra_dest
+        with self.subTest(case="additional drop-in row accepted"):
+            fixture = self.make_fixture()
+            add_extra_row(fixture, b"rendered drop-in\n")
+            code, output, _ = self.run_switch(
+                fixture, "begin", "hub", fixture["from_id"], fixture["to_id"],
+            )
+            self.assertEqual(code, 6, output)
+            self.assertEqual(
+                os.readlink(fixture["current_link"]), "releases/" + fixture["to_id"],
+            )
+        with self.subTest(case="additional drop-in row drift detected"):
+            fixture = self.make_fixture()
+            extra = add_extra_row(fixture, b"rendered drop-in\n")
+            extra.write_bytes(b"drifted drop-in\n")
+            before = self.state_bytes(fixture)
+            code, _, _ = self.run_switch(
+                fixture, "begin", "hub", fixture["from_id"], fixture["to_id"],
+            )
+            self.assertEqual(code, 3)
+            self.assertEqual(self.state_bytes(fixture), before)
+        with self.subTest(case="missing unit file refused"):
+            fixture = self.make_fixture()
+            render_path = fixture["renders_dir"] / f"{fixture['to_id']}.json"
+            rows = json.loads(render_path.read_bytes())
+            missing_dest = str(fixture["systemd_dir"] / unit_file_name("bb-capture@hub.service"))
+            kept = [row for row in rows if row["dest"] != missing_dest]
+            self.assertEqual(len(kept), len(rows) - 1)
+            render_bytes = (json.dumps(kept, separators=(",", ":")) + "\n").encode("ascii")
+            self.write_pinned(render_path, render_bytes)
+            receipt_path = fixture["releases_dir"] / fixture["to_id"] / "receipt.json"
+            receipt = json.loads(receipt_path.read_bytes())
+            receipt["renders_sha256"] = sha256_bytes(render_bytes)
+            self.write_json(receipt_path, receipt)
+            before = self.state_bytes(fixture)
+            code, _, _ = self.run_switch(
+                fixture, "begin", "hub", fixture["from_id"], fixture["to_id"],
+            )
+            self.assertEqual(code, 3)
+            self.assertEqual(self.state_bytes(fixture), before)
+
+    def test_interruption_before_and_after_every_durable_write(self):
+        probe_fixture = self.make_fixture()
+        writes = []
+        originals = {
+            "_atomic_write": SWITCH._atomic_write,
+            "_replace_current": SWITCH._replace_current,
+            "_durable_unlink": SWITCH._durable_unlink,
+        }
+
+        def recording(names):
+            def wrap(name, original):
+                def wrapped(*args, **kwargs):
+                    names.append(name)
+                    return original(*args, **kwargs)
+                return wrapped
+            return wrap
+
+        for name, original in originals.items():
+            setattr(SWITCH, name, recording(writes)(name, original))
+        try:
+            code, output, _ = self.run_switch(
+                probe_fixture, "begin", "hub", probe_fixture["from_id"], probe_fixture["to_id"],
+            )
+            self.assertEqual(code, 6, output)
+            begin_count = len(writes)
+            code, output, _ = self.run_switch(probe_fixture, "commit", "hub")
+            self.assertEqual(code, 0, output)
+            commit_count = len(writes) - begin_count
+        finally:
+            for name, original in originals.items():
+                setattr(SWITCH, name, original)
+        self.assertGreater(begin_count, 0)
+        self.assertGreater(commit_count, 0)
+
+        class Crash(Exception):
+            pass
+
+        def install_raiser(index, after):
+            counter = {"n": 0}
+
+            def wrap(name, original):
+                def wrapped(*args, **kwargs):
+                    current = counter["n"]
+                    counter["n"] += 1
+                    if current == index and not after:
+                        raise Crash()
+                    result = original(*args, **kwargs)
+                    if current == index and after:
+                        raise Crash()
+                    return result
+                return wrapped
+            return wrap
+
+        def restore():
+            for name, original in originals.items():
+                setattr(SWITCH, name, original)
+
+        for phase in ("before", "after"):
+            for index in range(begin_count):
+                with self.subTest(phase=phase, operation="begin", write=index):
+                    fixture = self.make_fixture()
+                    for name, original in originals.items():
+                        setattr(SWITCH, name, install_raiser(index, phase == "after")(name, original))
+                    crashed = False
+                    try:
+                        self.run_switch(fixture, "begin", "hub", fixture["from_id"], fixture["to_id"])
+                    except Crash:
+                        crashed = True
+                    finally:
+                        restore()
+                    recorded = (fixture["state_dir"] / "hold").exists()
+                    if not recorded:
+                        self.assertTrue(crashed)
+                        code, output, _ = self.run_switch(fixture, "resume", "hub")
+                        self.assertEqual(code, 0, output)
+                        self.assertEqual(
+                            os.readlink(fixture["current_link"]), "releases/" + fixture["from_id"],
+                        )
+                        self.assertEqual(
+                            {p.name for p in (fixture["standin"] / "active").iterdir()
+                             if p.read_text().strip() == "active"},
+                            fixture["active"],
+                        )
+                        continue
+                    code, output, _ = self.run_switch(fixture, "resume", "hub")
+                    self.assertIn(code, (0, 6), output)
+                    if code == 6:
+                        code, output, _ = self.run_switch(fixture, "commit", "hub")
+                        self.assertEqual(code, 0, output)
+                    self.assertEqual(os.readlink(fixture["current_link"]), "releases/" + fixture["to_id"])
+                    self.assertEqual(
+                        {p.name for p in (fixture["standin"] / "active").iterdir()
+                         if p.read_text().strip() == "active"},
+                        fixture["active"],
+                    )
+                    calls = self.calls(fixture)
+                    self.assertFalse(any(" enable " in line or " disable " in line for line in calls))
+                    pointer_lines = [
+                        index for index, line in enumerate(calls)
+                        if line == f"pointer {fixture['to_id']}"
+                    ]
+                    start_lines = [
+                        index for index, line in enumerate(calls)
+                        if line == f"systemctl start {fixture['serving']}"
+                    ]
+                    self.assertTrue(pointer_lines and start_lines)
+                    self.assertLess(pointer_lines[-1], start_lines[-1])
+        for phase in ("before", "after"):
+            for index in range(commit_count):
+                with self.subTest(phase=phase, operation="commit", write=index):
+                    fixture = self.make_fixture()
+                    code, output, _ = self.run_switch(
+                        fixture, "begin", "hub", fixture["from_id"], fixture["to_id"],
+                    )
+                    self.assertEqual(code, 6, output)
+                    for name, original in originals.items():
+                        setattr(SWITCH, name, install_raiser(index, phase == "after")(name, original))
+                    try:
+                        self.run_switch(fixture, "commit", "hub")
+                    except Crash:
+                        pass
+                    finally:
+                        restore()
+                    code, output, _ = self.run_switch(fixture, "resume", "hub")
+                    self.assertIn(code, (0, 6), output)
+                    if code == 6:
+                        code, output, _ = self.run_switch(fixture, "commit", "hub")
+                        self.assertEqual(code, 0, output)
+                    self.assertEqual(os.readlink(fixture["current_link"]), "releases/" + fixture["to_id"])
+                    self.assertEqual(sorted(p.name for p in fixture["state_dir"].iterdir()), ["high-water"])
+                    self.assertEqual(
+                        {p.name for p in (fixture["standin"] / "active").iterdir()
+                         if p.read_text().strip() == "active"},
+                        fixture["active"],
+                    )
+                    calls = self.calls(fixture)
+                    pointer_lines = [
+                        index for index, line in enumerate(calls)
+                        if line == f"pointer {fixture['to_id']}"
+                    ]
+                    start_lines = [
+                        index for index, line in enumerate(calls)
+                        if line == f"systemctl start {fixture['serving']}"
+                    ]
+                    if pointer_lines and start_lines:
+                        self.assertLess(pointer_lines[-1], start_lines[-1])
+
+    def test_renders_pause_for_operator_change_and_guide_tree_digest(self):
+        fixture = self.make_fixture(same_renders=False)
+        code, output, _ = self.run_switch(
+            fixture, "begin", "hub", fixture["from_id"], fixture["to_id"],
+        )
+        self.assertEqual(code, 6, output)
+        transition = json.loads((fixture["state_dir"] / "transition").read_bytes())
+        self.assertEqual((transition["selected"], transition["phase"]), ("to", "preparing"))
+        self.assertEqual(os.readlink(fixture["current_link"]), "releases/" + fixture["from_id"])
+        for row in fixture["releases"][fixture["to_id"]]["rows"]:
+            dest = Path(row["dest"])
+            dest.write_bytes(fixture["releases"][fixture["to_id"]]["rendered"][row["dest"]])
+            dest.chmod(0o644)
+        code, output, _ = self.run_switch(fixture, "resume", "hub")
+        self.assertEqual(code, 6, output)
+        self.assertEqual(os.readlink(fixture["current_link"]), "releases/" + fixture["to_id"])
+        code, output, _ = self.run_switch(fixture, "commit", "hub")
+        self.assertEqual(code, 0, output)
+        release = fixture["releases_dir"] / fixture["to_id"]
+        self.assertEqual(SWITCH._tree_digest(release), reference_tree_digest(release))
+        guide = (
+            REPO_ROOT / "skills/setup-babojubus-hub/references/releases.md"
+        ).read_text(encoding="utf-8")
+        blocks = re.findall(r"```sh\n(.*?)\n```", guide, re.DOTALL)
+        pipeline = [block for block in blocks if "tree_sha256=" in block]
+        self.assertEqual(len(pipeline), 1)
+        result = subprocess.run(
+            ["bash", "-eu", "-c", pipeline[0]],
+            env={"PATH": "/usr/bin:/bin", "LC_ALL": "C", "release": str(release)},
+            capture_output=True, text=True, check=True,
+        )
+        digest = SWITCH._tree_digest(release)
+        self.assertEqual(result.stdout.strip(), digest)
+        receipt_blocks = [block for block in blocks if "release_name=" in block]
+        self.assertEqual(len(receipt_blocks), 1)
+        script = receipt_blocks[0].replace("<sequence>-<digest>", fixture["to_id"])
+        script = script.replace("/etc/bb/release/renders", str(fixture["renders_dir"]))
+        script = script.replace("/opt/bb/releases", str(fixture["releases_dir"]))
+        subprocess.run(
+            ["bash", "-eu", "-c", script],
+            env={"PATH": "/usr/bin:/bin", "LC_ALL": "C", "tree_sha256": digest,
+                 "role": "hub", "target": fixture["target"]},
+            capture_output=True, text=True, check=True,
+        )
+        receipt_path = fixture["releases_dir"] / fixture["to_id"] / "receipt.json"
+        receipt = json.loads(receipt_path.read_bytes())
+        render_path = fixture["renders_dir"] / f"{fixture['to_id']}.json"
+        self.assertEqual(receipt["id"], fixture["to_id"])
+        self.assertEqual(receipt["role"], "hub")
+        self.assertEqual(receipt["target"], fixture["target"])
+        self.assertEqual(receipt["renders_sha256"], sha256_file(render_path))
+        self.assertEqual(receipt["tree_sha256"], digest)
+        self.assertEqual(stat.S_IMODE(receipt_path.stat().st_mode), 0o600)
 
 
 if __name__ == "__main__":

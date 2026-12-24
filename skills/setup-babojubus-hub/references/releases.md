@@ -243,8 +243,10 @@ chmod 0600 /etc/bb/release/revoked.krl
 
 Provision `/etc/bb/release/allowed_signers` as root-owned. The revocation list
 `/etc/bb/release/revoked.krl` is always required; deleting it makes verification fail with
-`UNVERIFIED`. Update it with `ssh-keygen -k -f /etc/bb/release/revoked.krl <public-key>`
-when revoking a signer. Use administrator-provisioned `/usr/bin/ssh-keygen` and
+`UNVERIFIED`. Update it with `ssh-keygen -k -u -f /etc/bb/release/revoked.krl <public-key>`
+when revoking a signer: `-u` updates the existing KRL and keeps earlier revoked keys
+revoked, while omitting `-u` replaces the list. Use administrator-provisioned
+`/usr/bin/ssh-keygen` and
 `/usr/bin/sha256sum`, a sanitized `PATH`, `HOME`, `PYTHONPATH` and `PIP_CONFIG_FILE`, and a
 trustworthy system clock. Signer path, principal and namespace are installation constants,
 never release-supplied arguments. Never fetch, copy or execute `verify.py` from the
@@ -317,9 +319,18 @@ site packages, editable installs or external pip configuration. Confirm the trus
 accepts every wheel tag and metadata, run `pip check`, compare installed distribution
 inventory to the approved closure plus enumerated venv bootstrap packages, and run the
 expected ABI, import and smoke checks as the unprivileged role identity. Remove builder
-write access, apply root-owned immutable ownership and permissions, and permit only the
-expected venv interpreter symlinks to the independently trusted system interpreter. The
-installed release is not yet active.
+write access, and permit only the expected venv interpreter symlinks to the independently
+trusted system interpreter. Before computing any receipt, make the installed tree
+root-owned and readable/searchable by the service identities while writable only by root:
+
+```sh
+release="/opt/bb/releases/<sequence>-<digest>"
+chown -hR root:root "$release"
+find "$release" -type d -exec chmod 0755 {} +
+find "$release" -type f -exec chmod go-w,a+rX {} +
+```
+
+Keep the receipt itself mode `0600`. The installed release is not yet active.
 
 Do not copy from the mutable original transfer directory; use the verified stage. Do not
 place rendered host-specific config, keys, credentials or local policy in the release
@@ -349,11 +360,143 @@ install or activation. If old authority is compromised, preserve the current usa
 installation while independently deciding whether to reissue and reapprove replacements;
 never restore stale credentials or state through a release operation.
 
-## Activation and rollback
+## Switch bootstrap, receipts and activation
 
-Only the separately bootstrapped, root-owned `/usr/local/sbin/bb-release-switch` activates,
-resumes, rejects, commits or rolls back a release. It manages one host and role and owns the
-service fence, high-water, receipts and rendered-file checks; never change `/opt/bb/current`,
-units, timers or enablement by hand. Managed admission requires two independently approved
-`lease-v1` builds; a Phase 1 predecessor is not a fallback once management is armed. The full
-switch procedure is supplied with that program.
+The switch is a separately bootstrapped, root-owned stdlib program installed outside the
+release tree as `/usr/local/sbin/bb-release-switch`, mode `0755`. It manages exactly one
+host and role and accepts no executable, shell text, config path, service name or health
+URL from a release or command line. Never replace it from a release bundle.
+
+Before the first switch, install the root-managed hold drop-ins and leave them in place
+across every switch and rollback. For every commissioned unit except the serving unit,
+install the literal `assets/release/hold.conf` content as
+`/etc/systemd/system/<unit>.d/10-bb-release-hold.conf` (`root:root`, `0644`). For the
+serving unit only (Hub `bb-hub.service`; Dispatcher `bb-tunnel.service` when commissioned)
+install `assets/release/hold-serving.conf` instead. Run `systemctl daemon-reload`; never
+clear or render these drop-ins as release files.
+
+On both Hub and Dispatcher hosts provision the reboot-volatile runtime paths and lock
+before first use with these literal systemd-tmpfiles entries:
+
+```
+d /run/bb-window 0700 root root -
+d /run/bb-release 0700 root root -
+f /run/lock/bb-ops.lock 0600 root root -
+```
+
+Also provision root-owned `0700` `/var/lib/bb-release` and mode `0600` operator files: `/etc/bb/release/host.json`,
+`/etc/bb/release/approval.json`, `/etc/bb/release/renders/<id>.json`,
+`/opt/bb/releases/<id>/receipt.json`, and `/var/lib/bb-release/high-water`. `high-water`
+records the independently bootstrapped verified running release
+`{"v":1,"role":"<role>","max":"<id>"}`. Missing state is not a first-install shortcut.
+`host.json` has exact keys `v`, `role`, `target`, `units`, `user`, `config`, `expect`
+(`origin`, `hub_id`, `node_id`): Hub requires user `bb-hub`, config
+`/etc/bb/hub/config.json`, `node_id` null and the full Hub unit set; Dispatcher requires
+the capture and expiry units, `bb-tunnel.service` when commissioned, and its enrolled
+node ID. `approval.json` has exact keys `v`, `mode`, `from`, `to`, `role`, `target`,
+`epoch` (`lease-v1`) for one transition; its SHA-256 is bound into `hold` and must remain
+unchanged until cleanup.
+
+Each release also has a root-owned render map and receipt after verification and offline
+install. `renders/<id>.json` is a strict array of objects with exact keys `source`,
+`source_sha256`, `dest`, `rendered_sha256`, `mode`; source is a kit-relative path in that
+release, destinations are fixed commissioned host paths, and `mode` is `0644`. It lists
+one row per fixed destination and cannot be supplied by the bundle. Render changed host
+files only while held, using reviewed substitutions; do not rewrite unchanged files and
+do not accept a partial or drifted file.
+
+Compute the receipt tree digest with this exact shell pipeline, then compute the render
+map digest and write the mode `0600` receipt:
+
+```sh
+tree_sha256=$(
+  cd "$release"
+  find bundle venv \( -type f -o -type l \) -print0 |
+    LC_ALL=C sort -z |
+    while IFS= read -r -d '' path; do
+      if [ -L "$path" ]; then
+        printf 'link  %s -> %s\n' "$path" "$(readlink "$path")"
+      else
+        printf '%s  %s\n' "$(sha256sum "$path" | cut -d' ' -f1)" "$path"
+      fi
+    done |
+    sha256sum | cut -d' ' -f1
+)
+printf '%s\n' "$tree_sha256"
+```
+
+```sh
+release_name="<sequence>-<digest>"
+release="/opt/bb/releases/$release_name"
+render_map="/etc/bb/release/renders/$release_name.json"
+renders_sha256=$(sha256sum "$render_map" | cut -d' ' -f1)
+umask 077
+printf '{"v":1,"id":"%s","role":"%s","target":"%s","epoch":"lease-v1","renders_sha256":"%s","tree_sha256":"%s"}\n' \
+  "$release_name" "$role" "$target" "$renders_sha256" "$tree_sha256" \
+  > "$release/receipt.json"
+chmod 0600 "$release/receipt.json"
+```
+
+The receipt has exact keys `v`, `id`, `role`, `target`, `epoch`, `renders_sha256`,
+`tree_sha256`. The tree listing is bytewise path-sorted over `bundle/` and `venv/`, one
+line per regular file or symbolic link.
+
+### Operator procedure
+
+Outside the program, before any switch, verify both independently approved `lease-v1`
+builds, receipts, compatibility, queue/schema/protocol and configuration on latest state
+copies. Never use a Phase 1 predecessor as a fallback once managed operation is armed;
+managed admission requires two independently approved `lease-v1` builds. If no
+compatible fallback exists, defer rollout. Fence ingress and egress including ordinary
+N/W routes, outbound deliveries and non-probe CLI/MCP launches through reboot; stop
+clients and supervisors; drain writers and the Dispatcher credential lock; leave only a
+private operator probe path. The program never fences ingress, restarts clients, changes
+enablement or restores archived state.
+
+1. **Forward switch:** Write the forward approval from the active `FROM` to `TO`, prepare
+   both render maps and receipts, confirm hold drop-ins and Phase 1 markers are clear, and
+   run `bb-release-switch begin hub|dispatcher FROM TO`. The program snapshots active and
+   enabled units, stops active timers then the serving unit, raises high-water to the
+   attempted `TO`, switches `/opt/bb/current` to `TO`, reloads units, marks testing,
+   creates the volatile probe permit, starts the serving unit and runs the fixed role
+   probe. Exit `6` with waiting render means changed host files are not yet rendered:
+   review the diff, render only affected paths to the approved render map values, validate
+   syntax and permissions, sync files and parents while held, then run
+   `bb-release-switch resume hub|dispatcher`. Exit `6` with waiting commit means the
+   probe passed: run external identity, denial, queue, ownership and delivery checks on
+   restricted paths, then run `bb-release-switch commit hub|dispatcher`.
+2. **Commit:** `commit` rechecks the selected release, approval, drop-ins, renditions and
+   probe; marks the transition committed; removes the probe permit; stops temporary
+   services that were originally inactive; removes hold; starts only previously active
+   services and timers; verifies enabled and active states; and removes the transition
+   last. Keep external fences and clients closed through restoration, verify the active
+   role and queue yourself, then reopen ingress and restart clients manually.
+3. **Failed candidate and reject:** If the `TO` probe fails or the operator rejects it, run
+   `bb-release-switch reject hub|dispatcher`. It durably selects the recorded preapproved
+   `FROM` while held, cancels the permit, stops and drains `TO`, verifies `FROM` against
+   current trust and latest data, pauses `6` if `FROM` renditions must be rendered
+   (`resume` after rendering), then selects and tests `FROM`. If `FROM` cannot be verified
+   or fails, the transaction stays held with exit `4`; do not fall back to another build,
+   restore archived database/config/bearers or edit local intent. Commit the tested
+   `FROM`, or keep the external fence closed for independent recovery.
+4. **Rollback:** Rollback requires its own approval with mode `rollback`, the current
+   active release as `FROM`, and a distinct independently authorized compatible lower
+   release as `TO`; run `bb-release-switch rollback hub|dispatcher FROM TO`. It follows
+   the same render, test, resume and commit procedure and never lowers the high-water
+   mark. A Phase 1 or unapproved predecessor is refused; no archived state is restored.
+5. **Interruption:** After any crash or reboot, keep external fences and clients closed
+   and run `bb-release-switch resume hub|dispatcher`. Hold, transition, probe and
+   high-water files are durable; never delete or edit them, `/opt/bb/current`, units or
+   hold drop-ins by hand. Resume reconstructs preparing from hold and the actual `FROM`
+   when transition is missing, completes only the recorded selection, and never starts a
+   unit twice. A committed transition left after a crash only reapplies its recorded
+   restoration and cleanup after validating current, floor and approval. Continue with
+   `reject` or `commit` as the held state requires; an inconsistent state is refused with
+   exit `3` while remaining fenced.
+
+Switch exit codes: `0` completed or checked no-op; `2` bad arguments; `3` refused
+approval, compatibility, inventory, rendition or inconsistent state with no new change,
+while an already open hold/transition stays held; `4` I/O, unit or probe failure with the
+transaction held; `5` busy operations lock or active backup window; `6` held waiting for
+operator render, evidence or commit. Output is a fixed
+stage and code only; tool output and secrets are never shown.
