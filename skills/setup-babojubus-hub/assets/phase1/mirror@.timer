@@ -1,0 +1,10 @@
+# bb-mirror@.timer
+[Unit]
+Description=Periodic fetch for %i
+[Timer]
+OnCalendar=hourly
+Persistent=true
+RandomizedDelaySec=90
+Unit=bb-mirror@%i.service
+[Install]
+WantedBy=timers.target

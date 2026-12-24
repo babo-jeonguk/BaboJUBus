@@ -1,0 +1,219 @@
+name: Phase 1 disposable deployment
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: phase1-disposable
+  cancel-in-progress: false
+
+jobs:
+  disposable:
+    name: disposable
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out reviewed revision
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install reviewed project and system tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install .
+          sudo -n apt-get update
+          sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            age iptables nginx openssh-server
+
+      - name: Record tested revision and toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "tested_sha=$(git rev-parse HEAD)"
+          uname -srmo
+          python --version
+          /usr/bin/python3 --version
+          python - <<'PY'
+          import sqlite3
+          print(f"sqlite={sqlite3.sqlite_version}")
+          PY
+          ssh -V 2>&1 | head -n 1
+          /usr/sbin/sshd -V 2>&1 | head -n 1
+          nginx -v 2>&1 | head -n 1
+          age --version
+          systemctl --version | head -n 1
+
+      - name: Write redacted phase 1 result runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/phase1_runner.py" <<'PY'
+          import os
+          from pathlib import Path
+          import sys
+          import unittest
+
+          sys.path.insert(0, os.getcwd())
+          REQUIRED_DISPOSABLE_CASES = (
+              "test_hardened_identity_restarts_and_finishes_offline",
+              "test_tunnel_account_and_reconnect",
+              "test_mirror_timer_chroot_and_readonly",
+              "test_window_restores_only_previous_active_service",
+          )
+
+
+          def _tests_location(tb):
+              tests_root = (Path.cwd() / "tests").resolve()
+              cwd = Path.cwd().resolve()
+              location = None
+              while tb is not None:
+                  filename = Path(tb.tb_frame.f_code.co_filename)
+                  try:
+                      resolved = filename.resolve()
+                  except OSError:
+                      resolved = filename
+                  if resolved == tests_root or tests_root in resolved.parents:
+                      try:
+                          relative = resolved.relative_to(cwd)
+                      except ValueError:
+                          relative = resolved
+                      location = f"{relative.as_posix()}:{tb.tb_lineno}"
+                  tb = tb.tb_next
+              return location
+
+
+          class RedactedResult(unittest.TestResult):
+              def __init__(self):
+                  super().__init__()
+                  self.ran = set()
+                  self.passed = set()
+                  self.skipped_cases = set()
+
+              def _record(self, label, test, err=None):
+                  test_id = test.id()
+                  self.ran.add(test_id)
+                  fields = [label, test_id]
+                  if err is not None:
+                      fields.append(err[0].__name__)
+                      location = _tests_location(err[2])
+                      if location is not None:
+                          fields.append(location)
+                  print(" ".join(fields), flush=True)
+
+              def addSuccess(self, test):
+                  super().addSuccess(test)
+                  self.passed.add(test.id())
+                  self._record("PASS", test)
+
+              def addFailure(self, test, err):
+                  super().addFailure(test, err)
+                  self._record("FAIL", test, err)
+
+              def addError(self, test, err):
+                  super().addError(test, err)
+                  self._record("ERROR", test, err)
+
+              def addSkip(self, test, reason):
+                  super().addSkip(test, reason)
+                  self.skipped_cases.add(test.id())
+                  self._record("SKIP", test)
+
+              def addExpectedFailure(self, test, err):
+                  super().addExpectedFailure(test, err)
+                  self._record("EXPECTED_FAILURE", test, err)
+
+              def addUnexpectedSuccess(self, test):
+                  super().addUnexpectedSuccess(test)
+                  self._record("UNEXPECTED_SUCCESS", test)
+
+              def addSubTest(self, test, subtest, err):
+                  if err is not None:
+                      super().addSubTest(test, subtest, err)
+                      failure_base = getattr(test, "failureException", AssertionError)
+                      label = "FAIL" if issubclass(err[0], failure_base) else "ERROR"
+                      self._record(label, test, err)
+
+
+          arguments = sys.argv[1:]
+          if not arguments:
+              print("missing test targets", flush=True)
+              raise SystemExit(2)
+          suite = unittest.defaultTestLoader.loadTestsFromNames(arguments)
+          result = RedactedResult()
+          suite.run(result)
+          print(
+              f"tests_run={result.testsRun} failures={len(result.failures)} "
+              f"errors={len(result.errors)} skipped={len(result.skipped)}",
+              flush=True,
+          )
+          missing_cases = []
+          if any(argument.endswith(".Phase1DisposableTests") for argument in arguments):
+              missing_cases = [
+                  name for name in REQUIRED_DISPOSABLE_CASES
+                  if not any(
+                      test_id.endswith(f".Phase1DisposableTests.{name}")
+                      for test_id in result.passed
+                  )
+              ]
+          missing_targets = [
+              argument for argument in arguments
+              if not any(
+                  test_id == argument or test_id.startswith(f"{argument}.")
+                  for test_id in result.passed
+              )
+          ]
+          if missing_cases:
+              print("missing passed disposable cases: " + ", ".join(missing_cases), flush=True)
+          if missing_targets:
+              print("targets without passed tests: " + ", ".join(missing_targets), flush=True)
+          if (
+              result.testsRun == 0
+              or not result.wasSuccessful()
+              or result.expectedFailures
+              or result.skipped_cases
+              or missing_cases
+              or missing_targets
+          ):
+              raise SystemExit(1)
+          PY
+
+      - name: Run unprivileged phase 1 modules
+        shell: bash
+        env:
+          BB_PHASE1_DISPOSABLE: ""
+        run: |
+          set -euo pipefail
+          python -B "$RUNNER_TEMP/phase1_runner.py" \
+            tests.test_phase1_ingress \
+            tests.test_phase1_archive \
+            tests.test_phase1_migration \
+            tests.test_phase1_deployment.DisposableGuardTests \
+            tests.test_phase1_deployment.Phase1TunnelTests
+
+      - name: Run disposable phase 1 class as root
+        shell: bash
+        env:
+          BB_PHASE1_DISPOSABLE: required
+        run: |
+          set -euo pipefail
+          PYTHON="$(command -v python)"
+          sudo -n env \
+            BB_PHASE1_DISPOSABLE=required \
+            GITHUB_ACTIONS=true \
+            "RUNNER_ENVIRONMENT=$RUNNER_ENVIRONMENT" \
+            "PATH=$PATH" \
+            "PYTHONPATH=$PWD" \
+            "$PYTHON" -B "$RUNNER_TEMP/phase1_runner.py" \
+            tests.test_phase1_deployment.Phase1DisposableTests

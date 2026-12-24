@@ -19,7 +19,23 @@ Use the local ID for Dispatcher calls. The Hub assigns a stable, unique batch re
 
 An operator issues a single-use invitation. The node verifies the Hub over HTTPS and stores a credential bound to its configuration and identity. Rotation preserves ownership. Revocation cuts off node access but leaves accepted work in place.
 
-The Hub terminates TLS directly or trusts an explicitly configured, isolated ingress. Protect that upstream and the proxy as part of the Hub. See [connection and credential recovery](reference.md#hub).
+The Hub terminates TLS directly or trusts an explicitly configured, isolated ingress. The [hardened deployment profile](../skills/setup-babojubus-hub/references/deploy.md#hardened-deployment-profile) keeps one loopback backend, exposes only Worker and discovery routes publicly and keeps node routes on verified private HTTPS. Protect the upstream and the proxy as part of the Hub. See [connection and credential recovery](reference.md#hub).
+
+## Compromise impact
+
+Treat a compromised host or root differently from a stolen constrained identity. The table records what each loss exposes and what authority remains outside it. A compromised developer host also exposes its own personal push credentials; administer the Hub and mirror from a separate principal or device, not another file in that user's home.
+
+| Loss | Exposed or possible | Does not by itself confer |
+| --- | --- | --- |
+| Dispatcher OS or user | Local repositories and workspaces, credentials available to that user, approved or pending content, this node's queue and further sends; local compromise can change future approvals. | Other nodes' work, Hub shell, database or administration, mirror history or either recovery key. |
+| Tunnel key or node credential | Key alone: the permitted network path, including the TLS endpoint. Node credential alone: impersonation if the private path is also reachable. Both: that node's access, including accepted results. Revoke both. | Shell, filesystem, arbitrary server-side destinations, other owners or Worker OAuth. |
+| Running Hub service or Hub OS | Service: submitted plaintext, database and live key, operational metadata, configured delivery secrets and live TLS material; it can modify queue or Hub-local operator state and fabricate results or snapshots. OS root additionally controls proxy, SSH server and runtime or export. | Unsubmitted Dispatcher files, forwarded agents, repository write or production deployment keys, or offline recovery keys. No end-to-end encryption claim; a Worker bearer is exposed to trusted TLS termination while used. |
+| Public proxy | Worker bearer and content, discovery traffic; it can deny or alter Worker traffic and, when on the Hub host, reach the loopback listener. | Node credentials merely from legitimate Worker traffic, the Hub store key under the proxy UID or independent recovery material. The proxy, root and approved local users are in the trusted private perimeter. |
+| Worker or connected account | Assigned snapshots and results, prior content already received and current Worker authority. | Node or SSH authority or the local repository by virtue of BaboJUBus; independent connectors keep their own permissions. |
+| Source SFTP account | Designated source ciphertext, timestamps, sizes, hashes or sequence; it may copy all retained export objects in that jail. | Live database, key or config, plaintext, writes, shell, the other environment or mirror deletion. |
+| Mirror OS or archive copy | Mirror: both ciphertext streams, fetch keys and metadata; it can discard or replace local history and pretend to be current. One archive: that stream's ciphertext, size, timing and public integrity metadata; an old unwrapped Hub snapshot leaks structural metadata. | Recovery identities or plaintext from ciphertext alone, or the other environment's archive with the first identity. Independent offline media and receipts are needed against mirror destruction or malicious replacement. |
+| Repository write or build artifact | Planting unsafe future code or guides. | Automatic runtime update, keys, host login or archive access in this profile; root installs an independently selected build. Independent release verification is Phase 2 and not delivered here. |
+| Recovery operator or escrow | Hub age secret plus an archive opens wrapper, config and catalog, but still needs the matching live key for an authenticated Hub restore. Live key plus an unwrapped database exposes content. Dispatcher age secret plus an archive opens that configuration, not reusable routine credentials under the default inventory. | The other environment unless that custody is also lost. Separate holders and storage by generation and environment; total loss of required inputs makes recovery impossible. |
 
 ## Data boundaries
 

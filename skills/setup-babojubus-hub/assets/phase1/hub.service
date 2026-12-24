@@ -1,0 +1,38 @@
+[Unit]
+Description=BaboJUBus Hub
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=!/run/bb-window/fence
+[Service]
+Type=simple
+User=bb-hub
+Group=bb-hub
+UMask=0077
+WorkingDirectory=/var/lib/bb-hub
+StateDirectory=bb-hub
+StateDirectoryMode=0700
+ExecStart=/opt/bb/bin/babojubus --config /etc/bb/hub/config.json hub start
+Restart=on-failure
+RestartSec=5s
+KillMode=control-group
+TimeoutStopSec=45s
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ReadWritePaths=/var/lib/bb-hub
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LimitCORE=0
+UnsetEnvironment=SSH_AUTH_SOCK GIT_ASKPASS
+StandardOutput=null
+StandardError=null
+[Install]
+WantedBy=multi-user.target

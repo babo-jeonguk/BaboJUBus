@@ -1,0 +1,8 @@
+[Unit]
+Description=Backup enrolled Dispatcher settings
+[Timer]
+OnCalendar=*-*-* 03:45:00 UTC
+Persistent=true
+Unit=bb-capture@dispatcher.service
+[Install]
+WantedBy=timers.target

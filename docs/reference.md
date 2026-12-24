@@ -202,7 +202,7 @@ babojubus --config /absolute/private/remote.json remote connect < /absolute/priv
 
 If enrollment loses its response or the credential cannot be saved, inspect `hub nodes` and rotate or revoke. Never replay the invitation.
 
-For offline operations follow [hub backup](#prepare-and-back-up), [hub restore](#test-restore-and-reconciliation) or [hub migrate-standalone](#migrate-a-stopped-standalone-queue).
+For offline operations follow [hub backup](#prepare-and-back-up), [hub restore](#test-restore-and-reconciliation), [hub migrate-standalone](#migrate-a-stopped-standalone-queue) or [encrypted environment backups](../skills/setup-babojubus-hub/references/recovery.md#encrypted-environment-backups).
 
 ### `remote`
 
@@ -346,6 +346,8 @@ Inspect task states, progress, results, and notification delivery attempts. Like
 
 
 ## Backup, restore and standalone migration
+
+For a running Hub migrating to restricted service and ingress access, mirrored ciphertext backups and separate recovery keys, follow the [staged least-privilege migration guide](../skills/setup-babojubus-hub/references/phase1-migration.md).
 
 These local operator commands are deliberately offline. They verify protected records with the separately held Hub key, validate exact schemas, integrity and foreign keys before publication, and print redacted inventories. They do not start a sender, contact a remote host or overwrite an existing output.
 
