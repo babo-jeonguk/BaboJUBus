@@ -458,9 +458,11 @@ After offline install, write the root-owned render map for this release.
 in that release. Destinations are fixed commissioned host paths. `mode` is `0644`. The map
 lists one row per fixed destination, including every installed unit and every installed
 drop-in of each commissioned unit. Any other drop-in under a commissioned unit is refused.
-The map cannot be supplied by the bundle. Render changed host files only while held, using
-reviewed substitutions. Do not rewrite unchanged files. Do not accept a partial or drifted
-file.
+Every drop-in listed in the render map for a unit must also be loaded; a missing listed
+drop-in is refused like an extra one. The unit check runs before each start of the serving
+unit, including after `resume`. The map cannot be supplied by the bundle. Render changed
+host files only while held, using reviewed substitutions. Do not rewrite unchanged files.
+Do not accept a partial or drifted file.
 
 `/opt/bb/releases/<id>/receipt.json` records the installed tree and render map. Set
 `role` and `target` from the approved host profile before this block. It needs Bash. It
@@ -515,26 +517,73 @@ ordinary [Operator procedure](releases.md#operator-procedure).
    compatible successor or approved fallback `FALLBACK_ID`. Verify and install both
    offline, and build render maps and receipts for both. Do not change the running Phase 1
    launcher, helpers, units or drop-ins yet.
-2. **Close the fence and stop.** Keep the existing Phase 1 installation and its recorded
-   files unchanged. Close external N/W ingress and egress, outbound delivery, client
-   launches and established tunnels through reboot. Stop the serving unit and timers.
-   Confirm the operation lock is free and the Phase 1 `owned` and `fence` markers are
-   clear.
-3. **Save the Phase 1 installation.** Save the Phase 1 launcher, helpers, units,
-   drop-ins and their modes in a root-only directory. Set `phase1_save` to a root-only
-   directory such as `/etc/bb/release/phase1-save` and copy the present files with their
-   paths preserved:
+2. **Save the Phase 1 installation while it is still running.** Keep the existing Phase 1
+   installation and its recorded files unchanged. Set `phase1_save` to a fresh root-only
+   path such as `/etc/bb/release/phase1-save-<baseline-id>` that must not exist yet,
+   `render_map` to `/etc/bb/release/renders/<baseline-id>.json`, and `commissioned_units`
+   to the approved host profile `units` list as space-separated names. Save before
+   stopping the units, because the saved active state must record what was running while
+   Phase 1 was still serving. The blocks use `sysroot` (default `/`) as the root prefix
+   and `trusted_python` from verifier setup. Record and save every render-map destination,
+   launcher and helper that exists, with its owner and mode, and record the active state
+   and printed enabled state of each commissioned unit:
 
-   ```sh
-   phase1_save=/etc/bb/release/phase1-save
-   install -d -m 0700 -o root -g root "$phase1_save"
-   for path in /opt/bb/bin/babojubus /usr/local/libexec/bb/archive.py /usr/local/libexec/bb/window; do
-     if [ -e "$path" ] || [ -L "$path" ]; then
-       cp -a --parents -- "$path" "$phase1_save/"
-     fi
+   ```bash
+   set -euo pipefail
+   sysroot="${sysroot:-/}"
+   phase1_save="${phase1_save:?set phase1_save to a fresh directory}"
+   render_map="${render_map:?set render_map to the baseline render map}"
+   : "${commissioned_units:?set commissioned_units from the approved host profile}"
+   trusted_python="${trusted_python:-/usr/bin/python3}"
+   if [ -e "$phase1_save" ] || [ -L "$phase1_save" ]; then
+     echo "phase1 save directory already exists" >&2
+     exit 1
+   fi
+   install -d -m 0700 "$phase1_save"
+   install -d -m 0700 "$phase1_save/files"
+   "$trusted_python" - "$sysroot" "$render_map" > "$phase1_save/paths.tsv" <<'PY'
+   import json
+   import os
+   import sys
+
+   sysroot = sys.argv[1].rstrip("/")
+   with open(sys.argv[2], encoding="utf-8") as handle:
+       destinations = {row["dest"] for row in json.load(handle)}
+   destinations.update({
+       "/opt/bb/bin/babojubus",
+       "/usr/local/libexec/bb/archive.py",
+       "/usr/local/libexec/bb/window",
+       "/opt/bb/current",
+       "/etc/bb/release/host.json",
+       "/var/lib/bb-release/high-water",
+   })
+   for dest in sorted(destinations):
+       target = sysroot + dest
+       if os.path.islink(target):
+           kind = "link"
+       elif os.path.exists(target):
+           kind = "file"
+       else:
+           kind = "missing"
+       print(f"{kind}\t{dest}")
+   PY
+   while IFS=$'\t' read -r kind dest; do
+     [ "$kind" = missing ] && continue
+     install -d -m 0700 "$phase1_save/files$(dirname "$dest")"
+     cp -a -- "$sysroot$dest" "$phase1_save/files$dest"
+   done < "$phase1_save/paths.tsv"
+   : > "$phase1_save/units.tsv"
+   for unit in $commissioned_units; do
+     if systemctl is-active --quiet "$unit"; then unit_active=active; else unit_active=inactive; fi
+     unit_enabled="$(systemctl is-enabled "$unit" 2>/dev/null || true)"
+     printf '%s\t%s\t%s\n' "$unit" "$unit_active" "$unit_enabled" >> "$phase1_save/units.tsv"
    done
-   cp -a --parents -- /etc/systemd/system/bb-* "$phase1_save/"
    ```
+
+3. **Close the fence and stop.** Close external N/W ingress and egress, outbound delivery,
+   client launches and established tunnels through reboot. Stop the serving unit and
+   timers. Confirm the operation lock is free and the Phase 1 `owned` and `fence` markers
+   are clear.
 
 4. **Create `/opt/bb/current`.** Create it as a root-owned symlink to the baseline release
    directory and sync its parent:
@@ -554,48 +603,92 @@ ordinary [Operator procedure](releases.md#operator-procedure).
    `/var/lib/bb-release/high-water` as root-owned `0600`:
    `{"v":1,"role":"<role>","max":"<baseline-id>"}`. Do not create `hold` or `transition`;
    no `approval.json` is used until a later switch between releases.
-7. **Load and check.** Run `systemctl daemon-reload`, start the serving unit and the
-   approved timers, and run the role check. On the Hub, `hub status` must report
-   `ready: true` with the expected origin and Hub ID. On the Dispatcher, `remote status`
-   must report `server_confirmed: true` with the expected N, Hub ID and node ID. Confirm
-   the stable launcher and helper links resolve to the baseline.
-8. **First exchange and reopen.** Reopen the approved routes. On a Dispatcher, run
-   `remote maintain` on the Dispatcher and confirm `remote credential-health` on the
-   Dispatcher shows a managed lease instead of `NODE_LEGACY` and the generation advanced
-   once. On the Hub, let the first eligible node exchange complete and check the Hub with
-   `hub credential-health` on the Hub. A Dispatcher must not use `bb-release-switch begin`
-   until its first managed exchange has finished, because its probe refuses
-   `NODE_LEGACY`. The Hub probe requires only `ready: true`, so the Hub may use `begin`
-   after this check while node exchanges finish later in the migration order.
+7. **Start only the serving unit and check.** Run `systemctl daemon-reload` and start only
+   the serving unit (`bb-hub.service` on the Hub; `bb-tunnel.service` on a Dispatcher
+   when commissioned). Do not start timers yet. Run the role check: on the Hub,
+   `hub status` must report `ready: true` with the expected origin and Hub ID; on the
+   Dispatcher, `remote status` must report `server_confirmed: true` with the expected N,
+   Hub ID and node ID. Confirm the stable launcher and helper links resolve to the
+   baseline. Confirm the compatible second release `FALLBACK_ID` is installed and
+   verified with its receipt and render map present.
 
-If installation or the role check fails before any managed exchange, stop and fence the
-baseline, remove the baseline state, restore the saved Phase 1 files, and reopen only the
-Phase 1 path. With `$phase1_save` still set, remove `/opt/bb/current`, the stable links
-(`/opt/bb/bin/babojubus`, `/usr/local/libexec/bb/archive.py`,
-`/usr/local/libexec/bb/window`), every installed hold drop-in
-`10-bb-release-hold.conf`, and `/var/lib/bb-release/high-water`; remove any baseline unit
-or other drop-in not present in `$phase1_save`; then restore the launcher, helpers, units
-and drop-ins from `$phase1_save` with their modes:
+   The next step is the point of no return: once a managed exchange happens, Phase 1 is
+   never an accepted fallback. On a Dispatcher, run `remote maintain` on the Dispatcher
+   over the restricted private path before enabling timers or reopening general routes.
+   Check the result and confirm `remote credential-health` on the Dispatcher shows a
+   managed lease instead of `NODE_LEGACY` and the generation advanced once.
 
-```sh
-rm -f /opt/bb/current /opt/bb/bin/babojubus /usr/local/libexec/bb/archive.py /usr/local/libexec/bb/window
-rm -f /var/lib/bb-release/high-water
-find /etc/systemd/system -maxdepth 2 -name 10-bb-release-hold.conf -delete
-install -d -m 0755 -o root -g root /opt/bb/bin /usr/local/libexec/bb
-for path in /opt/bb/bin/babojubus /usr/local/libexec/bb/archive.py /usr/local/libexec/bb/window; do
-  if [ -e "$phase1_save$path" ] || [ -L "$phase1_save$path" ]; then
-    cp -a -- "$phase1_save$path" "$path"
+8. **Enable timers, then reopen routes and clients.** After the Dispatcher's first
+   `remote maintain` succeeds, or after the Hub role check and release confirmation on
+   the Hub, enable and start the approved timers on that host:
+
+   ```sh
+   systemctl enable --now bb-hub-window.timer bb-expiry@hub.timer
+   ```
+
+   Use `systemctl enable --now bb-capture@dispatcher.timer bb-expiry@dispatcher.timer`
+   on a Dispatcher. Then reopen the approved routes and clients. On the Hub, node
+   exchanges happen when Dispatchers connect and run `remote maintain`, so the Hub
+   reaches the point of no return when the first Dispatcher runs `remote maintain`.
+   Check the Hub with `hub credential-health` on the Hub after that exchange.
+
+If installation, a role check, or a Dispatcher first exchange fails before any managed
+exchange, stop and fence the baseline, run the return block below, verify the restored
+Phase 1 role check, and reopen only the Phase 1 path. The return block stops only active
+commissioned units, disables every commissioned unit while the baseline files are still
+present (ignoring unknown units), restores the saved files and their modes, removes
+destinations that did not exist and hold drop-ins, reloads systemd, enables only units
+whose recorded state is exactly `enabled`, reloads changed SSH or nginx services after
+their syntax checks, and starts only the units that were active:
+
+```bash
+set -euo pipefail
+sysroot="${sysroot:-/}"
+phase1_save="${phase1_save:?set phase1_save to the saved directory}"
+while IFS=$'\t' read -r unit old_active old_enabled; do
+  if systemctl is-active --quiet "$unit"; then
+    systemctl stop "$unit"
   fi
-done
-cp -a -- "$phase1_save/etc/systemd/system/." /etc/systemd/system/
+done < "$phase1_save/units.tsv"
+while IFS=$'\t' read -r unit old_active old_enabled; do
+  systemctl disable "$unit" 2>/dev/null || true
+done < "$phase1_save/units.tsv"
+while IFS=$'\t' read -r kind dest; do
+  if [ "$kind" = missing ]; then
+    rm -f -- "$sysroot$dest"
+  else
+    mkdir -p -- "$(dirname "$sysroot$dest")"
+    rm -f -- "$sysroot$dest"
+    cp -a -- "$phase1_save/files$dest" "$sysroot$dest"
+  fi
+done < "$phase1_save/paths.tsv"
+if [ -d "$sysroot/etc/systemd/system" ]; then
+  find "$sysroot/etc/systemd/system" -maxdepth 2 -name 10-bb-release-hold.conf -delete
+fi
 systemctl daemon-reload
+while IFS=$'\t' read -r unit old_active old_enabled; do
+  if [ "$old_enabled" = enabled ]; then
+    systemctl enable "$unit"
+  fi
+done < "$phase1_save/units.tsv"
+if awk -F '\t' '$2 ~ /^\/etc\/ssh\// { found=1 } END { exit !found }' "$phase1_save/paths.tsv"; then
+  sshd -t
+  systemctl reload ssh.service
+fi
+if awk -F '\t' '$2 ~ /^\/etc\/nginx\// { found=1 } END { exit !found }' "$phase1_save/paths.tsv"; then
+  nginx -t
+  systemctl reload nginx.service
+fi
+while IFS=$'\t' read -r unit old_active old_enabled; do
+  if [ "$old_active" = active ]; then
+    systemctl start "$unit"
+  fi
+done < "$phase1_save/units.tsv"
 ```
 
-Start only the restored Phase 1 service and timers, verify the Phase 1 role check, and
-reopen only the Phase 1 path. This return is allowed only before the first managed
-exchange. Once any managed exchange has happened, a Phase 1 build is never an accepted
-fallback. Then the ordinary `begin` procedure applies to later switches with the approved
-releases.
+This return is allowed only before the first managed exchange. Once any managed exchange
+has happened, a Phase 1 build is never an accepted fallback. Then the ordinary `begin`
+procedure applies to later switches with the approved releases.
 
 ## Operator procedure
 
@@ -641,9 +734,12 @@ before creating the hold, at every continuation and before commit:
 ```
 
 A revoked or otherwise untrusted signer keeps the transaction held and refuses selection
-or commit with exit `3` and `stage=verifier result=refused`. Old eligibility does not authorize activation. If a release is re-signed with
-a new key, its `SHA256SUMS.sig` changes inside the bundle; write the receipt again as
-described under [Signer rotation and loss](releases.md#signer-rotation-and-loss).
+or commit with exit `3` and `stage=verifier result=refused`. `--recheck` checks only the
+current signer policy for the exact manifest of an installed release; the full
+verification, the receipt and the installed tree digest cover the contents, and
+`--recheck` never replaces them. Old eligibility does not authorize activation. If a
+release is re-signed with a new key, its `SHA256SUMS.sig` changes inside the bundle; write
+the receipt again as described under [Signer rotation and loss](releases.md#signer-rotation-and-loss).
 
 On a Dispatcher, the switch probe accepts only a confirmed managed lease with generation
 and expiry. It refuses an unmanaged (`NODE_LEGACY`) credential. Finish the first managed

@@ -16,6 +16,7 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
+import textwrap
 import types
 import unittest
 import zipfile
@@ -777,6 +778,373 @@ class ReleaseApprovalTests(unittest.TestCase):
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertIsNone(re.search(r"(?m)^[0-9a-f]{64}$", result.stdout))
+
+    def test_first_managed_installation_save_and_return_guides(self):
+        guide = (
+            REPO_ROOT / "skills/setup-babojubus-hub/references/releases.md"
+        ).read_text(encoding="utf-8")
+        blocks = [
+            textwrap.dedent(block)
+            for block in re.findall(
+                r"^[ \t]*```bash\n(.*?)\n[ \t]*```[ \t]*$", guide, re.DOTALL | re.M,
+            )
+        ]
+        save_block, = [
+            block for block in blocks
+            if '"$sysroot$dest" "$phase1_save/files$dest"' in block
+        ]
+        return_block, = [block for block in blocks if "systemctl reload ssh.service" in block]
+
+        case = Path(tempfile.mkdtemp(dir=self.root, prefix="first-install-"))
+        root = case / "root"
+        root.mkdir(mode=0o700)
+        render_id = "42-" + "b" * 64
+        render_map = root / "etc/bb/release/renders" / f"{render_id}.json"
+        render_map.parent.mkdir(parents=True)
+        render_destinations = [
+            "/etc/systemd/system/bb-hub.service",
+            "/etc/systemd/system/bb-capture@hub.service.d/override.conf",
+            "/etc/ssh/bb-export.conf",
+            "/etc/nginx/conf.d/bb.conf",
+            "/etc/systemd/system/bb-expiry@.service",
+        ]
+        render_map.write_text(
+            json.dumps([
+                {
+                    "source": "kit/kit/example",
+                    "source_sha256": "a" * 64,
+                    "dest": dest,
+                    "rendered_sha256": "b" * 64,
+                    "mode": "0644",
+                }
+                for dest in render_destinations
+            ]),
+            encoding="ascii",
+        )
+        old_files = {
+            "/etc/systemd/system/bb-hub.service": (b"old hub unit\n", 0o640),
+            "/etc/systemd/system/bb-capture@hub.service.d/override.conf": (b"old drop-in\n", 0o600),
+            "/etc/ssh/bb-export.conf": (b"old ssh config\n", 0o600),
+            "/opt/bb/bin/babojubus": (b"#!/bin/sh\n", 0o750),
+            "/usr/local/libexec/bb/archive.py": (b"old archive\n", 0o755),
+        }
+        for dest, (content, mode) in old_files.items():
+            path = root / dest.lstrip("/")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+            path.chmod(mode)
+
+        bin_dir = case / "bin"
+        bin_dir.mkdir()
+        state_dir = case / "systemctl-state"
+        (state_dir / "active").mkdir(parents=True)
+        (state_dir / "enabled").mkdir(parents=True)
+        calls = case / "calls.log"
+        systemctl = bin_dir / "systemctl"
+        systemctl_script = (
+            "#!/bin/sh\n"
+            "printf 'systemctl %s\\n' \"$*\" >> \"$CALLS_LOG\"\n"
+            "cmd=$1\n"
+            "shift\n"
+            "unit=\"\"\n"
+            "for arg in \"$@\"; do case \"$arg\" in -*) ;; *) unit=\"$arg\";; esac; done\n"
+            "active_file=\"$SYSTEMCTL_STATE/active/$unit\"\n"
+            "enabled_file=\"$SYSTEMCTL_STATE/enabled/$unit\"\n"
+            "known=0\n"
+            "if [ -e \"$active_file\" ] || [ -e \"$enabled_file\" ]; then known=1; fi\n"
+            "case \"$cmd\" in\n"
+            "  is-active)\n"
+            "    if [ \"$known\" = 1 ] && [ \"$(cat \"$active_file\" 2>/dev/null)\" = active ]; then exit 0; fi\n"
+            "    exit 3 ;;\n"
+            "  is-enabled)\n"
+            "    if [ \"$known\" = 1 ]; then\n"
+            "      state=\"$(cat \"$enabled_file\" 2>/dev/null || true)\"\n"
+            "      [ -n \"$state\" ] || state=disabled\n"
+            "      printf '%s\\n' \"$state\"\n"
+            "      if [ \"$state\" = enabled ] || [ \"$state\" = static ]; then exit 0; fi\n"
+            "      exit 1\n"
+            "    fi\n"
+            "    printf 'not-found\\n'\n"
+            "    exit 1 ;;\n"
+            "  stop)\n"
+            "    [ \"$known\" = 1 ] || exit 1\n"
+            "    printf 'inactive\\n' > \"$active_file\" ;;\n"
+            "  start)\n"
+            "    [ \"$known\" = 1 ] || exit 1\n"
+            "    printf 'active\\n' > \"$active_file\" ;;\n"
+            "  enable)\n"
+            "    [ \"$known\" = 1 ] || exit 1\n"
+            "    printf 'enabled\\n' > \"$enabled_file\" ;;\n"
+            "  disable)\n"
+            "    [ \"$known\" = 1 ] || exit 1\n"
+            "    if [ \"$(cat \"$enabled_file\" 2>/dev/null)\" = static ]; then exit 1; fi\n"
+            "    printf 'disabled\\n' > \"$enabled_file\" ;;\n"
+            "  daemon-reload|reload) exit 0 ;;\n"
+            "  *) exit 2 ;;\n"
+            "esac\n"
+        )
+        systemctl.write_text(systemctl_script, encoding="ascii")
+        systemctl.chmod(0o755)
+        for name in ("sshd", "nginx"):
+            script = bin_dir / name
+            script.write_text(
+                f"#!/bin/sh\nprintf '{name} %s\\n' \"$*\" >> \"$CALLS_LOG\"\n",
+                encoding="ascii",
+            )
+            script.chmod(0o755)
+        old_units = {
+            "bb-hub.service": ("active", "enabled"),
+            "bb-hub-window.timer": ("active", "enabled"),
+            "bb-expiry@hub.service": ("inactive", "static"),
+            "bb-expiry@hub.timer": ("inactive", "disabled"),
+            "bb-capture@hub.service": ("inactive", "disabled"),
+        }
+        for unit, (active, enabled) in old_units.items():
+            (state_dir / "active" / unit).write_text(active + "\n", encoding="ascii")
+            (state_dir / "enabled" / unit).write_text(enabled + "\n", encoding="ascii")
+        save_dir = case / "phase1-save"
+        env = {
+            **os.environ,
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "CALLS_LOG": str(calls),
+            "SYSTEMCTL_STATE": str(state_dir),
+            "sysroot": str(root),
+            "phase1_save": str(save_dir),
+            "render_map": str(render_map),
+            "commissioned_units": " ".join(old_units),
+            "trusted_python": sys.executable,
+        }
+        saved = subprocess.run(
+            ["bash", "-c", save_block], env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(saved.returncode, 0, saved.stderr)
+        self.assertTrue(save_dir.is_dir())
+        paths = (save_dir / "paths.tsv").read_text(encoding="utf-8")
+        self.assertIn("missing\t/etc/nginx/conf.d/bb.conf", paths)
+        self.assertIn("file\t/etc/ssh/bb-export.conf", paths)
+        units = (save_dir / "units.tsv").read_text(encoding="utf-8")
+        self.assertIn("bb-hub.service\tactive\tenabled", units)
+        self.assertIn("bb-hub-window.timer\tactive\tenabled", units)
+        self.assertIn("bb-expiry@hub.service\tinactive\tstatic", units)
+        self.assertIn("bb-expiry@hub.timer\tinactive\tdisabled", units)
+
+        existing = subprocess.run(
+            ["bash", "-c", save_block], env=env, capture_output=True, text=True,
+        )
+        self.assertNotEqual(existing.returncode, 0)
+        self.assertIn("already exists", existing.stderr)
+
+        for unit, (active, _enabled) in old_units.items():
+            if active == "active":
+                stopped = subprocess.run(
+                    ["systemctl", "stop", unit], env=env, capture_output=True, text=True,
+                )
+                self.assertEqual(stopped.returncode, 0, stopped.stderr)
+                self.assertEqual(
+                    (state_dir / "active" / unit).read_text(encoding="ascii").strip(),
+                    "inactive",
+                )
+
+        for dest in render_destinations:
+            path = root / dest.lstrip("/")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(f"baseline {dest}\n".encode("ascii"))
+            path.chmod(0o644)
+        current = root / "opt/bb/current"
+        current.symlink_to("releases/" + render_id)
+        for dest in (
+            "/opt/bb/bin/babojubus",
+            "/usr/local/libexec/bb/archive.py",
+            "/usr/local/libexec/bb/window",
+        ):
+            path = root / dest.lstrip("/")
+            path.unlink(missing_ok=True)
+            path.symlink_to("/opt/bb/current" + dest)
+        hold_dropin = root / "etc/systemd/system/bb-hub.service.d/10-bb-release-hold.conf"
+        hold_dropin.parent.mkdir(parents=True, exist_ok=True)
+        hold_dropin.write_bytes(b"[Unit]\nConditionPathExists=!/var/lib/bb-release/hold\n")
+        hold_dropin.chmod(0o644)
+        (root / "etc/bb/release/host.json").write_text("{}\n", encoding="ascii")
+        high_water = root / "var/lib/bb-release/high-water"
+        high_water.parent.mkdir(parents=True)
+        high_water.write_text("{\"v\":1}\n", encoding="ascii")
+        baseline_units = {
+            "bb-hub.service": ("active", "enabled"),
+            "bb-hub-window.timer": ("inactive", "disabled"),
+            "bb-expiry@hub.service": ("active", "static"),
+            "bb-expiry@hub.timer": ("active", "enabled"),
+            "bb-capture@hub.service": ("active", "enabled"),
+        }
+        for unit, (active, enabled) in baseline_units.items():
+            (state_dir / "active" / unit).write_text(active + "\n", encoding="ascii")
+            (state_dir / "enabled" / unit).write_text(enabled + "\n", encoding="ascii")
+        calls.write_text("", encoding="ascii")
+
+        returned = subprocess.run(
+            ["bash", "-c", return_block], env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(returned.returncode, 0, returned.stderr)
+        for dest, (content, mode) in old_files.items():
+            path = root / dest.lstrip("/")
+            self.assertFalse(path.is_symlink(), dest)
+            self.assertEqual(path.read_bytes(), content, dest)
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), mode, dest)
+        for dest in (
+            "/etc/nginx/conf.d/bb.conf",
+            "/etc/systemd/system/bb-expiry@.service",
+            "/usr/local/libexec/bb/window",
+            "/opt/bb/current",
+            "/etc/bb/release/host.json",
+            "/var/lib/bb-release/high-water",
+        ):
+            path = root / dest.lstrip("/")
+            self.assertFalse(path.exists() or path.is_symlink(), dest)
+        self.assertFalse(hold_dropin.exists())
+        for unit, (active, enabled) in old_units.items():
+            self.assertEqual(
+                (state_dir / "active" / unit).read_text(encoding="ascii").strip(), active, unit,
+            )
+            self.assertEqual(
+                (state_dir / "enabled" / unit).read_text(encoding="ascii").strip(), enabled, unit,
+            )
+        recorded = calls.read_text(encoding="ascii").splitlines()
+        for expected in (
+            "systemctl daemon-reload",
+            "sshd -t",
+            "nginx -t",
+            "systemctl reload ssh.service",
+            "systemctl reload nginx.service",
+            "systemctl disable bb-expiry@hub.timer",
+            "systemctl disable bb-expiry@hub.service",
+            "systemctl enable bb-hub-window.timer",
+            "systemctl start bb-hub.service",
+            "systemctl start bb-hub-window.timer",
+        ):
+            self.assertIn(expected, recorded)
+        self.assertEqual(
+            [line for line in recorded if line.startswith("systemctl start ")],
+            ["systemctl start bb-hub.service", "systemctl start bb-hub-window.timer"],
+        )
+        self.assertEqual(
+            [line for line in recorded if line.startswith("systemctl enable ")],
+            ["systemctl enable bb-hub.service", "systemctl enable bb-hub-window.timer"],
+        )
+        stops = [i for i, line in enumerate(recorded) if line.startswith("systemctl stop ")]
+        disables = [i for i, line in enumerate(recorded) if line.startswith("systemctl disable ")]
+        enables = [i for i, line in enumerate(recorded) if line.startswith("systemctl enable ")]
+        starts = [i for i, line in enumerate(recorded) if line.startswith("systemctl start ")]
+        daemon = recorded.index("systemctl daemon-reload")
+        reloads = [
+            i for i, line in enumerate(recorded)
+            if line in ("sshd -t", "nginx -t", "systemctl reload ssh.service", "systemctl reload nginx.service")
+        ]
+        self.assertLess(max(stops), min(disables))
+        self.assertLess(max(disables), daemon)
+        self.assertLess(daemon, min(enables))
+        self.assertLess(max(enables), min(reloads))
+        self.assertLess(max(reloads), min(starts))
+
+        with self.subTest(case="return after failure right after step 4"):
+            fail_case = Path(tempfile.mkdtemp(dir=self.root, prefix="first-install-early-"))
+            fail_root = fail_case / "root"
+            fail_root.mkdir(mode=0o700)
+            fail_render_map = fail_root / "etc/bb/release/renders" / f"{render_id}.json"
+            fail_render_map.parent.mkdir(parents=True)
+            fail_render_map.write_text(
+                json.dumps([{
+                    "source": "kit/kit/example",
+                    "source_sha256": "a" * 64,
+                    "dest": "/etc/systemd/system/bb-hub.service",
+                    "rendered_sha256": "b" * 64,
+                    "mode": "0644",
+                }]),
+                encoding="ascii",
+            )
+            fail_unit = fail_root / "etc/systemd/system/bb-hub.service"
+            fail_unit.parent.mkdir(parents=True)
+            fail_unit.write_bytes(b"phase1 hub unit\n")
+            fail_unit.chmod(0o640)
+            fail_launcher = fail_root / "opt/bb/bin/babojubus"
+            fail_launcher.parent.mkdir(parents=True)
+            fail_launcher.write_bytes(b"#!/bin/sh\n")
+            fail_launcher.chmod(0o750)
+            fail_bin = fail_case / "bin"
+            fail_bin.mkdir()
+            fail_systemctl = fail_bin / "systemctl"
+            fail_systemctl.write_text(systemctl_script, encoding="ascii")
+            fail_systemctl.chmod(0o755)
+            fail_state = fail_case / "state"
+            (fail_state / "active").mkdir(parents=True)
+            (fail_state / "enabled").mkdir(parents=True)
+            fail_calls = fail_case / "calls.log"
+            known = {
+                "bb-hub.service": ("active", "enabled"),
+                "bb-hub-window.timer": ("active", "enabled"),
+            }
+            for unit, (active, enabled) in known.items():
+                (fail_state / "active" / unit).write_text(active + "\n", encoding="ascii")
+                (fail_state / "enabled" / unit).write_text(enabled + "\n", encoding="ascii")
+            fail_save = fail_case / "save"
+            fail_env = {
+                **env,
+                "PATH": f"{fail_bin}:{os.environ['PATH']}",
+                "CALLS_LOG": str(fail_calls),
+                "SYSTEMCTL_STATE": str(fail_state),
+                "sysroot": str(fail_root),
+                "phase1_save": str(fail_save),
+                "render_map": str(fail_render_map),
+                "commissioned_units": "bb-hub.service bb-hub-window.timer bb-unknown.service",
+            }
+            saved_early = subprocess.run(
+                ["bash", "-c", save_block], env=fail_env, capture_output=True, text=True,
+            )
+            self.assertEqual(saved_early.returncode, 0, saved_early.stderr)
+            self.assertIn(
+                "bb-unknown.service\tinactive\tnot-found",
+                (fail_save / "units.tsv").read_text(encoding="utf-8"),
+            )
+            for unit in known:
+                stopped = subprocess.run(
+                    ["systemctl", "stop", unit], env=fail_env,
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(stopped.returncode, 0, stopped.stderr)
+            (fail_root / "opt/bb/current").symlink_to("releases/" + render_id)
+            for command in (
+                ["systemctl", "stop", "bb-unknown.service"],
+                ["systemctl", "disable", "bb-unknown.service"],
+                ["systemctl", "enable", "bb-unknown.service"],
+            ):
+                consumed = subprocess.run(
+                    command, env=fail_env, capture_output=True, text=True,
+                )
+                self.assertNotEqual(consumed.returncode, 0)
+            fail_calls.write_text("", encoding="ascii")
+            returned_early = subprocess.run(
+                ["bash", "-c", return_block], env=fail_env, capture_output=True, text=True,
+            )
+            self.assertEqual(returned_early.returncode, 0, returned_early.stderr)
+            self.assertEqual(fail_unit.read_bytes(), b"phase1 hub unit\n")
+            self.assertEqual(stat.S_IMODE(fail_unit.stat().st_mode), 0o640)
+            self.assertEqual(fail_launcher.read_bytes(), b"#!/bin/sh\n")
+            self.assertEqual(stat.S_IMODE(fail_launcher.stat().st_mode), 0o750)
+            self.assertFalse((fail_root / "opt/bb/current").exists())
+            for unit, (active, enabled) in known.items():
+                self.assertEqual(
+                    (fail_state / "active" / unit).read_text(encoding="ascii").strip(), active,
+                )
+                self.assertEqual(
+                    (fail_state / "enabled" / unit).read_text(encoding="ascii").strip(), enabled,
+                )
+            early_calls = fail_calls.read_text(encoding="ascii").splitlines()
+            self.assertNotIn("systemctl stop bb-unknown.service", early_calls)
+            self.assertNotIn("systemctl enable bb-unknown.service", early_calls)
+            self.assertNotIn("systemctl start bb-unknown.service", early_calls)
+            self.assertIn("systemctl disable bb-unknown.service", early_calls)
+            self.assertEqual(
+                [line for line in early_calls if line.startswith("systemctl start ")],
+                ["systemctl start bb-hub.service", "systemctl start bb-hub-window.timer"],
+            )
 
     def test_kit_paths_required_by_verifier_exist_in_repository(self):
         for role, paths in VERIFY.KIT.items():
