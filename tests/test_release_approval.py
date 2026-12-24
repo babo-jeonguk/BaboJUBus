@@ -800,6 +800,11 @@ class ReleaseApprovalTests(unittest.TestCase):
         step3_block, = [
             block for block in blocks
             if "for pass in timer other" in block
+            and "is queued or running" in block
+        ]
+        step4_block, = [
+            block for block in blocks
+            if 'ln -sfn -- "releases/<baseline-id>" /opt/bb/.current-first' in block
         ]
         step8_hub_block, = [
             block for block in blocks
@@ -873,6 +878,14 @@ class ReleaseApprovalTests(unittest.TestCase):
             "enabled_file=\"$SYSTEMCTL_STATE/enabled/$unit\"\n"
             "known=0\n"
             "if [ -e \"$active_file\" ] || [ -e \"$enabled_file\" ]; then known=1; fi\n"
+            "if [ -n \"${SYSTEMCTL_UNIT_ROOT:-}\" ]; then\n"
+            "  if [ -e \"$SYSTEMCTL_UNIT_ROOT/etc/systemd/system/$unit\" ]; then known=1; else known=0; fi\n"
+            "fi\n"
+            "if [ \"$cmd\" = show ] && [ -n \"${SYSTEMCTL_FAIL_PROPERTY:-}\" ]; then\n"
+            "  case \" $* \" in\n"
+            "    *\" -p $SYSTEMCTL_FAIL_PROPERTY --value \"*) exit 7 ;;\n"
+            "  esac\n"
+            "fi\n"
             "case \"$cmd\" in\n"
             "  show)\n"
             "    case \" $* \" in\n"
@@ -880,7 +893,17 @@ class ReleaseApprovalTests(unittest.TestCase):
             "        if [ \"$known\" = 1 ]; then printf 'loaded\\n'; else printf 'not-found\\n'; fi\n"
             "        exit 0 ;;\n"
             "      *' -p ActiveState --value '*)\n"
-            "        cat \"$active_file\" 2>/dev/null || printf 'inactive\\n'; exit 0 ;;\n"
+            "        if [ -n \"${SYSTEMCTL_FLIP_ACTIVE_UNIT:-}\" ] && [ \"$unit\" = \"$SYSTEMCTL_FLIP_ACTIVE_UNIT\" ]; then\n"
+            "          if [ -e \"$SYSTEMCTL_STATE/flipped-$unit\" ]; then\n"
+            "            printf 'activating\\n'\n"
+            "          else\n"
+            "            : > \"$SYSTEMCTL_STATE/flipped-$unit\"\n"
+            "            cat \"$active_file\" 2>/dev/null || printf 'inactive\\n'\n"
+            "          fi\n"
+            "        else\n"
+            "          cat \"$active_file\" 2>/dev/null || printf 'inactive\\n'\n"
+            "        fi\n"
+            "        exit 0 ;;\n"
             "      *' -p UnitFileState --value '*)\n"
             "        cat \"$enabled_file\" 2>/dev/null || printf '\\n'; exit 0 ;;\n"
             "      *' -p Job --value '*)\n"
@@ -937,6 +960,7 @@ class ReleaseApprovalTests(unittest.TestCase):
             "    printf 'enabled\\n' > \"$enabled_file\" ;;\n"
             "  disable)\n"
             "    [ \"$known\" = 1 ] || exit 1\n"
+            "    if [ \"${SYSTEMCTL_FAIL_DISABLE_UNIT:-}\" = \"$unit\" ]; then exit 8; fi\n"
             "    if [ \"$(cat \"$enabled_file\" 2>/dev/null)\" = static ]; then exit 1; fi\n"
             "    printf 'disabled\\n' > \"$enabled_file\" ;;\n"
             "  daemon-reload|reload) exit 0 ;;\n"
@@ -1099,11 +1123,15 @@ class ReleaseApprovalTests(unittest.TestCase):
             "bb-hub-window.timer": ("inactive", "disabled"),
             "bb-expiry@hub.service": ("active", "static"),
             "bb-expiry@hub.timer": ("active", "enabled"),
-            "bb-capture@hub.service": ("activating", "enabled"),
+            "bb-capture@hub.service": ("inactive", "disabled"),
         }
         for unit, (active, enabled) in baseline_units.items():
             (state_dir / "active" / unit).write_text(active + "\n", encoding="ascii")
             (state_dir / "enabled" / unit).write_text(enabled + "\n", encoding="ascii")
+        baseline_stopped = subprocess.run(
+            ["bash", str(stop_file)], env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(baseline_stopped.returncode, 0, baseline_stopped.stderr)
         calls.write_text("", encoding="ascii")
 
         return_file = case / "first-return.sh"
@@ -1159,14 +1187,17 @@ class ReleaseApprovalTests(unittest.TestCase):
             "nginx -t",
             "systemctl reload ssh.service",
             "systemctl reload nginx.service",
-            "systemctl disable bb-expiry@hub.timer",
-            "systemctl disable bb-expiry@hub.service",
             "systemctl enable bb-hub-window.timer",
             "systemctl start bb-hub.service",
             "systemctl start bb-hub-window.timer",
-            "systemctl stop bb-capture@hub.service",
         ):
             self.assertIn(expected, recorded)
+        self.assertFalse(
+            [
+                line for line in recorded
+                if line.startswith(("systemctl stop ", "systemctl disable "))
+            ],
+        )
         self.assertEqual(
             [line for line in recorded if line.startswith("systemctl start ")],
             ["systemctl start bb-hub.service", "systemctl start bb-hub-window.timer"],
@@ -1175,8 +1206,6 @@ class ReleaseApprovalTests(unittest.TestCase):
             [line for line in recorded if line.startswith("systemctl enable ")],
             ["systemctl enable bb-hub.service", "systemctl enable bb-hub-window.timer"],
         )
-        stops = [i for i, line in enumerate(recorded) if line.startswith("systemctl stop ")]
-        disables = [i for i, line in enumerate(recorded) if line.startswith("systemctl disable ")]
         enables = [i for i, line in enumerate(recorded) if line.startswith("systemctl enable ")]
         starts = [i for i, line in enumerate(recorded) if line.startswith("systemctl start ")]
         daemon = recorded.index("systemctl daemon-reload")
@@ -1184,11 +1213,9 @@ class ReleaseApprovalTests(unittest.TestCase):
             i for i, line in enumerate(recorded)
             if line in ("sshd -t", "nginx -t", "systemctl reload ssh.service", "systemctl reload nginx.service")
         ]
-        self.assertLess(max(stops), min(disables))
-        self.assertLess(max(disables), daemon)
-        self.assertLess(daemon, min(enables))
         self.assertLess(max(enables), min(reloads))
         self.assertLess(max(reloads), min(starts))
+        self.assertLess(daemon, min(enables))
 
         with self.subTest(case="return after failure right after step 4"):
             fail_case = Path(tempfile.mkdtemp(dir=self.root, prefix="first-install-early-"))
@@ -1267,6 +1294,10 @@ class ReleaseApprovalTests(unittest.TestCase):
                     command, env=fail_env, capture_output=True, text=True,
                 )
                 self.assertNotEqual(consumed.returncode, 0)
+            stopped_again = subprocess.run(
+                ["bash", str(early_stop)], env=fail_env, capture_output=True, text=True,
+            )
+            self.assertEqual(stopped_again.returncode, 0, stopped_again.stderr)
             fail_calls.write_text("", encoding="ascii")
             returned_early = subprocess.run(
                 ["bash", "-c", return_block], env=fail_env, capture_output=True, text=True,
@@ -1288,7 +1319,12 @@ class ReleaseApprovalTests(unittest.TestCase):
             self.assertNotIn("systemctl stop bb-unknown.service", early_calls)
             self.assertNotIn("systemctl enable bb-unknown.service", early_calls)
             self.assertNotIn("systemctl start bb-unknown.service", early_calls)
-            self.assertIn("systemctl disable bb-unknown.service", early_calls)
+            self.assertFalse(
+                [
+                    line for line in early_calls
+                    if line.startswith(("systemctl stop ", "systemctl disable "))
+                ],
+            )
             self.assertEqual(
                 [line for line in early_calls if line.startswith("systemctl start ")],
                 ["systemctl start bb-hub.service", "systemctl start bb-hub-window.timer"],
@@ -1382,152 +1418,6 @@ class ReleaseApprovalTests(unittest.TestCase):
             self.assertEqual(query_launcher.read_bytes(), b"original\n")
             self.assertEqual(stat.S_IMODE(query_launcher.stat().st_mode), 0o750)
 
-        with self.subTest(case="return aborts on failed unit query"):
-            return_case = Path(tempfile.mkdtemp(dir=self.root, prefix="first-install-query-return-"))
-            return_root = return_case / "root"
-            return_root.mkdir(mode=0o700)
-            return_map = return_root / "etc/bb/release/renders" / f"{render_id}.json"
-            return_map.parent.mkdir(parents=True)
-            return_map.write_text(
-                json.dumps([{
-                    "source": "kit/kit/example",
-                    "source_sha256": "a" * 64,
-                    "dest": "/etc/systemd/system/bb-hub.service",
-                    "rendered_sha256": "b" * 64,
-                    "mode": "0644",
-                }]),
-                encoding="ascii",
-            )
-            return_unit = return_root / "etc/systemd/system/bb-hub.service"
-            return_unit.parent.mkdir(parents=True)
-            return_unit.write_bytes(b"old hub unit\n")
-            return_unit.chmod(0o640)
-            return_state = return_case / "state"
-            (return_state / "active").mkdir(parents=True)
-            (return_state / "enabled").mkdir(parents=True)
-            (return_state / "active" / "bb-hub.service").write_text(
-                "active\n", encoding="ascii",
-            )
-            (return_state / "enabled" / "bb-hub.service").write_text(
-                "enabled\n", encoding="ascii",
-            )
-            (return_state / "active" / "bb-capture@hub.service").write_text(
-                "active\n", encoding="ascii",
-            )
-            (return_state / "enabled" / "bb-capture@hub.service").write_text(
-                "enabled\n", encoding="ascii",
-            )
-            return_calls = return_case / "calls.log"
-            return_marker = return_case / "fail"
-            return_save = return_case / "save"
-            return_fail_env = {
-                **env,
-                "CALLS_LOG": str(return_calls),
-                "SYSTEMCTL_STATE": str(return_state),
-                "SYSTEMCTL_FAIL_MARKER": str(return_marker),
-                "SYSTEMCTL_FAIL_UNIT": "bb-capture@hub.service",
-                "sysroot": str(return_root),
-                "phase1_save": str(return_save),
-                "render_map": str(return_map),
-                "commissioned_units": "bb-hub.service bb-capture@hub.service",
-            }
-            saved_return = subprocess.run(
-                ["bash", "-c", save_block], env=return_fail_env,
-                capture_output=True, text=True,
-            )
-            self.assertEqual(saved_return.returncode, 0, saved_return.stderr)
-            return_unit.write_bytes(b"baseline hub unit\n")
-            return_unit.chmod(0o644)
-            (return_root / "opt/bb").mkdir(parents=True)
-            (return_root / "opt/bb/current").symlink_to("releases/" + render_id)
-            return_marker.write_text("", encoding="ascii")
-            return_calls.write_text("", encoding="ascii")
-            return_failed = subprocess.run(
-                ["bash", "-c", return_block], env=return_fail_env,
-                capture_output=True, text=True,
-            )
-            self.assertNotEqual(return_failed.returncode, 0)
-            self.assertEqual(return_unit.read_bytes(), b"baseline hub unit\n")
-            self.assertEqual(stat.S_IMODE(return_unit.stat().st_mode), 0o644)
-            self.assertTrue((return_root / "opt/bb/current").is_symlink())
-            for unit in ("bb-hub.service", "bb-capture@hub.service"):
-                self.assertEqual(
-                    (return_state / "active" / unit).read_text(encoding="ascii").strip(),
-                    "active",
-                )
-                self.assertEqual(
-                    (return_state / "enabled" / unit).read_text(encoding="ascii").strip(),
-                    "enabled",
-                )
-            failed_calls = return_calls.read_text(encoding="ascii").splitlines()
-            self.assertIn("systemctl is-active bb-hub.service", failed_calls)
-            self.assertIn("systemctl is-active bb-capture@hub.service", failed_calls)
-            self.assertFalse(
-                [
-                    line for line in failed_calls
-                    if line.startswith(("systemctl stop ", "systemctl disable "))
-                ],
-            )
-
-        with self.subTest(case="step 3 waits for an activating capture service"):
-            cap_case = Path(tempfile.mkdtemp(dir=self.root, prefix="first-install-capture-"))
-            cap_root = cap_case / "root"
-            cap_root.mkdir(mode=0o700)
-            cap_map = cap_root / "etc/bb/release/renders" / f"{render_id}.json"
-            cap_map.parent.mkdir(parents=True)
-            cap_map.write_text("[]\n", encoding="ascii")
-            cap_state = cap_case / "state"
-            (cap_state / "active").mkdir(parents=True)
-            (cap_state / "enabled").mkdir(parents=True)
-            cap_units = {
-                "bb-hub.service": ("active", "enabled"),
-                "bb-hub-window.timer": ("active", "enabled"),
-                "bb-capture@hub.service": ("inactive", "disabled"),
-            }
-            for unit, (active, enabled) in cap_units.items():
-                (cap_state / "active" / unit).write_text(active + "\n", encoding="ascii")
-                (cap_state / "enabled" / unit).write_text(enabled + "\n", encoding="ascii")
-            cap_calls = cap_case / "calls.log"
-            cap_save = cap_case / "save"
-            cap_env = {
-                **env,
-                "CALLS_LOG": str(cap_calls),
-                "SYSTEMCTL_STATE": str(cap_state),
-                "sysroot": str(cap_root),
-                "phase1_save": str(cap_save),
-                "render_map": str(cap_map),
-                "commissioned_units": " ".join(cap_units),
-            }
-            saved_cap = subprocess.run(
-                ["bash", "-c", save_block], env=cap_env, capture_output=True, text=True,
-            )
-            self.assertEqual(saved_cap.returncode, 0, saved_cap.stderr)
-            (cap_state / "active" / "bb-capture@hub.service").write_text(
-                "activating\n", encoding="ascii",
-            )
-            cap_calls.write_text("", encoding="ascii")
-            cap_stop = cap_case / "first-stop.sh"
-            cap_stop.write_text(step3_block + "\n", encoding="utf-8")
-            stopped_cap = subprocess.run(
-                ["bash", str(cap_stop)], env=cap_env, capture_output=True, text=True,
-            )
-            self.assertNotEqual(stopped_cap.returncode, 0)
-            self.assertIn("is running; wait", stopped_cap.stderr)
-            self.assertEqual(
-                (cap_state / "active" / "bb-capture@hub.service").read_text(
-                    encoding="ascii",
-                ).strip(),
-                "activating",
-            )
-            self.assertEqual(
-                (cap_state / "active" / "bb-hub-window.timer").read_text(
-                    encoding="ascii",
-                ).strip(),
-                "inactive",
-            )
-            cap_recorded = cap_calls.read_text(encoding="ascii").splitlines()
-            self.assertNotIn("systemctl stop bb-capture@hub.service", cap_recorded)
-
         with self.subTest(case="step 3 aborts on failed disable"):
             dis_case = Path(tempfile.mkdtemp(dir=self.root, prefix="first-install-disable-"))
             dis_root = dis_case / "root"
@@ -1559,12 +1449,7 @@ class ReleaseApprovalTests(unittest.TestCase):
                 ["bash", "-c", save_block], env=dis_env, capture_output=True, text=True,
             )
             self.assertEqual(saved_dis.returncode, 0, saved_dis.stderr)
-            dis_marker = dis_case / "fail"
-            dis_marker.write_text("", encoding="ascii")
-            dis_env.update(
-                SYSTEMCTL_FAIL_MARKER=str(dis_marker),
-                SYSTEMCTL_FAIL_UNIT="bb-hub.service",
-            )
+            dis_env.update(SYSTEMCTL_FAIL_DISABLE_UNIT="bb-hub.service")
             dis_calls.write_text("", encoding="ascii")
             dis_stop = dis_case / "first-stop.sh"
             dis_stop.write_text(step3_block + "\n", encoding="utf-8")
@@ -1583,13 +1468,27 @@ class ReleaseApprovalTests(unittest.TestCase):
                 dis_calls.read_text(encoding="ascii").splitlines(),
             )
 
-        def make_saved_case(prefix, unit_states, *, jobs=()):
+        def make_saved_case(prefix, unit_states, *, jobs=(), old_files=None):
             item = Path(tempfile.mkdtemp(dir=self.root, prefix=prefix))
             item_root = item / "root"
             item_root.mkdir(mode=0o700)
             item_map = item_root / "etc/bb/release/renders" / f"{render_id}.json"
             item_map.parent.mkdir(parents=True)
-            item_map.write_text("[]\n", encoding="ascii")
+            old_files = {} if old_files is None else old_files
+            rows = []
+            for dest, (content, mode) in old_files.items():
+                path = item_root / dest.lstrip("/")
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(content)
+                path.chmod(mode)
+                rows.append({
+                    "source": "kit/kit/example",
+                    "source_sha256": "a" * 64,
+                    "dest": dest,
+                    "rendered_sha256": "b" * 64,
+                    "mode": "0644",
+                })
+            item_map.write_text(json.dumps(rows) + "\n", encoding="ascii")
             launcher = item_root / "opt/bb/bin/babojubus"
             launcher.parent.mkdir(parents=True)
             launcher.write_bytes(b"original\n")
@@ -1784,6 +1683,214 @@ class ReleaseApprovalTests(unittest.TestCase):
             )
             self.assertNotEqual(blocked_result.returncode, 0)
             self.assertEqual(s8_calls.read_text(encoding="ascii"), "")
+
+        with self.subTest(case="step 3 refuses capture with waiting job"):
+            con_case, _, con_state, con_calls, _, con_env, _ = make_saved_case(
+                "first-install-capture-job-",
+                {"bb-capture@hub.service": ("inactive", "disabled")},
+                jobs=("bb-capture@hub.service",),
+            )
+            con_stop = con_case / "first-stop.sh"
+            con_stop.write_text(step3_block + "\n", encoding="utf-8")
+            con_result = subprocess.run(
+                ["bash", str(con_stop)], env=con_env, capture_output=True, text=True,
+            )
+            self.assertNotEqual(con_result.returncode, 0)
+            self.assertIn("is queued or running; wait and run again", con_result.stderr)
+            self.assertEqual(
+                (con_state / "active" / "bb-capture@hub.service").read_text(
+                    encoding="ascii",
+                ).strip(),
+                "inactive",
+            )
+            self.assertTrue((con_state / "jobs" / "bb-capture@hub.service").exists())
+            self.assertFalse(
+                [
+                    line for line in con_calls.read_text(encoding="ascii").splitlines()
+                    if line == "systemctl stop bb-capture@hub.service"
+                ],
+            )
+
+        with self.subTest(case="step 3 catches capture activating on second query"):
+            flip_case, _, flip_state, flip_calls, _, flip_env, _ = make_saved_case(
+                "first-install-capture-flip-",
+                {"bb-capture@hub.service": ("inactive", "disabled")},
+            )
+            flip_env.update(SYSTEMCTL_FLIP_ACTIVE_UNIT="bb-capture@hub.service")
+            flip_stop = flip_case / "first-stop.sh"
+            flip_stop.write_text(step3_block + "\n", encoding="utf-8")
+            flip_result = subprocess.run(
+                ["bash", str(flip_stop)], env=flip_env, capture_output=True, text=True,
+            )
+            self.assertNotEqual(flip_result.returncode, 0)
+            self.assertIn("activating", flip_result.stderr)
+            self.assertTrue((flip_state / "flipped-bb-capture@hub.service").exists())
+            self.assertFalse(
+                [
+                    line for line in flip_calls.read_text(encoding="ascii").splitlines()
+                    if line == "systemctl stop bb-capture@hub.service"
+                ],
+            )
+
+        for label, unit, active, enabled, waiting_job in (
+            ("enabled timer", "bb-hub-window.timer", "inactive", "enabled", False),
+            ("waiting expiry job", "bb-expiry@hub.service", "inactive", "disabled", True),
+            ("running capture", "bb-capture@hub.service", "active", "disabled", False),
+        ):
+            with self.subTest(case=f"return refuses {label}"):
+                ref_case, ref_root, ref_state, ref_calls, ref_save, ref_env, ref_launcher = (
+                    make_saved_case(
+                        "first-install-return-refuse-",
+                        {unit: ("inactive", "disabled")},
+                    )
+                )
+                (ref_state / "active" / unit).write_text(active + "\n", encoding="ascii")
+                (ref_state / "enabled" / unit).write_text(enabled + "\n", encoding="ascii")
+                if waiting_job:
+                    (ref_state / "jobs" / unit).write_text("start\n", encoding="ascii")
+                ref_current = ref_root / "opt/bb/current"
+                ref_current.symlink_to("releases/" + render_id)
+                ref_calls.write_text("", encoding="ascii")
+                ref_result = subprocess.run(
+                    ["bash", "-c", return_block], env=ref_env,
+                    capture_output=True, text=True,
+                )
+                self.assertNotEqual(ref_result.returncode, 0)
+                self.assertTrue(ref_current.is_symlink())
+                self.assertEqual(ref_launcher.read_bytes(), b"original\n")
+                self.assertFalse(
+                    [
+                        line for line in ref_calls.read_text(encoding="ascii").splitlines()
+                        if line.startswith((
+                            "systemctl stop ", "systemctl disable ",
+                            "systemctl enable ", "systemctl start ",
+                        ))
+                    ],
+                )
+
+        for prop in ("LoadState", "ActiveState", "UnitFileState", "Job"):
+            with self.subTest(case=f"return query failure leaves files ({prop})"):
+                prop_case, prop_root, prop_state, prop_calls, prop_save, prop_env, prop_launcher = (
+                    make_saved_case(
+                        "first-install-return-query-",
+                        {"bb-hub.service": ("inactive", "disabled")},
+                    )
+                )
+                prop_current = prop_root / "opt/bb/current"
+                prop_current.symlink_to("releases/" + render_id)
+                prop_env.update(
+                    SYSTEMCTL_FAIL_UNIT="bb-hub.service",
+                    SYSTEMCTL_FAIL_PROPERTY=prop,
+                )
+                prop_calls.write_text("", encoding="ascii")
+                prop_result = subprocess.run(
+                    ["bash", "-c", return_block], env=prop_env,
+                    capture_output=True, text=True,
+                )
+                self.assertNotEqual(prop_result.returncode, 0)
+                self.assertTrue(prop_current.is_symlink())
+                self.assertEqual(prop_launcher.read_bytes(), b"original\n")
+                self.assertFalse(
+                    [
+                        line for line in prop_calls.read_text(encoding="ascii").splitlines()
+                        if line.startswith((
+                            "systemctl stop ", "systemctl disable ",
+                            "systemctl enable ", "systemctl start ",
+                        ))
+                    ],
+                )
+
+        with self.subTest(case="interrupted return repeats step 3 and return"):
+            old_units = {
+                "/etc/systemd/system/bb-hub.service": (b"old hub unit\n", 0o640),
+                "/etc/systemd/system/bb-other.service": (b"old other unit\n", 0o600),
+            }
+            int_case, int_root, int_state, int_calls, int_save, int_env, int_launcher = (
+                make_saved_case(
+                    "first-install-interrupted-",
+                    {
+                        "bb-hub.service": ("active", "enabled"),
+                        "bb-other.service": ("active", "enabled"),
+                    },
+                    old_files=old_units,
+                )
+            )
+            int_env["SYSTEMCTL_UNIT_ROOT"] = str(int_root)
+            int_stop = int_case / "first-stop.sh"
+            int_stop.write_text(step3_block + "\n", encoding="utf-8")
+            int_return = int_case / "first-return.sh"
+            int_return.write_text(return_block + "\n", encoding="utf-8")
+            first_stop = subprocess.run(
+                ["bash", str(int_stop)], env=int_env, capture_output=True, text=True,
+            )
+            self.assertEqual(first_stop.returncode, 0, first_stop.stderr)
+            for dest, (content, _mode) in old_units.items():
+                path = int_root / dest.lstrip("/")
+                path.write_bytes(b"baseline " + content)
+                path.chmod(0o644)
+            int_launcher.write_bytes(b"baseline launcher\n")
+            int_launcher.chmod(0o755)
+            for unit in ("bb-hub.service", "bb-other.service"):
+                (int_state / "active" / unit).write_text("active\n", encoding="ascii")
+                (int_state / "enabled" / unit).write_text("enabled\n", encoding="ascii")
+            baseline_stop = subprocess.run(
+                ["bash", str(int_stop)], env=int_env, capture_output=True, text=True,
+            )
+            self.assertEqual(baseline_stop.returncode, 0, baseline_stop.stderr)
+            restored_hub = int_root / "etc/systemd/system/bb-hub.service"
+            restored_hub.write_bytes(b"old hub unit\n")
+            restored_hub.chmod(0o640)
+            (int_root / "etc/systemd/system/bb-other.service").unlink()
+            repeat_stop = subprocess.run(
+                ["bash", str(int_stop)], env=int_env, capture_output=True, text=True,
+            )
+            self.assertEqual(repeat_stop.returncode, 0, repeat_stop.stderr)
+            repeat_return = subprocess.run(
+                ["bash", str(int_return)], env=int_env, capture_output=True, text=True,
+            )
+            self.assertEqual(repeat_return.returncode, 0, repeat_return.stderr)
+            for dest, (content, mode) in old_units.items():
+                path = int_root / dest.lstrip("/")
+                self.assertEqual(path.read_bytes(), content, dest)
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), mode, dest)
+            self.assertEqual(int_launcher.read_bytes(), b"original\n")
+            self.assertEqual(stat.S_IMODE(int_launcher.stat().st_mode), 0o750)
+            for unit in ("bb-hub.service", "bb-other.service"):
+                self.assertEqual(
+                    (int_state / "active" / unit).read_text(encoding="ascii").strip(),
+                    "active",
+                )
+                self.assertEqual(
+                    (int_state / "enabled" / unit).read_text(encoding="ascii").strip(),
+                    "enabled",
+                )
+
+        for label, first_exists, current_exists in (
+            ("existing .current-first", True, False),
+            ("existing current", False, True),
+            ("both existing", True, True),
+        ):
+            with self.subTest(case=f"step 4 replaces {label}"):
+                s4_case = Path(tempfile.mkdtemp(dir=self.root, prefix="first-install-step4-"))
+                s4_opt = s4_case / "opt/bb"
+                s4_opt.mkdir(parents=True)
+                if first_exists:
+                    (s4_opt / ".current-first").symlink_to("releases/elsewhere")
+                if current_exists:
+                    (s4_opt / "current").symlink_to("releases/old-current")
+                s4_block = (
+                    step4_block
+                    .replace("/opt/bb", str(s4_opt))
+                    .replace("<baseline-id>", render_id)
+                )
+                s4_result = subprocess.run(
+                    ["bash", "-c", s4_block], capture_output=True, text=True,
+                )
+                self.assertEqual(s4_result.returncode, 0, s4_result.stderr)
+                self.assertEqual(
+                    os.readlink(s4_opt / "current"), "releases/" + render_id,
+                )
+                self.assertFalse((s4_opt / ".current-first").exists() or (s4_opt / ".current-first").is_symlink())
 
     def test_kit_paths_required_by_verifier_exist_in_repository(self):
         for role, paths in VERIFY.KIT.items():
