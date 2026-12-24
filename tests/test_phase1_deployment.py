@@ -3694,7 +3694,9 @@ class Phase1DisposableTests(unittest.TestCase):
     def _preserve_hub_database(self) -> None:
         """Give the Hub back its database, so seeded work never reaches another case."""
         hub_entry = pwd.getpwnam("bb-hub")
-        paths = [Path(HUB_DB + suffix) for suffix in ("", "-wal", "-shm")]
+        database = Path(HUB_DB)
+        sidecars = [Path(HUB_DB + suffix) for suffix in ("-wal", "-shm", "-journal")]
+        saved: list[bytes] = []
 
         def stop_hub() -> None:
             self._require_ok(
@@ -3711,20 +3713,22 @@ class Phase1DisposableTests(unittest.TestCase):
             )
             self._wait_hub_ready()
 
-        stop_hub()
-        saved = {path: path.read_bytes() for path in paths[:2] if path.exists()}
-
         def restore() -> None:
             stop_hub()
-            for path in paths:
-                _remove_path_quiet(path)
-            for path, data in saved.items():
+            if saved:
+                for sidecar in sidecars:
+                    sidecar.unlink(missing_ok=True)
                 _write_root_file(
-                    path, data, mode=0o600, uid=hub_entry.pw_uid, gid=hub_entry.pw_gid,
+                    database, saved[0], mode=0o600, uid=hub_entry.pw_uid, gid=hub_entry.pw_gid,
                 )
             start_hub()
 
+        # Registered first, so a failure below still leaves a running Hub.
         self.addCleanup(restore)
+        stop_hub()
+        if any(os.path.lexists(sidecar) for sidecar in sidecars):
+            raise DisposableProbeFailure("The stopped Hub left SQLite recovery files.")
+        saved.append(database.read_bytes())
         start_hub()
 
     @classmethod
@@ -6380,10 +6384,9 @@ if len(claims) != 1:
                 ],
                 timeout=30
             )
+            self._require_ok(result, "direct Hub credential check")
             return result.returncode, json.loads(result.stdout)
         direct_code, summary_before = direct_hub_summary()
-        if direct_code != 0:
-            raise DisposableProbeFailure(f"Direct Hub check exited {direct_code}.")
         keeper = subprocess.Popen(
             [
                 "runuser",
@@ -6500,6 +6503,8 @@ if len(claims) != 1:
                     stream.close()
                 except OSError:
                     pass
+        if keeper.returncode != 0:
+            raise DisposableProbeFailure(f"Live WAL writer exited {keeper.returncode}.")
         def reset_failures() -> None:
             for unit in ("bb-expiry-hub-guard.service", "bb-expiry@hub.service"):
                 _systemctl_quiet("reset-failed", unit, timeout=20)
