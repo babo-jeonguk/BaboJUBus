@@ -9,6 +9,7 @@ import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import signal
 import stat
@@ -794,6 +795,7 @@ class ReleaseApprovalTests(unittest.TestCase):
             if '"$sysroot$dest" "$phase1_save/files$dest"' in block
         ]
         return_block, = [block for block in blocks if "systemctl reload ssh.service" in block]
+        export_block, = [block for block in blocks if "export phase1_save=" in block]
 
         case = Path(tempfile.mkdtemp(dir=self.root, prefix="first-install-"))
         root = case / "root"
@@ -844,11 +846,13 @@ class ReleaseApprovalTests(unittest.TestCase):
         systemctl_script = (
             "#!/bin/sh\n"
             "printf 'systemctl %s\\n' \"$*\" >> \"$CALLS_LOG\"\n"
-            "if [ -n \"${SYSTEMCTL_FAIL_MARKER:-}\" ] && [ -e \"$SYSTEMCTL_FAIL_MARKER\" ]; then exit 7; fi\n"
             "cmd=$1\n"
             "shift\n"
             "unit=\"\"\n"
             "for arg in \"$@\"; do case \"$arg\" in -*) ;; *) unit=\"$arg\";; esac; done\n"
+            "if [ -n \"${SYSTEMCTL_FAIL_MARKER:-}\" ] && [ -e \"$SYSTEMCTL_FAIL_MARKER\" ]; then\n"
+            "  if [ -z \"${SYSTEMCTL_FAIL_UNIT:-}\" ] || [ \"$unit\" = \"$SYSTEMCTL_FAIL_UNIT\" ]; then exit 7; fi\n"
+            "fi\n"
             "active_file=\"$SYSTEMCTL_STATE/active/$unit\"\n"
             "enabled_file=\"$SYSTEMCTL_STATE/enabled/$unit\"\n"
             "known=0\n"
@@ -933,10 +937,45 @@ class ReleaseApprovalTests(unittest.TestCase):
             "commissioned_units": " ".join(old_units),
             "trusted_python": sys.executable,
         }
+        trusted_marker = case / "trusted-python-used"
+        trusted_wrapper = case / "trusted-python"
+        trusted_wrapper.write_text(
+            "#!/bin/sh\n"
+            f"printf 'used\\n' > {shlex.quote(str(trusted_marker))}\n"
+            f"exec {shlex.quote(sys.executable)} \"$@\"\n",
+            encoding="ascii",
+        )
+        trusted_wrapper.chmod(0o755)
+        save_file = case / "first-save.sh"
+        save_file.write_text(save_block + "\n", encoding="utf-8")
+        export_script = (
+            export_block
+            .replace("/etc/bb/release/phase1-save-<baseline-id>", str(save_dir))
+            .replace("/etc/bb/release/renders/<baseline-id>.json", str(render_map))
+            .replace("<space-separated approved units>", " ".join(old_units))
+        )
+        parent_script = case / "run-first-save.sh"
+        parent_script.write_text(
+            "set -euo pipefail\n"
+            f"sysroot={shlex.quote(str(root))}\n"
+            f"trusted_python={shlex.quote(str(trusted_wrapper))}\n"
+            f"{export_script}\n"
+            f"bash {shlex.quote(str(save_file))}\n",
+            encoding="utf-8",
+        )
         saved = subprocess.run(
-            ["bash", "-c", save_block], env=env, capture_output=True, text=True,
+            ["bash", str(parent_script)],
+            env={
+                key: value for key, value in env.items()
+                if key not in {
+                    "phase1_save", "render_map", "commissioned_units",
+                    "sysroot", "trusted_python",
+                }
+            },
+            capture_output=True, text=True,
         )
         self.assertEqual(saved.returncode, 0, saved.stderr)
+        self.assertTrue(trusted_marker.is_file())
         self.assertTrue(save_dir.is_dir())
         paths = (save_dir / "paths.tsv").read_text(encoding="utf-8")
         self.assertIn("missing\t/etc/nginx/conf.d/bb.conf", paths)
@@ -1022,8 +1061,27 @@ class ReleaseApprovalTests(unittest.TestCase):
             (state_dir / "enabled" / unit).write_text(enabled + "\n", encoding="ascii")
         calls.write_text("", encoding="ascii")
 
+        return_file = case / "first-return.sh"
+        return_file.write_text(return_block + "\n", encoding="utf-8")
+        parent_return = case / "run-first-return.sh"
+        parent_return.write_text(
+            "set -euo pipefail\n"
+            f"sysroot={shlex.quote(str(root))}\n"
+            f"trusted_python={shlex.quote(str(trusted_wrapper))}\n"
+            f"{export_script}\n"
+            f"bash {shlex.quote(str(return_file))}\n",
+            encoding="utf-8",
+        )
         returned = subprocess.run(
-            ["bash", "-c", return_block], env=env, capture_output=True, text=True,
+            ["bash", str(parent_return)],
+            env={
+                key: value for key, value in env.items()
+                if key not in {
+                    "phase1_save", "render_map", "commissioned_units",
+                    "sysroot", "trusted_python",
+                }
+            },
+            capture_output=True, text=True,
         )
         self.assertEqual(returned.returncode, 0, returned.stderr)
         for dest, (content, mode) in old_files.items():
@@ -1306,6 +1364,12 @@ class ReleaseApprovalTests(unittest.TestCase):
             (return_state / "enabled" / "bb-hub.service").write_text(
                 "enabled\n", encoding="ascii",
             )
+            (return_state / "active" / "bb-capture@hub.service").write_text(
+                "active\n", encoding="ascii",
+            )
+            (return_state / "enabled" / "bb-capture@hub.service").write_text(
+                "enabled\n", encoding="ascii",
+            )
             return_calls = return_case / "calls.log"
             return_marker = return_case / "fail"
             return_save = return_case / "save"
@@ -1314,10 +1378,11 @@ class ReleaseApprovalTests(unittest.TestCase):
                 "CALLS_LOG": str(return_calls),
                 "SYSTEMCTL_STATE": str(return_state),
                 "SYSTEMCTL_FAIL_MARKER": str(return_marker),
+                "SYSTEMCTL_FAIL_UNIT": "bb-capture@hub.service",
                 "sysroot": str(return_root),
                 "phase1_save": str(return_save),
                 "render_map": str(return_map),
-                "commissioned_units": "bb-hub.service",
+                "commissioned_units": "bb-hub.service bb-capture@hub.service",
             }
             saved_return = subprocess.run(
                 ["bash", "-c", save_block], env=return_fail_env,
@@ -1338,15 +1403,23 @@ class ReleaseApprovalTests(unittest.TestCase):
             self.assertEqual(return_unit.read_bytes(), b"baseline hub unit\n")
             self.assertEqual(stat.S_IMODE(return_unit.stat().st_mode), 0o644)
             self.assertTrue((return_root / "opt/bb/current").is_symlink())
-            self.assertEqual(
-                (return_state / "active" / "bb-hub.service").read_text(
-                    encoding="ascii",
-                ).strip(),
-                "active",
-            )
+            for unit in ("bb-hub.service", "bb-capture@hub.service"):
+                self.assertEqual(
+                    (return_state / "active" / unit).read_text(encoding="ascii").strip(),
+                    "active",
+                )
+                self.assertEqual(
+                    (return_state / "enabled" / unit).read_text(encoding="ascii").strip(),
+                    "enabled",
+                )
             failed_calls = return_calls.read_text(encoding="ascii").splitlines()
+            self.assertIn("systemctl is-active bb-hub.service", failed_calls)
+            self.assertIn("systemctl is-active bb-capture@hub.service", failed_calls)
             self.assertFalse(
-                [line for line in failed_calls if line.startswith("systemctl stop ")],
+                [
+                    line for line in failed_calls
+                    if line.startswith(("systemctl stop ", "systemctl disable "))
+                ],
             )
 
     def test_kit_paths_required_by_verifier_exist_in_repository(self):

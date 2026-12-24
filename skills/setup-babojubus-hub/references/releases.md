@@ -507,11 +507,10 @@ line per regular file or symbolic link.
 ## First managed installation
 
 A host with no active `lease-v1` release cannot run `bb-release-switch begin`: `begin`
-requires an already active `lease-v1` `FROM`. Use this section once, before the host's
-first managed exchange, to activate the baseline release. Once a non-revoked managed node
-exists or an exchange cannot be confirmed legacy, this section and a Phase 1 installation
-are never an accepted fallback; use the ordinary
-[Operator procedure](releases.md#operator-procedure).
+requires an already active `lease-v1` `FROM`. Use this section once to activate the
+baseline release. The return to Phase 1 is allowed only under the rule next to the return
+block; once step 8 starts, a Phase 1 installation is never an accepted fallback. Use the
+ordinary [Operator procedure](releases.md#operator-procedure).
 
 1. **Approve, verify and install two releases.** Independently approve and verify two
    compatible `lease-v1` releases for this host role: the baseline `BASELINE_ID` and a
@@ -537,19 +536,29 @@ are never an accepted fallback; use the ordinary
    Do not create or replace the lock file here; it must already exist as described in
    [Manual changes and the operation lock](recovery.md#manual-changes-and-the-operation-lock).
    If the lock is busy or a marker is set, change nothing, close the shell and pick a
-   quiet time; never stop a running backup. Keep this shell and its lock through save,
-   stop, file replacement, the role check and the return block if needed. Keep the
-   external fence closed for the same time from step 3. Run the save and return blocks
-   from this shell as child scripts (`bash file`), because `set -e` would otherwise close
-   the shell and drop the lock on an error; children inherit descriptor 9.
+   quiet time; never stop a running backup. Keep this shell and its lock through step 7;
+   keep the external fence closed from step 3 through step 7. Run the save and return
+   blocks from this shell as child scripts (`bash file`), because `set -e` would otherwise
+   close the shell and drop the lock on an error; children inherit descriptor 9.
 
    Set `phase1_save` to a fresh root-only path such as
    `/etc/bb/release/phase1-save-<baseline-id>` that must not exist yet, `render_map` to
    `/etc/bb/release/renders/<baseline-id>.json`, and `commissioned_units` to the approved
-   host profile `units` list as space-separated names. Save before stopping the units,
-   because the saved active state must record what was running while Phase 1 was still
-   serving. The blocks use `sysroot` (default `/`) as the root prefix and `trusted_python`
-   from verifier setup. Query each commissioned unit with one
+   host profile `units` list as space-separated names. Export them before `bash file`;
+   export `sysroot` (default `/`) and `trusted_python` (default `/usr/bin/python3`) only
+   when they differ from those defaults. The same exports serve the return block
+   (`phase1_save` and `sysroot`):
+
+   ```bash
+   export phase1_save=/etc/bb/release/phase1-save-<baseline-id>
+   export render_map=/etc/bb/release/renders/<baseline-id>.json
+   export commissioned_units='<space-separated approved units>'
+   [ "${sysroot:-/}" = / ] || export sysroot
+   [ "${trusted_python:-/usr/bin/python3}" = /usr/bin/python3 ] || export trusted_python
+   ```
+
+   Save before stopping the units, because the saved active state must record what was
+   running while Phase 1 was still serving. Query each commissioned unit with one
    `systemctl show -p LoadState -p ActiveState -p UnitFileState <unit>` that must succeed;
    refuse before making any change if the query fails or `LoadState` or `ActiveState` is
    empty. `LoadState=not-found` is the only proof that a unit is absent: record it as
@@ -657,8 +666,8 @@ are never an accepted fallback; use the ordinary
    outbound delivery, client launches and established tunnels through reboot. Stop the
    serving unit and timers. Never wait on or stop a running backup: if step 2 found the
    lock busy or a marker set, stop there. Keep the external fence closed and the lock
-   held through steps 4–7 and the return block if needed; reopen routes and clients only
-   as step 8 says.
+   held through step 7; returning is allowed only under the rule next to the return
+   block. Reopen routes and clients only as step 8 says.
 
 4. **Create `/opt/bb/current`.** Create it as a root-owned symlink to the baseline release
    directory and sync its parent:
@@ -687,32 +696,21 @@ are never an accepted fallback; use the ordinary
    baseline. Confirm the compatible second release `FALLBACK_ID` is installed and
    verified with its receipt and render map present.
 
-   On a Dispatcher, before `remote maintain` is started, returning to Phase 1 is allowed.
-   Run `remote maintain` over the restricted private path before enabling timers or
-   reopening general routes. Once `remote maintain` has been started, the Dispatcher
-   return is no longer allowed without confirmation from the Hub: the Hub can commit a
-   renewal even if the reply or the local save fails, so a failed `remote maintain` does
-   not prove that Phase 1 is still safe. If it fails or its outcome is uncertain, keep
-   the fence, the baseline and all credential files, run `remote maintain` again, and use
-   the full (without `--summary`) `hub credential-health` report on the original Hub to
-   compare the generation and lease. Return that Dispatcher to Phase 1 only if the report
-   shows this node still `NODE_LEGACY` and its generation did not advance. After a
-   successful exchange, confirm `remote credential-health` on the Dispatcher shows a
-   managed lease instead of `NODE_LEGACY` and the generation advanced once.
+   On a Dispatcher, before `remote maintain` starts, returning to Phase 1 is allowed. Run
+   `remote maintain` over the restricted private path before enabling timers or reopening
+   general routes. A capable Dispatcher's first work request also exchanges the credential,
+   so after either starts apply the Dispatcher return check next to the return block.
+   After a successful exchange, confirm `remote credential-health` on the Dispatcher shows
+   a managed lease instead of `NODE_LEGACY` and the generation advanced once.
 
-   A capable Dispatcher's first work request also exchanges the credential, so the Hub's
-   point of no return is the first exchange of any node, not only an explicit
-   `remote maintain`. On the Hub, return to Phase 1 is allowed only while no capable
-   Dispatcher traffic has been admitted since the baseline started, or if the full
-   (without `--summary`) `hub credential-health` report verifies storage and shows every
-   non-revoked node as `NODE_LEGACY`. One managed node, or any uncertainty such as an
-   unverified report, means stay fenced and recover with an approved `lease-v1` release;
-   generation alone from `hub nodes` is not proof of legacy.
+   On the Hub, apply the return rule next to the return block; no report is needed before
+   step 8.
 
-8. **Enable timers, then reopen routes and clients.** After the Dispatcher's first
-   `remote maintain` succeeds, or after the Hub role check and release confirmation on
-   the Hub, release the operation lock with `exec 9>&-` only just before enabling
-   timers, then enable and start the approved timers on that host:
+8. **Enable timers, then reopen routes and clients.** Step 8 ends the Phase 1 return
+   window for both roles. After the Dispatcher's first `remote maintain` succeeds, or
+   after the Hub role check and release confirmation on the Hub, release the operation
+   lock with `exec 9>&-` only just before enabling timers, then enable and start the
+   approved timers on that host:
 
    ```sh
    exec 9>&-
@@ -722,25 +720,36 @@ are never an accepted fallback; use the ordinary
    Use `exec 9>&-` then
    `systemctl enable --now bb-capture@dispatcher.timer bb-expiry@dispatcher.timer` on a
    Dispatcher. Then reopen the approved routes and clients. Check the Hub with
-   `hub credential-health` on the Hub after the first exchange.
+   `hub credential-health` on the Hub after the first exchange. If any command in step 8
+   fails, for example the second timer, the return block is no longer available: repair
+   forward or switch to the approved `FALLBACK_ID` through the ordinary Operator
+   procedure.
 
-If installation or a role check fails before any managed exchange has started, stop and
-fence the baseline, run the return block below, verify the restored Phase 1 role check,
-and reopen only the Phase 1 path. After a Dispatcher `remote maintain` or a capable
-Dispatcher's first work request has been started and fails or is uncertain, a Dispatcher
-may run the return block only if the full (without `--summary`) `hub credential-health`
-report on the original Hub shows this node still `NODE_LEGACY` with its generation
-unchanged. On the Hub, run the return block only while no capable Dispatcher traffic has
-been admitted since the baseline started, or if the full `hub credential-health` report
-verifies storage and shows every non-revoked node as `NODE_LEGACY`; one managed node or
-any uncertainty means stay fenced and recover with an approved `lease-v1` release. The
-return block refuses to run without the `complete` marker, stops every commissioned unit
-whose state is neither `inactive` nor `failed` nor unknown, disables every commissioned
-unit while the baseline files are still present (ignoring unknown units), restores the
-saved files and their modes, removes destinations that did not exist and hold drop-ins,
-reloads systemd, enables only units whose recorded state is exactly `enabled`, reloads
-changed SSH or nginx services after their syntax checks, and starts only the units that
-were active:
+Run the return block only inside the Phase 1 return window: while the operation lock from
+step 2 is still held and the external fence is still closed, inside steps 2–7. Step 8 ends
+that window for both roles; after `exec 9>&-`, or once any capable Dispatcher traffic has
+been admitted, never run the return block, even if every node still looks legacy. A
+report read later cannot prove that no request is still in flight or that a since-revoked
+node never exchanged. If that window has ended, stay fenced and recover with the
+compatible approved `lease-v1` release `FALLBACK_ID` through the ordinary Operator
+procedure.
+
+For the Hub, no capable traffic was admitted before step 8, so no report is needed;
+confirm the external fence stayed closed since the baseline started, and if that is not
+certain treat it as past the boundary. For a Dispatcher, return is allowed before
+`remote maintain` starts; afterward, only if no maintain or work request of this node may
+still be running when the report is read and the full (without `--summary`) `hub
+credential-health` report on the original Hub shows this node as `NODE_LEGACY` with an
+unchanged generation.
+
+Run the return block as `bash file` from the locked shell; `phase1_save` and, if
+non-default, `sysroot` are already exported. It refuses to run without the `complete`
+marker, stops every commissioned unit whose state is neither `inactive` nor `failed` nor
+unknown, disables every commissioned unit while the baseline files are still present
+(ignoring unknown units), restores the saved files and their modes, removes destinations
+that did not exist and hold drop-ins, reloads systemd, enables only units whose recorded
+state is exactly `enabled`, reloads changed SSH or nginx services after their syntax
+checks, and starts only the units that were active:
 
 ```bash
 set -euo pipefail
@@ -805,13 +814,10 @@ Before reopening, compare `systemctl is-active` and `systemctl is-enabled` outpu
 every commissioned unit with `units.tsv`, then release the operation lock with
 `exec 9>&-`.
 
-This return is allowed only under the conditions above: a Dispatcher may return only
-while it is still `NODE_LEGACY` with unchanged generation, and the Hub only while no
-capable traffic was admitted or a verified report shows every non-revoked node is
-`NODE_LEGACY`. Once a non-revoked managed node exists or an exchange cannot be confirmed
-legacy, a Phase 1 build is never an accepted fallback; stay fenced and recover with an
-approved `lease-v1` release. Then the ordinary `begin` procedure applies to later switches
-with the approved releases.
+This return is allowed only inside that window and under those checks. Otherwise a Phase 1
+build is never an accepted fallback: stay fenced and recover with the approved `FALLBACK_ID`
+through the ordinary Operator procedure. Then the ordinary `begin` procedure applies to
+later switches with the approved releases.
 
 ## Operator procedure
 
