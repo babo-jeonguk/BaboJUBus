@@ -929,8 +929,8 @@ def _args(argv):
     _need(role in ("hub", "dispatcher"), "args", "invalid", 2)
     if verb in ("begin", "rollback"):
         _need(len(argv) == 4, "args", "invalid", 2)
-        _rid(argv[2])
-        _rid(argv[3])
+        _need(isinstance(argv[2], str) and RELEASE_RE.fullmatch(argv[2]), "args", "invalid", 2)
+        _need(isinstance(argv[3], str) and RELEASE_RE.fullmatch(argv[3]), "args", "invalid", 2)
         _need(argv[2] != argv[3], "args", "invalid", 2)
         return verb, role, argv[2], argv[3]
     _need(verb in ("resume", "reject", "commit") and len(argv) == 2, "args", "invalid", 2)

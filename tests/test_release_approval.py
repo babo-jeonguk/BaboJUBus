@@ -58,30 +58,32 @@ def sha256_file(path):
     return sha256_bytes(Path(path).read_bytes())
 
 
-def build_wheel(path, name, version, *, requires=(), entry_points="", sentinel=None):
+def build_wheel(path, name, version, *, requires=(), entry_points="", sentinel=None,
+                package_files=None):
     module = name.replace("-", "_")
     dist_info = f"{module}-{version}.dist-info"
     metadata = f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n"
     metadata += "".join(f"Requires-Dist: {req}\n" for req in requires)
-    entries = {
-        f"{module}/__init__.py": f"NAME = {name!r}\n",
-        f"{dist_info}/METADATA": metadata,
-        f"{dist_info}/WHEEL": (
-            "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
-        ),
-    }
+    if package_files is None:
+        entries = {f"{module}/__init__.py": f"NAME = {name!r}\n"}
+        if module == "babojubus":
+            entries["babojubus/marker.py"] = "def main():\n    print('bb-release-marker-ok')\n"
+        if sentinel is not None:
+            entries[f"{module}/__init__.py"] = (
+                "from pathlib import Path\n"
+                f"Path({str(sentinel)!r}).write_text('wheel-executed', encoding='utf-8')\n"
+            )
+    else:
+        entries = dict(package_files)
+    entries[f"{dist_info}/METADATA"] = metadata
+    entries[f"{dist_info}/WHEEL"] = (
+        "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
+    )
     if entry_points:
         entries[f"{dist_info}/entry_points.txt"] = entry_points
-    if module == "babojubus":
-        entries["babojubus/marker.py"] = "def main():\n    print('bb-release-marker-ok')\n"
-    if sentinel is not None:
-        entries[f"{module}/__init__.py"] = (
-            "from pathlib import Path\n"
-            f"Path({str(sentinel)!r}).write_text('wheel-executed', encoding='utf-8')\n"
-        )
     record = []
     for filename, text in entries.items():
-        data = text.encode("utf-8")
+        data = text.encode("utf-8") if isinstance(text, str) else text
         digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode()
         record.append(f"{filename},sha256={digest},{len(data)}")
     record.append(f"{dist_info}/RECORD,,")
@@ -610,6 +612,13 @@ class ReleaseApprovalTests(unittest.TestCase):
                 }
                 self.assert_verified(verified)
 
+    def test_kit_paths_required_by_verifier_exist_in_repository(self):
+        for role, paths in VERIFY.KIT.items():
+            for rel in paths:
+                with self.subTest(role=role, path=rel):
+                    path = REPO_ROOT / rel.removeprefix("kit/")
+                    self.assertTrue(path.is_file(), f"Verifier kit path is missing: {rel}")
+
     def test_krl_update_with_dash_u_keeps_two_revoked_keys_refused(self):
         first_key = self.root / "first_key"
         second_key = self.root / "second_key"
@@ -1128,6 +1137,19 @@ class SwitchTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertEqual(result.stdout, "stage=args result=invalid\n")
         self.assertEqual(result.stderr, "")
+        for verb in ("begin", "rollback"):
+            for release_id in ("missing-digest", "41-" + "A" * 64, "041-" + "a" * 64):
+                with self.subTest(verb=verb, release_id=release_id):
+                    result = subprocess.run(
+                        [
+                            sys.executable, "-I", str(SWITCH_PATH), verb, "hub",
+                            "41-" + "a" * 64, release_id,
+                        ],
+                        capture_output=True, text=True,
+                    )
+                    self.assertEqual(result.returncode, 2)
+                    self.assertEqual(result.stdout, "stage=args result=invalid\n")
+                    self.assertEqual(result.stderr, "")
 
     def test_missing_role_account_returns_fixed_probe_failure(self):
         with mock.patch.object(SWITCH.os, "geteuid", return_value=0), \
@@ -1267,6 +1289,25 @@ class SwitchTests(unittest.TestCase):
             )
             dropin.write_bytes(original)
             dropin.chmod(0o644)
+        with self.subTest(case="malformed approval release ID"):
+            self.write_approval(fixture, "forward", "not-a-release", fixture["to_id"])
+            self.assert_unchanged(
+                fixture, before, "begin", fixture["from_id"], fixture["to_id"],
+            )
+            self.write_approval(fixture, "forward", fixture["from_id"], fixture["to_id"])
+        with self.subTest(case="malformed high-water release ID"):
+            self.write_json(
+                fixture["state_dir"] / "high-water",
+                {"v": 1, "role": "hub", "max": "not-a-release"},
+            )
+            malformed_before = self.state_bytes(fixture)
+            self.assert_unchanged(
+                fixture, malformed_before, "begin", fixture["from_id"], fixture["to_id"],
+            )
+            self.write_json(
+                fixture["state_dir"] / "high-water",
+                {"v": 1, "role": "hub", "max": fixture["from_id"]},
+            )
         with self.subTest(case="same sequence another digest"):
             self.write_approval(fixture, "forward", fixture["from_id"], f"41-{'c' * 64}")
             self.assert_unchanged(

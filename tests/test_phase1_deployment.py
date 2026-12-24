@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import ast
 from contextlib import asynccontextmanager, closing, redirect_stderr, redirect_stdout
 import ctypes
 import datetime
@@ -22,6 +23,7 @@ import shlex
 import shutil
 import signal
 import socket
+import socketserver
 import sqlite3
 import ssl
 import stat
@@ -53,8 +55,23 @@ from babojubus.queue.queue import HubQueue, Queue
 from babojubus.storage._hub_storage import generate_hub_key
 from babojubus.storage._storage import open_hub
 from tests.test_hub_nodes import (
-    ROOT, WORKER_TOKEN, _certificates, _free_port, _write_config, _write_private,
+    ROOT, WORKER_TOKEN, _LocalTlsHub, _certificates, _free_port, _write_config, _write_private,
 )
+from tests.test_release_approval import (
+    SWITCH_PATH,
+    VERIFY,
+    build_wheel,
+    host_target,
+    load_switch,
+    reference_tree_digest,
+    rewrite_manifest,
+)
+import tests.test_release_approval as release_approval_tests
+
+RELEASE_SWITCH = load_switch()
+FIXTURE_ORIGIN = "https://hub.example.invalid"
+HUB_DB = "/var/lib/bb-hub/hub.sqlite3"
+HUB_KEY = "/etc/bb/hub/store.key"
 
 
 class _CLIResult:
@@ -161,6 +178,21 @@ _BASE_FIXTURE_PATHS = (
     Path("/etc/systemd/system/bb-tunnel.service"),
     Path("/etc/systemd/system/bb-tunnel-b.service"),
     Path("/etc/systemd/system/bb-export-sshd.service"),
+    Path("/etc/systemd/system/bb-expiry@.service"),
+    Path("/etc/systemd/system/bb-expiry@.timer"),
+    Path("/etc/systemd/system/bb-expiry-hub-guard.service"),
+    Path("/etc/systemd/system/bb-expiry@dispatcher.service"),
+    Path("/etc/systemd/system/bb-expiry@dispatcher.timer"),
+    Path("/etc/systemd/system/bb-expiry@dispatcher.timer.d"),
+    Path("/etc/systemd/system/bb-expiry@hub.timer.d"),
+    Path("/etc/systemd/system/bb-expiry@hub.service.d"),
+    Path("/etc/systemd/system/bb-unrelated-release-probe.service"),
+    Path("/var/lib/bb-release"),
+    Path("/run/bb-release"),
+    Path("/usr/local/sbin/bb-release-switch"),
+    Path("/usr/local/sbin/bb-release-verify"),
+    Path("/var/lib/systemd/timers/stamp-bb-expiry@dispatcher.timer"),
+    Path("/var/lib/systemd/timers/stamp-bb-expiry@hub.timer"),
 )
 _HOST_ALIASES = {
     "oauth.example.invalid": "127.0.0.1",
@@ -484,6 +516,9 @@ def _disposable_prerequisite_problems() -> list[str]:
         problems.append("iptables is not available")
     if shutil.which("ip6tables") is None:
         problems.append("ip6tables is not available")
+    for tool in ("systemd-analyze", "journalctl", "flock"):
+        if shutil.which(tool) is None:
+            problems.append(f"{tool} is not available")
     if not _local_fs_publication_supported():
         problems.append("Linux local filesystem no-replace publication with renameat2 is required")
     loopback_ok = True
@@ -533,7 +568,7 @@ def _test_certificates() -> tuple[bytes, bytes, bytes, bytes, bytes]:
         x509.CertificateBuilder().subject_name(ca_name).issuer_name(ca_name)
         .public_key(ca_key.public_key()).serial_number(x509.random_serial_number())
         .not_valid_before(now - datetime.timedelta(minutes=1))
-        .not_valid_after(now + datetime.timedelta(days=1))
+        .not_valid_after(now + datetime.timedelta(days=1000))
         .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
         .add_extension(
             x509.KeyUsage(
@@ -555,7 +590,7 @@ def _test_certificates() -> tuple[bytes, bytes, bytes, bytes, bytes]:
             x509.CertificateBuilder().subject_name(name).issuer_name(ca_name)
             .public_key(key.public_key()).serial_number(x509.random_serial_number())
             .not_valid_before(now - datetime.timedelta(minutes=1))
-            .not_valid_after(now + datetime.timedelta(days=1))
+            .not_valid_after(now + datetime.timedelta(days=400))
             .add_extension(x509.SubjectAlternativeName(sans), critical=False)
             .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
             .add_extension(
@@ -574,6 +609,423 @@ def _test_certificates() -> tuple[bytes, bytes, bytes, bytes, bytes]:
     oauth_cert, oauth_key = leaf("oauth.example.invalid", ["oauth.example.invalid"], [])
     ca_pem = ca.public_bytes(serialization.Encoding.PEM)
     return ca_pem, hub_cert, hub_key, oauth_cert, oauth_key
+
+
+def _render_template(path: Path, replacements: dict[str, str]) -> str:
+    lines = []
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        if raw.startswith("#"):
+            continue
+        line = raw
+        for key, value in replacements.items():
+            line = line.replace(f"<{key}>", value)
+        if re.search(r"<[^>]+>", line):
+            raise AssertionError(f"Unrendered placeholder remains in {path.name}.")
+        lines.append(line)
+    return "\n".join(lines) + "\n"
+
+
+def _render_expiry_service(
+    role: str,
+    *,
+    user: str,
+    group: str,
+    config: str,
+    public_cert: str | None = None,
+    credential_dir: str | None = None
+) -> str:
+    if role == "dispatcher":
+        if not credential_dir:
+            raise AssertionError("Dispatcher expiry service needs a credential directory.")
+        command, home, extra = (
+            "remote maintain --summary",
+            "read-only",
+            f"ReadWritePaths={credential_dir}"
+        )
+    elif role == "hub":
+        if not public_cert:
+            raise AssertionError("Hub expiry service needs a public certificate path.")
+        command = f"hub credential-health --public-cert {public_cert} --summary"
+        home, extra = "yes", "PrivateNetwork=yes"
+    else:
+        raise AssertionError("Unknown expiry role.")
+    replacements = {
+        "role-uid": user,
+        "role-gid": group,
+        "absolute-config": config,
+        "role-command": command,
+        "role-home": home,
+        "role-extra": extra
+    }
+    return _render_template(ASSETS / "expiry@.service", replacements)
+
+
+def _render_expiry_timer(role: str) -> str:
+    text = _render_template(ASSETS / "expiry@.timer", {})
+    if role == "hub":
+        source = "Unit=bb-expiry@%i.service"
+        if source not in text:
+            raise AssertionError("Shipped expiry timer lost its Unit directive.")
+        return text.replace(source, "Unit=bb-expiry-hub-guard.service")
+    if role != "dispatcher":
+        raise AssertionError("Unknown expiry role.")
+    return text
+
+
+def _build_release_input(
+    input_dir: Path,
+    *,
+    role: str,
+    release_id: str,
+    sequence: int,
+    version: str
+) -> dict:
+    input_dir.mkdir(parents=True, exist_ok=False)
+    wheel = input_dir / "wheels" / f"babojubus-{version}-py3-none-any.whl"
+    wheel.parent.mkdir()
+    package = ROOT / "babojubus"
+    files = {
+        "babojubus/" + path.relative_to(package).as_posix(): path.read_bytes()
+        for path in package.rglob("*")
+        if path.is_file()
+        and "__pycache__" not in path.relative_to(package).parts
+        and path.suffix != ".pyc"
+    }
+    build_wheel(
+        wheel,
+        "babojubus",
+        version,
+        package_files=files,
+        entry_points="[console_scripts]\nbabojubus = babojubus.__main__:main\n"
+    )
+    (input_dir / "requirements.txt").write_bytes(
+        f"babojubus=={version} --hash=sha256:{hashlib.sha256(wheel.read_bytes()).hexdigest()}\n"
+        .encode("ascii")
+    )
+    for rel in VERIFY.KIT[role]:
+        source = ROOT / rel.removeprefix("kit/")
+        if not source.is_file() or source.is_symlink():
+            raise AssertionError(f"Release kit source is not a regular file: {rel}")
+        destination = input_dir / rel
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, destination)
+    target = host_target(role)
+    (input_dir / "RELEASE.txt").write_bytes(
+        (
+            f"product: babojubus\nrelease_id: {release_id}\nsequence: {sequence}\n"
+            "source_commit: 0123456789abcdef0123456789abcdef01234567\n"
+            f"role: {role}\ntarget: {target}\ncompatibility_epoch: lease-v1\n"
+        ).encode("ascii")
+    )
+    return {
+        "input": input_dir,
+        "role": role,
+        "release_id": release_id,
+        "sequence": str(sequence),
+        "version": version,
+        "target": target
+    }
+
+
+def _switch_process_source() -> str:
+    return """import importlib.util, json, os, pathlib, signal, sys, time
+from importlib.machinery import SourceFileLoader
+loader = SourceFileLoader('bb_switch_subprocess', os.environ['BB_SWITCH_ASSET'])
+module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+loader.exec_module(module)
+for name, value in json.loads(os.environ.get('BB_SWITCH_PATHS', '{}')).items():
+    setattr(module, name, value if isinstance(getattr(module, name), str) else pathlib.Path(value))
+if os.environ.get('BB_SWITCH_PROBE_TIMEOUT'):
+    module.PROBE_TIMEOUT = float(os.environ['BB_SWITCH_PROBE_TIMEOUT'])
+fault, signal_path = os.environ.get('BB_SWITCH_FAULT'), os.environ.get('BB_SWITCH_SIGNAL')
+def killed():
+    os.kill(os.getpid(), signal.SIGKILL)
+def killed_after(original):
+    def wrapped(*args, **kwargs):
+        result = original(*args, **kwargs)
+        killed()
+        return result
+    return wrapped
+if fault == 'before_replace':
+    module._replace_current = lambda *args, **kwargs: killed()
+elif fault == 'after_replace':
+    module._replace_current = killed_after(module._replace_current)
+elif fault == 'before_highwater':
+    original = module._atomic_write
+    def wrapped(path, data):
+        if not os.fspath(path).endswith('/high-water'):
+            return original(path, data)
+        killed()
+    module._atomic_write = wrapped
+elif fault == 'before_probe':
+    module._probe_until = lambda profile: killed()
+elif fault == 'failed_probe_after_work':
+    original = module._probe_until
+    state_path = os.environ.get('BB_SWITCH_HUB_STATE', '/var/lib/bb-hub/hub.sqlite3.hub-state.json')
+    def wrapped(profile):
+        try:
+            os.unlink(state_path)
+        except OSError:
+            pass
+        pathlib.Path(signal_path).write_text('probe', encoding='ascii')
+        while not pathlib.Path(signal_path + '.work').exists():
+            time.sleep(0.05)
+        module.PROBE_TIMEOUT = float(os.environ.get('BB_SWITCH_FAIL_PROBE_TIMEOUT', '0.05'))
+        module.PROBE_INTERVAL = float(os.environ.get('BB_SWITCH_FAIL_PROBE_INTERVAL', '0.01'))
+        return original(profile)
+    module._probe_until = wrapped
+raise SystemExit(module.main(sys.argv[1:]))
+"""
+
+
+def _whoami(origin: str, ca_file: Path, credential: str):
+    context = ssl.create_default_context(cafile=str(ca_file))
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    with httpx2.Client(
+        base_url=origin,
+        verify=context,
+        trust_env=False,
+        follow_redirects=False,
+        timeout=10.0
+    ) as client:
+        return client.get("/hub/v1/nodes/whoami", headers={"Authorization": f"Bearer {credential}"})
+
+
+def _last_json(output: str):
+    lines = [line for line in output.splitlines() if line.strip()]
+    if not lines:
+        raise AssertionError("Script produced no output.")
+    return json.loads(lines[-1])
+
+
+def _write_node_files(
+    config_path: Path,
+    credential_path: Path,
+    *,
+    origin: str,
+    hub_id: str,
+    node_id: str,
+    credential: str,
+    ca_file: Path,
+    uid: int | None = None,
+    gid: int | None = None
+) -> tuple[Path, Path]:
+    uid, gid = os.geteuid() if uid is None else uid, os.getegid() if gid is None else gid
+    bound = os.path.normpath(os.path.abspath(os.fspath(config_path)))
+    config = {
+        "mode": "remote",
+        "remote": {
+            "origin": origin,
+            "ca_file": str(ca_file),
+            "credential_file": str(credential_path)
+        }
+    }
+    document = {
+        "version": 1,
+        "config": bound,
+        "origin": origin,
+        "hub_id": hub_id,
+        "node_id": node_id,
+        "credential": credential
+    }
+    for path, value in ((config_path, config), (credential_path, document)):
+        _write_root_file(
+            path,
+            json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":")),
+            mode=0o600,
+            uid=uid,
+            gid=gid
+        )
+    return config_path, credential_path
+
+
+_HUB_PREAMBLE = (
+    r"""
+import json, secrets, sqlite3, time
+from babojubus.storage._storage import open_hub
+from babojubus.hub._hub_nodes import HubNodes
+from babojubus.queue.queue import HubQueue
+from babojubus.core.task_snapshot import Task
+
+def _create_node(database, key, origin, age_days):
+    issued_at = int(time.time()) - age_days * 86400
+    store = open_hub(database, key_source=key, completed_retention=None, clock=lambda: issued_at)
+    nodes = HubNodes(store, origin=origin, clock=lambda: issued_at)
+    enrollment = nodes.redeem(nodes.issue_invite(ttl=300).invitation)
+    credential = 'cred_' + secrets.token_urlsafe(32)
+    destination = {'kind': 'remote', 'origin': origin, 'hub_id': nodes.hub_id,
+                   'node_id': enrollment.node_id, 'protocol_version': 1}
+    nodes.renew(enrollment.credential, destination, 1, credential)
+    return {'hub_id': nodes.hub_id, 'node_id': enrollment.node_id,
+            'credential': credential, 'expires_at': issued_at + 90 * 86400}
+
+def _enqueue(database, key, node_id, batch_id, marker, value=1):
+    task = Task(task_version=2, """
+    r"""project='Disposable fixture', instruction=f'Synthetic work {marker}.',
+                model='gpt-6.3-astra', effort='high', allowed_paths=['main.py'],
+                artifacts={'main.py': f'VALUE = {value}\n'})
+    store = open_hub(database, key_source=key, completed_retention=None)
+    queue = HubQueue(store, 1800, node_id)
+    queue.enqueue(batch_id, 'dot', [task], 'none')
+    return queue.status(batch_id)['tasks'][0]['task_id']
+
+def _queue_state(database, key, node_id, batch_id):
+    store = open_hub(database, key_source=key, completed_retention=None)
+    status = HubQueue(store, 1800, node_id).status(batch_id)
+    return {'tasks': [(t['task_id'], t['state']) for t in status['tasks']],
+            'notifications': [n['id'] for n in status['notifications']]}
+
+def _inventory(database, key, origin):
+    store = open_hub(database, key_source=key, completed_retention=None)
+    return [(n['node_id'], n['state'], n['generation'])
+            for n in HubNodes(store, origin=origin).list_nodes()]
+"""
+)
+
+
+def _hub_script(database: str, key: str, origin: str, body: str) -> str:
+    return _HUB_PREAMBLE + f"database, key, origin = {database!r}, {key!r}, {origin!r}\n" + body
+
+
+def _hub_seed_script(database: str, key: str, origin: str, specs: list[tuple]) -> str:
+    return _hub_script(
+        database,
+        key,
+        origin,
+        f"""specs = {specs!r}
+result = {{}}
+for name, age_days, batch_id, marker in specs:
+    node = _create_node(database, key, origin, age_days)
+    node["task_id"] = _enqueue(database, key, node["node_id"], batch_id, marker)
+    result[name] = node
+print(json.dumps(result))
+"""
+    )
+
+
+def _hub_enqueue_script(
+    database: str,
+    key: str,
+    node_ids: dict[str, str],
+    batch_id: str,
+    markers: dict[str, str],
+    value: int = 2
+) -> str:
+    return _HUB_PREAMBLE + (
+        f"database, key = {database!r}, {key!r}\n"
+        f"node_ids, markers = {node_ids!r}, {markers!r}\n" "result = {}\n"
+        "for name, node_id in node_ids.items():\n"
+        f"    result[name] = _enqueue(database, key, node_id, {batch_id!r}, "
+        f"markers[name], {value})\n"
+        "print(json.dumps(result))\n"
+    )
+
+
+def _hub_inventory_script(database: str, key: str, origin: str) -> str:
+    return _hub_script(
+        database,
+        key,
+        origin,
+        "print(json.dumps(_inventory(database, key, origin)))\n"
+    )
+
+
+def _hub_queue_state_script(database: str, key: str, node_id: str, batch_id: str) -> str:
+    return _HUB_PREAMBLE + (
+        f"database, key = {database!r}, {key!r}\n"
+        f"print(json.dumps(_queue_state(database, key, {node_id!r}, {batch_id!r})))\n"
+    )
+
+
+def _hub_keeper_script(database: str, key: str, origin: str) -> str:
+    return _hub_script(database, key, origin, """import sys
+keeper = sqlite3.connect(database, timeout=5)
+try:
+    keeper.execute('PRAGMA journal_mode=WAL')
+    keeper.execute('PRAGMA wal_autocheckpoint=0')
+    keeper.execute('SELECT 1 FROM sqlite_schema LIMIT 1').fetchone()
+    node = _create_node(database, key, origin, 0)
+    print('READY ' + node['node_id'], flush=True)
+    sys.stdin.read()
+finally:
+    keeper.close()
+""")
+
+
+def _dispatcher_ready_script(
+    credential_path: Path,
+    config_path: Path,
+    *,
+    origin: str,
+    hub_id: str,
+    node_id: str,
+    generation: int,
+    expires_at: int
+) -> str:
+    bound = os.path.normpath(os.path.abspath(os.fspath(config_path)))
+    return (
+        "from pathlib import Path\nfrom babojubus.dispatch import remote\n"
+        f"remote.write_renewal_state(Path({str(credential_path)!r}), "
+        f"remote.RenewalReady(config={bound!r}, origin={origin!r}, hub_id={hub_id!r}, "
+        f"node_id={node_id!r}, generation={generation}, expires_at={expires_at}))\n"
+    )
+
+
+def _dispatcher_interrupted_renewal_script(config_path: Path) -> str:
+    bound = os.path.normpath(os.path.abspath(os.fspath(config_path)))
+    return (
+        "import os\nfrom pathlib import Path\nfrom babojubus.dispatch import remote\n"
+        "from babojubus.core.config import Config\n"
+        f"config_path = Path({bound!r})\nconfig = Config.load(config_path)\n"
+        "destination = remote.bound_destination(config, config_path)\n"
+        "def cut(*args, **kwargs):\n    os._exit(9)\n" "remote._promote_candidate_locked = cut\n"
+        "remote.ensure_remote_identity(config_path, destination, maintain=True)\n"
+    )
+
+
+class _TCPForwarder(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(self, listen_host: str, listen_port: int, target_host: str, target_port: int):
+        self.target, self.stopped, self.thread = (target_host, target_port), threading.Event(), None
+        super().__init__((listen_host, listen_port), self._Handler)
+
+    class _Handler(socketserver.BaseRequestHandler):
+        def handle(self):
+            try:
+                with socket.create_connection(self.server.target, timeout=5) as upstream:
+                    self.request.settimeout(0.2)
+                    upstream.settimeout(0.2)
+                    while not self.server.stopped.is_set():
+                        readable, _, _ = select.select([self.request, upstream], [], [], 0.2)
+                        for source in readable:
+                            target = upstream if source is self.request else self.request
+                            try:
+                                data = source.recv(65536)
+                            except socket.timeout:
+                                continue
+                            if not data:
+                                return
+                            target.sendall(data)
+            except OSError:
+                return
+
+    def start(self) -> None:
+        self.thread = threading.Thread(
+            target=self.serve_forever,
+            kwargs={"poll_interval": 0.1},
+            daemon=True
+        )
+        self.thread.start()
+
+    def stop(self) -> None:
+        self.stopped.set()
+        self.shutdown()
+        self.server_close()
+        if self.thread is not None:
+            self.thread.join(timeout=2.0)
+            self.thread = None
 
 
 class _QuietHTTPServer(http.server.ThreadingHTTPServer):
@@ -1900,6 +2352,424 @@ class Phase1TunnelTests(unittest.TestCase):
         self.assertIsNone(tunnel_b.proc.poll())
 
 
+class ReleaseFixtureHelperTests(unittest.TestCase):
+    def run_script(self, script: str) -> subprocess.CompletedProcess:
+        env = {**os.environ, "PYTHONPATH": str(ROOT), "LC_ALL": "C"}
+        return subprocess.run(
+            [sys.executable, "-B", "-c", script],
+            cwd=ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60
+        )
+
+    def script_json(self, script: str):
+        result = self.run_script(script)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return _last_json(result.stdout)
+
+    def test_expiry_rendering_matches_role_templates(self):
+        dispatcher = _render_expiry_service(
+            "dispatcher",
+            user="bb-dispatcher",
+            group="bb-dispatcher",
+            config="/home/bb-dispatcher/config/config.json",
+            credential_dir="/home/bb-dispatcher/private"
+        )
+        self.assertIn(
+            "ExecStart=/opt/bb/bin/babojubus --config /home/bb-dispatcher/config/config.json "
+            "remote maintain --summary\n",
+            dispatcher
+        )
+        self.assertIn("User=bb-dispatcher\nGroup=bb-dispatcher\n", dispatcher)
+        self.assertIn(
+            "ProtectHome=read-only\nReadWritePaths=/home/bb-dispatcher/private\n",
+            dispatcher
+        )
+        self.assertNotIn("PrivateNetwork=yes", dispatcher)
+        hub = _render_expiry_service(
+            "hub",
+            user="bb-hub",
+            group="bb-hub",
+            config="/etc/bb/hub/config.json",
+            public_cert="/etc/bb/hub/public.crt"
+        )
+        self.assertIn(
+            "ExecStart=/opt/bb/bin/babojubus --config /etc/bb/hub/config.json "
+            "hub credential-health --public-cert /etc/bb/hub/public.crt --summary\n",
+            hub
+        )
+        self.assertIn("ProtectHome=yes\nPrivateNetwork=yes\n", hub)
+        self.assertNotIn("ReadWritePaths=", hub)
+        self.assertIn("Unit=bb-expiry-hub-guard.service\n", _render_expiry_timer("hub"))
+        self.assertIn("Unit=bb-expiry@%i.service\n", _render_expiry_timer("dispatcher"))
+        for text in (
+            dispatcher,
+            hub,
+            _render_expiry_timer("hub"),
+            _render_expiry_timer("dispatcher")
+        ):
+            self.assertNotIn("<", text)
+            self.assertNotIn(">", text)
+
+    def test_synthetic_release_builds_and_approves_without_network(self):
+        ssh_keygen = shutil.which("ssh-keygen")
+        if ssh_keygen is None:
+            self.skipTest("SKIP — unverified: ssh-keygen is unavailable")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            key = root / "custodian"
+            subprocess.run(
+                [ssh_keygen, "-q", "-t", "ed25519", "-N", "", "-f", str(key)],
+                check=True,
+                capture_output=True,
+                timeout=30
+            )
+            public = Path(str(key) + ".pub").read_text(encoding="ascii").split()
+            allowed = root / "allowed_signers"
+            allowed.write_text(
+                f'babojubus-release namespaces="babojubus-release-v1" '
+                f"{public[0]} {public[1]}\n",
+                encoding="ascii"
+            )
+            krl = root / "revoked.krl"
+            subprocess.run(
+                [ssh_keygen, "-k", "-f", str(krl)],
+                check=True,
+                capture_output=True,
+                timeout=30
+            )
+            for role, sequence in (("hub", 41), ("dispatcher", 42)):
+                with self.subTest(role=role):
+                    fixture = _build_release_input(
+                        root / f"input-{role}",
+                        role=role,
+                        release_id=f"rehearsal-{sequence}",
+                        sequence=sequence,
+                        version=f"1.0.{sequence}"
+                    )
+                    digest = rewrite_manifest(fixture["input"], key)
+                    stage = root / f"stage-{role}"
+                    VERIFY.verify_release(
+                        str(fixture["input"]),
+                        str(stage),
+                        digest,
+                        fixture["target"],
+                        fixture["sequence"],
+                        role,
+                        fixture["release_id"],
+                        allowed_signers=str(allowed),
+                        krl=str(krl)
+                    )
+                    self.assertTrue((stage / "SHA256SUMS.sig").is_file())
+                    self.assertTrue((stage / "RELEASE.txt").is_file())
+
+    def test_rendered_units_pass_systemd_analyze(self):
+        analyze = shutil.which("systemd-analyze")
+        if analyze is None:
+            self.skipTest("SKIP — unverified: systemd-analyze is unavailable")
+        rendered = {
+            "bb-expiry@.service": _render_expiry_service(
+                "hub",
+                user="bb-hub",
+                group="bb-hub",
+                config="/etc/bb/hub/config.json",
+                public_cert="/etc/bb/hub/public.crt"
+            ),
+            "bb-expiry-hub-guard.service": (
+                ASSETS / "expiry-hub-guard.service"
+            ).read_text(encoding="utf-8"),
+            "bb-expiry@.timer": _render_expiry_timer("hub"),
+            "bb-expiry@dispatcher.service": _render_expiry_service(
+                "dispatcher",
+                user="bb-dispatcher",
+                group="bb-dispatcher",
+                config="/home/bb-dispatcher/config/config.json",
+                credential_dir="/home/bb-dispatcher/private"
+            ),
+            "bb-expiry@dispatcher.timer": _render_expiry_timer("dispatcher"),
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            paths = []
+            for name, text in rendered.items():
+                local = re.sub(
+                    r"(?m)^(User|Group)=.*$",
+                    r"\1=root",
+                    text.replace("ExecStart=/opt/bb/bin/babojubus", "ExecStart=/bin/true")
+                )
+                path = directory / name
+                path.write_text(local, encoding="utf-8")
+                paths.append(str(path))
+            result = subprocess.run(
+                [analyze, "verify", "--man=no", *paths],
+                env={"PATH": "/usr/bin:/bin", "LC_ALL": "C", "SYSTEMD_UNIT_PATH": f"{directory}:"},
+                capture_output=True,
+                text=True,
+                timeout=30
+            )
+            self.assertEqual(result.returncode, 0, "Rendered unit syntax failed verification.")
+
+    def test_hub_database_scripts_against_temporary_hub(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            os.chmod(root, 0o700)
+            hub = _LocalTlsHub(root / "hub")
+            database, key, origin = str(hub.database), str(hub.key_path), hub.origin
+            seeded = self.script_json(
+                _hub_seed_script(
+                    database,
+                    key,
+                    origin,
+                    [
+                        ("a", 61, "shared-original", "A-original"),
+                        ("b", 0, "shared-original", "B-original")
+                    ]
+                )
+            )
+            self.assertEqual(set(seeded), {"a", "b"})
+            for node in seeded.values():
+                self.assertEqual(
+                    set(node),
+                    {"hub_id", "node_id", "credential", "expires_at", "task_id"}
+                )
+                self.assertTrue(node["credential"].startswith("cred_"))
+            self.assertEqual(seeded["a"]["hub_id"], seeded["b"]["hub_id"])
+            self.assertNotEqual(seeded["a"]["node_id"], seeded["b"]["node_id"])
+            self.assertLess(seeded["a"]["expires_at"], seeded["b"]["expires_at"])
+            inventory = self.script_json(_hub_inventory_script(database, key, origin))
+            self.assertEqual(
+                {item[0]: (item[1], item[2]) for item in inventory},
+                {seeded["a"]["node_id"]: ("active", 2), seeded["b"]["node_id"]: ("active", 2)}
+            )
+            state = self.script_json(
+                _hub_queue_state_script(database, key, seeded["a"]["node_id"], "shared-original")
+            )
+            self.assertEqual(state["tasks"], [[seeded["a"]["task_id"], "queued"]])
+            self.assertEqual(len(state["notifications"]), 1)
+            later = self.script_json(
+                _hub_enqueue_script(
+                    database,
+                    key,
+                    {"a": seeded["a"]["node_id"], "b": seeded["b"]["node_id"]},
+                    "shared-later",
+                    {"a": "A-later", "b": "B-later"}
+                )
+            )
+            self.assertEqual(set(later), {"a", "b"})
+            self.assertNotIn(later["a"], {seeded["a"]["task_id"], seeded["b"]["task_id"]})
+            self.assertEqual(
+                self.script_json(
+                    _hub_queue_state_script(database, key, seeded["b"]["node_id"], "shared-later")
+                )["tasks"],
+                [[later["b"], "queued"]]
+            )
+            keeper = subprocess.Popen(
+                [sys.executable, "-B", "-c", _hub_keeper_script(database, key, origin)],
+                cwd=ROOT,
+                env={**os.environ, "PYTHONPATH": str(ROOT), "LC_ALL": "C"},
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+            try:
+                ready = ""
+                deadline = time.monotonic() + 30.0
+                while time.monotonic() < deadline:
+                    readable, _, _ = select.select([keeper.stdout], [], [], 0.2)
+                    if readable:
+                        ready = keeper.stdout.readline().strip()
+                        if ready.startswith("READY "):
+                            break
+                    if keeper.poll() is not None:
+                        break
+                self.assertTrue(ready.startswith("READY "), "keeper did not report readiness")
+                self.assertGreater(Path(str(database) + "-wal").stat().st_size, 0)
+            finally:
+                if keeper.poll() is None:
+                    keeper.stdin.close()
+                    keeper.wait(timeout=20)
+                keeper.stdout.close()
+                keeper.stderr.close()
+                keeper.stdin.close()
+            self.assertEqual(keeper.returncode, 0)
+            self.assertEqual(len(self.script_json(_hub_inventory_script(database, key, origin))), 3)
+
+    def test_dispatcher_renewal_scripts_and_whoami_against_local_hub(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            os.chmod(root, 0o700)
+            hub = _LocalTlsHub(root / "hub").start()
+            self.addCleanup(hub.stop)
+            ready_dir, node_dir = root / "ready", root / "node"
+            ready_dir.mkdir(mode=0o700)
+            node_dir.mkdir(mode=0o700)
+            ready_credential, config_path = ready_dir / "credential.json", node_dir / "config.json"
+            credential_path = node_dir / "credential.json"
+            ready_script = _dispatcher_ready_script(
+                ready_credential,
+                ready_dir / "config.json",
+                origin=hub.origin,
+                hub_id="hub-1",
+                node_id="node-1",
+                generation=2,
+                expires_at=12345
+            )
+            self.assertEqual(self.run_script(ready_script).returncode, 0)
+            state_path = ready_dir / ".credential.json.renewal"
+            ready = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(
+                (ready["state"], ready["generation"], ready["expires_at"], ready["hub_id"]),
+                ("ready", 2, 12345, "hub-1")
+            )
+            self.assertEqual(stat.S_IMODE(state_path.stat().st_mode), 0o600)
+            _write_config(
+                config_path,
+                {
+                    "mode": "remote",
+                    "remote": {
+                        "origin": hub.origin,
+                        "ca_file": str(hub.ca_cert),
+                        "credential_file": str(credential_path),
+                    }
+                }
+            )
+            connected = remote.connect(Config.load(config_path), config_path, hub.invite())
+            self.assertTrue(connected["server_confirmed"])
+            destination = remote.bound_destination(Config.load(config_path), config_path)
+            upgraded = remote.ensure_remote_identity(config_path, destination, maintain=True)
+            self.assertEqual((upgraded.generation, upgraded.renewed), (2, True))
+            old_secret = json.loads(credential_path.read_text(encoding="utf-8"))["credential"]
+            self.assertEqual(_whoami(hub.origin, hub.ca_cert, old_secret).status_code, 200)
+            hub.now += 61 * 86400
+            cut = self.run_script(_dispatcher_interrupted_renewal_script(config_path))
+            self.assertEqual(
+                cut.returncode,
+                9,
+                "interrupted renewal fixture did not stop after commit"
+            )
+            pending = json.loads(
+                (node_dir / ".credential.json.renewal").read_text(encoding="utf-8")
+            )
+            self.assertEqual(pending["state"], "intent")
+            candidate = pending["candidate"]
+            self.assertEqual(
+                json.loads(credential_path.read_text(encoding="utf-8"))["credential"],
+                old_secret
+            )
+            self.assertEqual(_whoami(hub.origin, hub.ca_cert, old_secret).status_code, 401)
+            accepted = _whoami(hub.origin, hub.ca_cert, candidate)
+            self.assertEqual(
+                (accepted.status_code, accepted.headers.get("BB-Generation")),
+                (200, "3")
+            )
+
+    def test_switch_fault_wrapper_against_standin_fixture(self):
+        case = release_approval_tests.SwitchTests()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        mapping = {
+            "state_dir": "STATE_DIR",
+            "ops_lock": "OPS_LOCK",
+            "window_dir": "WINDOW_DIR",
+            "probe_path": "PROBE_PATH",
+            "host_profile": "HOST_PROFILE",
+            "approval": "APPROVAL",
+            "renders_dir": "RENDERS_DIR",
+            "releases_dir": "RELEASES_DIR",
+            "current_link": "CURRENT_LINK",
+            "systemd_dir": "SYSTEMD_DIR",
+            "cgroup_root": "CGROUP_ROOT",
+            "systemctl": "SYSTEMCTL",
+            "launcher": "LAUNCHER",
+            "hub_config": "HUB_CONFIG",
+        }
+        def env_for(fixture, fault, signal_path):
+            return {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "LC_ALL": "C",
+                "PYTHONPATH": str(ROOT),
+                "BB_SWITCH_ASSET": str(SWITCH_PATH),
+                "BB_SWITCH_FAULT": fault,
+                "BB_SWITCH_SIGNAL": str(signal_path),
+                "BB_SWITCH_PATHS": json.dumps(
+                    {constant: str(fixture["paths"][key]) for key, constant in mapping.items()}
+                ),
+                "BB_SWITCH_HUB_STATE": str(signal_path.with_suffix(".state")),
+                "BB_SWITCH_FAIL_PROBE_TIMEOUT": "5",
+                "BB_SWITCH_FAIL_PROBE_INTERVAL": "0.01",
+            }
+        for fault in ("before_highwater", "before_replace", "after_replace", "before_probe"):
+            with self.subTest(fault=fault):
+                fixture = case.make_fixture()
+                signal_path = case.root / f"signal-{fault}"
+                result = subprocess.run(
+                    [
+                        sys.executable,
+                        "-B",
+                        "-c",
+                        _switch_process_source(),
+                        "begin",
+                        "hub",
+                        fixture["from_id"],
+                        fixture["to_id"]
+                    ],
+                    cwd=ROOT,
+                    env=env_for(fixture, fault, signal_path),
+                    capture_output=True,
+                    text=True,
+                    timeout=30
+                )
+                self.assertEqual(result.returncode, -signal.SIGKILL)
+                self.assertTrue((fixture["state_dir"] / "hold").exists())
+                expected = fixture["from_id"] if fault in (
+                    "before_highwater",
+                    "before_replace"
+                ) else fixture["to_id"]
+                self.assertEqual(os.readlink(fixture["current_link"]), "releases/" + expected)
+                if fault == "before_probe":
+                    self.assertTrue(fixture["probe_path"].exists())
+        fixture = case.make_fixture()
+        signal_path = case.root / "probe-signal"
+        process = subprocess.Popen(
+            [
+                sys.executable,
+                "-B",
+                "-c",
+                _switch_process_source(),
+                "begin",
+                "hub",
+                fixture["from_id"],
+                fixture["to_id"]
+            ],
+            cwd=ROOT,
+            env=env_for(fixture, "failed_probe_after_work", signal_path),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            _wait_until(
+                lambda: signal_path.exists() or process.poll() is not None,
+                timeout=10.0,
+                message="fault wrapper did not reach the probe."
+            )
+            self.assertTrue(signal_path.exists())
+            Path(str(signal_path) + ".work").write_text("done", encoding="ascii")
+            output, _error = process.communicate(timeout=20)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+        self.assertEqual(process.returncode, 6)
+        self.assertIn("stage=waiting result=commit", output)
+        self.assertEqual(os.readlink(fixture["current_link"]), "releases/" + fixture["to_id"])
+
+
 class DisposableGuardTests(unittest.TestCase):
     def test_missing_or_wrong_variable_skips_as_unverified(self):
         for environment in ({}, {DISPOSABLE_ENV: ""}, {DISPOSABLE_ENV: "1"}):
@@ -1998,6 +2868,83 @@ class DisposableGuardTests(unittest.TestCase):
             environment={DISPOSABLE_ENV: "required"}, marker_exists=True, prerequisites=(),
         )
 
+    def test_runner_rejects_missing_or_skipped_new_case(self):
+        workflow = (ROOT / ".github/workflows/phase1-disposable.yml").read_text(encoding="utf-8")
+        lines = workflow.splitlines()
+        marker = next(
+            index for index,
+            line in enumerate(lines) if 'cat > "$RUNNER_TEMP/phase1_runner.py" <<\'PY\'' in line
+        )
+        indentation = lines[marker][:len(lines[marker]) - len(lines[marker].lstrip())]
+        end = next(
+            index for index in range(marker + 1, len(lines)) if lines[index] == indentation + "PY"
+        )
+        runner_source = "\n".join(
+            line[len(indentation):] if line.startswith(indentation) else line
+            for line in lines[marker + 1:end]
+        ) + "\n"
+        parsed = ast.parse(runner_source)
+        required = next(
+            tuple(ast.literal_eval(node.value))
+            for node in parsed.body
+            if isinstance(node, ast.Assign)
+            and any(
+                isinstance(target, ast.Name)
+                and target.id == "REQUIRED_DISPOSABLE_CASES"
+                for target in node.targets
+            )
+        )
+        new_cases = (
+            "test_release_switch_restores_current_queue_and_binding",
+            "test_release_hold_survives_interruption",
+            "test_expiry_timer_repairs_pending_without_work",
+        )
+        self.assertTrue(set(new_cases) <= set(required))
+        def run_runner(methods):
+            case = Path(tempfile.mkdtemp(prefix="bb-runner-guard-", dir="/tmp"))
+            self.addCleanup(shutil.rmtree, case, True)
+            runner = case / "runner.py"
+            runner.write_text(runner_source, encoding="utf-8")
+            tests_dir = case / "tests"
+            tests_dir.mkdir()
+            (tests_dir / "__init__.py").write_bytes(b"")
+            lines = ["import unittest", "", "class Phase1DisposableTests(unittest.TestCase):"]
+            for name, skipped in methods:
+                if skipped:
+                    lines.append("    @unittest.skip('synthetic skipped case')")
+                lines.append(f"    def {name}(self):")
+                lines.append("        pass")
+            (tests_dir / "test_phase1_deployment.py").write_text(
+                "\n".join(lines) + "\n",
+                encoding="utf-8",
+            )
+            return subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(runner),
+                    "tests.test_phase1_deployment.Phase1DisposableTests",
+                ],
+                cwd=case,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        all_passed = run_runner([(name, False) for name in required])
+        self.assertEqual(all_passed.returncode, 0, all_passed.stdout + all_passed.stderr)
+        for target in new_cases:
+            with self.subTest(missing=target):
+                missing = run_runner([(name, False) for name in required if name != target])
+                self.assertEqual(missing.returncode, 1, missing.stdout + missing.stderr)
+                self.assertIn(f"missing passed disposable cases: {target}", missing.stdout)
+            with self.subTest(skipped=target):
+                skipped = run_runner([(name, name == target) for name in required])
+                self.assertEqual(skipped.returncode, 1, skipped.stdout + skipped.stderr)
+                self.assertIn(
+                    f"SKIP tests.test_phase1_deployment.Phase1DisposableTests.{target}",
+                    skipped.stdout
+                )
+                self.assertIn(f"missing passed disposable cases: {target}", skipped.stdout)
     def test_setup_refusal_registers_no_cleanup(self):
         before = list(getattr(Phase1DisposableTests, "_class_cleanups", ()))
         dirty_states = (
@@ -2061,6 +3008,9 @@ class Phase1DisposableTests(unittest.TestCase):
             "bb-mirror@hub.service", "bb-mirror@dispatcher.service",
             "bb-export-sshd.service", "bb-sshd-node-a.service", "bb-sshd-node-b.service",
             "bb-tunnel.service", "bb-tunnel-b.service", "bb-hub.service",
+            "bb-expiry@hub.timer", "bb-expiry@hub.service",
+            "bb-expiry@dispatcher.timer", "bb-expiry@dispatcher.service",
+            "bb-expiry-hub-guard.service", "bb-unrelated-release-probe.service",
         ):
             _systemctl_quiet("disable", "--now", unit, timeout=20)
             _systemctl_quiet("stop", unit, timeout=20)
@@ -2551,6 +3501,18 @@ class Phase1DisposableTests(unittest.TestCase):
     @classmethod
     def _run_hub_script(cls, script: str) -> subprocess.CompletedProcess:
         return _run_as_user("bb-hub", [sys.executable, "-B", "-c", script], timeout=60)
+
+    @classmethod
+    def _hub_json(cls, script: str, label: str):
+        result = cls._run_hub_script(script)
+        cls._require_ok(result, label)
+        return _last_json(result.stdout)
+
+    def _start_forwarder(self) -> _TCPForwarder:
+        forwarder = _TCPForwarder("127.0.0.2", 443, "127.0.0.1", 8743)
+        forwarder.start()
+        self.addCleanup(forwarder.stop)
+        return forwarder
 
     def _permission_denied_as(self, user: str, path: Path, *, write: bool = False) -> None:
         action = "open(path, 'ab').close()" if write else "open(path, 'rb').read(1)"
@@ -3679,6 +4641,484 @@ if len(claims) != 1:
 """
         cls._require_ok(cls._run_hub_script(script), "seed synthetic active claim")
 
+    @classmethod
+    def _release_unit_renders(cls, role: str) -> dict[str, tuple[str, bytes]]:
+        if role != "hub":
+            raise AssertionError("Synthetic release fixture currently commissions Hub units.")
+        expiry_service = _render_expiry_service(
+            "hub",
+            user="bb-hub",
+            group="bb-hub",
+            config="/etc/bb/hub/config.json",
+            public_cert="/etc/bb/hub/public.crt"
+        ).encode("ascii")
+        base = "skills/setup-babojubus-hub/assets/phase1/"
+        definitions = (
+            ("bb-capture@.service", "capture@.service", None),
+            ("bb-expiry-hub-guard.service", "expiry-hub-guard.service", None),
+            ("bb-expiry@.service", "expiry@.service", expiry_service),
+            ("bb-expiry@.timer", "expiry@.timer", _render_expiry_timer("hub").encode("ascii")),
+            ("bb-hub-window.service", "hub-window.service", None),
+            ("bb-hub-window.timer", "hub-window.timer", None),
+            ("bb-hub.service", "hub.service", None),
+        )
+        return {
+            unit: (
+                base + name,
+                content if content is not None else (ROOT / base / name).read_bytes()
+            ) for unit,
+            name,
+            content in definitions
+        }
+
+    @classmethod
+    def _write_json_file(cls, path: Path, value) -> bytes:
+        raw = (json.dumps(value, ensure_ascii=True, separators=(",", ":")) + "\n").encode("ascii")
+        _write_root_file(path, raw, mode=0o600)
+        return raw
+
+    @classmethod
+    def _prepare_release_tooling(cls) -> dict[str, Path]:
+        release_etc = Path("/etc/bb/release")
+        _remove_path_quiet(release_etc)
+        _make_root_dir(release_etc, mode=0o700)
+        _make_root_dir(release_etc / "renders", mode=0o700)
+        ssh_keygen = shutil.which("ssh-keygen") or "/usr/bin/ssh-keygen"
+        key_path = release_etc / "custodian_key"
+        cls._require_ok(
+            _root_command(
+                [
+                    ssh_keygen,
+                    "-q",
+                    "-t",
+                    "ed25519",
+                    "-N",
+                    "",
+                    "-f",
+                    str(key_path),
+                    "-C",
+                    "synthetic-disposable-custodian",
+                ],
+                timeout=30
+            ),
+            "generate synthetic custodian key"
+        )
+        os.chmod(key_path, 0o600)
+        public = Path(str(key_path) + ".pub")
+        os.chmod(public, 0o600)
+        fields = public.read_text(encoding="ascii").split()
+        _write_root_file(
+            release_etc / "allowed_signers",
+            f'babojubus-release namespaces="babojubus-release-v1" {fields[0]} {fields[1]}\n',
+            mode=0o600
+        )
+        krl = release_etc / "revoked.krl"
+        cls._require_ok(
+            _root_command([ssh_keygen, "-k", "-f", str(krl)], timeout=30),
+            "create empty synthetic revocation list"
+        )
+        os.chmod(krl, 0o600)
+        assets = ROOT / "skills/setup-babojubus-hub/assets/release"
+        for source, name in (
+            (assets / "switch", "bb-release-switch"),
+            (assets / "verify.py", "bb-release-verify")
+        ):
+            destination = Path("/usr/local/sbin") / name
+            shutil.copyfile(source, destination)
+            os.chown(destination, 0, 0)
+            os.chmod(destination, 0o755)
+        return {
+            "key": key_path,
+            "verify": Path("/usr/local/sbin/bb-release-verify"),
+            "switch": Path("/usr/local/sbin/bb-release-switch")
+        }
+
+    @classmethod
+    def _make_release_tree_readable(cls, directory: Path) -> None:
+        for current, _dirs, files in os.walk(directory, followlinks=False):
+            folder = Path(current)
+            if not folder.is_symlink():
+                os.chown(folder, 0, 0)
+                os.chmod(folder, 0o755)
+            for name in files:
+                path = folder / name
+                if not path.is_symlink():
+                    os.chown(path, 0, 0)
+                    os.chmod(path, 0o755 if stat.S_IMODE(path.lstat().st_mode) & 0o111 else 0o644)
+
+    def _run_release_command(self, command: list[str], label: str, *, env=None, timeout=120):
+        result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=timeout)
+        self._require_ok(result, label)
+        return result
+
+    def _install_synthetic_release(self, fixture: dict, tooling: dict[str, Path]) -> dict:
+        role, sequence, release_id = fixture["role"], fixture["sequence"], fixture["release_id"]
+        digest = rewrite_manifest(fixture["input"], tooling["key"])
+        switch_id = f"{sequence}-{digest}"
+        final = Path("/opt/bb/releases") / switch_id
+        _make_root_dir(final.parent, mode=0o755)
+        final.mkdir(mode=0o700)
+        bundle = final / "bundle"
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "LC_ALL": "C",
+            "LANG": "C",
+            "HOME": "/nonexistent",
+            "PYTHONPATH": "",
+            "PIP_CONFIG_FILE": "/dev/null"
+        }
+        verified = self._run_release_command(
+            [
+                sys.executable,
+                "-I",
+                str(tooling["verify"]),
+                "--input",
+                str(fixture["input"]),
+                "--stage",
+                str(bundle),
+                "--expected-manifest",
+                digest,
+                "--target",
+                fixture["target"],
+                "--sequence",
+                sequence,
+                "--role",
+                role,
+                "--release-id",
+                release_id,
+            ],
+            "verify synthetic release",
+            env=env
+        )
+        self.assertEqual(verified.stdout.strip(), f"VERIFIED {sequence} {digest}")
+        venv = final / "venv"
+        self._run_release_command(
+            [sys.executable, "-I", "-m", "venv", "--system-site-packages", str(venv)],
+            "create synthetic release venv",
+            env=env
+        )
+        self._run_release_command(
+            [
+                str(venv / "bin/python"),
+                "-I",
+                "-m",
+                "pip",
+                "--isolated",
+                "install",
+                "--disable-pip-version-check",
+                "--no-input",
+                "--no-cache-dir",
+                "--no-index",
+                "--find-links",
+                str(bundle / "wheels"),
+                "--only-binary=:all:",
+                "--require-hashes",
+                "--no-deps",
+                "-r",
+                str(bundle / "requirements.txt"),
+            ],
+            "offline synthetic release install",
+            env=env,
+            timeout=180
+        )
+        self._run_release_command(
+            [str(venv / "bin/python"), "-I", "-m", "pip", "--isolated", "check"],
+            "synthetic release pip check",
+            env=env,
+            timeout=60
+        )
+        self._make_release_tree_readable(final)
+        rows, rendered = [], {}
+        for unit_file, (source_rel, content) in sorted(self._release_unit_renders(role).items()):
+            source = bundle / "kit" / source_rel
+            self.assertTrue(source.is_file(), "Verified release is missing a rendered source.")
+            dest = str(Path("/etc/systemd/system") / unit_file)
+            rows.append(
+                {
+                    "source": source_rel,
+                    "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+                    "dest": dest,
+                    "rendered_sha256": hashlib.sha256(content).hexdigest(),
+                    "mode": "0644"
+                }
+            )
+            rendered[dest] = content
+        render_raw = self._write_json_file(
+            Path("/etc/bb/release/renders") / f"{switch_id}.json",
+            rows
+        )
+        self._write_json_file(
+            final / "receipt.json",
+            {
+                "v": 1,
+                "id": switch_id,
+                "role": role,
+                "target": fixture["target"],
+                "epoch": "lease-v1",
+                "renders_sha256": hashlib.sha256(render_raw).hexdigest(),
+                "tree_sha256": reference_tree_digest(final),
+            }
+        )
+        return {"id": switch_id, "rows": rows, "rendered": rendered, "target": fixture["target"]}
+
+    def _prepare_release_fixture(self) -> None:
+        self.addCleanup(self._cleanup_release_fixture)
+        launcher = Path("/opt/bb/bin/babojubus")
+        self._release_base_launcher = (
+            launcher.read_bytes(),
+            stat.S_IMODE(launcher.lstat().st_mode)
+        )
+        self._release_base_units = {}
+        for unit_file in (
+            "bb-hub.service",
+            "bb-hub-window.service",
+            "bb-hub-window.timer",
+            "bb-capture@.service"
+        ):
+            path = Path("/etc/systemd/system") / unit_file
+            if path.exists():
+                self._release_base_units[path] = (
+                    path.read_bytes(),
+                    stat.S_IMODE(path.lstat().st_mode)
+                )
+        self._release_created_dirs = []
+        _systemctl_quiet("stop", "bb-hub-window.timer", timeout=20)
+        self._require_ok(
+            _systemctl_command("stop", "bb-hub.service"),
+            "stop base Hub for release fixture"
+        )
+        _wait_unit_state(
+            "bb-hub.service",
+            {"inactive", "failed"},
+            timeout=20.0,
+            message="Base Hub did not stop for the release fixture."
+        )
+        self.release_work = Path(tempfile.mkdtemp(prefix="bb-release-work-", dir="/tmp"))
+        os.chmod(self.release_work, 0o700)
+        self.addCleanup(_remove_path_quiet, self.release_work)
+        self.release_tooling = self._prepare_release_tooling()
+        root_input = self.release_work / "input"
+        _make_root_dir(root_input, mode=0o700)
+        self.release_infos = []
+        for sequence, version in ((41, "1.0.0"), (42, "1.0.1")):
+            fixture = _build_release_input(
+                root_input / f"release-{sequence}",
+                role="hub",
+                release_id=f"rehearsal-{sequence}",
+                sequence=sequence,
+                version=version
+            )
+            self.release_infos.append(
+                self._install_synthetic_release(fixture, self.release_tooling)
+            )
+        for unit in RELEASE_SWITCH.HUB_UNITS:
+            directory = Path("/etc/systemd/system") / f"{unit}.d"
+            if not directory.exists():
+                _make_root_dir(directory, mode=0o755)
+                self._release_created_dirs.append(directory)
+            content = (
+                RELEASE_SWITCH.SERVING_DROPIN
+                if unit == "bb-hub.service"
+                else RELEASE_SWITCH.HOLD_DROPIN
+            )
+            _write_root_file(directory / "10-bb-release-hold.conf", content, mode=0o644)
+        for info in self.release_infos:
+            self._install_release_units(info)
+        self._write_release_config()
+        self._require_ok(
+            _systemctl_command("daemon-reload"),
+            "systemd daemon-reload after release install"
+        )
+        _make_root_dir(Path("/run/bb-window"), mode=0o700)
+        if not Path("/run/lock/bb-ops.lock").exists():
+            Path("/run/lock").mkdir(parents=True, exist_ok=True)
+            _write_root_file(Path("/run/lock/bb-ops.lock"), b"", mode=0o600)
+        self._reset_release_fixture_state()
+
+    def _write_release_config(
+        self,
+        *,
+        mode="forward",
+        from_id=None,
+        to_id=None,
+        highwater=None
+    ) -> None:
+        from_id = from_id or self.release_infos[0]["id"]
+        to_id = to_id or self.release_infos[1]["id"]
+        self._write_json_file(
+            Path("/etc/bb/release/host.json"),
+            {
+                "v": 1,
+                "role": "hub",
+                "target": self.release_infos[0]["target"],
+                "units": list(RELEASE_SWITCH.HUB_UNITS),
+                "user": "bb-hub",
+                "config": "/etc/bb/hub/config.json",
+                "expect": {"origin": FIXTURE_ORIGIN, "hub_id": self.hub_id, "node_id": None},
+            }
+        )
+        self._write_json_file(
+            Path("/etc/bb/release/approval.json"),
+            {
+                "v": 1,
+                "mode": mode,
+                "from": from_id,
+                "to": to_id,
+                "role": "hub",
+                "target": self.release_infos[0]["target"],
+                "epoch": "lease-v1",
+            }
+        )
+        _make_root_dir(Path("/var/lib/bb-release"), mode=0o700)
+        self._write_json_file(
+            Path("/var/lib/bb-release/high-water"),
+            {"v": 1, "role": "hub", "max": highwater or from_id}
+        )
+
+    def _install_release_units(self, info: dict) -> None:
+        for row in info["rows"]:
+            _write_root_file(Path(row["dest"]), info["rendered"][row["dest"]], mode=0o644)
+
+    def _wait_release_hub_ready(self, *, timeout: float = 45.0) -> int:
+        def ready() -> bool:
+            result = _run_as_user(
+                "bb-hub",
+                ["/opt/bb/bin/babojubus", "--config", "/etc/bb/hub/config.json", "hub", "status"],
+                timeout=30
+            )
+            try:
+                report = json.loads(result.stdout) if result.returncode == 0 else None
+            except (ValueError, TypeError):
+                return False
+            return isinstance(
+                report,
+                dict
+            ) and report.get("ready") is True and report.get("origin") == FIXTURE_ORIGIN
+        _wait_until(
+            ready,
+            timeout=timeout,
+            message="Hub did not become ready from the synthetic release."
+        )
+        pid = int(_systemctl_show("bb-hub.service", "MainPID") or "0")
+        if pid <= 0:
+            raise AssertionError("Active release Hub service has no main process.")
+        return pid
+
+    def _reset_release_fixture_state(self, *, enabled=None) -> tuple[str, str]:
+        from_id, to_id = self.release_infos[0]["id"], self.release_infos[1]["id"]
+        for unit in RELEASE_SWITCH.HUB_UNITS:
+            for action in ("stop", "reset-failed", "disable"):
+                _systemctl_quiet(action, unit, timeout=20)
+        for unit in sorted(enabled or {"bb-hub.service"}):
+            self._require_ok(_systemctl_command("enable", unit), f"enable {unit}")
+        _remove_path_quiet(Path("/var/lib/bb-release"))
+        _remove_path_quiet(Path("/run/bb-release"))
+        _make_root_dir(Path("/run/bb-release"), mode=0o700)
+        self._install_release_units(self.release_infos[0])
+        temp = Path("/opt/bb") / f".switch-test-{os.urandom(4).hex()}"
+        os.symlink("releases/" + from_id, temp)
+        os.replace(temp, Path("/opt/bb/current"))
+        launcher = Path("/opt/bb/bin/babojubus")
+        if launcher.is_symlink() or launcher.exists():
+            launcher.unlink()
+        os.symlink("/opt/bb/current/venv/bin/babojubus", launcher)
+        self._write_release_config()
+        self._require_ok(
+            _systemctl_command("daemon-reload"),
+            "systemd daemon-reload for release reset"
+        )
+        self._require_ok(_systemctl_command("start", "bb-hub.service"), "start active release Hub")
+        self._wait_release_hub_ready()
+        return from_id, to_id
+
+    def _switch_cli(
+        self,
+        *arguments: str,
+        fault: tuple[str, Path] | None = None,
+        timeout: float = 150.0
+    ) -> subprocess.CompletedProcess:
+        if fault is None:
+            return subprocess.run(
+                [str(self.release_tooling["switch"]), *arguments],
+                capture_output=True,
+                text=True,
+                timeout=timeout
+            )
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "LC_ALL": "C",
+            "BB_SWITCH_ASSET": str(self.release_tooling["switch"]),
+            "BB_SWITCH_FAULT": fault[0],
+            "BB_SWITCH_SIGNAL": str(fault[1])
+        }
+        return subprocess.run(
+            [sys.executable, "-B", "-c", _switch_process_source(), *arguments],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout
+        )
+
+    def _cleanup_release_fixture(self) -> None:
+        for unit in (*RELEASE_SWITCH.HUB_UNITS, "bb-unrelated-release-probe.service"):
+            for action in ("stop", "disable", "reset-failed"):
+                _systemctl_quiet(action, unit, timeout=20)
+        for directory in getattr(self, "_release_created_dirs", ()):
+            _remove_path_quiet(directory)
+        for unit in RELEASE_SWITCH.HUB_UNITS:
+            _remove_path_quiet(
+                Path("/etc/systemd/system") / f"{unit}.d" / "10-bb-release-hold.conf"
+            )
+        for path in (
+            "/etc/bb/release",
+            "/var/lib/bb-release",
+            "/run/bb-release",
+            "/run/bb-window",
+            "/run/lock/bb-ops.lock",
+            "/opt/bb/current",
+            "/opt/bb/releases",
+            "/etc/bb/hub/public.crt",
+            "/etc/systemd/system/bb-expiry@.service",
+            "/etc/systemd/system/bb-expiry@.timer",
+            "/etc/systemd/system/bb-expiry-hub-guard.service",
+            "/etc/systemd/system/bb-expiry@dispatcher.service",
+            "/etc/systemd/system/bb-expiry@dispatcher.timer",
+            "/etc/systemd/system/bb-expiry@dispatcher.timer.d",
+            "/etc/systemd/system/bb-expiry@hub.timer.d",
+            "/etc/systemd/system/bb-expiry@hub.service.d",
+            "/etc/systemd/system/bb-unrelated-release-probe.service",
+            "/usr/local/sbin/bb-release-switch",
+            "/usr/local/sbin/bb-release-verify",
+        ):
+            _remove_path_quiet(Path(path))
+        for path, (data, mode) in getattr(self, "_release_base_units", {}).items():
+            _write_root_file(path, data, mode=mode)
+        launcher = Path("/opt/bb/bin/babojubus")
+        base_launcher = getattr(self, "_release_base_launcher", None)
+        if launcher.is_symlink():
+            launcher.unlink()
+        if base_launcher is not None:
+            _write_root_file(launcher, base_launcher[0], mode=base_launcher[1])
+        _systemctl_quiet("daemon-reload", timeout=30)
+        self._require_ok(
+            _systemctl_command("enable", "bb-hub.service", timeout=20),
+            "re-enable base Hub service during cleanup"
+        )
+        self._require_ok(
+            _systemctl_command("stop", "bb-hub.service", timeout=30),
+            "stop release Hub service during cleanup"
+        )
+        self._require_ok(
+            _systemctl_command("start", "bb-hub.service", timeout=45),
+            "restart base Hub service during cleanup"
+        )
+        try:
+            self._wait_hub_ready()
+        except AssertionError:
+            raise AssertionError(
+                "Base Hub did not recover after release fixture cleanup."
+            ) from None
+
     def test_window_restores_only_previous_active_service(self):
         self.addCleanup(self._cleanup_s4_fixture)
         window_enabled = self.window_enabled_path
@@ -3890,6 +5330,939 @@ if len(claims) != 1:
             rejected = self._https_post_mcp(bad_token)
             self.assertIn(rejected.status_code, (401, 403))
         asyncio.run(self._worker_claims_and_reports(good_token, "offline-restart"))
+
+    def test_release_switch_restores_current_queue_and_binding(self):
+        self._prepare_release_fixture()
+        self._start_forwarder()
+        origin = FIXTURE_ORIGIN
+        from_id, to_id = self.release_infos[0]["id"], self.release_infos[1]["id"]
+        seeded = self._hub_json(
+            _hub_seed_script(
+                HUB_DB,
+                HUB_KEY,
+                origin,
+                [
+                    ("a", 61, "switch-original", "A-original"),
+                    ("b", 0, "switch-original", "B-original")
+                ]
+            ),
+            "seed release switch nodes"
+        )
+        self.assertEqual(seeded["a"]["hub_id"], self.hub_id)
+        paths = {}
+        for name in ("a", "b"):
+            directory = self.release_work / f"node-{name}"
+            _make_root_dir(directory, mode=0o700)
+            paths[name] = _write_node_files(
+                directory / "config.json",
+                directory / "credential.json",
+                origin=origin,
+                hub_id=self.hub_id,
+                node_id=seeded[name]["node_id"],
+                credential=seeded[name]["credential"],
+                ca_file=self.ca_cert_path
+            )
+        from babojubus.dispatch._destination import Remote as RemoteDestination
+        destinations = {
+            name: RemoteDestination(
+                origin,
+                self.hub_id,
+                seeded[name]["node_id"],
+                1
+            ) for name in paths
+        }
+        def credential(name: str) -> str:
+            return json.loads(paths[name][1].read_text(encoding="utf-8"))["credential"]
+        def task_ids(name: str, batch_id: str) -> list[str]:
+            config = Config.load(paths[name][0])
+            status = remote.work_call(
+                config,
+                paths[name][0],
+                remote.bound_destination(config, paths[name][0]),
+                "status",
+                {"batch_id": batch_id}
+            )
+            return [task["task_id"] for task in status["tasks"]]
+        def inventory():
+            return [
+                tuple(item) for item in self._hub_json(
+                    _hub_inventory_script(HUB_DB, HUB_KEY, origin),
+                    "read Hub nodes"
+                )
+            ]
+        def assert_active(release_id: str) -> int:
+            self.assertEqual(os.readlink("/opt/bb/current"), "releases/" + release_id)
+            self.assertEqual(
+                os.readlink("/opt/bb/bin/babojubus"),
+                "/opt/bb/current/venv/bin/babojubus"
+            )
+            pid = self._wait_release_hub_ready()
+            command = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+            self.assertTrue(
+                any(f"/releases/{release_id}/".encode("ascii") in part for part in command)
+            )
+            return pid
+        def assert_stable(release_id: str, baseline: dict) -> None:
+            assert_active(release_id)
+            for path in (
+                "/var/lib/bb-release/hold",
+                "/var/lib/bb-release/transition",
+                "/run/bb-release/probe"
+            ):
+                self.assertFalse(Path(path).exists())
+            self.assertEqual(
+                json.loads(Path("/var/lib/bb-release/high-water").read_bytes())["max"],
+                baseline["highwater"]
+            )
+            for key, prop in (("active", "ActiveState"), ("enabled", "UnitFileState")):
+                for unit, value in baseline[key].items():
+                    self.assertEqual(_systemctl_show(unit, prop), value)
+            unrelated = "bb-unrelated-release-probe.service"
+            self.assertEqual(
+                (
+                    _systemctl_show(unrelated, "ActiveState"),
+                    _systemctl_show(unrelated, "MainPID"),
+                    _systemctl_show(unrelated, "InvocationID")
+                ),
+                ("inactive", "0", baseline["unrelated"])
+            )
+        def mcp_post(token: str | None):
+            headers = {
+                "Accept": "application/json, text/event-stream",
+                "Content-Type": "application/json"
+            }
+            if token is not None:
+                headers["Authorization"] = f"Bearer {token}"
+            context = ssl.create_default_context(cafile=str(self.ca_cert_path))
+            with httpx2.Client(
+                verify=context,
+                trust_env=False,
+                follow_redirects=False,
+                timeout=10.0
+            ) as client:
+                return client.post("https://127.0.0.1:8743/mcp", headers=headers, content=b"{}")
+        dropin = Path("/etc/systemd/system/bb-expiry@hub.timer.d")
+        _make_root_dir(dropin, mode=0o755)
+        self.addCleanup(_remove_path_quiet, dropin)
+        _write_root_file(
+            dropin / "test-far.conf",
+            "[Timer]\nOnCalendar=\nOnActiveSec=1h\nAccuracySec=1s\n",
+            mode=0o644
+        )
+        unrelated_unit = Path("/etc/systemd/system/bb-unrelated-release-probe.service")
+        _write_root_file(
+            unrelated_unit,
+            "[Unit]\nDescription=Synthetic unrelated stopped service\n"
+            "[Service]\nType=simple\nExecStart=/bin/sleep 300\n",
+            mode=0o644
+        )
+        self.addCleanup(_remove_path_quiet, unrelated_unit)
+        self._require_ok(_systemctl_command("daemon-reload"), "daemon-reload for timer states")
+        units = list(RELEASE_SWITCH.HUB_UNITS)
+        def configure_baseline(highwater: str) -> dict:
+            for action in (
+                ("enable", "bb-expiry@hub.timer"),
+                ("start", "bb-expiry@hub.timer"),
+                ("stop", "bb-hub-window.timer"),
+                ("disable", "bb-hub-window.timer"),
+                ("stop", "bb-unrelated-release-probe.service"),
+                ("reset-failed", "bb-unrelated-release-probe.service")
+            ):
+                self._require_ok(_systemctl_command(*action), f"systemctl {action[0]} {action[1]}")
+            _wait_unit_state(
+                "bb-expiry@hub.timer",
+                {"active"},
+                timeout=20.0,
+                message="Configured expiry timer did not become active."
+            )
+            return {
+                "active": {unit: _systemctl_show(unit, "ActiveState") for unit in units},
+                "enabled": {unit: _systemctl_show(unit, "UnitFileState") for unit in units},
+                "highwater": highwater,
+                "unrelated": _systemctl_show("bb-unrelated-release-probe.service", "InvocationID")
+            }
+        base = configure_baseline(from_id)
+        self.assertEqual(
+            (
+                base["active"]["bb-expiry@hub.timer"],
+                base["active"]["bb-hub-window.timer"],
+                base["enabled"]["bb-expiry@hub.timer"],
+                base["enabled"]["bb-hub-window.timer"]
+            ),
+            ("active", "inactive", "enabled", "disabled")
+        )
+        initial_pid, initial_nodes = assert_active(from_id), inventory()
+        initial_hw = Path("/var/lib/bb-release/high-water").read_bytes()
+        refused = self._switch_cli("begin", "hub", from_id, f"43-{'f' * 64}")
+        self.assertEqual(refused.returncode, 3, refused.stdout)
+        self.assertEqual(
+            (
+                assert_active(from_id),
+                Path("/var/lib/bb-release/high-water").read_bytes(),
+                inventory()
+            ),
+            (initial_pid, initial_hw, initial_nodes)
+        )
+        signal_path, holder = self.release_work / "probe-signal", {}
+        thread = threading.Thread(
+            target=lambda: holder.update(
+                result=self._switch_cli(
+                    "begin",
+                    "hub",
+                    from_id,
+                    to_id,
+                    fault=("failed_probe_after_work", signal_path),
+                    timeout=90
+                )
+            )
+        )
+        thread.start()
+        try:
+            _wait_until(
+                lambda: signal_path.exists() or not thread.is_alive(),
+                timeout=45.0,
+                message="Synthetic switch did not reach the failed health probe."
+            )
+            self.assertTrue(
+                signal_path.exists(),
+                "Synthetic switch exited before the health probe."
+            )
+            self.assertEqual(os.readlink("/opt/bb/current"), "releases/" + to_id)
+            to_pid = int(_systemctl_show("bb-hub.service", "MainPID") or "0")
+            self.assertEqual(
+                os.readlink("/opt/bb/bin/babojubus"),
+                "/opt/bb/current/venv/bin/babojubus"
+            )
+            self.assertNotEqual(to_pid, initial_pid)
+            self.assertTrue(
+                any(
+                    f"/releases/{to_id}/".encode("ascii") in part for part in Path(
+                        f"/proc/{to_pid}/cmdline"
+                    ).read_bytes().split(b"\0")
+                )
+            )
+            self.assertEqual(inventory(), initial_nodes)
+            later = self._hub_json(
+                _hub_enqueue_script(
+                    HUB_DB,
+                    HUB_KEY,
+                    {name: seeded[name]["node_id"] for name in ("a", "b")},
+                    "switch-later",
+                    {"a": "A-later", "b": "B-later"}
+                ),
+                "seed later work"
+            )
+            old_a = credential("a")
+            renewed = remote.ensure_remote_identity(paths["a"][0], destinations["a"], maintain=True)
+            self.assertEqual((renewed.renewed, renewed.generation), (True, 3))
+            new_a = credential("a")
+            self.assertNotEqual(new_a, old_a)
+            self.assertEqual(_whoami(origin, self.ca_cert_path, old_a).status_code, 401)
+            accepted = _whoami(origin, self.ca_cert_path, new_a)
+            self.assertEqual(
+                (accepted.status_code, accepted.headers.get("BB-Generation")),
+                (200, "3")
+            )
+        finally:
+            Path(str(signal_path) + ".work").write_text("done", encoding="ascii")
+            thread.join(timeout=60)
+        self.assertFalse(thread.is_alive())
+        failed = holder["result"]
+        self.assertEqual(failed.returncode, 4, failed.stdout)
+        self.assertIn("stage=probe result=failed", failed.stdout)
+        self.assertTrue(Path("/var/lib/bb-release/hold").exists())
+        self.assertTrue(Path("/var/lib/bb-release/transition").exists())
+        self.assertEqual(self._switch_cli("reject", "hub").returncode, 6)
+        self.assertEqual(os.readlink("/opt/bb/current"), "releases/" + from_id)
+        self.assertEqual(self._switch_cli("commit", "hub").returncode, 0)
+        base["highwater"] = to_id
+        assert_stable(from_id, base)
+        for name in ("a", "b"):
+            self.assertEqual(task_ids(name, "switch-original"), [seeded[name]["task_id"]])
+            self.assertEqual(task_ids(name, "switch-later"), [later[name]])
+        self.assertEqual(
+            (
+                _whoami(origin, self.ca_cert_path, new_a).status_code,
+                _whoami(origin, self.ca_cert_path, old_a).status_code,
+                _whoami(origin, self.ca_cert_path, credential("b")).status_code
+            ),
+            (200, 401, 200)
+        )
+        generations = {item[0]: item[2] for item in inventory()}
+        self.assertEqual(
+            (generations[seeded["a"]["node_id"]], generations[seeded["b"]["node_id"]]),
+            (3, 2)
+        )
+        self.assertIn(mcp_post("synthetic-invalid-oauth-token").status_code, (401, 403))
+        self.assertIn(mcp_post(None).status_code, (401, 403))
+        good_token = self._oauth_token(subject="synthetic-worker", scope="bridge:worker")
+        self.assertNotIn(self._https_post_mcp(good_token).status_code, (401, 403))
+        self._reset_release_fixture_state()
+        base = configure_baseline(from_id)
+        before_pid, before_nodes = assert_active(from_id), inventory()
+        self.assertEqual(self._switch_cli("begin", "hub", from_id, to_id).returncode, 6)
+        self.assertNotEqual(assert_active(to_id), before_pid)
+        self.assertEqual(inventory(), before_nodes)
+        self.assertEqual(self._switch_cli("commit", "hub").returncode, 0)
+        base["highwater"] = to_id
+        assert_stable(to_id, base)
+        highwater_before, to_pid = Path(
+            "/var/lib/bb-release/high-water"
+        ).read_bytes(), assert_active(to_id)
+        self._write_release_config(from_id=to_id, to_id=from_id)
+        self.assertEqual(self._switch_cli("begin", "hub", to_id, from_id).returncode, 3)
+        self.assertEqual(
+            (assert_active(to_id), Path("/var/lib/bb-release/high-water").read_bytes()),
+            (to_pid, highwater_before)
+        )
+        self._write_release_config(mode="rollback", from_id=to_id, to_id=from_id, highwater=to_id)
+        receipt = Path("/opt/bb/releases") / to_id / "receipt.json"
+        original = receipt.read_bytes()
+        try:
+            value = json.loads(original)
+            value["epoch"] = "phase1"
+            self._write_json_file(receipt, value)
+            self.assertEqual(self._switch_cli("rollback", "hub", to_id, from_id).returncode, 3)
+            self.assertEqual(assert_active(to_id), to_pid)
+            self.assertFalse(Path("/var/lib/bb-release/hold").exists())
+        finally:
+            _write_root_file(receipt, original, mode=0o600)
+        self.assertEqual(self._switch_cli("rollback", "hub", to_id, from_id).returncode, 6)
+        self.assertEqual(os.readlink("/opt/bb/current"), "releases/" + from_id)
+        self.assertEqual(self._switch_cli("commit", "hub").returncode, 0)
+        self.assertEqual(
+            json.loads(Path("/var/lib/bb-release/high-water").read_bytes())["max"],
+            to_id
+        )
+        base["highwater"] = to_id
+        assert_stable(from_id, base)
+        self.assertEqual(
+            (
+                _whoami(origin, self.ca_cert_path, old_a).status_code,
+                _whoami(origin, self.ca_cert_path, new_a).status_code
+            ),
+            (401, 200)
+        )
+
+    def test_release_hold_survives_interruption(self):
+        self._prepare_release_fixture()
+        window_dir, ops_lock = Path("/run/bb-window"), Path("/run/lock/bb-ops.lock")
+        self.addCleanup(_remove_path_quiet, window_dir)
+        self.addCleanup(_remove_path_quiet, ops_lock)
+        def lock_free() -> bool:
+            if not ops_lock.exists():
+                return True
+            descriptor = os.open(ops_lock, os.O_RDWR)
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+                return True
+            except BlockingIOError:
+                return False
+            finally:
+                os.close(descriptor)
+        for fault in ("before_highwater", "before_replace", "after_replace", "before_probe"):
+            with self.subTest(interruption=fault):
+                from_id, to_id = self._reset_release_fixture_state()
+                baseline = (
+                    {
+                        key: {
+                            unit: _systemctl_show(unit, prop) for unit in RELEASE_SWITCH.HUB_UNITS
+                        } for key,
+                        prop in (("active", "ActiveState"), ("enabled", "UnitFileState"))
+                    }
+                )
+                killed = self._switch_cli(
+                    "begin",
+                    "hub",
+                    from_id,
+                    to_id,
+                    fault=(fault, self.release_work / "unused")
+                )
+                self.assertEqual(killed.returncode, -signal.SIGKILL)
+                self.assertTrue(lock_free())
+                self.assertTrue(Path("/var/lib/bb-release/hold").exists())
+                self.assertTrue(Path("/var/lib/bb-release/transition").exists())
+                current = from_id if fault in ("before_highwater", "before_replace") else to_id
+                self.assertEqual(os.readlink("/opt/bb/current"), "releases/" + current)
+                if fault == "before_highwater":
+                    self.assertEqual(
+                        json.loads(Path("/var/lib/bb-release/high-water").read_bytes())["max"],
+                        from_id
+                    )
+                if fault == "before_probe":
+                    self.assertTrue(Path("/run/bb-release/probe").exists())
+                self._require_ok(_systemctl_command("daemon-reload"), "daemon-reload while held")
+                _systemctl_command("restart", "bb-hub-window.timer", timeout=20)
+                _systemctl_command("start", "bb-capture@hub.service", timeout=20)
+                if fault != "before_probe":
+                    _systemctl_command("restart", "bb-hub.service", timeout=20)
+                time.sleep(0.2)
+                self.assertNotEqual(_systemctl_show("bb-hub-window.timer", "ActiveState"), "active")
+                self.assertIn(
+                    _systemctl_show("bb-capture@hub.service", "ActiveState"),
+                    ("inactive", "failed")
+                )
+                if fault != "before_probe":
+                    self.assertEqual(
+                        (
+                            _systemctl_show("bb-hub.service", "ActiveState"),
+                            _systemctl_show("bb-hub.service", "MainPID")
+                        ),
+                        ("inactive", "0")
+                    )
+                if fault == "before_replace":
+                    target = Path(self.release_infos[1]["rows"][0]["dest"])
+                    original = target.read_bytes()
+                    target.write_bytes(b"drifted during interruption\n")
+                    target.chmod(0o644)
+                    try:
+                        self.assertEqual(self._switch_cli("resume", "hub").returncode, 3)
+                        self.assertTrue(Path("/var/lib/bb-release/hold").exists())
+                        self.assertEqual(os.readlink("/opt/bb/current"), "releases/" + from_id)
+                    finally:
+                        _write_root_file(target, original, mode=0o644)
+                resumed = self._switch_cli("resume", "hub")
+                self.assertIn(resumed.returncode, (0, 6), resumed.stdout)
+                if resumed.returncode == 6:
+                    self.assertEqual(self._switch_cli("commit", "hub").returncode, 0)
+                self.assertEqual(os.readlink("/opt/bb/current"), "releases/" + to_id)
+                for path in (
+                    "/var/lib/bb-release/hold",
+                    "/var/lib/bb-release/transition",
+                    "/run/bb-release/probe"
+                ):
+                    self.assertFalse(Path(path).exists())
+                self.assertEqual(
+                    json.loads(Path("/var/lib/bb-release/high-water").read_bytes())["max"],
+                    to_id
+                )
+                self.assertEqual(
+                    {
+                        key: {
+                            unit: _systemctl_show(unit, prop) for unit in RELEASE_SWITCH.HUB_UNITS
+                        } for key,
+                        prop in (("active", "ActiveState"), ("enabled", "UnitFileState"))
+                    },
+                    baseline
+                )
+                self._wait_release_hub_ready()
+        from_id, to_id = self._reset_release_fixture_state()
+        pid = self._wait_release_hub_ready()
+        _make_root_dir(window_dir, mode=0o700)
+        _make_root_dir(ops_lock.parent, mode=0o755)
+        _write_root_file(ops_lock, b"", mode=0o600)
+        descriptor = os.open(ops_lock, os.O_RDWR)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            busy = self._switch_cli("begin", "hub", from_id, to_id)
+            self.assertEqual(busy.returncode, 5, busy.stdout)
+            self.assertFalse(Path("/var/lib/bb-release/hold").exists())
+            self.assertFalse(Path("/var/lib/bb-release/transition").exists())
+            self.assertEqual(
+                (os.readlink("/opt/bb/current"), self._wait_release_hub_ready()),
+                ("releases/" + from_id, pid)
+            )
+        finally:
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+            os.close(descriptor)
+        for name in ("owned", "fence"):
+            with self.subTest(window_marker=name):
+                marker = window_dir / name
+                _write_root_file(marker, b"active\n", mode=0o600)
+                busy = self._switch_cli("begin", "hub", from_id, to_id)
+                self.assertEqual(busy.returncode, 5, busy.stdout)
+                self.assertFalse(Path("/var/lib/bb-release/hold").exists())
+                self.assertEqual(
+                    (os.readlink("/opt/bb/current"), self._wait_release_hub_ready()),
+                    ("releases/" + from_id, pid)
+                )
+                marker.unlink()
+
+    def _journal_text(self, unit: str, since: float) -> str:
+        _root_command(["journalctl", "--sync"], timeout=30)
+        result = _root_command(
+            [
+                "journalctl",
+                "--no-pager",
+                "--output=cat",
+                "--unit",
+                unit,
+                "--since",
+                f"@{int(since) - 1}"
+            ],
+            timeout=30
+        )
+        self._require_ok(result, f"journalctl {unit}")
+        return result.stdout
+
+    @classmethod
+    def _wait_expiry_unit_finished(cls, unit: str, *, before: str, timeout: float = 60.0) -> None:
+        def finished() -> bool:
+            invocation = _systemctl_show(unit, "InvocationID")
+            return (
+                bool(invocation)
+                and invocation != before
+                and _systemctl_show(unit, "ActiveState") in ("inactive", "failed")
+            )
+        _wait_until(
+            finished,
+            timeout=timeout,
+            message=f"Unit {unit} did not finish a new invocation."
+        )
+
+    def _cleanup_expiry_fixture(self, original_config: bytes, original_credential: bytes) -> None:
+        for unit in (
+            "bb-expiry@dispatcher.timer",
+            "bb-expiry@dispatcher.service",
+            "bb-expiry@hub.timer",
+            "bb-expiry@hub.service",
+            "bb-expiry-hub-guard.service"
+        ):
+            for action in ("stop", "disable", "reset-failed"):
+                _systemctl_quiet(action, unit, timeout=20)
+        for path in (
+            "/etc/systemd/system/bb-expiry@.service",
+            "/etc/systemd/system/bb-expiry@.timer",
+            "/etc/systemd/system/bb-expiry-hub-guard.service",
+            "/etc/systemd/system/bb-expiry@dispatcher.service",
+            "/etc/systemd/system/bb-expiry@dispatcher.timer",
+            "/etc/systemd/system/bb-expiry@dispatcher.timer.d",
+            "/etc/systemd/system/bb-expiry@hub.timer.d",
+            "/etc/systemd/system/bb-expiry@hub.service.d",
+            "/etc/bb/hub/public.crt",
+            "/run/bb-window",
+            "/run/lock/bb-ops.lock",
+            "/var/lib/systemd/timers/stamp-bb-expiry@dispatcher.timer",
+            "/var/lib/systemd/timers/stamp-bb-expiry@hub.timer",
+        ):
+            _remove_path_quiet(Path(path))
+        dispatcher = pwd.getpwnam("bb-dispatcher")
+        credential_path = Path("/home/bb-dispatcher/private/credential.json")
+        for extra in (
+            credential_path.with_name(".credential.json.renewal"),
+            credential_path.parent / ".babojubus-credential.lock"
+        ):
+            _remove_path_quiet(extra)
+        _write_root_file(
+            self.dispatcher_config,
+            original_config,
+            mode=0o600,
+            uid=dispatcher.pw_uid,
+            gid=dispatcher.pw_gid
+        )
+        _write_root_file(
+            credential_path,
+            original_credential,
+            mode=0o600,
+            uid=dispatcher.pw_uid,
+            gid=dispatcher.pw_gid
+        )
+        _systemctl_quiet("daemon-reload", timeout=30)
+
+    def test_expiry_timer_repairs_pending_without_work(self):
+        origin, systemd_dir = FIXTURE_ORIGIN, Path("/etc/systemd/system")
+        dispatcher = pwd.getpwnam("bb-dispatcher")
+        credential_path = Path("/home/bb-dispatcher/private/credential.json")
+        original_config, original_credential = self.dispatcher_config.read_bytes(
+        ), credential_path.read_bytes()
+        self.addCleanup(self._cleanup_expiry_fixture, original_config, original_credential)
+        self._start_forwarder()
+        public_cert, window_dir, ops_lock = Path(
+            "/etc/bb/hub/public.crt"
+        ), Path("/run/bb-window"), Path("/run/lock/bb-ops.lock")
+        _write_root_file(public_cert, Path("/etc/bb/hub/tls.crt").read_bytes(), mode=0o644)
+        _remove_path_quiet(window_dir)
+        _make_root_dir(window_dir, mode=0o700)
+        _remove_path_quiet(ops_lock)
+        ops_lock.parent.mkdir(parents=True, exist_ok=True)
+        _write_root_file(ops_lock, b"", mode=0o600)
+        unit_paths = {
+            systemd_dir / "bb-expiry@.service": _render_expiry_service(
+                "hub",
+                user="bb-hub",
+                group="bb-hub",
+                config="/etc/bb/hub/config.json",
+                public_cert=str(public_cert)
+            ),
+            systemd_dir / "bb-expiry@.timer": _render_expiry_timer("hub"),
+            systemd_dir / "bb-expiry-hub-guard.service": (
+                ASSETS / "expiry-hub-guard.service"
+            ).read_text(encoding="utf-8"),
+            systemd_dir / "bb-expiry@dispatcher.service": _render_expiry_service(
+                "dispatcher",
+                user="bb-dispatcher",
+                group="bb-dispatcher",
+                config=str(self.dispatcher_config),
+                credential_dir=str(credential_path.parent)
+            ),
+            systemd_dir / "bb-expiry@dispatcher.timer": _render_expiry_timer("dispatcher"),
+        }
+        for path, content in unit_paths.items():
+            _write_root_file(path, content, mode=0o644)
+        self._require_ok(_systemctl_command("daemon-reload"), "daemon-reload for expiry units")
+        if _root_command(
+            ["systemd-analyze", "verify", "--man=no", *[str(path) for path in unit_paths]],
+            timeout=30
+        ).returncode != 0:
+            raise AssertionError("Rendered expiry units failed systemd-analyze verify.")
+        seeded = self._hub_json(
+            _hub_seed_script(
+                HUB_DB,
+                HUB_KEY,
+                origin,
+                [("dispatcher", 61, "timer-no-work", "timer-no-work")]
+            ),
+            "seed expiry timer node"
+        )["dispatcher"]
+        self.assertEqual(seeded["hub_id"], self.hub_id)
+        node_id, old_secret, task_id = seeded["node_id"], seeded["credential"], seeded["task_id"]
+        config_path, credential_path = _write_node_files(
+            self.dispatcher_config,
+            credential_path,
+            origin=origin,
+            hub_id=self.hub_id,
+            node_id=node_id,
+            credential=old_secret,
+            ca_file=self.ca_cert_path,
+            uid=dispatcher.pw_uid,
+            gid=dispatcher.pw_gid
+        )
+        ready = _dispatcher_ready_script(
+            credential_path,
+            config_path,
+            origin=origin,
+            hub_id=self.hub_id,
+            node_id=node_id,
+            generation=2,
+            expires_at=seeded["expires_at"]
+        )
+        self._require_ok(
+            _run_as_user("bb-dispatcher", [sys.executable, "-B", "-c", ready], timeout=30),
+            "write dispatcher ready state"
+        )
+        cut = _run_as_user(
+            "bb-dispatcher",
+            [sys.executable, "-B", "-c", _dispatcher_interrupted_renewal_script(config_path)],
+            timeout=60
+        )
+        self.assertEqual(
+            cut.returncode,
+            9,
+            "Interrupted renewal fixture did not stop after commit."
+        )
+        renewal_path = credential_path.with_name(".credential.json.renewal")
+        intent = json.loads(renewal_path.read_text(encoding="utf-8"))
+        candidate = intent["candidate"]
+        self.assertEqual(intent["state"], "intent")
+        self.assertNotEqual(candidate, old_secret)
+        self.assertEqual(
+            json.loads(credential_path.read_text(encoding="utf-8"))["credential"],
+            old_secret
+        )
+        self.assertEqual(_whoami(origin, self.ca_cert_path, old_secret).status_code, 401)
+        committed = _whoami(origin, self.ca_cert_path, candidate)
+        self.assertEqual(
+            (committed.status_code, committed.headers.get("BB-Generation")),
+            (200, "3")
+        )
+        queue_before = self._hub_json(
+            _hub_queue_state_script(HUB_DB, HUB_KEY, node_id, "timer-no-work"),
+            "read queue state"
+        )
+        self.assertEqual(queue_before["tasks"], [[task_id, "queued"]])
+        def write_catchup(unit: str) -> None:
+            event = datetime.datetime.now(datetime.UTC).replace(
+                second=0,
+                microsecond=0
+            ) - datetime.timedelta(minutes=5)
+            stamp = Path("/var/lib/systemd/timers") / f"stamp-{unit}"
+            stamp.parent.mkdir(parents=True, exist_ok=True)
+            _write_root_file(stamp, b"", mode=0o644)
+            earlier = (event - datetime.timedelta(hours=1)).timestamp()
+            os.utime(stamp, (earlier, earlier))
+            dropin = systemd_dir / f"{unit}.d"
+            _make_root_dir(dropin, mode=0o755)
+            _write_root_file(
+                dropin / "test-catchup.conf",
+                "[Timer]\nOnCalendar=\n" f"OnCalendar=*-*-* {event:%H:%M}:00 UTC\n"
+                "Persistent=true\nRandomizedDelaySec=0\nAccuracySec=1s\n",
+                mode=0o644
+            )
+        write_catchup("bb-expiry@dispatcher.timer")
+        self._require_ok(_systemctl_command("daemon-reload"), "daemon-reload for dispatcher timer")
+        _systemctl_quiet("reset-failed", "bb-expiry@dispatcher.service", timeout=20)
+        before_inv, started = _systemctl_show(
+            "bb-expiry@dispatcher.service",
+            "InvocationID"
+        ), time.time()
+        self._require_ok(
+            _systemctl_command("start", "bb-expiry@dispatcher.timer", timeout=30),
+            "start dispatcher expiry timer"
+        )
+        self._wait_expiry_unit_finished("bb-expiry@dispatcher.service", before=before_inv)
+        self.assertEqual(
+            (
+                _systemctl_show("bb-expiry@dispatcher.service", "ExecMainStatus"),
+                _systemctl_show("bb-expiry@dispatcher.service", "User"),
+                _systemctl_show("bb-expiry@dispatcher.timer", "ActiveState")
+            ),
+            ("0", "bb-dispatcher", "active")
+        )
+        _systemctl_quiet("stop", "bb-expiry@dispatcher.timer", timeout=20)
+        ready_value = json.loads(renewal_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            json.loads(credential_path.read_text(encoding="utf-8"))["credential"],
+            candidate
+        )
+        self.assertEqual((ready_value["state"], ready_value["generation"]), ("ready", 3))
+        self.assertEqual(_whoami(origin, self.ca_cert_path, old_secret).status_code, 401)
+        repaired = _whoami(origin, self.ca_cert_path, candidate)
+        self.assertEqual((repaired.status_code, repaired.headers.get("BB-Generation")), (200, "3"))
+        self.assertEqual(
+            self._hub_json(
+                _hub_queue_state_script(HUB_DB, HUB_KEY, node_id, "timer-no-work"),
+                "read repaired queue"
+            ),
+            queue_before
+        )
+        dispatcher_journal = self._journal_text("bb-expiry@dispatcher.service", started)
+        for expected in ('"outcome": "ok"', '"role": "dispatcher"', '"code": "OK"'):
+            self.assertIn(expected, dispatcher_journal)
+        def direct_hub_summary():
+            result = _run_as_user(
+                "bb-hub",
+                [
+                    "/opt/bb/bin/babojubus",
+                    "--config",
+                    "/etc/bb/hub/config.json",
+                    "hub",
+                    "credential-health",
+                    "--public-cert",
+                    str(public_cert),
+                    "--summary"
+                ],
+                timeout=30
+            )
+            return result.returncode, json.loads(result.stdout)
+        direct_code, summary_before = direct_hub_summary()
+        keeper = subprocess.Popen(
+            [
+                "runuser",
+                "-u",
+                "bb-hub",
+                "--",
+                "env",
+                "-i",
+                "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                "HOME=/nonexistent",
+                "LC_ALL=C",
+                sys.executable,
+                "-B",
+                "-c",
+                _hub_keeper_script(HUB_DB, HUB_KEY, origin),
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+            cwd="/"
+        )
+        try:
+            deadline, line = time.monotonic() + 30.0, ""
+            while time.monotonic() < deadline:
+                readable, _, _ = select.select([keeper.stdout], [], [], 0.2)
+                if readable:
+                    line = keeper.stdout.readline().strip()
+                    if line.startswith("READY "):
+                        break
+                if keeper.poll() is not None:
+                    break
+            self.assertTrue(line.startswith("READY "), "Live WAL writer did not become ready.")
+            wal_node = line.split(" ", 1)[1]
+            db_path, wal_path = Path(HUB_DB), Path(HUB_DB + "-wal")
+            self.assertTrue(wal_path.is_file(), "Live writer did not leave a WAL file.")
+            db_before, wal_before = db_path.read_bytes(), wal_path.read_bytes()
+            write_catchup("bb-expiry@hub.timer")
+            self._require_ok(_systemctl_command("daemon-reload"), "daemon-reload for Hub timer")
+            for unit in ("bb-expiry-hub-guard.service", "bb-expiry@hub.service"):
+                _systemctl_quiet("reset-failed", unit, timeout=20)
+            guard_before = _systemctl_show("bb-expiry-hub-guard.service", "InvocationID")
+            hub_before, hub_started = _systemctl_show(
+                "bb-expiry@hub.service",
+                "InvocationID"
+            ), time.time()
+            self._require_ok(
+                _systemctl_command("start", "bb-expiry@hub.timer", timeout=30),
+                "start Hub expiry timer"
+            )
+            self._wait_expiry_unit_finished("bb-expiry-hub-guard.service", before=guard_before)
+            self._wait_expiry_unit_finished("bb-expiry@hub.service", before=hub_before)
+            self.assertEqual(
+                _systemctl_show("bb-expiry@hub.service", "ExecMainStatus"),
+                str(direct_code)
+            )
+            self.assertEqual(
+                (
+                    _systemctl_show("bb-expiry@hub.service", "User"),
+                    _systemctl_show("bb-expiry-hub-guard.service", "User"),
+                    _systemctl_show("bb-expiry-hub-guard.service", "ActiveState")
+                ),
+                ("bb-hub", "root", "inactive" if direct_code == 0 else "failed")
+            )
+            self.assertTrue(
+                db_path.read_bytes() == db_before and wal_path.read_bytes() == wal_before
+            )
+            _systemctl_quiet("stop", "bb-expiry@hub.timer", timeout=20)
+            hub_journal = self._journal_text("bb-expiry@hub.service", hub_started)
+            start_index = hub_journal.find("{")
+            end_index = hub_journal.find("\n}", start_index)
+            if start_index < 0 or end_index < 0:
+                raise AssertionError("Hub timer journal did not contain a summary report.")
+            summary_after = json.loads(hub_journal[start_index:end_index + 2])
+            expected = {
+                entry["code"]: (
+                    entry["severity"],
+                    entry["count"]
+                ) for entry in summary_before["checks"]
+            }
+            expected["OK"] = ("ok", expected.get("OK", ("ok", 0))[1] + 1)
+            actual = {
+                entry["code"]: (
+                    entry["severity"],
+                    entry["count"]
+                ) for entry in summary_after["checks"]
+            }
+            self.assertEqual(actual, expected)
+            self.assertEqual(
+                (summary_after["role"], summary_after["outcome"]),
+                ("hub", summary_before["outcome"])
+            )
+        finally:
+            if keeper.poll() is None:
+                keeper.stdin.close()
+                try:
+                    keeper.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    os.killpg(keeper.pid, signal.SIGKILL)
+                    keeper.wait(timeout=5)
+            for stream in (keeper.stdin, keeper.stdout, keeper.stderr):
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        def reset_failures() -> None:
+            for unit in ("bb-expiry-hub-guard.service", "bb-expiry@hub.service"):
+                _systemctl_quiet("reset-failed", unit, timeout=20)
+        def guard_refusal(code: int) -> None:
+            reset_failures()
+            before = _systemctl_show("bb-expiry@hub.service", "InvocationID")
+            _systemctl_command("start", "bb-expiry-hub-guard.service", timeout=30)
+            self.assertEqual(
+                (
+                    _systemctl_show("bb-expiry-hub-guard.service", "ActiveState"),
+                    _systemctl_show("bb-expiry-hub-guard.service", "ExecMainStatus"),
+                    _systemctl_show("bb-expiry@hub.service", "InvocationID")
+                ),
+                ("failed", str(code), before)
+            )
+        for label in ("owned", "fence"):
+            marker = window_dir / label
+            _write_root_file(marker, b"active\n", mode=0o600)
+            guard_refusal(5)
+            marker.unlink()
+        descriptor = os.open(ops_lock, os.O_RDWR)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            guard_refusal(5)
+        finally:
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+            os.close(descriptor)
+        _remove_path_quiet(window_dir)
+        guard_refusal(4)
+        _make_root_dir(window_dir, mode=0o700)
+        delay_dir = systemd_dir / "bb-expiry@hub.service.d"
+        _make_root_dir(delay_dir, mode=0o755)
+        _write_root_file(
+            delay_dir / "test-delay.conf",
+            "[Service]\nExecStartPre=/bin/sleep 4\n",
+            mode=0o644
+        )
+        self._require_ok(
+            _systemctl_command("daemon-reload"),
+            "daemon-reload for expiry overlap check"
+        )
+        reset_failures()
+        pid_before = int(_systemctl_show("bb-hub.service", "MainPID") or "0")
+        guard_process = subprocess.Popen(
+            ["systemctl", "start", "bb-expiry-hub-guard.service"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True
+        )
+        try:
+            _wait_until(
+                lambda: _systemctl_show(
+                    "bb-expiry@hub.service",
+                    "ActiveState"
+                ) in ("activating", "active"),
+                timeout=20.0,
+                message="Guard did not start its health child."
+            )
+            window_run = _root_command(["/usr/local/libexec/bb/window", "run"], timeout=15)
+            self.assertEqual(window_run.returncode, 3)
+            self.assertIn("step=lock result=deferred", window_run.stdout)
+            self.assertEqual(
+                (
+                    _systemctl_show("bb-hub.service", "ActiveState"),
+                    int(_systemctl_show("bb-hub.service", "MainPID") or "0")
+                ),
+                ("active", pid_before)
+            )
+            guard_process.wait(timeout=30)
+        finally:
+            if guard_process.poll() is None:
+                guard_process.kill()
+                guard_process.wait(timeout=5)
+        self.assertEqual(_systemctl_show("bb-expiry-hub-guard.service", "ExecMainStatus"), "0")
+        _remove_path_quiet(delay_dir)
+        self._require_ok(_systemctl_command("daemon-reload"), "daemon-reload after overlap check")
+        _write_root_file(public_cert, b"not a certificate\n", mode=0o644)
+        reset_failures()
+        failure_started = time.time()
+        _systemctl_command("start", "bb-expiry-hub-guard.service", timeout=30)
+        self.assertEqual(
+            (
+                _systemctl_show("bb-expiry-hub-guard.service", "ActiveState"),
+                _systemctl_show("bb-expiry@hub.service", "ActiveState"),
+                _systemctl_show("bb-expiry@hub.service", "ExecMainStatus")
+            ),
+            ("failed", "failed", "4")
+        )
+        failure_journal = self._journal_text("bb-expiry@hub.service", failure_started)
+        self.assertIn("TLS_UNVERIFIED", failure_journal)
+        for journal in (
+            dispatcher_journal,
+            hub_journal,
+            failure_journal,
+            self._journal_text("bb-expiry-hub-guard.service", started)
+        ):
+            for forbidden in (
+                node_id,
+                wal_node,
+                self.hub_id,
+                old_secret,
+                candidate,
+                str(self.dispatcher_config),
+                str(credential_path),
+                str(public_cert),
+                str(self.dispatcher_home),
+                origin
+            ):
+                self.assertNotIn(forbidden, journal)
+        self.assertEqual(_whoami(origin, self.ca_cert_path, candidate).status_code, 200)
 
 
 if __name__ == "__main__":

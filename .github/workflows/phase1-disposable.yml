@@ -75,6 +75,9 @@ jobs:
               "test_tunnel_account_and_reconnect",
               "test_mirror_timer_chroot_and_readonly",
               "test_window_restores_only_previous_active_service",
+              "test_release_switch_restores_current_queue_and_binding",
+              "test_release_hold_survives_interruption",
+              "test_expiry_timer_repairs_pending_without_work",
           )
 
 
@@ -230,6 +233,7 @@ jobs:
             tests.test_phase1_archive \
             tests.test_phase1_migration \
             tests.test_phase1_deployment.DisposableGuardTests \
+            tests.test_phase1_deployment.ReleaseFixtureHelperTests \
             tests.test_phase1_deployment.Phase1TunnelTests
 
       - name: Run disposable phase 1 class as root
