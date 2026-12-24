@@ -3472,7 +3472,8 @@ HubQueue(store, 1800, enrollment.node_id).enqueue({batch_id!r}, 'dot', [task], '
         _make_root_dir(dropin, mode=0o755)
         _write_root_file(
             dropin / "test-schedule.conf",
-            "[Timer]\nOnCalendar=\nOnActiveSec=1s\nAccuracySec=100ms\n", mode=0o644,
+            "[Timer]\nOnCalendar=\nOnActiveSec=1s\nAccuracySec=100ms\nRandomizedDelaySec=0\n",
+            mode=0o644,
         )
         self._require_ok(_systemctl_command("daemon-reload"), "systemd daemon-reload")
         self._require_ok(
