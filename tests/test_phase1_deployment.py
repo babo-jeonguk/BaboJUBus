@@ -183,6 +183,10 @@ class DisposablePrerequisiteFailure(AssertionError):
     """A required tool or platform capability is missing in required mode."""
 
 
+class DisposableProbeFailure(AssertionError):
+    """A fixture identity probe did not return the expected denial status."""
+
+
 def disposable_lane_guard(
     *, environment=None, bb_accounts=(), bb_units=(), etc_bb_exists=False,
     fixture_paths=(), hosts_aliases=(), host_state_errors=(),
@@ -198,15 +202,15 @@ def disposable_lane_guard(
         )
     if bb_accounts or bb_units or etc_bb_exists or fixture_paths or hosts_aliases:
         raise DisposableHostRefusal(
-            "Refusing the disposable lane: existing bb-* accounts, bb-* units, /etc/bb, "
+            "Refusing the disposable lane: existing bb-* accounts, bb-* units, "
             "fixture paths or hosts aliases were found."
         )
     if "GITHUB_ACTIONS" in env or "RUNNER_ENVIRONMENT" in env:
         github_actions = _github_hosted_environment(env)
     if not (github_actions or marker_exists):
         raise DisposableHostRefusal(
-            "Refusing the disposable lane: require GITHUB_ACTIONS=true with "
-            "RUNNER_ENVIRONMENT=github-hosted, or /etc/babojubus-disposable."
+            "Refusing the disposable lane: require the hosted Actions environment "
+            "or the disposable host marker."
         )
     if prerequisites is None:
         prerequisites = _disposable_prerequisite_problems()
@@ -374,73 +378,112 @@ def _disposable_prerequisite_problems() -> list[str]:
     except OSError:
         pid1_comm = ""
     systemctl = shutil.which("systemctl")
-    if pid1_comm != "systemd" or systemctl is None:
-        problems.append("working systemd as PID 1 is required")
-    else:
+    if pid1_comm != "systemd":
+        problems.append("systemd must be PID 1")
+    if systemctl is None:
+        problems.append("systemctl is not available")
+    elif pid1_comm == "systemd":
         try:
             result = subprocess.run(
-                [systemctl, "is-system-running"], capture_output=True, text=True, timeout=10,
+                [systemctl, "is-system-running", "--wait"],
+                capture_output=True, text=True, timeout=120,
             )
-        except (OSError, subprocess.TimeoutExpired):
-            problems.append("working systemd as PID 1 is required")
+        except subprocess.TimeoutExpired:
+            problems.append("systemctl is-system-running timed out after 120 seconds")
+        except OSError:
+            problems.append("systemctl is-system-running could not be executed")
         else:
-            state = (result.stdout or result.stderr).strip().splitlines()
-            if result.returncode not in (0, 1) or not state or state[-1] not in (
-                "running", "degraded",
-            ):
-                problems.append("working systemd as PID 1 is required")
+            lines = (result.stdout or result.stderr).strip().splitlines()
+            state = lines[-1] if lines else ""
+            if result.returncode not in (0, 1) or state not in ("running", "degraded"):
+                documented = (
+                    "initializing", "starting", "maintenance",
+                    "stopping", "offline", "unknown",
+                )
+                label = state if state in documented else "other"
+                problems.append(
+                    f"systemd is-system-running reports unaccepted state {label}"
+                )
     sshd_bin = _tool("sshd", ("/usr/sbin/sshd", "/sbin/sshd"))
-    open_ssh_tools = [
-        sshd_bin, shutil.which("ssh"), shutil.which("ssh-keygen"), shutil.which("sftp"),
-    ]
-    if any(tool is None for tool in open_ssh_tools):
-        problems.append("sshd, ssh, ssh-keygen and sftp are required")
-    else:
+    if sshd_bin is None:
+        problems.append("sshd is not available")
+    if shutil.which("ssh") is None:
+        problems.append("ssh is not available")
+    if shutil.which("ssh-keygen") is None:
+        problems.append("ssh-keygen is not available")
+    if shutil.which("sftp") is None:
+        problems.append("sftp is not available")
+    if sshd_bin is not None:
         try:
             version = subprocess.run(
                 [sshd_bin, "-V"], capture_output=True, text=True, timeout=10,
             )
+        except subprocess.TimeoutExpired:
+            problems.append("sshd -V timed out")
+        except OSError:
+            problems.append("sshd -V could not be executed")
+        else:
             if version.returncode != 0:
-                problems.append("a working sshd is required")
-        except (OSError, subprocess.TimeoutExpired):
-            problems.append("a working sshd is required")
+                problems.append("sshd -V failed")
     nginx_bin = shutil.which("nginx")
     if nginx_bin is None:
-        problems.append("nginx is required")
+        problems.append("nginx is not available")
     else:
         try:
             version = subprocess.run(
                 [nginx_bin, "-v"], capture_output=True, text=True, timeout=10,
             )
+        except subprocess.TimeoutExpired:
+            problems.append("nginx -v timed out")
+        except OSError:
+            problems.append("nginx -v could not be executed")
+        else:
+            if version.returncode != 0:
+                problems.append("nginx -v failed")
+        try:
             configtest = subprocess.run(
                 [nginx_bin, "-t"], capture_output=True, text=True, timeout=10,
             )
-            if version.returncode != 0 or configtest.returncode != 0:
-                problems.append("a working nginx with valid configuration is required")
-        except (OSError, subprocess.TimeoutExpired):
-            problems.append("a working nginx with valid configuration is required")
+        except subprocess.TimeoutExpired:
+            problems.append("nginx -t timed out")
+        except OSError:
+            problems.append("nginx -t could not be executed")
+        else:
+            if configtest.returncode != 0:
+                problems.append("nginx -t failed")
     age_bin = shutil.which("age")
     age_keygen_bin = shutil.which("age-keygen")
-    if age_bin is None or age_keygen_bin is None:
-        problems.append("age and age-keygen are required")
-    else:
+    if age_bin is None:
+        problems.append("age is not available")
+    if age_keygen_bin is None:
+        problems.append("age-keygen is not available")
+    if age_bin is not None and age_keygen_bin is not None:
         try:
             version = subprocess.run(
                 [age_bin, "--version"], capture_output=True, text=True, timeout=10,
             )
+        except subprocess.TimeoutExpired:
+            problems.append("age --version timed out")
+        except OSError:
+            problems.append("age --version could not be executed")
+        else:
             if version.returncode != 0:
-                problems.append("a working age is required")
-        except (OSError, subprocess.TimeoutExpired):
-            problems.append("a working age is required")
+                problems.append("age --version failed")
     if not _python_sqlite_supported(sys.executable):
         problems.append("Python 3.12+ with SQLite WAL preservation support is required")
     capture_python = "/usr/bin/python3"
-    if not os.path.isfile(capture_python) or not _python_sqlite_supported(capture_python):
-        problems.append("/usr/bin/python3 with SQLite WAL preservation support is required")
+    if not os.path.isfile(capture_python):
+        problems.append("the capture Python interpreter is not available")
+    elif not _python_sqlite_supported(capture_python):
+        problems.append(
+            "the capture Python interpreter with SQLite WAL preservation support is required"
+        )
     if shutil.which("runuser") is None:
-        problems.append("runuser is required")
-    if shutil.which("iptables") is None or shutil.which("ip6tables") is None:
-        problems.append("iptables and ip6tables are required")
+        problems.append("runuser is not available")
+    if shutil.which("iptables") is None:
+        problems.append("iptables is not available")
+    if shutil.which("ip6tables") is None:
+        problems.append("ip6tables is not available")
     if not _local_fs_publication_supported():
         problems.append("Linux local filesystem no-replace publication with renameat2 is required")
     loopback_ok = True
@@ -2511,11 +2554,13 @@ class Phase1DisposableTests(unittest.TestCase):
 
     def _permission_denied_as(self, user: str, path: Path, *, write: bool = False) -> None:
         action = "open(path, 'ab').close()" if write else "open(path, 'rb').read(1)"
+        mode = "write" if write else "read"
         code = f"import sys\npath = sys.argv[1]\ntry:\n    {action}\nexcept OSError:\n    raise SystemExit(7)\nraise SystemExit(0)\n"
         result = _run_as_user(user, [sys.executable, "-B", "-c", code, str(path)], timeout=15)
         if result.returncode == 0:
-            self.fail(f"Fixture identity {user} unexpectedly accessed a protected path.")
-        self.assertEqual(result.returncode, 7)
+            raise DisposableProbeFailure(f"{user} {mode} {result.returncode}")
+        if result.returncode != 7:
+            raise DisposableProbeFailure(f"{user} {mode} {result.returncode}")
 
     @classmethod
     def _oauth_token(cls, *, subject: str, scope: str) -> str:
