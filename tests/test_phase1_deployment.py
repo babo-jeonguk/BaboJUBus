@@ -956,6 +956,8 @@ try:
     print('READY ' + node['node_id'], flush=True)
     sys.stdin.read()
 finally:
+    # The Hub uses a rollback journal. An idle WAL database cannot be opened read-only.
+    keeper.execute('PRAGMA journal_mode=DELETE')
     keeper.close()
 """)
 
@@ -5854,6 +5856,11 @@ if len(claims) != 1:
                 signal_path.exists(),
                 "Synthetic switch exited before the health probe."
             )
+            _wait_until(
+                lambda: _port_open("127.0.0.1", 8743),
+                timeout=45.0,
+                message="Hub of the next release did not listen."
+            )
             self.assertEqual(os.readlink("/opt/bb/current"), "releases/" + to_id)
             to_pid = int(_systemctl_show("bb-hub.service", "MainPID") or "0")
             self.assertEqual(
@@ -6375,6 +6382,8 @@ if len(claims) != 1:
             )
             return result.returncode, json.loads(result.stdout)
         direct_code, summary_before = direct_hub_summary()
+        if direct_code != 0:
+            raise DisposableProbeFailure(f"Direct Hub check exited {direct_code}.")
         keeper = subprocess.Popen(
             [
                 "runuser",
@@ -6433,11 +6442,10 @@ if len(claims) != 1:
                 "start Hub expiry timer"
             )
             self._wait_expiry_unit_finished("bb-expiry-hub-guard.service", before=guard_before)
-            guard_status = _systemctl_show("bb-expiry-hub-guard.service", "ExecMainStatus")
-            if (guard_status == "0") != (direct_code == 0):
+            if _systemctl_show("bb-expiry-hub-guard.service", "ExecMainStatus") != "0":
                 raise DisposableProbeFailure(
-                    f"Direct check exited {direct_code}: "
-                    + _unit_outcome("bb-expiry-hub-guard.service")
+                    "Timer check failed: " + _unit_outcome("bb-expiry-hub-guard.service")
+                    + "; " + _unit_outcome("bb-expiry@hub.service")
                 )
             self._wait_expiry_unit_finished("bb-expiry@hub.service", before=hub_before)
             self.assertEqual(
@@ -6566,7 +6574,12 @@ if len(claims) != 1:
             if guard_process.poll() is None:
                 guard_process.kill()
                 guard_process.wait(timeout=5)
-        self.assertEqual(_systemctl_show("bb-expiry-hub-guard.service", "ExecMainStatus"), "0")
+        if _systemctl_show("bb-expiry-hub-guard.service", "ExecMainStatus") != "0":
+            raise DisposableProbeFailure(
+                "Overlapped check failed: "
+                + _unit_outcome("bb-expiry-hub-guard.service") + "; "
+                + _unit_outcome("bb-expiry@hub.service")
+            )
         reset_failures()
         stopped_guard = subprocess.Popen(
             ["systemctl", "start", "bb-expiry-hub-guard.service"],
