@@ -4350,7 +4350,9 @@ class DispatcherRenewalTests(unittest.TestCase):
             self.assertIn(line, timer_template)
         for line in (
             "User=root", "Group=root", "Type=oneshot", "UMask=0077",
+            "Wants=network-online.target", "After=network-online.target",
             "ExecStart=/usr/bin/flock -n -E 5 /run/lock/bb-ops.lock",
+            "ExecStopPost=/usr/bin/systemctl stop bb-expiry@hub.service",
             "TimeoutStartSec=90s", "NoNewPrivileges=yes", "ProtectSystem=strict",
             "ReadWritePaths=/run/lock/bb-ops.lock", "ProtectHome=yes",
             "PrivateNetwork=yes", "RestrictAddressFamilies=AF_UNIX",

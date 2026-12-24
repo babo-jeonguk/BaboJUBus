@@ -2464,6 +2464,61 @@ class ReleaseFixtureHelperTests(unittest.TestCase):
                     )
                     self.assertTrue((stage / "SHA256SUMS.sig").is_file())
                     self.assertTrue((stage / "RELEASE.txt").is_file())
+                    recheck_out, recheck_err = io.StringIO(), io.StringIO()
+                    with redirect_stdout(recheck_out), redirect_stderr(recheck_err):
+                        recheck_code = VERIFY.main(
+                            ["--recheck", str(stage), "--expected-manifest", digest],
+                            allowed_signers=str(allowed), krl=str(krl),
+                        )
+                    self.assertEqual(
+                        (recheck_code, recheck_out.getvalue(), recheck_err.getvalue()),
+                        (0, f"VERIFIED {digest}\n", ""),
+                    )
+
+    def test_stable_helpers_run_through_symlinks(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as temporary:
+            links = Path(temporary) / "links"
+            links.mkdir()
+            window = links / "window"
+            window.symlink_to(ASSETS / "window")
+            archive = links / "archive.py"
+            archive.symlink_to(ASSETS / "archive.py")
+            environment = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
+            window_result = subprocess.run(
+                [str(window)], cwd="/", env=environment,
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(window_result.returncode, 2, window_result.stderr)
+            self.assertEqual(window_result.stdout, "role=hub step=args result=invalid\n")
+            archive_result = subprocess.run(
+                [sys.executable, "-I", str(archive)], cwd="/", env=environment,
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(archive_result.returncode, 2, archive_result.stderr)
+            self.assertEqual(archive_result.stdout, "role=hub step=args result=invalid\n")
+
+    def test_release_fixture_renders_dropins_and_window_mode(self):
+        renders = Phase1DisposableTests._release_unit_renders("hub")
+        self.assertIn("bb-capture@hub-preflight.service.d/override.conf", renders)
+        self.assertIn("bb-hub.service.d/test-oauth-ca.conf", renders)
+        self.assertIn("bb-hub-window.timer.d/test-schedule.conf", renders)
+        timer = renders["bb-expiry@.timer"][1]
+        self.assertIn(b"OnActiveSec=1h\n", timer)
+        self.assertNotIn(b"OnCalendar=daily", timer)
+        with tempfile.TemporaryDirectory(dir="/tmp") as temporary:
+            root = Path(temporary)
+            suffix = "bundle/kit/skills/setup-babojubus-hub/assets/phase1/window"
+            window = root / suffix
+            window.parent.mkdir(parents=True)
+            window.write_bytes(b"#!/bin/sh\n")
+            window.chmod(0o644)
+            other = root / "bundle/file"
+            other.write_bytes(b"data\n")
+            other.chmod(0o600)
+            with patch.object(os, "chown"):
+                Phase1DisposableTests._make_release_tree_readable(root)
+            self.assertEqual(stat.S_IMODE(window.stat().st_mode), 0o755)
+            self.assertEqual(stat.S_IMODE(other.stat().st_mode), 0o644)
 
     def test_rendered_units_pass_systemd_analyze(self):
         analyze = shutil.which("systemd-analyze")
@@ -2685,6 +2740,7 @@ class ReleaseFixtureHelperTests(unittest.TestCase):
             "cgroup_root": "CGROUP_ROOT",
             "systemctl": "SYSTEMCTL",
             "launcher": "LAUNCHER",
+            "verifier": "VERIFIER",
             "hub_config": "HUB_CONFIG",
         }
         def env_for(fixture, fault, signal_path):
@@ -4652,15 +4708,37 @@ if len(claims) != 1:
             config="/etc/bb/hub/config.json",
             public_cert="/etc/bb/hub/public.crt"
         ).encode("ascii")
+        expiry_timer = _render_expiry_timer("hub")
+        if "OnCalendar=daily\n" not in expiry_timer:
+            raise AssertionError("Hub expiry timer lost its daily schedule.")
+        far_timer = expiry_timer.replace(
+            "OnCalendar=daily\n",
+            "OnActiveSec=1h\nAccuracySec=1s\n",
+        ).encode("ascii")
         base = "skills/setup-babojubus-hub/assets/phase1/"
         definitions = (
             ("bb-capture@.service", "capture@.service", None),
             ("bb-expiry-hub-guard.service", "expiry-hub-guard.service", None),
             ("bb-expiry@.service", "expiry@.service", expiry_service),
-            ("bb-expiry@.timer", "expiry@.timer", _render_expiry_timer("hub").encode("ascii")),
+            ("bb-expiry@.timer", "expiry@.timer", far_timer),
             ("bb-hub-window.service", "hub-window.service", None),
             ("bb-hub-window.timer", "hub-window.timer", None),
             ("bb-hub.service", "hub.service", None),
+            (
+                "bb-capture@hub-preflight.service.d/override.conf",
+                "capture@hub-preflight.conf",
+                None,
+            ),
+            (
+                "bb-hub.service.d/test-oauth-ca.conf",
+                "hub.service",
+                b"[Service]\nEnvironment=SSL_CERT_FILE=/etc/bb/test-ca.pem\n",
+            ),
+            (
+                "bb-hub-window.timer.d/test-schedule.conf",
+                "hub-window.timer",
+                b"[Timer]\nOnCalendar=\nOnActiveSec=1s\nAccuracySec=100ms\n",
+            ),
         )
         return {
             unit: (
@@ -4735,6 +4813,9 @@ if len(claims) != 1:
 
     @classmethod
     def _make_release_tree_readable(cls, directory: Path) -> None:
+        executable_window = (
+            "bundle/kit/skills/setup-babojubus-hub/assets/phase1/window"
+        )
         for current, _dirs, files in os.walk(directory, followlinks=False):
             folder = Path(current)
             if not folder.is_symlink():
@@ -4743,8 +4824,13 @@ if len(claims) != 1:
             for name in files:
                 path = folder / name
                 if not path.is_symlink():
+                    relative = path.relative_to(directory).as_posix()
                     os.chown(path, 0, 0)
-                    os.chmod(path, 0o755 if stat.S_IMODE(path.lstat().st_mode) & 0o111 else 0o644)
+                    executable = (
+                        stat.S_IMODE(path.lstat().st_mode) & 0o111
+                        or relative == executable_window
+                    )
+                    os.chmod(path, 0o755 if executable else 0o644)
 
     def _run_release_command(self, command: list[str], label: str, *, env=None, timeout=120):
         result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=timeout)
@@ -4821,12 +4907,8 @@ if len(claims) != 1:
             env=env,
             timeout=180
         )
-        self._run_release_command(
-            [str(venv / "bin/python"), "-I", "-m", "pip", "--isolated", "check"],
-            "synthetic release pip check",
-            env=env,
-            timeout=60
-        )
+        # Offline dependency closure is covered by
+        # test_offline_install_at_final_path_using_trusted_pip.
         self._make_release_tree_readable(final)
         rows, rendered = [], {}
         for unit_file, (source_rel, content) in sorted(self._release_unit_renders(role).items()):
@@ -4880,6 +4962,25 @@ if len(claims) != 1:
                 self._release_base_units[path] = (
                     path.read_bytes(),
                     stat.S_IMODE(path.lstat().st_mode)
+                )
+        self._release_base_helpers = {}
+        for name in ("archive.py", "window"):
+            path = Path("/usr/local/libexec/bb") / name
+            self._release_base_helpers[path] = (
+                path.read_bytes(),
+                stat.S_IMODE(path.lstat().st_mode),
+            )
+        self._release_base_dropins = {}
+        for unit in RELEASE_SWITCH.HUB_UNITS:
+            directory = Path("/etc/systemd/system") / f"{unit}.d"
+            if not directory.is_dir():
+                continue
+            for path in sorted(directory.glob("*.conf")):
+                if path.name == "10-bb-release-hold.conf" or not path.is_file():
+                    continue
+                self._release_base_dropins[path] = (
+                    path.read_bytes(),
+                    stat.S_IMODE(path.lstat().st_mode),
                 )
         self._release_created_dirs = []
         _systemctl_quiet("stop", "bb-hub-window.timer", timeout=20)
@@ -5022,6 +5123,15 @@ if len(claims) != 1:
         if launcher.is_symlink() or launcher.exists():
             launcher.unlink()
         os.symlink("/opt/bb/current/venv/bin/babojubus", launcher)
+        helper_targets = Path(
+            "/opt/bb/current/bundle/kit/skills/setup-babojubus-hub/assets/phase1"
+        )
+        for name in ("archive.py", "window"):
+            link = Path("/usr/local/libexec/bb") / name
+            if link.exists() or link.is_symlink():
+                link.unlink()
+            link.symlink_to(helper_targets / name)
+            os.chown(link, 0, 0, follow_symlinks=False)
         self._write_release_config()
         self._require_ok(
             _systemctl_command("daemon-reload"),
@@ -5092,6 +5202,11 @@ if len(claims) != 1:
         ):
             _remove_path_quiet(Path(path))
         for path, (data, mode) in getattr(self, "_release_base_units", {}).items():
+            _write_root_file(path, data, mode=mode)
+        for path, (data, mode) in getattr(self, "_release_base_dropins", {}).items():
+            _write_root_file(path, data, mode=mode)
+        for path, (data, mode) in getattr(self, "_release_base_helpers", {}).items():
+            _remove_path_quiet(path)
             _write_root_file(path, data, mode=mode)
         launcher = Path("/opt/bb/bin/babojubus")
         base_launcher = getattr(self, "_release_base_launcher", None)
@@ -5396,6 +5511,17 @@ if len(claims) != 1:
                 os.readlink("/opt/bb/bin/babojubus"),
                 "/opt/bb/current/venv/bin/babojubus"
             )
+            for name in ("archive.py", "window"):
+                link = Path("/usr/local/libexec/bb") / name
+                self.assertTrue(link.is_symlink())
+                target = Path(
+                    f"/opt/bb/releases/{release_id}/bundle/kit/skills/"
+                    f"setup-babojubus-hub/assets/phase1/{name}"
+                )
+                self.assertEqual(link.resolve(), target)
+                self.assertTrue(target.is_file())
+                if name == "window":
+                    self.assertEqual(stat.S_IMODE(link.stat().st_mode), 0o755)
             pid = self._wait_release_hub_ready()
             command = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
             self.assertTrue(
@@ -5441,14 +5567,6 @@ if len(claims) != 1:
                 timeout=10.0
             ) as client:
                 return client.post("https://127.0.0.1:8743/mcp", headers=headers, content=b"{}")
-        dropin = Path("/etc/systemd/system/bb-expiry@hub.timer.d")
-        _make_root_dir(dropin, mode=0o755)
-        self.addCleanup(_remove_path_quiet, dropin)
-        _write_root_file(
-            dropin / "test-far.conf",
-            "[Timer]\nOnCalendar=\nOnActiveSec=1h\nAccuracySec=1s\n",
-            mode=0o644
-        )
         unrelated_unit = Path("/etc/systemd/system/bb-unrelated-release-probe.service")
         _write_root_file(
             unrelated_unit,
@@ -6227,6 +6345,45 @@ if len(claims) != 1:
                 guard_process.kill()
                 guard_process.wait(timeout=5)
         self.assertEqual(_systemctl_show("bb-expiry-hub-guard.service", "ExecMainStatus"), "0")
+        reset_failures()
+        stopped_guard = subprocess.Popen(
+            ["systemctl", "start", "bb-expiry-hub-guard.service"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True
+        )
+        try:
+            _wait_until(
+                lambda: _systemctl_show(
+                    "bb-expiry@hub.service", "ActiveState"
+                ) in ("activating", "active") and _systemctl_show(
+                    "bb-expiry-hub-guard.service", "ActiveState"
+                ) == "activating",
+                timeout=20.0,
+                message="Guard did not queue its delayed health child."
+            )
+            self._require_ok(
+                _systemctl_command("stop", "bb-expiry-hub-guard.service"),
+                "stop guard while delayed health child runs"
+            )
+            _wait_unit_state(
+                "bb-expiry-hub-guard.service",
+                {"inactive", "failed"},
+                timeout=20.0,
+                message="Stopped guard did not finish."
+            )
+            _wait_unit_state(
+                "bb-expiry@hub.service",
+                {"inactive", "failed"},
+                timeout=20.0,
+                message="Stopped guard left its delayed health child running."
+            )
+            stopped_guard.wait(timeout=30)
+        finally:
+            if stopped_guard.poll() is None:
+                stopped_guard.kill()
+                stopped_guard.wait(timeout=5)
         _remove_path_quiet(delay_dir)
         self._require_ok(_systemctl_command("daemon-reload"), "daemon-reload after overlap check")
         _write_root_file(public_cert, b"not a certificate\n", mode=0o644)

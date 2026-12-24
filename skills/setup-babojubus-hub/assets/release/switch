@@ -26,6 +26,7 @@ SYSTEMD_DIR = Path("/etc/systemd/system")
 CGROUP_ROOT = Path("/sys/fs/cgroup")
 SYSTEMCTL = "/usr/bin/systemctl"
 LAUNCHER = "/opt/bb/bin/babojubus"
+VERIFIER = "/usr/local/sbin/bb-release-verify"
 HUB_CONFIG = "/etc/bb/hub/config.json"
 EPOCH = "lease-v1"
 MAX_JSON = 65536
@@ -371,10 +372,28 @@ def _probe(profile, timeout):
         and all(value.get(key) == expect[key] for key in ("origin", "hub_id", "node_id"))
     ):
         return False
-    code, _, timed_out = _run(
+    code, output, timed_out = _run(
         [*base, "remote", "credential-health", "--summary"], timeout, account,
     )
-    return not timed_out and code in (0, 3)
+    if timed_out or code not in (0, 3):
+        return False
+    try:
+        summary = json.loads(output.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return False
+    if (
+        not isinstance(summary, dict)
+        or summary.get("role") != "dispatcher"
+        or summary.get("outcome") not in ("ok", "warning")
+        or not isinstance(summary.get("checks"), list)
+    ):
+        return False
+    for check in summary["checks"]:
+        if not isinstance(check, dict) or not isinstance(check.get("code"), str):
+            return False
+        if check["code"] == "NODE_LEGACY":
+            return False
+    return True
 
 
 def _probe_until(profile):
@@ -493,6 +512,7 @@ def _transition(data, profile, approval, approval_sha, hold, hold_raw):
         and data["selected"] in ("to", "from")
         and data["phase"] in PHASES,
     )
+    _hold(data["plan"], profile, approval, approval_sha)
     if hold is not None:
         _need(
             hashlib.sha256(hold_raw).hexdigest() == data["hold_sha256"]
@@ -500,7 +520,6 @@ def _transition(data, profile, approval, approval_sha, hold, hold_raw):
         )
     else:
         _need(data["phase"] == "committed")
-        _hold(data["plan"], profile, approval, approval_sha)
     return data
 
 
@@ -730,6 +749,38 @@ def _write_transition(plan, hold_sha, selected, phase):
     return transition
 
 
+def _recheck(release_id):
+    """Recheck the selected installed manifest with current verifier signer policy."""
+    _, digest = _rid(release_id, "state")
+    bundle = RELEASES_DIR / release_id / "bundle"
+    code, _, timed_out = _run(
+        [VERIFIER, "--recheck", str(bundle), "--expected-manifest", digest], 30.0,
+    )
+    _need(not timed_out and code == 0, "verifier", "refused", 3)
+
+
+def _show(unit, prop):
+    code, output = _systemctl("show", "-p", prop, "--value", unit)
+    _need(code == 0, "unit", "failed", 4)
+    return output.strip()
+
+
+def _effective_units(profile, rows):
+    """Require loaded fragments and drop-ins to match the selected release renders."""
+    allowed = {os.path.normpath(row["dest"]) for row in rows}
+    for unit in profile["units"]:
+        expected_fragment = str(SYSTEMD_DIR / _unit_file(unit))
+        _need(
+            os.path.normpath(_show(unit, "FragmentPath")) == os.path.normpath(expected_fragment),
+            "unit", "invalid", 3,
+        )
+        _need(_show(unit, "NeedDaemonReload") == "no", "unit", "invalid", 3)
+        hold_dropin = os.path.normpath(str(SYSTEMD_DIR / f"{unit}.d" / "10-bb-release-hold.conf"))
+        for dropin in _show(unit, "DropInPaths").split():
+            normalized = os.path.normpath(dropin)
+            _need(normalized == hold_dropin or normalized in allowed, "unit", "invalid", 3)
+
+
 def _prepare(loaded, transition):
     profile = loaded["profile"]
     plan = transition["plan"]
@@ -737,6 +788,7 @@ def _prepare(loaded, transition):
     phase = transition["phase"]
     target = plan[selected]
     other = plan["from"] if selected == "to" else plan["to"]
+    _recheck(target)
     rows = loaded["releases"][target]
     if phase == "preparing":
         _need(loaded["current"] in (plan["from"], plan["to"]))
@@ -757,8 +809,11 @@ def _prepare(loaded, transition):
         _need(pointer in (plan["from"], plan["to"]))
         if pointer != target:
             _replace_current(target)
+        else:
+            _sync_dir(CURRENT_LINK.parent)
         code, _ = _systemctl("daemon-reload")
         _need(code == 0, "unit", "failed", 4)
+        _effective_units(profile, rows)
         transition = _write_transition(plan, transition["hold_sha256"], selected, "switched")
         phase = "switched"
     if phase == "switched":
@@ -814,7 +869,9 @@ def _begin(verb, from_id, to_id, loaded):
         to_seq > from_seq and to_seq > hw_seq if verb == "begin" else to_seq < from_seq,
         "approval",
     )
+    _recheck(to_id)
     profile = loaded["profile"]
+    _effective_units(profile, loaded["releases"][from_id])
     active = sorted(unit for unit in profile["units"] if _active(unit))
     enabled = sorted(unit for unit in profile["units"] if _enabled(unit))
     serving = _serving_unit(profile)
@@ -883,6 +940,8 @@ def _commit(loaded):
     plan = transition["plan"]
     target = plan[transition["selected"]]
     _need(loaded["current"] == target and loaded["matches"][target], "render", "changed", 3)
+    _recheck(target)
+    _effective_units(loaded["profile"], loaded["releases"][target])
     _probe_until(loaded["profile"])
     transition = _write_transition(
         plan, transition["hold_sha256"], transition["selected"], "committed",
@@ -902,10 +961,11 @@ def _cleanup(loaded, transition):
         _durable_unlink(PROBE_PATH)
     profile = loaded["profile"]
     serving = _serving_unit(profile)
-    if serving is not None and serving not in plan["active"]:
-        _stop(serving)
     if _exists(STATE_DIR / "hold"):
         _durable_unlink(STATE_DIR / "hold")
+    for unit in profile["units"]:
+        if unit not in plan["active"] and (unit.endswith(".timer") or unit == serving):
+            _stop(unit)
     for unit in plan["active"]:
         if not _active(unit):
             _start(unit)

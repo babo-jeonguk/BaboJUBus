@@ -258,6 +258,128 @@ class ReleaseApprovalTests(unittest.TestCase):
         self.assertEqual(stderr, "")
         self.assertEqual(stdout, f"VERIFIED {fixture['sequence']} {fixture['manifest_digest']}\n")
 
+    def recheck(self, bundle, expected, *, allowed_signers=None, krl=None,
+                use_default_krl=False):
+        if allowed_signers is None:
+            allowed_signers = self.allowed_signers
+        if krl is None and not use_default_krl:
+            krl = self.empty_krl
+        kwargs = {"allowed_signers": str(allowed_signers)}
+        if not use_default_krl:
+            kwargs["krl"] = str(krl)
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            code = VERIFY.main(
+                ["--recheck", str(bundle), "--expected-manifest", str(expected)],
+                **kwargs,
+            )
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_recheck_installed_bundle_uses_current_policy_without_copy(self):
+        fixture = self.make_release(name="recheck-input")
+        stage = self.root / "recheck-stage"
+        self.assert_verified(fixture, stage=stage)
+        snapshot = self.snapshot(self.root, self.root / "unused-exclusion")
+        code, stdout, stderr = self.recheck(stage, fixture["manifest_digest"])
+        expected = (0, f"VERIFIED {fixture['manifest_digest']}\n", "")
+        self.assertEqual((code, stdout, stderr), expected)
+        self.assertEqual(self.snapshot(self.root, self.root / "unused-exclusion"), snapshot)
+        code, stdout, stderr = self.recheck(stage, "0" * 64)
+        self.assertEqual((code, stdout), (2, ""))
+        self.assertEqual(stderr, "bb-release-verify: INVALID\n")
+        krl = self.root / "recheck-revoked.krl"
+        subprocess.run(
+            [SSH_KEYGEN, "-k", "-f", str(krl), str(self.key_path) + ".pub"],
+            check=True, capture_output=True,
+        )
+        code, stdout, stderr = self.recheck(stage, fixture["manifest_digest"], krl=krl)
+        self.assertEqual((code, stdout), (3, ""))
+        self.assertEqual(stderr, "bb-release-verify: UNVERIFIED\n")
+        missing = self.root / "missing-bundle"
+        code, stdout, stderr = self.recheck(missing, fixture["manifest_digest"])
+        self.assertEqual((code, stdout), (4, ""))
+        self.assertEqual(stderr, "bb-release-verify: IO\n")
+        for argv in (
+            ["--recheck"],
+            ["--recheck", str(stage)],
+            ["--recheck", str(stage), "--expected-manifest"],
+            ["--recheck", str(stage), "--expected-manifest", "0" * 64, "--extra", "x"],
+            ["--recheck", str(stage), "--wrong", "0" * 64],
+        ):
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                code = VERIFY.main(
+                    argv, allowed_signers=str(self.allowed_signers), krl=str(self.empty_krl),
+                )
+            self.assertEqual((code, stdout.getvalue()), (2, ""), argv)
+            self.assertEqual(stderr.getvalue(), "bb-release-verify: INVALID\n", argv)
+
+    def test_copy_tree_counts_copied_bytes_and_limits_during_traversal(self):
+        fixture = self.make_release(name="copy-limits")
+        sizes = {
+            path.relative_to(fixture["input"]).as_posix(): path.stat().st_size
+            for path in fixture["input"].rglob("*")
+            if path.is_file() and not path.is_symlink()
+        }
+        total = sum(sizes.values())
+        faked = ("RELEASE.txt", "requirements.txt")
+        old_total = total - sum(sizes[name] - 1 for name in faked)
+        self.assertLess(old_total, total - 1)
+        real_stat = os.stat
+
+        def fake_stat(name, *args, **kwargs):
+            info = real_stat(name, *args, **kwargs)
+            if kwargs.get("dir_fd") is not None and name in faked:
+                values = list(info)
+                values[stat.ST_SIZE] = 1
+                return os.stat_result(values)
+            return info
+
+        stage = self.root / "copied-bytes-stage"
+        stage.mkdir(mode=0o700)
+        with mock.patch.object(VERIFY, "MAX_TOTAL", total - 1), \
+                mock.patch.object(VERIFY.os, "stat", side_effect=fake_stat):
+            with self.assertRaises(VERIFY.Refusal) as caught:
+                VERIFY.copy_tree(fixture["input"], stage, "hub")
+        self.assertEqual(caught.exception.code, 2)
+        with tempfile.TemporaryDirectory(dir=self.root) as temporary:
+            small = Path(temporary) / "input"
+            small.mkdir()
+            for name in ("RELEASE.txt", "requirements.txt", "SHA256SUMS", "SHA256SUMS.sig"):
+                (small / name).write_bytes(b"x\n")
+            target = Path(temporary) / "stage"
+            target.mkdir(mode=0o700)
+            real_scandir = os.scandir
+            seen = {"count": 0}
+
+            class Counting:
+                def __init__(self, iterator):
+                    self.iterator = iterator
+
+                def __iter__(self):
+                    return self
+
+                def __next__(self):
+                    entry = next(self.iterator)
+                    seen["count"] += 1
+                    return entry
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc_info):
+                    self.iterator.close()
+
+            def counting_scandir(path):
+                return Counting(real_scandir(path))
+
+            with mock.patch.object(VERIFY, "MAX_FILES", 2), \
+                    mock.patch.object(VERIFY.os, "scandir", side_effect=counting_scandir):
+                with self.assertRaises(VERIFY.Refusal) as caught:
+                    VERIFY.copy_tree(small, target, "hub")
+            self.assertEqual(caught.exception.code, 2)
+            self.assertLess(seen["count"], 4)
+
     def test_cli_entrypoint_rejects_bad_arguments(self):
         result = subprocess.run(
             [sys.executable, "-I", str(VERIFY_PATH), "--bad"],
@@ -830,15 +952,75 @@ case "$cmd" in
     exit 0
     ;;
   show)
-    case "$*" in
-      *ControlGroup*)
+    prop=""
+    unit=""
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        -p)
+          prop=$2
+          shift 2
+          ;;
+        --value)
+          shift
+          ;;
+        *)
+          unit=$1
+          shift
+          ;;
+      esac
+    done
+    case "$prop" in
+      ControlGroup)
         printf '\\n'
         exit 0
         ;;
+      MainPID)
+        if [ -r "$root/pid/$unit" ]; then read pid < "$root/pid/$unit"; else pid=""; fi
+        printf '%s\\n' "$pid"
+        exit 0
+        ;;
+      FragmentPath)
+        if [ -r "$root/missing-unit/$unit" ]; then
+          exit 0
+        fi
+        case "$unit" in
+          *@*)
+            prefix=${unit%%@*}
+            rest=${unit#*@}
+            suffix=${rest##*.}
+            fragment="$prefix@.$suffix"
+            ;;
+          *)
+            fragment=$unit
+            ;;
+        esac
+        if [ -f "$dir/etc/systemd/system/$fragment" ]; then
+          printf '%s\\n' "$dir/etc/systemd/system/$fragment"
+        fi
+        exit 0
+        ;;
+      DropInPaths)
+        directory="$dir/etc/systemd/system/$unit.d"
+        separator=""
+        for dropin in "$directory"/*.conf; do
+          if [ -f "$dropin" ]; then
+            printf '%s%s' "$separator" "$dropin"
+            separator=" "
+          fi
+        done
+        printf '\\n'
+        exit 0
+        ;;
+      NeedDaemonReload)
+        if [ -r "$root/need-reload/$unit" ]; then
+          read value < "$root/need-reload/$unit"
+          printf '%s\\n' "$value"
+        else
+          printf 'no\\n'
+        fi
+        exit 0
+        ;;
     esac
-    for last do :; done
-    if [ -r "$root/pid/$last" ]; then read pid < "$root/pid/$last"; else pid=""; fi
-    printf '%s\\n' "$pid"
     exit 0
     ;;
   daemon-reload)
@@ -848,6 +1030,20 @@ case "$cmd" in
     exit 99
     ;;
 esac
+"""
+
+VERIFIER_STANDIN = """#!/bin/sh
+dir=${0%/*}
+root="$dir/standin"
+printf 'verifier %s\\n' "$*" >> "$root/calls"
+if [ -r "$root/verifier-exit" ]; then
+  read code < "$root/verifier-exit"
+  printf 'verifier tool output\\n'
+  printf 'verifier tool error\\n' >&2
+  exit "${code:-3}"
+fi
+printf 'VERIFIED standin\\n'
+exit 0
 """
 
 LAUNCHER_STANDIN = """#!/bin/sh
@@ -871,6 +1067,16 @@ case "$*" in
     printf '{"server_confirmed":true,"origin":"https://hub.example.invalid","hub_id":"hub-1","node_id":"node-1"}\\n'
     ;;
   *" remote credential-health --summary")
+    if [ -r "$root/credential-health" ]; then
+      cat "$root/credential-health"
+    else
+      printf '{"version":1,"role":"dispatcher","outcome":"ok",'
+      printf '"checks":[{"code":"OK","severity":"ok","days_left":60,"count":1}]}\\n'
+    fi
+    if [ -r "$root/credential-health-exit" ]; then
+      read status < "$root/credential-health-exit"
+      exit "$status"
+    fi
     exit 0
     ;;
   *)
@@ -897,7 +1103,8 @@ class SwitchTests(unittest.TestCase):
             (json.dumps(value, ensure_ascii=True, separators=(",", ":")) + "\n").encode("ascii"),
         )
 
-    def make_fixture(self, *, role="hub", same_renders=True, active=None, enabled=None):
+    def make_fixture(self, *, role="hub", same_renders=True, active=None, enabled=None,
+                     sign_key=None):
         case = Path(tempfile.mkdtemp(dir=self.root, prefix="switch-"))
         state_dir = case / "var/lib/bb-release"
         state_dir.mkdir(parents=True)
@@ -934,6 +1141,9 @@ class SwitchTests(unittest.TestCase):
         launcher = case / "babojubus"
         launcher.write_text(LAUNCHER_STANDIN, encoding="ascii")
         launcher.chmod(0o755)
+        verifier = case / "verifier"
+        verifier.write_text(VERIFIER_STANDIN, encoding="ascii")
+        verifier.chmod(0o755)
         if role == "hub":
             units = list(SWITCH.HUB_UNITS)
             target = "hub-linux-x86_64-glibc2.39-cp312-cpython-312-x86_64-linux-gnu"
@@ -993,6 +1203,7 @@ class SwitchTests(unittest.TestCase):
             "cgroup_root": case / "sys/fs/cgroup",
             "systemctl": systemctl,
             "launcher": launcher,
+            "verifier": verifier,
             "standin": standin,
             "hub_config": hub_config,
             "same_renders": same_renders,
@@ -1011,6 +1222,7 @@ class SwitchTests(unittest.TestCase):
                 "cgroup_root": case / "sys/fs/cgroup",
                 "systemctl": str(systemctl),
                 "launcher": str(launcher),
+                "verifier": str(verifier),
                 "hub_config": str(hub_config),
             },
         }
@@ -1029,10 +1241,14 @@ class SwitchTests(unittest.TestCase):
         }
         self.write_json(host_profile, profile)
         fixture["profile"] = profile
-        self.add_switch_release(fixture, f"41-{'a' * 64}")
-        self.add_switch_release(fixture, f"42-{'b' * 64}")
-        fixture["from_id"] = f"41-{'a' * 64}"
-        fixture["to_id"] = f"42-{'b' * 64}"
+        if sign_key is None:
+            self.add_switch_release(fixture, f"41-{'a' * 64}")
+            self.add_switch_release(fixture, f"42-{'b' * 64}")
+            fixture["from_id"] = f"41-{'a' * 64}"
+            fixture["to_id"] = f"42-{'b' * 64}"
+        else:
+            fixture["from_id"] = self.add_signed_switch_release(fixture, 41, sign_key)["id"]
+            fixture["to_id"] = self.add_signed_switch_release(fixture, 42, sign_key)["id"]
         from_info = fixture["releases"][fixture["from_id"]]
         for row in from_info["rows"]:
             dest = Path(row["dest"])
@@ -1102,6 +1318,68 @@ class SwitchTests(unittest.TestCase):
         fixture["releases"][release_id] = info
         return info
 
+    def add_signed_switch_release(self, fixture, sequence, key_path, *, same_renders=None):
+        if same_renders is None:
+            same_renders = fixture["same_renders"]
+        staging = Path(tempfile.mkdtemp(dir=fixture["case"], prefix="signed-release-"))
+        bundle = staging / "bundle"
+        bundle.mkdir()
+        source_rel = "skills/setup-babojubus-hub/assets/phase1/archive.py"
+        source_bytes = f"source signed {sequence}\n".encode("ascii")
+        source = bundle / "kit" / source_rel
+        source.parent.mkdir(parents=True)
+        source.write_bytes(source_bytes)
+        (bundle / "RELEASE.txt").write_bytes(f"release {sequence}\n".encode("ascii"))
+        (bundle / "SHA256SUMS").write_bytes(f"manifest {sequence}\n".encode("ascii"))
+        digest = sign_manifest(bundle, key_path)
+        release_id = f"{sequence}-{digest}"
+        release_dir = fixture["releases_dir"] / release_id
+        staging.rename(release_dir)
+        venv_bin = release_dir / "venv/bin"
+        venv_bin.mkdir(parents=True)
+        (venv_bin / "marker").write_bytes(f"marker {release_id}\n".encode("ascii"))
+        (venv_bin / "python").symlink_to("/usr/bin/python3")
+        rows = []
+        rendered = {}
+        for unit in sorted({unit_file_name(unit) for unit in fixture["units"]}):
+            dest = str(fixture["systemd_dir"] / unit)
+            if same_renders:
+                content = f"unit {unit}\n".encode("ascii")
+            else:
+                content = f"unit {unit} {release_id}\n".encode("ascii")
+            rendered[dest] = content
+            rows.append({
+                "source": source_rel,
+                "source_sha256": sha256_bytes(source_bytes),
+                "dest": dest,
+                "rendered_sha256": sha256_bytes(content),
+                "mode": "0644",
+            })
+        render_file = fixture["renders_dir"] / f"{release_id}.json"
+        render_bytes = (
+            json.dumps(rows, ensure_ascii=True, separators=(",", ":")) + "\n"
+        ).encode("ascii")
+        self.write_pinned(render_file, render_bytes)
+        receipt = {
+            "v": 1,
+            "id": release_id,
+            "role": fixture["role"],
+            "target": fixture["target"],
+            "epoch": "lease-v1",
+            "renders_sha256": sha256_bytes(render_bytes),
+            "tree_sha256": reference_tree_digest(release_dir),
+        }
+        self.write_json(release_dir / "receipt.json", receipt)
+        info = {
+            "id": release_id,
+            "dir": release_dir,
+            "rows": rows,
+            "rendered": rendered,
+            "receipt": receipt,
+        }
+        fixture["releases"][release_id] = info
+        return info
+
     def write_approval(self, fixture, mode, from_id, to_id):
         self.write_json(
             fixture["approval"],
@@ -1123,7 +1401,8 @@ class SwitchTests(unittest.TestCase):
             "approval": "APPROVAL", "renders_dir": "RENDERS_DIR",
             "releases_dir": "RELEASES_DIR", "current_link": "CURRENT_LINK",
             "systemd_dir": "SYSTEMD_DIR", "cgroup_root": "CGROUP_ROOT",
-            "systemctl": "SYSTEMCTL", "launcher": "LAUNCHER", "hub_config": "HUB_CONFIG",
+            "systemctl": "SYSTEMCTL", "launcher": "LAUNCHER",
+            "verifier": "VERIFIER", "hub_config": "HUB_CONFIG",
         }
         patches = {constant: fixture["paths"][key] for key, constant in mapping.items()}
         for key, constant in (("probe_timeout", "PROBE_TIMEOUT"),
@@ -1623,6 +1902,352 @@ class SwitchTests(unittest.TestCase):
         self.assertEqual(kwargs["user"], 111)
         self.assertEqual(kwargs["group"], 222)
         self.assertEqual(kwargs["extra_groups"], [222, 333])
+
+    def configure_recheck_policy(self, fixture, key_path):
+        public = Path(str(key_path) + ".pub").read_text(encoding="ascii").split()
+        allowed = fixture["case"] / "allowed_signers"
+        allowed.write_text(
+            f'babojubus-release namespaces="babojubus-release-v1" {public[0]} {public[1]}\n',
+            encoding="ascii",
+        )
+        krl = fixture["case"] / "revoked.krl"
+        subprocess.run(
+            [SSH_KEYGEN, "-k", "-f", str(krl)], check=True, capture_output=True,
+        )
+        log = fixture["standin"] / "calls"
+        wrapper = fixture["case"] / "recheck-verifier"
+        wrapper.write_text(
+            f"#!{sys.executable} -I\n"
+            "import importlib.util, sys\n"
+            f"spec = importlib.util.spec_from_file_location('verify', {str(VERIFY_PATH)!r})\n"
+            "module = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(module)\n"
+            f"with open({str(log)!r}, 'a', encoding='ascii') as handle:\n"
+            "    handle.write('verifier ' + ' '.join(sys.argv[1:]) + '\\n')\n"
+            "sys.exit(module.main(sys.argv[1:], "
+            f"allowed_signers={str(allowed)!r}, krl={str(krl)!r}))\n",
+            encoding="ascii",
+        )
+        wrapper.chmod(0o755)
+        fixture["paths"]["verifier"] = str(wrapper)
+        return allowed, krl, wrapper
+
+    def revoke_switch_key(self, krl, key_path):
+        subprocess.run(
+            [SSH_KEYGEN, "-k", "-u", "-f", str(krl), str(key_path) + ".pub"],
+            check=True, capture_output=True,
+        )
+
+    def test_transition_revalidates_approval_on_resume_reject_and_commit(self):
+        for record in ("held", "committed"):
+            for mutation in ("changed_bytes", "reversed", "different_pair"):
+                for verb in ("resume", "reject", "commit"):
+                    with self.subTest(record=record, mutation=mutation, verb=verb):
+                        fixture = self.make_fixture()
+                        code, output, _ = self.run_switch(
+                            fixture, "begin", "hub", fixture["from_id"], fixture["to_id"],
+                        )
+                        self.assertEqual(code, 6, output)
+                        if mutation == "different_pair":
+                            self.add_switch_release(fixture, f"43-{'c' * 64}")
+                        if record == "committed":
+                            transition_path = fixture["state_dir"] / "transition"
+                            transition = json.loads(transition_path.read_bytes())
+                            transition["phase"] = "committed"
+                            self.write_json(transition_path, transition)
+                            (fixture["state_dir"] / "hold").unlink()
+                        approval = json.loads(fixture["approval"].read_bytes())
+                        if mutation == "changed_bytes":
+                            raw = (json.dumps(approval, ensure_ascii=True, indent=2)
+                                   + "\n").encode("ascii")
+                            self.write_pinned(fixture["approval"], raw)
+                        elif mutation == "reversed":
+                            self.write_approval(
+                                fixture, "rollback", fixture["to_id"], fixture["from_id"],
+                            )
+                        else:
+                            approval["to"] = f"43-{'c' * 64}"
+                            self.write_json(fixture["approval"], approval)
+                        before = self.state_bytes(fixture)
+                        code, output, _ = self.run_switch(fixture, verb, "hub")
+                        self.assertEqual(code, 3, output)
+                        self.assertEqual(self.state_bytes(fixture), before)
+
+    def test_switch_rechecks_current_signer_policy_with_real_key_and_krl(self):
+        key = self.root / "release_key"
+        subprocess.run(
+            [SSH_KEYGEN, "-q", "-t", "ed25519", "-N", "", "-f", str(key), "-C", "test"],
+            check=True, capture_output=True,
+        )
+        fixture = self.make_fixture(sign_key=key)
+        _allowed, krl, _wrapper = self.configure_recheck_policy(fixture, key)
+        self.revoke_switch_key(krl, key)
+        before = self.state_bytes(fixture)
+        code, output, stderr = self.run_switch(
+            fixture, "begin", "hub", fixture["from_id"], fixture["to_id"],
+        )
+        self.assertEqual((code, output, stderr), (3, "stage=verifier result=refused\n", ""))
+        self.assertEqual(self.state_bytes(fixture), before)
+        digest = fixture["to_id"].split("-", 1)[1]
+        bundle = fixture["releases_dir"] / fixture["to_id"] / "bundle"
+        self.assertIn(
+            f"verifier --recheck {bundle} --expected-manifest {digest}",
+            self.calls(fixture),
+        )
+        fixture = self.make_fixture(sign_key=key)
+        _allowed, krl, _wrapper = self.configure_recheck_policy(fixture, key)
+        code, output, _ = self.run_switch(
+            fixture, "begin", "hub", fixture["from_id"], fixture["to_id"],
+        )
+        self.assertEqual(code, 6, output)
+        self.revoke_switch_key(krl, key)
+        before = self.state_bytes(fixture)
+        code, output, _ = self.run_switch(fixture, "commit", "hub")
+        self.assertEqual((code, output), (3, "stage=verifier result=refused\n"))
+        self.assertEqual(self.state_bytes(fixture), before)
+        fixture = self.make_fixture(sign_key=key)
+        _allowed, krl, _wrapper = self.configure_recheck_policy(fixture, key)
+        code, output, _ = self.run_switch(
+            fixture, "begin", "hub", fixture["from_id"], fixture["to_id"],
+        )
+        self.assertEqual(code, 6, output)
+        self.revoke_switch_key(krl, key)
+        code, output, _ = self.run_switch(fixture, "reject", "hub")
+        self.assertEqual((code, output), (3, "stage=verifier result=refused\n"))
+        self.assertTrue((fixture["state_dir"] / "hold").exists())
+        transition = json.loads((fixture["state_dir"] / "transition").read_bytes())
+        self.assertEqual((transition["selected"], transition["phase"]), ("from", "preparing"))
+        digest = fixture["from_id"].split("-", 1)[1]
+        bundle = fixture["releases_dir"] / fixture["from_id"] / "bundle"
+        self.assertIn(
+            f"verifier --recheck {bundle} --expected-manifest {digest}",
+            self.calls(fixture),
+        )
+        fixture = self.make_fixture(sign_key=key)
+        _allowed, krl, _wrapper = self.configure_recheck_policy(fixture, key)
+        code, output, _ = self.run_switch(
+            fixture, "begin", "hub", fixture["from_id"], fixture["to_id"],
+        )
+        self.assertEqual(code, 6, output)
+        self.revoke_switch_key(krl, key)
+        before = self.state_bytes(fixture)
+        code, output, _ = self.run_switch(fixture, "resume", "hub")
+        self.assertEqual((code, output), (3, "stage=verifier result=refused\n"))
+        self.assertEqual(self.state_bytes(fixture), before)
+
+    def test_committed_record_cleanup_skips_recheck(self):
+        for verb in ("resume", "commit"):
+            with self.subTest(verb=verb):
+                fixture = self.make_fixture()
+                code, output, _ = self.run_switch(
+                    fixture, "begin", "hub", fixture["from_id"], fixture["to_id"],
+                )
+                self.assertEqual(code, 6, output)
+                transition_path = fixture["state_dir"] / "transition"
+                transition = json.loads(transition_path.read_bytes())
+                transition["phase"] = "committed"
+                self.write_json(transition_path, transition)
+                (fixture["state_dir"] / "hold").unlink()
+                (fixture["standin"] / "verifier-exit").write_text("3\n", encoding="ascii")
+                code, output, _ = self.run_switch(fixture, verb, "hub")
+                self.assertEqual(code, 0, output)
+                self.assertEqual(sorted(p.name for p in fixture["state_dir"].iterdir()),
+                                 ["high-water"])
+
+    def test_probe_parses_dispatcher_credential_summary(self):
+        ok = (
+            '{"version":1,"role":"dispatcher","outcome":"ok",'
+            '"checks":[{"code":"OK","severity":"ok","days_left":60,"count":1}]}\n'
+        )
+        warning = (
+            '{"version":1,"role":"dispatcher","outcome":"warning",'
+            '"checks":[{"code":"NODE_DUE","severity":"warning","days_left":2,"count":1}]}\n'
+        )
+        legacy = (
+            '{"version":1,"role":"dispatcher","outcome":"warning",'
+            '"checks":[{"code":"NODE_LEGACY","severity":"warning","days_left":null,'
+            '"count":1}]}\n'
+        )
+        for name, exit_code, payload, expected in (
+            ("ok", 0, ok, 6),
+            ("near_warning", 3, warning, 6),
+            ("legacy", 3, legacy, 4),
+            ("malformed", 0, "not json\n", 4),
+            ("wrong_exit", 1, ok, 4),
+        ):
+            with self.subTest(case=name):
+                fixture = self.make_fixture(role="dispatcher")
+                (fixture["standin"] / "credential-health").write_text(
+                    payload, encoding="ascii",
+                )
+                (fixture["standin"] / "credential-health-exit").write_text(
+                    f"{exit_code}\n", encoding="ascii",
+                )
+                code, output, _ = self.run_switch(
+                    fixture, "begin", "dispatcher", fixture["from_id"], fixture["to_id"],
+                    probe_timeout=0.05, probe_interval=0.01,
+                )
+                self.assertEqual(code, expected, output)
+                if expected == 6:
+                    self.assertEqual(
+                        os.readlink(fixture["current_link"]), "releases/" + fixture["to_id"],
+                    )
+                else:
+                    self.assertEqual(output, "stage=probe result=failed\n")
+                    self.assertTrue((fixture["state_dir"] / "hold").exists())
+
+    def test_prepare_resume_syncs_pointer_parent_when_already_switched(self):
+        fixture = self.make_fixture(same_renders=False)
+        code, output, _ = self.run_switch(
+            fixture, "begin", "hub", fixture["from_id"], fixture["to_id"],
+        )
+        self.assertEqual(code, 6, output)
+        for row in fixture["releases"][fixture["to_id"]]["rows"]:
+            dest = Path(row["dest"])
+            dest.write_bytes(fixture["releases"][fixture["to_id"]]["rendered"][row["dest"]])
+            dest.chmod(0o644)
+        link = fixture["current_link"]
+        manual = link.parent / ".manual-pointer"
+        manual.symlink_to("releases/" + fixture["to_id"])
+        os.replace(manual, link)
+        events = []
+        real_sync = SWITCH._sync_dir
+        real_write = SWITCH._write_transition
+
+        def record_sync(path):
+            events.append(("sync", Path(path)))
+            return real_sync(path)
+
+        def record_write(plan, hold_sha, selected, phase):
+            events.append(("write", phase))
+            return real_write(plan, hold_sha, selected, phase)
+
+        with mock.patch.object(SWITCH, "_sync_dir", side_effect=record_sync), \
+                mock.patch.object(SWITCH, "_write_transition", side_effect=record_write):
+            code, output, _ = self.run_switch(fixture, "resume", "hub")
+        self.assertEqual(code, 6, output)
+        syncs = [i for i, event in enumerate(events) if event == ("sync", link.parent)]
+        writes = [i for i, event in enumerate(events) if event == ("write", "switched")]
+        self.assertTrue(syncs and writes)
+        self.assertLess(min(syncs), min(writes))
+
+    def test_cleanup_after_hold_removed_stops_recorded_inactive_units(self):
+        class Crash(Exception):
+            pass
+
+        cases = (
+            ("enabled_timer", "bb-hub-window.timer", set(SWITCH.HUB_UNITS),
+             {"bb-hub.service"}, "enabled"),
+            ("disabled_timer", "bb-hub-window.timer",
+             set(SWITCH.HUB_UNITS) - {"bb-hub-window.timer"},
+             {"bb-hub.service"}, "disabled"),
+            ("inactive_serving", "bb-hub.service", set(SWITCH.HUB_UNITS),
+             set(), "enabled"),
+        )
+        for name, target, enabled, active, expected_enabled in cases:
+            with self.subTest(case=name):
+                fixture = self.make_fixture(active=active, enabled=enabled)
+                code, output, _ = self.run_switch(
+                    fixture, "begin", "hub", fixture["from_id"], fixture["to_id"],
+                )
+                self.assertEqual(code, 6, output)
+                real_unlink = SWITCH._durable_unlink
+
+                def crash_after_hold(path):
+                    real_unlink(path)
+                    if Path(path) == fixture["state_dir"] / "hold":
+                        raise Crash()
+
+                with mock.patch.object(SWITCH, "_durable_unlink", side_effect=crash_after_hold):
+                    with self.assertRaises(Crash):
+                        self.run_switch(fixture, "commit", "hub")
+                self.assertFalse((fixture["state_dir"] / "hold").exists())
+                self.assertEqual(
+                    json.loads((fixture["state_dir"] / "transition").read_bytes())["phase"],
+                    "committed",
+                )
+                (fixture["standin"] / "active" / target).write_text("active\n", encoding="ascii")
+                (fixture["standin"] / "pid" / target).write_text("4321\n", encoding="ascii")
+                code, output, _ = self.run_switch(fixture, "resume", "hub")
+                self.assertEqual(code, 0, output)
+                self.assertEqual(
+                    (fixture["standin"] / "active" / target).read_text(encoding="ascii").strip(),
+                    "inactive",
+                )
+                self.assertEqual(
+                    (fixture["standin"] / "enabled" / target).read_text(
+                        encoding="ascii"
+                    ).strip(),
+                    expected_enabled,
+                )
+                self.assertFalse(any(
+                    " enable " in line or " disable " in line for line in self.calls(fixture)
+                ))
+
+    def test_effective_units_refuse_unlisted_dropins_pending_or_missing(self):
+        fixture = self.make_fixture()
+        extra = fixture["systemd_dir"] / "bb-capture@hub-preflight.service.d/unlisted.conf"
+        extra.write_bytes(b"[Service]\nEnvironment=BAD=1\n")
+        extra.chmod(0o644)
+        before = self.state_bytes(fixture)
+        code, output, _ = self.run_switch(
+            fixture, "begin", "hub", fixture["from_id"], fixture["to_id"],
+        )
+        self.assertEqual((code, output), (3, "stage=unit result=invalid\n"))
+        self.assertEqual(self.state_bytes(fixture), before)
+        fixture = self.make_fixture()
+        pending = fixture["standin"] / "need-reload"
+        pending.mkdir()
+        (pending / "bb-capture@hub.service").write_text("yes\n", encoding="ascii")
+        before = self.state_bytes(fixture)
+        code, output, _ = self.run_switch(
+            fixture, "begin", "hub", fixture["from_id"], fixture["to_id"],
+        )
+        self.assertEqual((code, output), (3, "stage=unit result=invalid\n"))
+        self.assertEqual(self.state_bytes(fixture), before)
+        fixture = self.make_fixture()
+        missing = fixture["standin"] / "missing-unit"
+        missing.mkdir()
+        (missing / "bb-capture@hub.service").write_text("1\n", encoding="ascii")
+        before = self.state_bytes(fixture)
+        code, output, _ = self.run_switch(
+            fixture, "begin", "hub", fixture["from_id"], fixture["to_id"],
+        )
+        self.assertEqual((code, output), (3, "stage=unit result=invalid\n"))
+        self.assertEqual(self.state_bytes(fixture), before)
+        fixture = self.make_fixture()
+        code, output, _ = self.run_switch(
+            fixture, "begin", "hub", fixture["from_id"], fixture["to_id"],
+        )
+        self.assertEqual(code, 6, output)
+        extra = fixture["systemd_dir"] / f"{fixture['serving']}.d/unlisted.conf"
+        extra.write_bytes(b"[Service]\nEnvironment=BAD=1\n")
+        extra.chmod(0o644)
+        before = self.state_bytes(fixture)
+        code, output, _ = self.run_switch(fixture, "commit", "hub")
+        self.assertEqual((code, output), (3, "stage=unit result=invalid\n"))
+        self.assertEqual(self.state_bytes(fixture), before)
+        fixture = self.make_fixture(same_renders=False)
+        code, output, _ = self.run_switch(
+            fixture, "begin", "hub", fixture["from_id"], fixture["to_id"],
+        )
+        self.assertEqual(code, 6, output)
+        for row in fixture["releases"][fixture["to_id"]]["rows"]:
+            dest = Path(row["dest"])
+            dest.write_bytes(fixture["releases"][fixture["to_id"]]["rendered"][row["dest"]])
+            dest.chmod(0o644)
+        extra = fixture["systemd_dir"] / "bb-capture@hub-preflight.service.d/unlisted.conf"
+        extra.write_bytes(b"[Service]\nEnvironment=BAD=1\n")
+        extra.chmod(0o644)
+        code, output, _ = self.run_switch(fixture, "resume", "hub")
+        self.assertEqual((code, output), (3, "stage=unit result=invalid\n"))
+        self.assertEqual(
+            (fixture["standin"] / "active" / fixture["serving"]).read_text(
+                encoding="ascii"
+            ).strip(),
+            "inactive",
+        )
+        self.assertNotIn(f"systemctl start {fixture['serving']}", self.calls(fixture))
 
     def test_render_map_requires_every_commissioned_unit_file(self):
         def add_extra_row(fixture, content):

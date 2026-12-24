@@ -146,6 +146,11 @@ def wheel_parts(name):
     return re.sub(r"[._]+", "-", dist.lower()), version
 
 
+def _scandir(fd):
+    with os.scandir(fd) as entries:
+        yield from entries
+
+
 def copy_tree(input_dir, stage_dir, role):
     """Copy untrusted inputs once into a private stage without following links."""
     allowed_files = set(TOP_FILES) | set(KIT[role])
@@ -159,7 +164,7 @@ def copy_tree(input_dir, stage_dir, role):
 
     def walk(fd, rel):
         nonlocal total
-        for entry in sorted(os.scandir(fd), key=lambda item: item.name):
+        for entry in _scandir(fd):
             name = entry.name
             path = name if not rel else rel + "/" + name
             info = os.stat(name, dir_fd=fd, follow_symlinks=False)
@@ -191,9 +196,6 @@ def copy_tree(input_dir, stage_dir, role):
                 limit = MAX_SMALL
             if len(files) >= MAX_FILES or info.st_size > limit:
                 fail(2)
-            if total + info.st_size > MAX_TOTAL:
-                fail(2)
-            total += info.st_size
             src = os.open(
                 name,
                 os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
@@ -220,11 +222,12 @@ def copy_tree(input_dir, stage_dir, role):
                             if not chunk:
                                 break
                             copied += len(chunk)
-                            if copied > limit:
+                            if copied > limit or total + copied > MAX_TOTAL:
                                 fail(2)
                             handle.write(chunk)
                 if copied != opened.st_size:
                     fail(2)
+                total += copied
             finally:
                 if src >= 0:
                     os.close(src)
@@ -464,6 +467,26 @@ def verify_release(
     check_hashes(stage_dir)
 
 
+def recheck_bundle(bundle_dir, expected_manifest, allowed_signers, krl):
+    """Recheck an installed bundle manifest against current signer policy."""
+    if not os.path.isabs(bundle_dir) or not DIGEST_RE.fullmatch(expected_manifest):
+        fail(2)
+    fd = os.open(
+        os.path.join(bundle_dir, "SHA256SUMS"),
+        os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+    )
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            fail(2)
+        manifest_bytes = handle.read(MAX_MANIFEST + 1)
+    if len(manifest_bytes) > MAX_MANIFEST:
+        fail(2)
+    if hashlib.sha256(manifest_bytes).hexdigest() != expected_manifest:
+        fail(2)
+    verify_signature(bundle_dir, manifest_bytes, allowed_signers, krl)
+
+
 def main(argv=None, *, allowed_signers=None, krl=None):
     if allowed_signers is None:
         allowed_signers = ALLOWED_SIGNERS
@@ -471,37 +494,44 @@ def main(argv=None, *, allowed_signers=None, krl=None):
         krl = REVOKED_KRL
     argv = sys.argv[1:] if argv is None else list(argv)
     try:
-        names = (
-            "--input",
-            "--stage",
-            "--expected-manifest",
-            "--target",
-            "--sequence",
-            "--role",
-            "--release-id",
-        )
-        if len(argv) != 2 * len(names):
-            fail(2)
-        values = dict(zip(argv[::2], argv[1::2]))
-        if len(values) != len(names) or set(values) != set(names):
-            fail(2)
-        verify_release(
-            values["--input"],
-            values["--stage"],
-            values["--expected-manifest"],
-            values["--target"],
-            values["--sequence"],
-            values["--role"],
-            values["--release-id"],
-            allowed_signers=allowed_signers,
-            krl=krl,
-        )
+        if argv and argv[0] == "--recheck":
+            if len(argv) != 4 or argv[2] != "--expected-manifest":
+                fail(2)
+            recheck_bundle(argv[1], argv[3], allowed_signers, krl)
+            summary = argv[3]
+        else:
+            names = (
+                "--input",
+                "--stage",
+                "--expected-manifest",
+                "--target",
+                "--sequence",
+                "--role",
+                "--release-id",
+            )
+            if len(argv) != 2 * len(names):
+                fail(2)
+            values = dict(zip(argv[::2], argv[1::2]))
+            if len(values) != len(names) or set(values) != set(names):
+                fail(2)
+            verify_release(
+                values["--input"],
+                values["--stage"],
+                values["--expected-manifest"],
+                values["--target"],
+                values["--sequence"],
+                values["--role"],
+                values["--release-id"],
+                allowed_signers=allowed_signers,
+                krl=krl,
+            )
+            summary = f"{values['--sequence']} {values['--expected-manifest']}"
     except Refusal as error:
         code = error.code
     except OSError:
         code = 4
     else:
-        print(f"VERIFIED {values['--sequence']} {values['--expected-manifest']}")
+        print(f"VERIFIED {summary}")
         return 0
     print(f"bb-release-verify: {CODES[code]}", file=sys.stderr)
     return code
