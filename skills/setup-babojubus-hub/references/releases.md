@@ -641,7 +641,7 @@ before creating the hold, at every continuation and before commit:
 ```
 
 A revoked or otherwise untrusted signer keeps the transaction held and refuses selection
-or commit. Old eligibility does not authorize activation. If a release is re-signed with
+or commit with exit `3` and `stage=verifier result=refused`. Old eligibility does not authorize activation. If a release is re-signed with
 a new key, its `SHA256SUMS.sig` changes inside the bundle; write the receipt again as
 described under [Signer rotation and loss](releases.md#signer-rotation-and-loss).
 
@@ -682,9 +682,9 @@ drop-ins and independent Phase 1 fences in place; never clear Phase 1 markers.
      ownership and delivery checks on restricted paths, then commit below.
 
 2. **Commit:** `bb-release-switch commit hub|dispatcher` rechecks the selected release,
-   approval, drop-ins, renditions and probe; marks the transition committed; removes the
-   probe permit; stops temporary services that were originally inactive; removes hold;
-   starts only previously active services and timers; verifies enabled and active states;
+   approval, signer policy, drop-ins, renditions and probe; marks the transition
+   committed; removes the probe permit, then hold; stops timers and the serving unit that
+   were originally inactive; starts only previously active services and timers; verifies enabled and active states;
    and removes the transition last. Keep external fences and clients closed through
    restoration, verify the active role and queue yourself, then reopen ingress and restart
    clients manually.
