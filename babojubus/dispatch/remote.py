@@ -8,13 +8,14 @@ import os
 import re
 import secrets
 import ssl
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import httpx
 
-from ..core import _work_protocol
+from ..core import _expiry, _work_protocol
 from ._destination import Remote as RemoteDestination
 from ..core._encoding import (
     MAX_WORK_ERROR_BYTES,
@@ -40,6 +41,7 @@ from ..core.errors import BridgeError, PublicBridgeError
 from ._renewal_state import (
     RenewalIntent,
     RenewalReady,
+    _CredentialLockBusy,
     _LocalCredentialError,
     _credential_lock,
     _credential_lock_path,
@@ -236,9 +238,22 @@ class RemoteIdentity:
     blocked_secrets: tuple[str, ...] = field(default=(), repr=False)
 
 
+def _response_peer_expiry(response: httpx.Response) -> int | None:
+    try:
+        network_stream = response.extensions.get("network_stream")
+        if network_stream is None:
+            return None
+        ssl_object = network_stream.get_extra_info("ssl_object")
+        if ssl_object is None:
+            return None
+        return _expiry.der_certificate_expiry(ssl_object.getpeercert(True))
+    except Exception:
+        return None
+
+
 def _http_call(
     client: httpx.Client, method: str, origin: str, path: str, bearer: str, *, enroll: bool,
-    content: bytes | None = None,
+    content: bytes | None = None, peer_dates: list[int | None] | None = None,
 ) -> tuple[int, dict[str, Any] | None, tuple[tuple[str, str], ...]]:
     url = origin + path
     try:
@@ -250,6 +265,8 @@ def _http_call(
         if content is not None:
             headers["Content-Type"] = "application/json"
         with client.stream(method, url, headers=headers, content=content) as response:
+            if peer_dates is not None:
+                peer_dates.append(_response_peer_expiry(response))
             status = response.status_code
             response_headers = tuple(response.headers.multi_items())
             if 300 <= status < 400:
@@ -414,9 +431,10 @@ def _parse_lease_headers(headers: tuple[tuple[str, str], ...]) -> _NodeLease | N
 def _whoami_with_lease(
     client: httpx.Client, origin: str, credential: str, *,
     hub_id: str | None = None, node_id: str | None = None,
+    peer_dates: list[int | None] | None = None,
 ) -> tuple[dict[str, Any], _NodeLease | None]:
     status, document, headers = _http_call(
-        client, "GET", origin, WHOAMI_PATH, credential, enroll=False,
+        client, "GET", origin, WHOAMI_PATH, credential, enroll=False, peer_dates=peer_dates,
     )
     if status in (401, 403):
         raise BridgeError("REMOTE_AUTH_REJECTED", "Hub rejected this node credential.")
@@ -653,10 +671,11 @@ def _validate_state_binding(
 
 def _probe_bearer(
     client: httpx.Client, origin: str, expected: RemoteDestination, credential: str,
+    *, peer_dates: list[int | None] | None = None,
 ) -> tuple[str, _NodeLease | None]:
     try:
         status, document, headers = _http_call(
-            client, "GET", origin, WHOAMI_PATH, credential, enroll=False,
+            client, "GET", origin, WHOAMI_PATH, credential, enroll=False, peer_dates=peer_dates,
         )
     except BridgeError:
         return "uncertain", None
@@ -722,6 +741,7 @@ def _resolve_intent_locked(
     config: Config, config_path: str | os.PathLike[str], target: Path,
     expected: RemoteDestination, primary: _RemoteCredential, intent: RenewalIntent,
     context: ssl.SSLContext, client: httpx.Client,
+    peer_dates: list[int | None] | None = None,
 ) -> RemoteIdentity:
     remote = _require_remote(config)
     _validate_state_binding(intent, primary, config, config_path)
@@ -732,7 +752,9 @@ def _resolve_intent_locked(
             raise _conflict_error(
                 "Local credential does not match the pending renewal;",
             )
-    kind, lease = _probe_bearer(client, remote.origin, expected, intent.candidate)
+    kind, lease = _probe_bearer(
+        client, remote.origin, expected, intent.candidate, peer_dates=peer_dates,
+    )
     if kind == "ok":
         if not _valid_candidate_lease(lease, intent):
             raise _pending_error()
@@ -742,7 +764,7 @@ def _resolve_intent_locked(
     if kind != "rejected" or primary_is_candidate:
         raise _pending_error()
     kind_old, old_lease = _probe_bearer(
-        client, remote.origin, expected, primary.credential,
+        client, remote.origin, expected, primary.credential, peer_dates=peer_dates,
     )
     if kind_old != "ok" or old_lease is None:
         raise _pending_error()
@@ -766,7 +788,9 @@ def _resolve_intent_locked(
         )
     except (BridgeError, UnicodeError, ValueError, TypeError):
         pass
-    kind, lease = _probe_bearer(client, remote.origin, expected, intent.candidate)
+    kind, lease = _probe_bearer(
+        client, remote.origin, expected, intent.candidate, peer_dates=peer_dates,
+    )
     if kind == "ok" and _valid_candidate_lease(lease, intent):
         return _promote_candidate_locked(
             config, config_path, target, primary, intent, lease, context,
@@ -778,7 +802,7 @@ def _begin_renewal_locked(
     config: Config, config_path: str | os.PathLike[str], target: Path,
     expected: RemoteDestination, primary: _RemoteCredential, lease: _NodeLease,
     state: RenewalReady | RenewalIntent | None, context: ssl.SSLContext,
-    client: httpx.Client,
+    client: httpx.Client, peer_dates: list[int | None] | None = None,
 ) -> RemoteIdentity:
     remote = _require_remote(config)
     if isinstance(state, RenewalIntent):
@@ -793,6 +817,7 @@ def _begin_renewal_locked(
     write_renewal_state(target, intent)
     return _resolve_intent_locked(
         config, config_path, target, expected, primary, intent, context, client,
+        peer_dates=peer_dates,
     )
 
 
@@ -850,12 +875,13 @@ def _normal_identity_flow(
     expected: RemoteDestination, primary: _RemoteCredential,
     state: RenewalReady | RenewalIntent | None, context: ssl.SSLContext,
     client: httpx.Client, *, maintain: bool,
+    peer_dates: list[int | None] | None = None,
 ) -> RemoteIdentity:
     remote = _require_remote(config)
     try:
         identity, lease = _whoami_with_lease(
             client, remote.origin, primary.credential,
-            hub_id=expected.hub_id, node_id=expected.node_id,
+            hub_id=expected.hub_id, node_id=expected.node_id, peer_dates=peer_dates,
         )
     except BridgeError as error:
         raise PublicBridgeError(error.code, str(error) + " No work was sent.") from None
@@ -894,6 +920,7 @@ def _normal_identity_flow(
             )
         return _begin_renewal_locked(
             config, config_path, target, expected, primary, lease, state, context, client,
+            peer_dates=peer_dates,
         )
     if isinstance(state, RenewalReady):
         if lease.generation < state.generation:
@@ -914,6 +941,7 @@ def _normal_identity_flow(
     if lease.lease == "due" and maintain:
         return _begin_renewal_locked(
             config, config_path, target, expected, primary, lease, state, context, client,
+            peer_dates=peer_dates,
         )
     return RemoteIdentity(
         destination=expected, credential=primary.credential,
@@ -925,7 +953,7 @@ def _normal_identity_flow(
 
 def ensure_remote_identity(
     config_path: str | os.PathLike[str], expected_destination: RemoteDestination, *,
-    maintain: bool,
+    maintain: bool, peer_dates: list[int | None] | None = None,
 ) -> RemoteIdentity:
     """Verify or durably renew one node identity under the credential lock."""
     if not isinstance(expected_destination, RemoteDestination):
@@ -953,7 +981,7 @@ def ensure_remote_identity(
             ) as client:
                 return _normal_identity_flow(
                     config, path, target, destination, primary, state, context, client,
-                    maintain=False,
+                    maintain=False, peer_dates=peer_dates,
                 )
         with _credential_lock(target):
             current = Config.load_verified(path)
@@ -976,11 +1004,12 @@ def ensure_remote_identity(
                 if isinstance(state, RenewalIntent):
                     result = _resolve_intent_locked(
                         config, path, target, destination, primary, state, context, client,
+                        peer_dates=peer_dates,
                     )
                 else:
                     result = _normal_identity_flow(
                         config, path, target, destination, primary, state, context, client,
-                        maintain=True,
+                        maintain=True, peer_dates=peer_dates,
                     )
             _check_release_binding(
                 config, path, target, destination, result, maintain=True,
@@ -988,24 +1017,130 @@ def ensure_remote_identity(
             )
             return result
     except _LocalCredentialError as error:
-        raise PublicBridgeError(
+        error_type = _CredentialBusyError if isinstance(error, _CredentialLockBusy) else PublicBridgeError
+        raise error_type(
             "REMOTE_CREDENTIAL_PROTECTION", str(error) + " No work was sent.",
         ) from None
 
 
-def maintain(config: Config, config_path: str | os.PathLike[str]) -> dict[str, Any]:
-    """Reconcile or renew the node credential once and return a fixed secret-free report."""
-    destination = bound_destination(config, config_path)
-    identity = ensure_remote_identity(config_path, destination, maintain=True)
-    return {
-        "maintained": True,
-        "origin": identity.destination.origin,
-        "hub_id": identity.destination.hub_id,
-        "node_id": identity.destination.node_id,
-        "generation": identity.generation,
-        "lease": identity.lease,
-        "renewed": identity.renewed,
-    }
+class _CredentialBusyError(PublicBridgeError):
+    """The local credential lock was busy when bounded waiting expired."""
+
+
+def _latest_peer_expiry(peer_dates: list[int | None]) -> int | None:
+    for value in reversed(peer_dates):
+        if value is not None:
+            return value
+    return None
+
+
+def _diagnostic_node_check(
+    error: BridgeError, config: Config, config_path: str | os.PathLike[str], now: int,
+) -> dict[str, Any]:
+    code = error.code
+    if code == "REMOTE_AUTH_REJECTED":
+        remote = _require_remote(config)
+        ready = None
+        try:
+            state = read_renewal_state(
+                Path(remote.credential_file),
+                config=_bound_config_path(config_path), origin=remote.origin,
+            )
+            if isinstance(state, RenewalReady):
+                ready = state
+        except (_LocalCredentialError, OSError):
+            ready = None
+        if ready is not None and ready.expires_at <= now:
+            return _expiry.make_check("node", "NODE_EXPIRED", "failed", 0)
+        return _expiry.make_check("node", "NODE_AUTH_REQUIRED", "failed")
+    if code == "REMOTE_RENEWAL_PENDING":
+        return _expiry.make_check("node", "RENEWAL_PENDING", "unverified")
+    if code == "REMOTE_RENEWAL_CONFLICT":
+        return _expiry.make_check("node", "GENERATION_CONFLICT", "failed")
+    if code == "REMOTE_IDENTITY_MISMATCH":
+        return _expiry.make_check("node", "DESTINATION_CHANGED", "failed")
+    if code == "REMOTE_DISPATCH_UNAVAILABLE":
+        target = Path(_require_remote(config).credential_file)
+        try:
+            os.lstat(target)
+        except FileNotFoundError:
+            return _expiry.make_check("node", "NODE_CREDENTIAL_MISSING", "failed")
+        except OSError:
+            pass
+        return _expiry.make_check("node", "NODE_STATE_UNVERIFIED", "unverified")
+    if code == "REMOTE_CREDENTIAL_PROTECTION":
+        if isinstance(error, _CredentialBusyError):
+            return _expiry.make_check("node", "HUB_BUSY", "unverified")
+        return _expiry.make_check("node", "NODE_STATE_UNVERIFIED", "unverified")
+    if code == "REMOTE_CREDENTIAL_CONFLICT":
+        return _expiry.make_check("node", "NODE_STATE_UNVERIFIED", "unverified")
+    if code == "REMOTE_DESTINATION_MISMATCH":
+        return _expiry.make_check("node", "DESTINATION_CHANGED", "failed")
+    if code in ("REMOTE_TLS_UNVERIFIED", "REMOTE_TLS_CONFIG"):
+        return _expiry.make_check("node", "TLS_UNVERIFIED", "unverified")
+    if code == "REMOTE_UNREACHABLE":
+        return _expiry.make_check("node", "HUB_UNREACHABLE", "unverified")
+    return _expiry.make_check("node", "HUB_RESPONSE_INVALID", "unverified")
+
+
+def _diagnostic_peer_check(
+    error: BridgeError | None, peer_dates: list[int | None], now: int,
+) -> dict[str, Any]:
+    if error is not None and error.code in ("REMOTE_TLS_UNVERIFIED", "REMOTE_TLS_CONFIG"):
+        return _expiry.make_check("peer_tls", "TLS_UNVERIFIED", "unverified")
+    return _expiry.tls_check("peer_tls", _latest_peer_expiry(peer_dates), now)
+
+
+def _connection_report(
+    config: Config, config_path: str | os.PathLike[str], *, maintain: bool, clock=time.time,
+) -> tuple[dict[str, Any], int | None]:
+    peer_dates: list[int | None] = []
+    failure: BridgeError | None = None
+    identity: RemoteIdentity | None = None
+    try:
+        destination = bound_destination(config, config_path)
+        identity = ensure_remote_identity(
+            config_path, destination, maintain=maintain, peer_dates=peer_dates,
+        )
+    except BridgeError as error:
+        failure = error
+    now = int(clock())
+    checks: list[dict[str, Any]] = []
+    renewed_generation = None
+    if identity is not None:
+        remaining = None
+        if (
+            identity.lease != "legacy" and identity.expires_at is not None
+            and identity.server_time is not None
+        ):
+            remaining = identity.expires_at - identity.server_time
+        checks.append(_expiry.node_check(
+            identity.lease, remaining,
+            node_id=identity.destination.node_id, generation=identity.generation,
+        ))
+        checks.append(_diagnostic_peer_check(None, peer_dates, now))
+        if identity.renewed:
+            renewed_generation = identity.generation
+    else:
+        assert failure is not None
+        checks.append(_diagnostic_node_check(failure, config, config_path, now))
+        checks.append(_diagnostic_peer_check(failure, peer_dates, now))
+    return _expiry.build_report("dispatcher", checks, None), renewed_generation
+
+
+def maintain_report(
+    config: Config, config_path: str | os.PathLike[str], *, clock=time.time,
+) -> tuple[dict[str, Any], int | None]:
+    """Renew as needed and return the report plus the renewed generation, if any."""
+    return _connection_report(config, config_path, maintain=True, clock=clock)
+
+
+def credential_health(
+    config: Config, config_path: str | os.PathLike[str], *, clock=time.time,
+) -> dict[str, Any]:
+    """Return the same expiry report read-only, without locks, writes or renewal."""
+    report, _renewed = _connection_report(config, config_path, maintain=False, clock=clock)
+    return report
 
 
 def _bounded_work_body(response: httpx.Response, limit: int) -> bytes:
@@ -1498,6 +1633,25 @@ def status(config: Config, config_path: str | os.PathLike[str]) -> dict[str, Any
     report["node_id"] = identity["node_id"]
     report["protocol_version"] = identity["protocol_version"]
     return report
+
+
+_STATUS_WARNINGS = {
+    "REMOTE_AUTH_REJECTED": "NODE_AUTH_REQUIRED",
+    "REMOTE_TLS_UNVERIFIED": "TLS_UNVERIFIED",
+    "REMOTE_TLS_CONFIG": "TLS_UNVERIFIED",
+    "REMOTE_UNREACHABLE": "HUB_UNREACHABLE",
+    "REMOTE_HUB_ERROR": "HUB_RESPONSE_INVALID",
+    "REMOTE_REDIRECTED": "HUB_RESPONSE_INVALID",
+    "REMOTE_IDENTITY_MISMATCH": "DESTINATION_CHANGED",
+    "REMOTE_CREDENTIAL_INVALID": "NODE_CREDENTIAL_MISSING",
+    "REMOTE_DISCONNECTED": "NODE_CREDENTIAL_MISSING",
+}
+
+
+def status_warning(report: dict[str, Any]) -> str | None:
+    """Return one fixed redacted warning for a known status error, if any."""
+    code = _STATUS_WARNINGS.get(report.get("error"))
+    return None if code is None else _expiry.MESSAGES[code]
 
 
 def disconnect(config: Config, config_path: str | os.PathLike[str]) -> dict[str, Any]:

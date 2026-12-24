@@ -7,10 +7,11 @@ import sys
 from pathlib import Path
 from typing import get_args
 
-from .hub import _hub_operator
+from .hub import _hub_nodes, _hub_operator
 from . import approved_submit
 from .dispatch import remote as remote_client
 from . import runtime
+from .core import _expiry
 from .core._batch_admission import (
     AdmittedBatch,
     TaskAdmissionError,
@@ -122,6 +123,18 @@ def error_json(code: str) -> str:
     return json.dumps({"error": {"code": code, "retryable": False}})
 
 
+def _print_diagnostic(
+    report: dict, *, summary: bool, renewed_generation: int | None = None,
+) -> None:
+    rendered = _expiry.summary(report) if summary else report
+    print(json.dumps(rendered, ensure_ascii=False, indent=2))
+    if not summary:
+        for line in _expiry.guidance_lines(report):
+            print(line, file=sys.stderr)
+    if renewed_generation is not None:
+        print(f"RENEWED generation={renewed_generation}", file=sys.stderr)
+
+
 class Parser(argparse.ArgumentParser):
     def error(self, message):
         if "--json-errors" in sys.argv[1:]:
@@ -222,6 +235,14 @@ def main():
         help="Required new owner-only private file receiving the raw one-time invitation line",
     )
     hub_commands.add_parser("nodes", help="List enrolled nodes without secrets")
+    hub_health = hub_commands.add_parser(
+        "credential-health", help="Check node expiry and public certificates locally as the Hub operator",
+    )
+    hub_health.add_argument(
+        "--public-cert", type=Path, metavar="FILE",
+        help="Public certificate copy for the external ingress terminator",
+    )
+    hub_health.add_argument("--summary", action="store_true", help="Print only redacted codes, counts, days and role")
     hub_rotate = hub_commands.add_parser("rotate", help="Issue a replacement invitation for an existing node")
     hub_rotate.add_argument("node_id")
     hub_rotate.add_argument("--ttl", type=int, default=3600, metavar="SECONDS", help="Invitation lifetime in seconds")
@@ -244,8 +265,17 @@ def main():
         "--expect-hub-id", metavar="HUB_ID",
         help="Independent Hub ID required with --restore-node",
     )
-    remote_commands.add_parser(
+    remote_maintain = remote_commands.add_parser(
         "maintain", help="Reconcile or renew this node credential once and report a fixed result",
+    )
+    remote_maintain.add_argument(
+        "--summary", action="store_true", help="Print only redacted codes, counts, days and role",
+    )
+    remote_health = remote_commands.add_parser(
+        "credential-health", help="Report node credential and verified peer certificate expiry without renewal",
+    )
+    remote_health.add_argument(
+        "--summary", action="store_true", help="Print only redacted codes, counts, days and role",
     )
     remote_commands.add_parser("status", help="Show local remote settings and fresh server-confirmed node identity")
     remote_commands.add_parser("disconnect", help="Remove local remote connection credentials only")
@@ -338,6 +368,15 @@ def main():
                 print(json.dumps(runtime.hub_status(config), ensure_ascii=False, indent=2))
                 return
             _hub_operator.require_hub_operator(config)
+            if args.hub_command == "credential-health":
+                report = _hub_nodes.hub_credential_health(
+                    config, public_cert=args.public_cert,
+                )
+                _print_diagnostic(report, summary=args.summary)
+                status = _expiry.exit_code(report)
+                if status:
+                    parser.exit(status)
+                return
             if args.hub_command == "start":
                 runtime.start_hub(config)
                 return
@@ -385,14 +424,29 @@ def main():
                 print(json.dumps(result, ensure_ascii=False, indent=2))
                 return
             if args.remote_command == "maintain":
-                report = remote_client.maintain(config, config_path)
-                print(json.dumps(report, ensure_ascii=False, indent=2))
-                if report["renewed"]:
-                    print(f"RENEWED generation={report['generation']}", file=sys.stderr)
+                report, renewed_generation = remote_client.maintain_report(
+                    config, config_path,
+                )
+                _print_diagnostic(
+                    report, summary=args.summary, renewed_generation=renewed_generation,
+                )
+                status = _expiry.exit_code(report)
+                if status:
+                    parser.exit(status)
+                return
+            if args.remote_command == "credential-health":
+                report = remote_client.credential_health(config, config_path)
+                _print_diagnostic(report, summary=args.summary)
+                status = _expiry.exit_code(report)
+                if status:
+                    parser.exit(status)
                 return
             if args.remote_command == "status":
                 report = remote_client.status(config, config_path)
                 print(json.dumps(report, ensure_ascii=False, indent=2))
+                warning = remote_client.status_warning(report)
+                if warning is not None:
+                    print(warning, file=sys.stderr)
                 if not report["server_confirmed"]:
                     parser.exit(1)
                 return
@@ -527,7 +581,11 @@ def main():
             config, config_path=config_path, expected_destination=expected_destination,
         )
         if args.command == "dispatcher":
-            dispatcher_server(dispatcher).run(transport="stdio")
+            connection_health = None
+            if config.mode == "remote":
+                def connection_health():
+                    return remote_client.credential_health(config, config_path)
+            dispatcher_server(dispatcher, connection_health=connection_health).run(transport="stdio")
         elif dispatch_batch is not None:
             print(json.dumps(
                 asyncio.run(dispatcher.send_admitted(dispatch_batch, selected_worker, channel=args.channel)),

@@ -1,0 +1,11 @@
+# bb-expiry@.timer
+# Render Unit=bb-expiry-hub-guard.service for the Hub; keep Unit=bb-expiry@%i.service for the Dispatcher.
+[Unit]
+Description=Daily BaboJUBus credential and TLS expiry check
+[Timer]
+OnCalendar=daily
+Persistent=true
+RandomizedDelaySec=30min
+Unit=bb-expiry@%i.service
+[Install]
+WantedBy=timers.target

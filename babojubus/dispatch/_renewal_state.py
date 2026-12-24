@@ -44,6 +44,10 @@ class _LocalCredentialError(ValueError):
     pass
 
 
+class _CredentialLockBusy(_LocalCredentialError):
+    """The credential lock was still held when the bounded wait expired."""
+
+
 @dataclass(frozen=True)
 class RenewalReady:
     config: str
@@ -227,7 +231,7 @@ def _credential_lock(target: Path):
                 break
             except BlockingIOError:
                 if time.monotonic() >= deadline:
-                    raise _LocalCredentialError("Local credential lock is busy.") from None
+                    raise _CredentialLockBusy("Local credential lock is busy.") from None
                 time.sleep(0.02)
             except OSError:
                 raise _LocalCredentialError("Local credential lock could not be acquired.") from None

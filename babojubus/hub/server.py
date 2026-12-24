@@ -109,6 +109,7 @@ WORKER_INSTRUCTIONS = (
 )
 
 READ_ONLY = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
+READ_ONLY_NETWORK = ToolAnnotations(readOnlyHint=True, openWorldHint=True)
 LOCAL_IDEMPOTENT_WRITE = ToolAnnotations(
     readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False,
 )
@@ -672,7 +673,11 @@ def hub_work_routes(
     ]
 
 
-def dispatcher_server(dispatcher: DispatcherOperations) -> MCPServer:
+def dispatcher_server(
+    dispatcher: DispatcherOperations,
+    *,
+    connection_health: Callable[[], dict[str, Any]] | None = None,
+) -> MCPServer:
     server = MCPServer("dot-bridge dispatcher", instructions=DISPATCHER_INSTRUCTIONS)
 
     @server.tool(annotations=IDEMPOTENT_NOTIFICATION)
@@ -747,6 +752,15 @@ def dispatcher_server(dispatcher: DispatcherOperations) -> MCPServer:
             "Also requeues expired claims globally and clears their progress. Verify batch_id if unknown; poll with backoff."
         )
         return await bridge_call(asyncio.to_thread, dispatcher.batch_status, batch_id)
+
+    if connection_health is not None:
+        @server.tool(annotations=READ_ONLY_NETWORK)
+        async def bridge_connection_health() -> dict[str, Any]:
+            (
+                "Read this Dispatcher node's credential and verified TLS expiry report without renewal, "
+                "writes or work submission."
+            )
+            return await bridge_call(asyncio.to_thread, connection_health)
 
     return server
 

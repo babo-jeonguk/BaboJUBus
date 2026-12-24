@@ -16,7 +16,7 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import asynccontextmanager, closing
+from contextlib import asynccontextmanager, closing, redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import warnings
 from contextlib import closing
@@ -29,16 +29,18 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
-from mcp import Client
+from mcp import Client, StdioServerParameters
 from mcp.client.streamable_http import streamable_http_client
 from starlette.applications import Starlette
 
-from babojubus.hub import hub_instance
+from babojubus.__main__ import main as cli_main
+from babojubus.hub import _hub_nodes, hub_instance
 from babojubus import runtime
 from babojubus.dispatch import remote
+from babojubus.core import _expiry
 from babojubus.dispatch._destination import Remote
 from babojubus.hub._hub_nodes import HubNodes, NodeAuthenticationError
-from babojubus.core._node_protocol import PROTOCOL_VERSION
+from babojubus.core._node_protocol import PROTOCOL_VERSION, WHOAMI_PATH
 from babojubus.hub._hub_operator import require_hub_operator
 from babojubus.hub.server import hub_node_routes
 from babojubus.maintenance import hub_maintenance
@@ -57,6 +59,10 @@ TASK_MARKER = "ACCEPTED-A-WORK-MARKER-5e2d"
 RESULT_MARKER = "ACCEPTED-A-RESULT-MARKER-9b7c"
 FAKE_ENROLL_CREDENTIAL = "cred_" + "E" * 43
 FAKE_VALID_CREDENTIAL = "cred_" + "V" * 43
+SENTINEL_CREDENTIAL = "cred_" + ("S3CRED" * 8)[:43]
+SENTINEL_HEADER = "HEADER-SENTINEL-7c9a"
+SENTINEL_PATH = "PATH-SENTINEL-91c2"
+SENTINEL_SUBJECT = "CERT-SUBJECT-SENTINEL-7d1e"
 
 
 def _credential(marker: str) -> str:
@@ -158,12 +164,92 @@ def _free_port() -> int:
         return sock.getsockname()[1]
 
 
+def _expiry_certificates(
+    root: Path, *, leaf_seconds: int, ca_seconds: int = 3650 * 86400,
+    leaf_cn: str = "Expiry leaf sentinel",
+):
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    now = datetime.datetime.now(datetime.UTC)
+    ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Long-lived Test CA")])
+    ca = (
+        x509.CertificateBuilder().subject_name(ca_name).issuer_name(ca_name)
+        .public_key(ca_key.public_key()).serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(minutes=1))
+        .not_valid_after(now + datetime.timedelta(seconds=ca_seconds))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .add_extension(
+            x509.KeyUsage(
+                digital_signature=True, content_commitment=False, key_encipherment=False,
+                data_encipherment=False, key_agreement=False, key_cert_sign=True,
+                crl_sign=False, encipher_only=False, decipher_only=False,
+            ),
+            critical=True,
+        )
+        .sign(ca_key, hashes.SHA256())
+    )
+    leaf_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    leaf_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, leaf_cn)])
+    leaf_not_after = now + datetime.timedelta(seconds=leaf_seconds)
+    leaf_not_before = (
+        leaf_not_after - datetime.timedelta(days=1)
+        if leaf_seconds <= 0 else now - datetime.timedelta(minutes=1)
+    )
+    leaf = (
+        x509.CertificateBuilder().subject_name(leaf_name).issuer_name(ca_name)
+        .public_key(leaf_key.public_key()).serial_number(x509.random_serial_number())
+        .not_valid_before(leaf_not_before).not_valid_after(leaf_not_after)
+        .add_extension(
+            x509.SubjectAlternativeName([
+                x509.DNSName("localhost"), x509.IPAddress(ipaddress.ip_address("127.0.0.1")),
+            ]),
+            critical=False,
+        )
+        .sign(ca_key, hashes.SHA256())
+    )
+    other_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    other_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Other long-lived CA")])
+    other = (
+        x509.CertificateBuilder().subject_name(other_name).issuer_name(other_name)
+        .public_key(other_key.public_key()).serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(minutes=1))
+        .not_valid_after(now + datetime.timedelta(days=3650))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .sign(other_key, hashes.SHA256())
+    )
+    (root / "ca.crt").write_bytes(ca.public_bytes(serialization.Encoding.PEM))
+    os.chmod(root / "ca.crt", 0o600)
+    _write_private(root / "other-ca.crt", other.public_bytes(serialization.Encoding.PEM).decode("ascii"))
+    _write_private(root / "tls.crt", leaf.public_bytes(serialization.Encoding.PEM).decode("ascii"))
+    _write_private(
+        root / "tls.key",
+        leaf_key.private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        ).decode("ascii"),
+    )
+    return int(leaf_not_after.timestamp()), int((now + datetime.timedelta(seconds=ca_seconds)).timestamp())
+
+
 def _run_cli(config_path: Path, *args: str, stdin: str = "", env=None, timeout=30):
     return subprocess.run(
         [sys.executable, "-m", "babojubus", "--config", str(config_path), *args],
         cwd=ROOT, input=stdin, capture_output=True, text=True, timeout=timeout,
         env=env,
     )
+
+
+def _invoke_cli(config_path: Path, *args: str) -> tuple[int, str, str]:
+    out, err = io.StringIO(), io.StringIO()
+    code = 0
+    with patch.object(sys, "argv", ["babojubus", "--config", str(config_path), *args]), \
+            patch.object(sys, "stdin", io.StringIO("")), \
+            redirect_stdout(out), redirect_stderr(err):
+        try:
+            cli_main()
+        except SystemExit as error:
+            code = error.code if isinstance(error.code, int) else (1 if error.code else 0)
+    return code, out.getvalue(), err.getvalue()
 
 
 class HubNodeLifecycleTests(unittest.TestCase):
@@ -2041,11 +2127,17 @@ except BridgeError as error:
 class _LocalTlsHub:
     """Real local HTTPS Hub served in-process with a controllable node clock."""
 
-    def __init__(self, root: Path, *, now: int = 1_000_000):
+    def __init__(
+        self, root: Path, *, now: int = 1_000_000, leaf_seconds: int | None = None,
+        leaf_cn: str = "Expiry leaf sentinel", record_requests: bool = False,
+    ):
         self.root = root
         root.mkdir(mode=0o700)
         os.chmod(root, 0o700)
-        _certificates(root)
+        if leaf_seconds is None:
+            _certificates(root)
+        else:
+            _expiry_certificates(root, leaf_seconds=leaf_seconds, leaf_cn=leaf_cn)
         self.ca_cert = root / "ca.crt"
         generate_hub_key(root / "hub.key")
         self.key_path = root / "hub.key"
@@ -2055,6 +2147,8 @@ class _LocalTlsHub:
         self.port = _free_port()
         self.origin = f"https://127.0.0.1:{self.port}"
         self.config_path = root / "hub.json"
+        self.record_requests = record_requests
+        self.requests: list[tuple[str | None, str | None]] = []
         _write_config(self.config_path, {
             "mode": "hub", "database": "hub.sqlite3",
             "workers": {"dot": {"token_env": "HUB_TEST_DOT_TOKEN"}},
@@ -2076,7 +2170,16 @@ class _LocalTlsHub:
         logging.getLogger("mcp").setLevel(logging.WARNING)
         logging.getLogger("httpx").setLevel(logging.WARNING)
         with patch.dict(os.environ, {"HUB_TEST_DOT_TOKEN": WORKER_TOKEN}):
-            app = runtime.build_hub_app(Config.load(self.config_path), clock=self.clock)
+            base_app = runtime.build_hub_app(Config.load(self.config_path), clock=self.clock)
+        if self.record_requests:
+            requests = self.requests
+
+            async def app(scope, receive, send):
+                if scope.get("type") == "http":
+                    requests.append((scope.get("method"), scope.get("path")))
+                await base_app(scope, receive, send)
+        else:
+            app = base_app
         self.server = uvicorn.Server(uvicorn.Config(
             app, host="127.0.0.1", port=self.port,
             ssl_certfile=str(self.root / "tls.crt"), ssl_keyfile=str(self.root / "tls.key"),
@@ -2660,14 +2763,15 @@ class DispatcherRenewalTests(unittest.TestCase):
                 self.assertEqual(self._read_secret(config_path), old_secret)
                 self.assertIsInstance(self._state(config_path), remote.RenewalIntent)
 
-    def _scripted_server(self, respond):
+    def _scripted_server(self, respond, *, tls_root: Path | None = None):
         server = ThreadingHTTPServer(("127.0.0.1", 0), _ScriptedLeaseHandler)
         server.respond = respond
         server.requests = []
         server.origin = f"https://127.0.0.1:{server.server_address[1]}"
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.minimum_version = ssl.TLSVersion.TLSv1_2
-        context.load_cert_chain(str(self.root / "hub" / "tls.crt"), str(self.root / "hub" / "tls.key"))
+        material = self.root / "hub" if tls_root is None else tls_root
+        context.load_cert_chain(str(material / "tls.crt"), str(material / "tls.key"))
         server.socket = context.wrap_socket(server.socket, server_side=True)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -3227,7 +3331,7 @@ class DispatcherRenewalTests(unittest.TestCase):
     def test_remote_maintain_cli_reports_fixed_json(self):
         row_root = self.root / "cli-maintain"
         row_root.mkdir(mode=0o700)
-        hub = _LocalTlsHub(row_root / "hub").start()
+        hub = _LocalTlsHub(row_root / "hub", leaf_seconds=60 * 86400).start()
         self.addCleanup(hub.stop)
         config_path, credential_path, destination, connected = self._connect_managed(
             hub, row_root,
@@ -3238,21 +3342,862 @@ class DispatcherRenewalTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         report = json.loads(result.stdout)
         self.assertEqual(set(report), {
-            "maintained", "origin", "hub_id", "node_id", "generation", "lease", "renewed",
+            "version", "role", "outcome", "checks", "last_unused_invite_expires_at",
         })
-        self.assertEqual(report["maintained"], True)
-        self.assertEqual(report["origin"], hub.origin)
-        self.assertEqual(report["hub_id"], connected["hub_id"])
-        self.assertEqual(report["node_id"], connected["node_id"])
-        self.assertEqual((report["generation"], report["lease"], report["renewed"]),
-                         (3, "fresh", True))
+        self.assertEqual((report["version"], report["role"], report["outcome"]), (1, "dispatcher", "ok"))
+        self.assertIsNone(report["last_unused_invite_expires_at"])
+        node, peer = report["checks"]
+        self.assertEqual(
+            (node["subject"], node["code"], node["severity"], node["days_left"],
+             node["node_id"], node["generation"]),
+            ("node", "OK", "ok", 90, connected["node_id"], 3),
+        )
+        self.assertEqual((peer["subject"], peer["code"], peer["severity"]), ("peer_tls", "OK", "ok"))
+        self.assertGreaterEqual(peer["days_left"], 30)
         self.assertIn("RENEWED generation=3", result.stderr)
+        self.assertNotIn("Ok", result.stderr)
         new_secret = self._read_secret(config_path)
         self.assertNotEqual(new_secret, old_secret)
         self.assertNotIn(old_secret, result.stdout + result.stderr)
         self.assertNotIn(new_secret, result.stdout + result.stderr)
         self.assertEqual(self._whoami_status(hub, old_secret), 401)
         self.assertEqual(self._whoami_status(hub, new_secret), 200)
+
+    def test_expiry_report_at_thresholds_and_peer_is_not_ca(self):
+        day = 86400
+        for label, expires_at, now, expected in (
+            ("above_30", 1000 + 30 * day + 1, 1000, ("OK", "ok", 31)),
+            ("at_30", 1000 + 30 * day, 1000, ("TLS_EXPIRING", "warning", 30)),
+            ("above_7", 1000 + 7 * day + 1, 1000, ("TLS_EXPIRING", "warning", 8)),
+            ("at_7", 1000 + 7 * day, 1000, ("TLS_EXPIRING", "failed", 7)),
+            ("expired", 1000, 1000, ("TLS_EXPIRING", "failed", 0)),
+            ("overdue", 900, 1000, ("TLS_EXPIRING", "failed", 0)),
+        ):
+            with self.subTest(tls_threshold=label):
+                check = _expiry.tls_check("peer_tls", expires_at, now)
+                self.assertEqual((check["code"], check["severity"], check["days_left"]), expected)
+        missing = _expiry.tls_check("public_tls", None, 1000)
+        self.assertEqual(
+            (missing["code"], missing["severity"], missing["days_left"]),
+            ("CERT_NOT_CHECKED", "unverified", None),
+        )
+        for label, lease, remaining, expected in (
+            ("fresh_far", "fresh", 30 * day + 1, ("OK", "ok", 31)),
+            ("fresh_30", "fresh", 30 * day, ("NODE_DUE", "warning", 30)),
+            ("due_long", "due", 60 * day, ("NODE_DUE", "warning", 60)),
+            ("due_above_7", "due", 7 * day + 1, ("NODE_DUE", "warning", 8)),
+            ("due_7", "due", 7 * day, ("NODE_DUE", "failed", 7)),
+            ("expired", "fresh", 0, ("NODE_EXPIRED", "failed", 0)),
+            ("lease_expired", "expired", -1, ("NODE_EXPIRED", "failed", 0)),
+            ("legacy", "legacy", None, ("NODE_LEGACY", "warning", None)),
+        ):
+            with self.subTest(node_threshold=label):
+                check = _expiry.node_check(lease, remaining)
+                self.assertEqual((check["code"], check["severity"], check["days_left"]), expected)
+        for check, expected_exit in (
+            (_expiry.make_check("node", "OK", "ok", 40), 0),
+            (_expiry.make_check("node", "NODE_DUE", "warning", 20), 3),
+            (_expiry.make_check("peer_tls", "TLS_UNVERIFIED", "unverified"), 4),
+            (_expiry.make_check("node", "HUB_UNREACHABLE", "unverified"), 5),
+            (_expiry.make_check("node", "NODE_EXPIRED", "failed", 0), 1),
+        ):
+            with self.subTest(exit_code=check["code"]):
+                report = _expiry.build_report("dispatcher", [check])
+                self.assertEqual(_expiry.exit_code(report), expected_exit)
+
+        row_root = self.root / "expiry-thresholds"
+        row_root.mkdir(mode=0o700)
+        hub = _LocalTlsHub(
+            row_root / "hub", leaf_seconds=20 * day, leaf_cn=SENTINEL_SUBJECT,
+            record_requests=True,
+        ).start()
+        self.addCleanup(hub.stop)
+        node_root = row_root / SENTINEL_PATH
+        config_path, credential_path, destination, connected = self._connect_managed(
+            hub, node_root,
+        )
+        leaf_expiry = int(x509.load_pem_x509_certificate(
+            (hub.root / "tls.crt").read_bytes(),
+        ).not_valid_after_utc.timestamp())
+        ca_expiry = int(x509.load_pem_x509_certificate(
+            hub.ca_cert.read_bytes(),
+        ).not_valid_after_utc.timestamp())
+        self.assertGreater(ca_expiry - leaf_expiry, 3000 * day)
+        before = {
+            path.name: path.read_bytes()
+            for path in sorted(credential_path.parent.iterdir()) if path.is_file()
+        }
+        hub.requests.clear()
+        injected = leaf_expiry - 20 * day
+        report = remote.credential_health(
+            Config.load(config_path), config_path, clock=lambda: injected,
+        )
+        self.assertEqual(set(report), {
+            "version", "role", "outcome", "checks", "last_unused_invite_expires_at",
+        })
+        self.assertEqual((report["version"], report["role"], report["outcome"]), (1, "dispatcher", "warning"))
+        node, peer = report["checks"]
+        self.assertEqual(
+            (node["subject"], node["code"], node["severity"], node["days_left"],
+             node["node_id"], node["generation"]),
+            ("node", "OK", "ok", 90, connected["node_id"], 2),
+        )
+        self.assertEqual(
+            (peer["subject"], peer["code"], peer["severity"], peer["days_left"]),
+            ("peer_tls", "TLS_EXPIRING", "warning", 20),
+        )
+        self.assertEqual(_expiry.exit_code(report), 3)
+        self.assertEqual(hub.requests, [("GET", WHOAMI_PATH)])
+        self.assertLess(peer["days_left"], (ca_expiry - injected + day - 1) // day)
+        after = {
+            path.name: path.read_bytes()
+            for path in sorted(credential_path.parent.iterdir()) if path.is_file()
+        }
+        self.assertEqual(after, before)
+        self.assertEqual(
+            self._generation(hub, connected["node_id"]), 2,
+        )
+        redacted = json.dumps(report)
+        for sentinel in (SENTINEL_SUBJECT, SENTINEL_PATH, hub.origin, self._read_secret(config_path)):
+            self.assertNotIn(sentinel, redacted)
+
+        code, out, err = _invoke_cli(config_path, "remote", "credential-health")
+        self.assertEqual(code, 3, err)
+        cli_report = json.loads(out)
+        self.assertEqual(cli_report["outcome"], "warning")
+        self.assertEqual(cli_report["checks"][1]["code"], "TLS_EXPIRING")
+        self.assertIn("The checked certificate expires in 20 days.", err)
+        self.assertEqual(_invoke_cli(config_path, "remote", "credential-health", "--summary")[0], 3)
+        summary_code, summary_out, summary_err = _invoke_cli(
+            config_path, "remote", "credential-health", "--summary",
+        )
+        self.assertEqual(summary_code, 3)
+        summary = json.loads(summary_out)
+        self.assertEqual(set(summary), {"version", "role", "outcome", "checks"})
+        self.assertEqual(summary["role"], "dispatcher")
+        self.assertEqual(summary["outcome"], "warning")
+        self.assertEqual(summary["checks"], [
+            {"code": "OK", "severity": "ok", "days_left": 90, "count": 1},
+            {"code": "TLS_EXPIRING", "severity": "warning", "days_left": 20, "count": 1},
+        ])
+        self.assertEqual(summary_err, "")
+        secret = self._read_secret(config_path)
+        for output in (out, err, summary_out, summary_err):
+            for sentinel in (SENTINEL_SUBJECT, SENTINEL_PATH, hub.origin, secret):
+                self.assertNotIn(sentinel, output)
+
+        real_now = int(time.time())
+        scenarios = {}
+        expired_root = self.root / "expiry-expired"
+        expired_root.mkdir(mode=0o700)
+        expired_hub = _LocalTlsHub(
+            expired_root / "hub", leaf_seconds=60 * day, now=real_now - 100 * day,
+        ).start()
+        self.addCleanup(expired_hub.stop)
+        expired_config, _, _, expired_connected = self._connect_managed(expired_hub, expired_root)
+        expired_hub.now = real_now
+        expired_report = remote.credential_health(
+            Config.load(expired_config), expired_config, clock=lambda: real_now,
+        )
+        scenarios["expired"] = expired_report["checks"][0]["code"]
+        self.assertEqual(
+            (expired_report["checks"][0]["code"], expired_report["checks"][0]["severity"],
+             expired_report["checks"][0]["days_left"], _expiry.exit_code(expired_report)),
+            ("NODE_EXPIRED", "failed", 0, 1),
+        )
+
+        revoked_root = self.root / "expiry-revoked"
+        revoked_root.mkdir(mode=0o700)
+        revoked_hub = _LocalTlsHub(
+            revoked_root / "hub", leaf_seconds=60 * day, now=real_now,
+        ).start()
+        self.addCleanup(revoked_hub.stop)
+        revoked_config, _, _, revoked_connected = self._connect_managed(revoked_hub, revoked_root)
+        revoked_hub.nodes().revoke(revoked_connected["node_id"])
+        revoked_report = remote.credential_health(
+            Config.load(revoked_config), revoked_config, clock=lambda: real_now,
+        )
+        scenarios["revoked"] = revoked_report["checks"][0]["code"]
+        self.assertEqual(
+            (revoked_report["checks"][0]["code"], revoked_report["checks"][0]["severity"],
+             revoked_report["checks"][0]["days_left"], _expiry.exit_code(revoked_report)),
+            ("NODE_AUTH_REQUIRED", "failed", None, 1),
+        )
+
+        pending_root = self.root / "expiry-pending"
+        pending_root.mkdir(mode=0o700)
+        pending_hub = _LocalTlsHub(
+            pending_root / "hub", leaf_seconds=60 * day, now=real_now,
+        ).start()
+        self.addCleanup(pending_hub.stop)
+        with patch.object(remote, "_new_candidate", return_value=SENTINEL_CREDENTIAL):
+            pending_state = self._prepare_due(pending_hub, pending_root)
+        self._cut_after_intent(pending_state)
+        pending_report = remote.credential_health(
+            Config.load(pending_state["config"]), pending_state["config"],
+            clock=lambda: real_now,
+        )
+        scenarios["pending"] = pending_report["checks"][0]["code"]
+        self.assertEqual(
+            (pending_report["checks"][0]["code"], pending_report["checks"][0]["severity"],
+             _expiry.exit_code(pending_report)),
+            ("RENEWAL_PENDING", "unverified", 4),
+        )
+        pending_output = json.dumps(pending_report) + "\n".join(_expiry.guidance_lines(pending_report))
+        self.assertNotIn(SENTINEL_CREDENTIAL, pending_output)
+
+        state_root = self.root / "expiry-unverified-state"
+        state_root.mkdir(mode=0o700)
+        state_hub = _LocalTlsHub(
+            state_root / "hub", leaf_seconds=60 * day, now=real_now,
+        ).start()
+        self.addCleanup(state_hub.stop)
+        state_config, state_credential, _, _ = self._connect_managed(state_hub, state_root)
+        state_file = state_credential.with_name(f".{state_credential.name}.renewal")
+        state_file.write_text("{malformed", encoding="utf-8")
+        os.chmod(state_file, 0o600)
+        state_report = remote.credential_health(
+            Config.load(state_config), state_config, clock=lambda: real_now,
+        )
+        scenarios["state_unverified"] = state_report["checks"][0]["code"]
+        self.assertEqual(
+            (state_report["checks"][0]["code"], state_report["checks"][0]["severity"],
+             state_report["outcome"], _expiry.exit_code(state_report)),
+            ("NODE_STATE_UNVERIFIED", "unverified", "unverified", 4),
+        )
+        state_guidance = "\n".join(_expiry.guidance_lines(state_report))
+        self.assertIn(
+            "Local credential files or their lock could not be verified. "
+            "Keep them; check owner, mode and directory, then repeat.",
+            state_guidance,
+        )
+        self.assertNotIn("Renewal was interrupted", state_guidance)
+
+        wrong_mode_root = self.root / "expiry-wrong-mode"
+        wrong_mode_root.mkdir(mode=0o700)
+        wrong_mode_hub = _LocalTlsHub(
+            wrong_mode_root / "hub", leaf_seconds=60 * day, now=real_now,
+        ).start()
+        self.addCleanup(wrong_mode_hub.stop)
+        wrong_mode_config, wrong_mode_credential, _, _ = self._connect_managed(
+            wrong_mode_hub, wrong_mode_root,
+        )
+        os.chmod(wrong_mode_credential, 0o644)
+        wrong_mode_report = remote.credential_health(
+            Config.load(wrong_mode_config), wrong_mode_config, clock=lambda: real_now,
+        )
+        self.assertEqual(
+            (wrong_mode_report["checks"][0]["code"], wrong_mode_report["checks"][0]["severity"],
+             _expiry.exit_code(wrong_mode_report)),
+            ("NODE_STATE_UNVERIFIED", "unverified", 4),
+        )
+
+        unreachable_root = self.root / "expiry-unreachable"
+        unreachable_root.mkdir(mode=0o700)
+        unreachable_hub = _LocalTlsHub(
+            unreachable_root / "hub", leaf_seconds=60 * day, now=real_now,
+        ).start()
+        self.addCleanup(unreachable_hub.stop)
+        unreachable_origin = f"https://127.0.0.1:{_free_port()}"
+        unreachable_config = unreachable_root / "config.json"
+        _write_config(unreachable_config, {"mode": "remote", "remote": {
+            "origin": unreachable_origin, "ca_file": str(unreachable_hub.ca_cert),
+            "credential_file": "credential.json",
+        }})
+        unreachable_object = Config.load(unreachable_config)
+        remote._persist_credential(
+            unreachable_object, unreachable_config, origin=unreachable_origin,
+            hub_id="hub_unreachable", node_id="node_unreachable",
+            credential=SENTINEL_CREDENTIAL, replacing=False,
+        )
+        unreachable_report = remote.credential_health(
+            unreachable_object, unreachable_config, clock=lambda: real_now,
+        )
+        scenarios["unreachable"] = unreachable_report["checks"][0]["code"]
+        self.assertEqual(
+            (unreachable_report["checks"][0]["code"], unreachable_report["checks"][0]["severity"],
+             unreachable_report["checks"][1]["code"], _expiry.exit_code(unreachable_report)),
+            ("HUB_UNREACHABLE", "unverified", "CERT_NOT_CHECKED", 5),
+        )
+
+        bad_root = self.root / "expiry-bad-cert"
+        bad_root.mkdir(mode=0o700)
+        bad_hub = _LocalTlsHub(
+            bad_root / "hub", leaf_seconds=60 * day, record_requests=True,
+        ).start()
+        self.addCleanup(bad_hub.stop)
+        bad_config = bad_root / "config.json"
+        _write_config(bad_config, {"mode": "remote", "remote": {
+            "origin": bad_hub.origin, "ca_file": str(bad_hub.root / "other-ca.crt"),
+            "credential_file": "credential.json",
+        }})
+        bad_object = Config.load(bad_config)
+        remote._persist_credential(
+            bad_object, bad_config, origin=bad_hub.origin,
+            hub_id="hub_bad", node_id="node_bad",
+            credential=SENTINEL_CREDENTIAL, replacing=False,
+        )
+        bad_report = remote.credential_health(bad_object, bad_config, clock=lambda: real_now)
+        scenarios["bad_cert"] = bad_report["checks"][0]["code"]
+        self.assertEqual(
+            (bad_report["checks"][0]["code"], bad_report["checks"][0]["severity"],
+             bad_report["checks"][1]["code"], _expiry.exit_code(bad_report)),
+            ("TLS_UNVERIFIED", "unverified", "TLS_UNVERIFIED", 4),
+        )
+        self.assertEqual(bad_hub.requests, [])
+        bad_output = json.dumps(bad_report) + "\n".join(_expiry.guidance_lines(bad_report))
+        self.assertNotIn(SENTINEL_CREDENTIAL, bad_output)
+        self.assertNotIn(bad_hub.origin, bad_output)
+
+        missing_root = self.root / "expiry-missing-date"
+        missing_root.mkdir(mode=0o700)
+        missing_hub = _LocalTlsHub(
+            missing_root / "hub", leaf_seconds=60 * day, now=real_now,
+        ).start()
+        self.addCleanup(missing_hub.stop)
+        missing_config, _, _, _ = self._connect_managed(missing_hub, missing_root)
+        with patch.object(remote, "_response_peer_expiry", return_value=None):
+            missing_report = remote.credential_health(
+                Config.load(missing_config), missing_config, clock=lambda: real_now,
+            )
+        scenarios["missing_date"] = missing_report["checks"][1]["code"]
+        self.assertEqual(
+            (missing_report["checks"][0]["code"], missing_report["checks"][1]["code"],
+             missing_report["checks"][1]["severity"], _expiry.exit_code(missing_report)),
+            ("OK", "CERT_NOT_CHECKED", "unverified", 4),
+        )
+        self.assertEqual(
+            len(set(scenarios.values())), len(scenarios),
+            f"Diagnostic codes must differ: {scenarios}",
+        )
+
+        malformed_root = self.root / "expiry-malformed"
+        malformed_root.mkdir(mode=0o700)
+        origin_holder: dict[str, str] = {}
+        mode_holder: dict[str, object] = {}
+
+        def respond(method, path, headers, body):
+            if path == WHOAMI_PATH and method == "GET":
+                return 200, {
+                    "hub_id": "hub_malformed", "origin": origin_holder["origin"],
+                    "node_id": "node_malformed", "protocol_version": PROTOCOL_VERSION,
+                }, mode_holder["headers"]
+            return 404, None, []
+
+        malformed_server = self._scripted_server(respond, tls_root=hub.root)
+        origin_holder["origin"] = malformed_server.origin
+        malformed_config = malformed_root / "config.json"
+        _write_config(malformed_config, {"mode": "remote", "remote": {
+            "origin": malformed_server.origin, "ca_file": str(hub.ca_cert),
+            "credential_file": "credential.json",
+        }})
+        malformed_object = Config.load(malformed_config)
+        remote._persist_credential(
+            malformed_object, malformed_config, origin=malformed_server.origin,
+            hub_id="hub_malformed", node_id="node_malformed",
+            credential=SENTINEL_CREDENTIAL, replacing=False,
+        )
+        malformed_cases = (
+            ("bad_time", [
+                ("BB-Renewal", "1"), ("BB-Generation", "1"), ("BB-Lease", "fresh"),
+                ("BB-Server-Time", SENTINEL_HEADER), ("BB-Expires-At", "2000000"),
+            ]),
+            ("impossible_expiry", [
+                ("BB-Renewal", "1"), ("BB-Generation", "1"), ("BB-Lease", "fresh"),
+                ("BB-Server-Time", "1500000"), ("BB-Expires-At", SENTINEL_HEADER),
+            ]),
+        )
+        for label, headers in malformed_cases:
+            with self.subTest(malformed=label):
+                mode_holder["headers"] = headers
+                malformed_server.requests.clear()
+                malformed_report = remote.credential_health(
+                    malformed_object, malformed_config, clock=lambda: injected,
+                )
+                self.assertEqual(
+                    (malformed_report["checks"][0]["code"],
+                     malformed_report["checks"][0]["severity"],
+                     malformed_report["outcome"], _expiry.exit_code(malformed_report)),
+                    ("HUB_RESPONSE_INVALID", "unverified", "unverified", 4),
+                )
+                self.assertEqual(
+                    [item[0] for item in malformed_server.requests], ["GET"],
+                )
+                malformed_output = json.dumps(malformed_report) + "\n".join(
+                    _expiry.guidance_lines(malformed_report)
+                )
+                for sentinel in (SENTINEL_HEADER, SENTINEL_CREDENTIAL, malformed_server.origin):
+                    self.assertNotIn(sentinel, malformed_output)
+
+        hub_root = self.root / "expiry-hub-report"
+        hub_root.mkdir(mode=0o700)
+        hub_material = hub_root / "hub"
+        hub_leaf_expiry, _ = _expiry_certificates(
+            hub_material, leaf_seconds=20 * day, leaf_cn=SENTINEL_SUBJECT,
+        )
+        public_expiry = hub_root / "public.crt"
+        public_dir = hub_root / "public"
+        public_dir.mkdir(mode=0o700)
+        _expiry_certificates(public_dir, leaf_seconds=9 * day + 12 * 3600, leaf_cn=SENTINEL_SUBJECT)
+        public_expiry.write_bytes((public_dir / "tls.crt").read_bytes())
+        os.chmod(public_expiry, 0o600)
+        generate_hub_key(hub_material / "hub.key")
+        os.chmod(hub_material / "hub.key", 0o600)
+        hub_database = hub_material / "hub.sqlite3"
+        inventory_now = int(time.time())
+        inventory_store = open_hub(
+            str(hub_database), key_source=hub_material / "hub.key",
+            clock=lambda: inventory_now,
+        )
+        inventory_nodes = HubNodes(
+            inventory_store, origin="https://hub.example.test",
+            clock=lambda: inventory_now,
+        )
+        used_invite = inventory_nodes.issue_invite(None, 10000)
+        inventory_nodes.redeem(used_invite.invitation)
+        unused_invite = inventory_nodes.issue_invite(None, 7200)
+        rotate_node = inventory_nodes.redeem(inventory_nodes.issue_invite(None, 500).invitation)
+        rotate_invite = inventory_nodes.rotate(rotate_node.node_id, 8000)
+        key_path = hub_material / "hub.key"
+        tls_key_file = hub_material / "never-open.key"
+        _write_private(tls_key_file, "PRIVATE KEY " + SENTINEL_HEADER)
+        os.chmod(tls_key_file, 0)
+        hub_config_path = hub_material / "config.json"
+        _write_config(hub_config_path, {
+            "mode": "hub", "database": "hub.sqlite3",
+            "workers": {"dot": {}},
+            "hub": {
+                "origin": "https://hub.example.test", "key_file": "hub.key",
+                "listen": {
+                    "mode": "direct-tls", "host": "127.0.0.1", "port": 8743,
+                    "tls": {"cert_file": "tls.crt", "key_file": "never-open.key"},
+                },
+            },
+        })
+        os.chmod(hub_config_path, 0o600)
+        hub_config = Config.load(hub_config_path)
+        database_before = hub_database.read_bytes()
+        hub_report = _hub_nodes.hub_credential_health(
+            hub_config, public_cert=public_expiry,
+            clock=lambda: hub_leaf_expiry - 20 * day,
+        )
+        self.assertEqual((hub_report["role"], hub_report["version"]), ("hub", 1))
+        self.assertEqual(
+            hub_report["last_unused_invite_expires_at"],
+            max(unused_invite.expires_at, rotate_invite.expires_at),
+        )
+        self.assertEqual(hub_report["outcome"], "warning")
+        by_subject: dict[str, list[dict]] = {}
+        for check in hub_report["checks"]:
+            by_subject.setdefault(check["subject"], []).append(check)
+        self.assertEqual(
+            (by_subject["hub_tls"][0]["code"], by_subject["hub_tls"][0]["days_left"]),
+            ("TLS_EXPIRING", 20),
+        )
+        self.assertEqual(
+            (by_subject["public_tls"][0]["code"], by_subject["public_tls"][0]["days_left"]),
+            ("TLS_EXPIRING", 10),
+        )
+        hub_output = json.dumps(hub_report)
+        for sentinel in (
+            SENTINEL_SUBJECT, SENTINEL_CREDENTIAL, SENTINEL_HEADER, "hub.example.test",
+            used_invite.invitation, unused_invite.invitation, rotate_invite.invitation,
+        ):
+            self.assertNotIn(sentinel, hub_output)
+        self.assertEqual(
+            (hub_report["checks"][0]["subject"], hub_report["checks"][0]["code"],
+             hub_report["checks"][0]["severity"]),
+            ("node", "NODE_LEGACY", "warning"),
+        )
+        self.assertEqual(len(by_subject["node"]), 2)
+
+        ingress_dir = hub_root / "ingress"
+        ingress_dir.mkdir(mode=0o700)
+        ingress_config_path = ingress_dir / "config.json"
+        _write_config(ingress_config_path, {
+            "mode": "hub", "database": str(hub_database),
+            "workers": {"dot": {}},
+            "hub": {
+                "origin": "https://hub.example.test", "key_file": str(key_path),
+                "listen": {"mode": "ingress", "trusted_upstream": True, "host": "127.0.0.1", "port": 8743},
+            },
+        })
+        os.chmod(ingress_config_path, 0o600)
+        ingress_config = Config.load(ingress_config_path)
+        ingress_report = _hub_nodes.hub_credential_health(ingress_config)
+        ingress_public = [c for c in ingress_report["checks"] if c["subject"] == "public_tls"]
+        self.assertEqual(
+            (ingress_public[0]["code"], ingress_public[0]["severity"],
+             ingress_report["outcome"], _expiry.exit_code(ingress_report)),
+            ("CERT_NOT_CHECKED", "unverified", "unverified", 4),
+        )
+        self.assertFalse(any(c["subject"] == "hub_tls" for c in ingress_report["checks"]))
+        if hasattr(os, "mkfifo"):
+            fifo = hub_root / "public-fifo.pem"
+            os.mkfifo(fifo)
+            with self.assertRaises(_expiry.CertificateError):
+                _expiry.public_certificate_expiry(fifo)
+            fifo_report = _hub_nodes.hub_credential_health(
+                ingress_config, public_cert=fifo,
+            )
+            fifo_public = [c for c in fifo_report["checks"] if c["subject"] == "public_tls"]
+            self.assertEqual(
+                (fifo_public[0]["code"], fifo_public[0]["severity"]),
+                ("TLS_UNVERIFIED", "unverified"),
+            )
+        if hasattr(os, "symlink"):
+            link = hub_root / "public-link.pem"
+            link.symlink_to(public_expiry)
+            self.assertEqual(
+                _expiry.public_certificate_expiry(link),
+                _expiry.public_certificate_expiry(public_expiry),
+            )
+
+        missing_db_dir = hub_root / "missing-db"
+        missing_db_dir.mkdir(mode=0o700)
+        missing_db_config = missing_db_dir / "config.json"
+        _write_config(missing_db_config, {
+            "mode": "hub", "database": "absent.sqlite3",
+            "workers": {"dot": {}},
+            "hub": {
+                "origin": "https://hub.example.test", "key_file": str(key_path),
+                "listen": {
+                    "mode": "ingress", "trusted_upstream": True,
+                    "host": "127.0.0.1", "port": 8743,
+                },
+            },
+        })
+        os.chmod(missing_db_config, 0o600)
+        missing_db_report = _hub_nodes.hub_credential_health(
+            Config.load(missing_db_config),
+        )
+        self.assertEqual(
+            (missing_db_report["checks"][0]["code"], missing_db_report["outcome"],
+             _expiry.exit_code(missing_db_report)),
+            ("HUB_STORAGE_UNVERIFIED", "unverified", 4),
+        )
+        self.assertFalse((missing_db_dir / "absent.sqlite3").exists())
+        self.assertEqual(list(missing_db_dir.iterdir()), [missing_db_config])
+
+        cli_code, cli_out, cli_err = _invoke_cli(
+            hub_config_path, "hub", "credential-health",
+            "--public-cert", str(public_expiry),
+        )
+        self.assertEqual(cli_code, 3, cli_err)
+        cli_report = json.loads(cli_out)
+        self.assertEqual(cli_report["role"], "hub")
+        self.assertIn("The checked certificate expires in 10 days.", cli_err)
+        cli_summary_code, cli_summary_out, cli_summary_err = _invoke_cli(
+            hub_config_path, "hub", "credential-health",
+            "--public-cert", str(public_expiry), "--summary",
+        )
+        self.assertEqual(cli_summary_code, 3)
+        cli_summary = json.loads(cli_summary_out)
+        self.assertEqual(set(cli_summary), {"version", "role", "outcome", "checks"})
+        self.assertEqual(cli_summary["role"], "hub")
+        self.assertEqual(cli_summary_err, "")
+        self.assertEqual(
+            {entry["code"] for entry in cli_summary["checks"]},
+            {"NODE_LEGACY", "TLS_EXPIRING"},
+        )
+        for output in (cli_out, cli_err, cli_summary_out, cli_summary_err):
+            for sentinel in (
+                SENTINEL_SUBJECT, SENTINEL_CREDENTIAL, SENTINEL_HEADER,
+                "hub.example.test", str(hub_root),
+            ):
+                self.assertNotIn(sentinel, output)
+        self.assertEqual(hub_database.read_bytes(), database_before)
+        self.assertFalse(Path(str(hub_database) + "-wal").exists())
+        self.assertFalse(Path(str(hub_database) + "-shm").exists())
+
+        assets = ROOT / "skills" / "setup-babojubus-hub" / "assets" / "phase1"
+        service_template = (assets / "expiry@.service").read_text(encoding="utf-8")
+        timer_template = (assets / "expiry@.timer").read_text(encoding="utf-8")
+        guard = (assets / "expiry-hub-guard.service").read_text(encoding="utf-8")
+        for line in (
+            "Type=oneshot", "UMask=0077", "TimeoutStartSec=60s",
+            "NoNewPrivileges=yes", "CapabilityBoundingSet=", "AmbientCapabilities=",
+            "ProtectSystem=strict", "PrivateTmp=yes", "PrivateDevices=yes",
+            "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6", "LimitCORE=0",
+            "StandardOutput=journal", "StandardError=null",
+            "UnsetEnvironment=SSH_AUTH_SOCK GIT_ASKPASS",
+        ):
+            self.assertIn(line, service_template)
+        self.assertNotIn("/bin/sh", service_template)
+        self.assertNotIn("%i", service_template.split("ExecStart=", 1)[1].splitlines()[0])
+        for line in (
+            "OnCalendar=daily", "Persistent=true", "RandomizedDelaySec=30min",
+            "Unit=bb-expiry@%i.service", "WantedBy=timers.target",
+        ):
+            self.assertIn(line, timer_template)
+        for line in (
+            "User=root", "Group=root", "Type=oneshot", "UMask=0077",
+            "ExecStart=/usr/bin/flock -n -E 5 /run/lock/bb-ops.lock",
+            "TimeoutStartSec=90s", "NoNewPrivileges=yes", "ProtectSystem=strict",
+            "ReadWritePaths=/run/lock/bb-ops.lock", "ProtectHome=yes",
+            "PrivateNetwork=yes", "RestrictAddressFamilies=AF_UNIX",
+            "StandardOutput=journal", "StandardError=journal",
+        ):
+            self.assertIn(line, guard)
+        self.assertNotIn("[Install]", guard)
+
+    def test_remote_diagnostics_are_read_only(self):
+        real_now = int(time.time())
+        row_root = self.root / "diagnostics-readonly"
+        row_root.mkdir(mode=0o700)
+        hub = _LocalTlsHub(
+            row_root / "hub", leaf_seconds=60 * 86400, now=real_now,
+            record_requests=True,
+        ).start()
+        self.addCleanup(hub.stop)
+        config_path, credential_path, destination, connected = self._connect_managed(hub, row_root)
+        old_secret = self._read_secret(config_path)
+
+        hub.now += 61 * 86400
+        state_path = credential_path.with_name(f".{credential_path.name}.renewal")
+        lock_path = credential_path.parent / ".babojubus-credential.lock"
+        before = {
+            path.name: path.read_bytes()
+            for path in sorted(credential_path.parent.iterdir()) if path.is_file()
+        }
+        before_state = state_path.read_bytes()
+        hub.requests.clear()
+        report = remote.credential_health(
+            Config.load(config_path), config_path, clock=lambda: real_now,
+        )
+        self.assertEqual(
+            (report["checks"][0]["code"], report["checks"][0]["severity"],
+             report["checks"][0]["days_left"], _expiry.exit_code(report)),
+            ("NODE_DUE", "warning", 29, 3),
+        )
+        self.assertEqual(hub.requests, [("GET", WHOAMI_PATH)])
+        after = {
+            path.name: path.read_bytes()
+            for path in sorted(credential_path.parent.iterdir()) if path.is_file()
+        }
+        self.assertEqual(after, before)
+        self.assertEqual(state_path.read_bytes(), before_state)
+        self.assertEqual(self._generation(hub, connected["node_id"]), 2)
+        self.assertEqual(self._read_secret(config_path), old_secret)
+
+        code, out, err = _invoke_cli(config_path, "remote", "credential-health")
+        self.assertEqual(code, 3, err)
+        cli_report = json.loads(out)
+        self.assertEqual(cli_report["checks"][0]["code"], "NODE_DUE")
+        self.assertIn("Node credential is nearing expiry.", err)
+        self.assertIn("remote maintain", err)
+        self.assertFalse(any(sentinel in out + err for sentinel in (
+            old_secret, str(config_path), str(credential_path), hub.origin,
+        )))
+        hub.requests.clear()
+        summary_code, summary_out, summary_err = _invoke_cli(
+            config_path, "remote", "credential-health", "--summary",
+        )
+        self.assertEqual(summary_code, 3)
+        self.assertEqual(json.loads(summary_out), {
+            "version": 1,
+            "role": "dispatcher",
+            "outcome": "warning",
+            "checks": [
+                {"code": "NODE_DUE", "severity": "warning", "days_left": 29, "count": 1},
+                {"code": "OK", "severity": "ok", "days_left": 60, "count": 1},
+            ],
+        })
+        self.assertEqual(summary_err, "")
+        self.assertNotIn(connected["node_id"], summary_out + summary_err)
+        self.assertEqual(hub.requests, [("GET", WHOAMI_PATH)])
+        self.assertEqual(self._generation(hub, connected["node_id"]), 2)
+        self.assertEqual(self._read_secret(config_path), old_secret)
+        after_summary = {
+            path.name: path.read_bytes()
+            for path in sorted(credential_path.parent.iterdir()) if path.is_file()
+        }
+        self.assertEqual(after_summary, before)
+
+        # A node with no pre-existing lock creates no lock, directory or state on read-only health.
+        hub.nodes()
+        manual_dir = row_root / "manual-node"
+        manual_dir.mkdir(mode=0o700)
+        manual_config = manual_dir / "config.json"
+        _write_config(manual_config, {"mode": "remote", "remote": {
+            "origin": hub.origin, "ca_file": str(hub.ca_cert),
+            "credential_file": "credential.json",
+        }})
+        manual_object = Config.load(manual_config)
+        manual_target = Path(manual_object.remote.credential_file)
+        remote._persist_credential(
+            manual_object, manual_config, origin=hub.origin, hub_id=connected["hub_id"],
+            node_id=connected["node_id"], credential=old_secret, replacing=False,
+        )
+        remote.write_renewal_state(
+            manual_target,
+            remote.RenewalReady(
+                config=remote._bound_config_path(manual_config), origin=hub.origin,
+                hub_id=connected["hub_id"], node_id=connected["node_id"],
+                generation=2, expires_at=int(json.loads(before_state)["expires_at"]),
+            ),
+        )
+        manual_before = {
+            path.name: path.read_bytes()
+            for path in sorted(manual_dir.iterdir()) if path.is_file()
+        }
+        self.assertFalse((manual_dir / ".babojubus-credential.lock").exists())
+        remote.credential_health(manual_object, manual_config, clock=lambda: real_now)
+        manual_after = {
+            path.name: path.read_bytes()
+            for path in sorted(manual_dir.iterdir()) if path.is_file()
+        }
+        self.assertEqual(manual_after, manual_before)
+        self.assertFalse((manual_dir / ".babojubus-credential.lock").exists())
+        hub.requests.clear()
+        missing_dir = row_root / "missing-parent"
+        missing_dir.mkdir(mode=0o700)
+        missing_config = missing_dir / "config.json"
+        _write_config(missing_config, {"mode": "remote", "remote": {
+            "origin": hub.origin, "ca_file": str(hub.ca_cert),
+            "credential_file": "absent/credential.json",
+        }})
+        missing_code, missing_out, _ = _invoke_cli(missing_config, "remote", "credential-health")
+        self.assertEqual(missing_code, 1)
+        self.assertEqual(json.loads(missing_out)["checks"][0]["code"], "NODE_CREDENTIAL_MISSING")
+        self.assertFalse((missing_dir / "absent").exists())
+        self.assertEqual(list(missing_dir.iterdir()), [missing_config])
+        self.assertEqual(hub.requests, [])
+
+        locks_started = threading.Event()
+        release_lock = threading.Event()
+
+        def hold_credential_lock():
+            with remote._credential_lock(credential_path):
+                locks_started.set()
+                release_lock.wait(5)
+
+        lock_thread = threading.Thread(target=hold_credential_lock)
+        lock_thread.start()
+        self.assertTrue(locks_started.wait(5))
+        try:
+            with patch("babojubus.dispatch._renewal_state._LOCK_TIMEOUT_SECONDS", 0):
+                with self.assertRaises(PublicBridgeError) as caught:
+                    remote.ensure_remote_identity(config_path, destination, maintain=True)
+                self.assertEqual(caught.exception.code, "REMOTE_CREDENTIAL_PROTECTION")
+                self.assertEqual(
+                    str(caught.exception), "Local credential lock is busy. No work was sent.",
+                )
+                busy_report, busy_renewed = remote.maintain_report(
+                    Config.load(config_path), config_path, clock=lambda: real_now,
+                )
+        finally:
+            release_lock.set()
+            lock_thread.join(10)
+        self.assertFalse(lock_thread.is_alive())
+        self.assertIsNone(busy_renewed)
+        self.assertEqual(
+            (busy_report["checks"][0]["code"], busy_report["checks"][0]["severity"],
+             busy_report["outcome"], _expiry.exit_code(busy_report)),
+            ("HUB_BUSY", "unverified", "unverified", 5),
+        )
+        self.assertEqual(hub.requests, [])
+
+        hub.requests.clear()
+        maintain_code, maintain_out, maintain_err = _invoke_cli(
+            config_path, "remote", "maintain", "--summary",
+        )
+        self.assertEqual(maintain_code, 0, maintain_err)
+        maintain_summary = json.loads(maintain_out)
+        self.assertEqual(set(maintain_summary), {"version", "role", "outcome", "checks"})
+        self.assertEqual(maintain_summary["outcome"], "ok")
+        self.assertEqual(maintain_summary["checks"][0]["code"], "OK")
+        self.assertIn("RENEWED generation=3", maintain_err)
+        self.assertEqual(self._generation(hub, connected["node_id"]), 3)
+        new_secret = self._read_secret(config_path)
+        self.assertNotEqual(new_secret, old_secret)
+        for output in (maintain_out, maintain_err):
+            for sentinel in (old_secret, new_secret, str(config_path), hub.origin, connected["node_id"]):
+                self.assertNotIn(sentinel, output)
+
+        # Remote stdio Dispatcher exposes the injected tool; standalone does not.
+        from babojubus.hub.server import dispatcher_server
+        from unittest.mock import Mock
+
+        async def standalone_tools():
+            async with Client(dispatcher_server(Mock()), mode="legacy") as client:
+                return {tool.name for tool in (await client.list_tools()).tools}
+
+        self.assertNotIn("bridge_connection_health", asyncio.run(standalone_tools()))
+
+        controls_before = {
+            path.name: path.read_bytes()
+            for path in sorted(config_path.parent.iterdir()) if path.is_file()
+        }
+        params = StdioServerParameters(
+            command=sys.executable,
+            args=["-m", "babojubus", "--config", str(config_path), "dispatcher"],
+            cwd=os.getcwd(), env=os.environ.copy(),
+        )
+
+        async def remote_tool():
+            async with Client(params, mode="legacy") as client:
+                tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+                self.assertIn("bridge_connection_health", tools)
+                schema = tools["bridge_connection_health"].input_schema
+                self.assertEqual(schema.get("properties", {}), {})
+                result = await client.call_tool("bridge_connection_health", {})
+                self.assertFalse(result.is_error)
+                return tools, result.structured_content
+
+        hub.requests.clear()
+        tools, tool_report = asyncio.run(remote_tool())
+        self.assertTrue(tools["bridge_connection_health"].annotations.read_only_hint)
+        self.assertEqual(tool_report["role"], "dispatcher")
+        self.assertIsNone(tool_report["last_unused_invite_expires_at"])
+        self.assertEqual(tool_report["checks"][0]["node_id"], connected["node_id"])
+        self.assertEqual(tool_report["checks"][0]["generation"], 3)
+        self.assertEqual(hub.requests, [("GET", WHOAMI_PATH)])
+        tool_text = json.dumps(tool_report)
+        for sentinel in (old_secret, new_secret, str(config_path), hub.origin):
+            self.assertNotIn(sentinel, tool_text)
+        controls_after = {
+            path.name: path.read_bytes()
+            for path in sorted(config_path.parent.iterdir()) if path.is_file()
+        }
+        self.assertEqual(controls_after, controls_before)
+        self.assertEqual(self._generation(hub, connected["node_id"]), 3)
+
+        # Local doctor and dry-run never contact the network or create state.
+        node_files_before = {
+            path.name: path.read_bytes()
+            for path in sorted(config_path.parent.iterdir()) if path.is_file()
+        }
+        with patch("babojubus.dispatch.remote.httpx.Client", side_effect=AssertionError("network")):
+            doctor_code, doctor_out, doctor_err = _invoke_cli(config_path, "doctor", "--json")
+            self.assertEqual(doctor_code, 0, doctor_out + doctor_err)
+            work = row_root / "offline-work"
+            work.mkdir(mode=0o700)
+            os.chmod(work, 0o700)
+            task_file = work / "task.json"
+            task_file.write_text(json.dumps({
+                "task_version": 2, "project": "Offline", "instruction": "Check offline.",
+                "model": "gpt-6.3-astra", "effort": "high",
+                "allowed_paths": ["main.py"], "artifacts": {"main.py": "value = 1\n"},
+            }), encoding="utf-8")
+            from babojubus.prepare.manifest import create_manifest
+
+            created = create_manifest(
+                work, cli=sys.executable, config=str(config_path), batch_id="offline-batch",
+                worker="dot", channel="none", tasks=[task_file],
+            )
+            dry_code, dry_out, dry_err = _invoke_cli(
+                config_path, "submit", "offline-batch", "--worker", "dot",
+                "--channel", "none", "--cli", sys.executable, "--work", str(work),
+                "--approved-sha256", created["sha256"], "--dry-run",
+            )
+            self.assertEqual(dry_code, 0, dry_out + dry_err)
+            self.assertEqual(json.loads(dry_out)["send_args"]["batch_id"], "offline-batch")
+        node_files_after = {
+            path.name: path.read_bytes()
+            for path in sorted(config_path.parent.iterdir()) if path.is_file()
+        }
+        self.assertEqual(node_files_after, node_files_before)
 
     def _generation(self, hub: _LocalTlsHub, node_id: str) -> int:
         generations = {

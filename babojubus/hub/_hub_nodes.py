@@ -9,12 +9,16 @@ from __future__ import annotations
 import json
 import os
 import secrets
+import sqlite3
+import stat
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import quote
 
 from ..storage._hub_storage import HubStorageError, RecordAccessor
+from ..core import _expiry
 from ..core._node_protocol import (
     CREDENTIAL_LIFETIME_DEFAULT_DAYS,
     CREDENTIAL_LIFETIME_MAX_DAYS,
@@ -23,9 +27,9 @@ from ..core._node_protocol import (
     PROTOCOL_VERSION,
     valid_node_credential_lease,
 )
-from ..storage._storage import _Store
-from ..core.config import canonical_https_origin
-from ..core.errors import BridgeRejection
+from ..storage._storage import StoreMode, _Store
+from ..core.config import Config, canonical_https_origin
+from ..core.errors import BridgeError, BridgeRejection
 
 
 class NodeAuthenticationError(BridgeRejection):
@@ -690,3 +694,154 @@ class HubNodes:
             self._store, lease_seconds, principal.node_id, clock=clock,
             authorize=lambda db: self.authorize_principal_in(db, principal),
         )
+
+
+def _inventory_in_db(nodes: HubNodes, store: _Store, db, now: int) -> dict[str, Any]:
+    accessor = store.accessor(db)
+    credentials: dict[str, dict[str, Any]] = {}
+    for row in db.execute("SELECT node_id, verifier, generation, record FROM hub_node_credentials"):
+        credential = nodes._open_credential(accessor, row)
+        if row["node_id"] in credentials:
+            raise HubStorageError("Protected Hub record could not be authenticated.")
+        credentials[row["node_id"]] = credential
+    last_unused = None
+    for row in db.execute("SELECT verifier, record FROM hub_node_invites"):
+        invite = nodes._open_invite(accessor, row)
+        if invite["state"] == "unused":
+            expires_at = invite["expires_at"]
+            last_unused = expires_at if last_unused is None else max(last_unused, expires_at)
+    entries = []
+    for row in db.execute("SELECT id, record FROM hub_nodes ORDER BY id"):
+        node = nodes._open_node(accessor, row)
+        entry = {
+            "node_id": node["id"], "state": node["state"], "generation": node["generation"],
+            "lease": "revoked", "expires_at": None,
+        }
+        if node["state"] == "active":
+            credential = credentials.get(node["id"])
+            if (
+                credential is None or credential["generation"] != node["generation"]
+            ):
+                raise HubStorageError("Protected Hub record could not be authenticated.")
+            lease, expires_at = nodes._lease_state(credential, now)
+            entry["lease"] = lease
+            entry["expires_at"] = expires_at
+        entries.append(entry)
+    return {"nodes": entries, "last_unused_invite_expires_at": last_unused}
+
+
+def read_only_inventory(config: Config, *, clock=time.time) -> dict[str, Any]:
+    """Open the existing Hub database read-only and return authenticated node/invite expiry data."""
+    if config.mode != "hub" or config.hub is None:
+        raise BridgeError("HUB_MODE_REQUIRED", "Hub mode configuration is required.")
+    database = os.path.abspath(config.database)
+    try:
+        info = os.lstat(database)
+    except FileNotFoundError:
+        raise HubStorageError("Hub database is missing.") from None
+    except OSError:
+        raise HubStorageError("Hub database is inaccessible.") from None
+    if not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
+        raise HubStorageError("Hub database is not a regular file.")
+    for suffix in ("-wal", "-shm", "-journal"):
+        sidecar = database + suffix
+        try:
+            sidecar_info = os.lstat(sidecar)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            raise HubStorageError("Hub database sidecar is inaccessible.") from None
+        if (
+            not stat.S_ISREG(sidecar_info.st_mode) or stat.S_ISLNK(sidecar_info.st_mode)
+            or sidecar_info.st_nlink != 1
+        ):
+            raise HubStorageError("Hub database sidecar is unsuitable.")
+    if os.path.lexists(database + "-journal"):
+        raise HubStorageError("Hub database has a rollback journal.")
+    uri = "file:" + quote(database, safe="/") + "?mode=ro"
+    try:
+        db = sqlite3.connect(uri, uri=True, timeout=5)
+    except sqlite3.Error:
+        raise HubStorageError("Hub database is unsuitable.") from None
+    db.row_factory = sqlite3.Row
+    try:
+        try:
+            db.execute("PRAGMA foreign_keys = ON")
+            db.execute("PRAGMA temp_store = MEMORY")
+            db.execute("PRAGMA query_only = ON")
+            db.execute("BEGIN")
+        except sqlite3.Error:
+            raise HubStorageError("Hub database is unsuitable.") from None
+        store = _Store.for_existing_image(
+            database, mode=StoreMode.HUB, key_source=config.hub.key_file,
+            completed_retention=config.completed_retention, clock=clock,
+        )
+        try:
+            store.verify_hub_image(db, expected_store_id=None)
+        except HubStorageError:
+            raise
+        except Exception:
+            raise HubStorageError("Hub database could not be verified.") from None
+        nodes = HubNodes(
+            store, origin=config.hub.origin, clock=clock,
+            lifetime_days=config.hub.node_credential_lifetime_days,
+        )
+        try:
+            return _inventory_in_db(nodes, store, db, int(clock()))
+        except HubStorageError:
+            raise
+        except sqlite3.Error:
+            raise HubStorageError("Hub database could not be read.") from None
+    finally:
+        try:
+            if db.in_transaction:
+                db.rollback()
+        except sqlite3.Error:
+            pass
+        db.close()
+
+
+def hub_credential_health(
+    config: Config, *, public_cert: str | os.PathLike[str] | None = None, clock=time.time,
+) -> dict[str, Any]:
+    """Build the local operator Hub report from read-only storage and public certs only."""
+    if config.mode != "hub" or config.hub is None:
+        raise BridgeError("HUB_MODE_REQUIRED", "Hub mode configuration is required.")
+    now = int(clock())
+    checks: list[dict[str, Any]] = []
+    last_unused = None
+    try:
+        inventory = read_only_inventory(config, clock=clock)
+    except (HubStorageError, ValueError, OSError, sqlite3.Error):
+        checks.append(_expiry.make_check("node", "HUB_STORAGE_UNVERIFIED", "unverified"))
+    else:
+        last_unused = inventory["last_unused_invite_expires_at"]
+        for entry in inventory["nodes"]:
+            if entry["state"] == "revoked":
+                checks.append(_expiry.node_check(
+                    "revoked", None,
+                    node_id=entry["node_id"], generation=entry["generation"],
+                ))
+                continue
+            expires_at = entry["expires_at"]
+            remaining = None if expires_at is None else expires_at - now
+            checks.append(_expiry.node_check(
+                entry["lease"], remaining,
+                node_id=entry["node_id"], generation=entry["generation"],
+            ))
+
+    def certificate_check(subject: str, path: str | os.PathLike[str]) -> dict[str, Any]:
+        try:
+            expires_at = _expiry.public_certificate_expiry(path)
+        except _expiry.CertificateError:
+            return _expiry.make_check(subject, "TLS_UNVERIFIED", "unverified")
+        return _expiry.tls_check(subject, expires_at, now)
+
+    listen = config.hub.listen
+    if listen.mode == "direct-tls" and listen.tls is not None:
+        checks.append(certificate_check("hub_tls", listen.tls.cert_file))
+    if public_cert is not None:
+        checks.append(certificate_check("public_tls", public_cert))
+    elif listen.mode == "ingress":
+        checks.append(_expiry.tls_check("public_tls", None, now))
+    return _expiry.build_report("hub", checks, last_unused)
