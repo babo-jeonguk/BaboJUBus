@@ -807,7 +807,9 @@ ordinary [Operator procedure](releases.md#operator-procedure).
    the Hub with `hub credential-health` on the Hub after the first exchange. If any
    command in step 8 fails, for example the second timer, the return block is no longer
    available: repair forward or switch to the approved `FALLBACK_ID` through the ordinary
-   Operator procedure.
+   Operator procedure. `begin` keeps only the enabled and active units that it finds, so
+   run the enable command of step 8 again: before the switch if the baseline works,
+   otherwise after it.
 
 Run the return block only inside the Phase 1 return window: while the operation lock from
 step 2 is still held and the external fence is still closed, inside steps 2–7. Step 8
@@ -824,9 +826,11 @@ external fence closed. Open a new root shell, repeat the lock and marker checks 
 exports from step 2 without saving again; if the lock is busy or a marker is set, change
 nothing until it is clear. Then:
 
-- If `$phase1_save/closed` exists or `$phase1_save` cannot be read, step 8 started: no
-  return to Phase 1, forward recovery only.
-- If `closed` does not exist, step 8 did not start because the marker is written before
+- If neither `$phase1_save` nor `/opt/bb/current` exists, nothing was changed: start again
+  at step 2.
+- If `$phase1_save/closed` exists, or `$phase1_save` is missing or unreadable in any other
+  case, treat step 8 as started: no return to Phase 1, forward recovery only.
+- If `$phase1_save` exists without `closed`, step 8 did not start because the marker is written before
   the lock is released. If `$phase1_save/complete` is missing, nothing was changed: start
   again at step 2 with a fresh save. If `complete` exists and `/opt/bb/current` does not,
   repeat the step 3 block and continue at step 4, or return. If `/opt/bb/current` exists,
