@@ -395,9 +395,15 @@ def _probe(profile, timeout):
     if len(nodes) != 1:
         return False
     node = nodes[0]
+    generation = node.get("generation")
+    days_left = node.get("days_left")
     if (
         node.get("severity") not in ("ok", "warning")
-        or type(node.get("generation")) is not int
+        or type(generation) is not int
+        or generation < 1
+        or node.get("node_id") != expect["node_id"]
+        or type(days_left) is not int
+        or days_left < 0
         or not isinstance(node.get("code"), str)
         or node.get("code") == "NODE_LEGACY"
     ):
@@ -977,9 +983,10 @@ def _cleanup(loaded, transition):
     required = max(_rid(plan["from"], "state")[0], _rid(plan["to"], "state")[0])
     _need(_rid(loaded["highwater"]["max"], "state")[0] >= required)
     _need(_installed(loaded["releases"][target]), "render", "changed", 3)
+    profile = loaded["profile"]
+    _effective_units(profile, loaded["releases"][target])
     if _exists(PROBE_PATH):
         _durable_unlink(PROBE_PATH)
-    profile = loaded["profile"]
     serving = _serving_unit(profile)
     if serving is not None and serving not in plan["active"]:
         _stop(serving)

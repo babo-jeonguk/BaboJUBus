@@ -2501,6 +2501,42 @@ class SwitchTests(unittest.TestCase):
                 self.assertEqual(sorted(p.name for p in fixture["state_dir"].iterdir()),
                                  ["high-water"])
 
+    def test_cleanup_rechecks_effective_units_before_restoring(self):
+        fixture = self.make_fixture()
+        code, output, _ = self.run_switch(
+            fixture, "begin", "hub", fixture["from_id"], fixture["to_id"],
+        )
+        self.assertEqual(code, 6, output)
+        transition_path = fixture["state_dir"] / "transition"
+        transition = json.loads(transition_path.read_bytes())
+        transition["phase"] = "committed"
+        self.write_json(transition_path, transition)
+        (fixture["state_dir"] / "hold").unlink()
+        (fixture["standin"] / "active" / fixture["serving"]).write_text(
+            "inactive\n", encoding="ascii",
+        )
+        extra = fixture["systemd_dir"] / f"{fixture['serving']}.d/unlisted.conf"
+        extra.write_bytes(b"[Service]\nEnvironment=BAD=1\n")
+        extra.chmod(0o644)
+        before = self.state_bytes(fixture)
+        before_calls = self.calls(fixture)
+        code, output, _ = self.run_switch(fixture, "resume", "hub")
+        self.assertEqual((code, output), (3, "stage=unit result=invalid\n"))
+        self.assertEqual(self.state_bytes(fixture), before)
+        new_calls = self.calls(fixture)[len(before_calls):]
+        self.assertFalse(any(line.startswith("systemctl start ") for line in new_calls))
+        extra.unlink()
+        code, output, _ = self.run_switch(fixture, "resume", "hub")
+        self.assertEqual((code, output), (0, "stage=done result=ok\n"))
+        self.assertEqual(sorted(p.name for p in fixture["state_dir"].iterdir()),
+                         ["high-water"])
+        self.assertEqual(
+            (fixture["standin"] / "active" / fixture["serving"]).read_text(
+                encoding="ascii"
+            ).strip(),
+            "active",
+        )
+
     def test_probe_requires_managed_node_check_in_full_report(self):
         def report(outcome, checks):
             return json.dumps(
@@ -2541,6 +2577,11 @@ class SwitchTests(unittest.TestCase):
         missing_generation = dict(node_ok)
         missing_generation.pop("generation")
         boolean_generation = {**node_ok, "generation": True}
+        zero_generation = {**node_ok, "generation": 0}
+        wrong_node = {**node_ok, "node_id": "node-other"}
+        missing_days = dict(node_ok)
+        missing_days.pop("days_left")
+        negative_days = {**node_ok, "days_left": -1}
         cases = (
             ("ok", 0, report("ok", [node_ok, peer]), 6),
             ("near_warning", 3, report("warning", [node_due, peer]), 6),
@@ -2549,6 +2590,10 @@ class SwitchTests(unittest.TestCase):
             ("tls_only", 0, report("ok", [peer]), 4),
             ("missing_generation", 0, report("ok", [missing_generation, peer]), 4),
             ("boolean_generation", 0, report("ok", [boolean_generation, peer]), 4),
+            ("zero_generation", 0, report("ok", [zero_generation, peer]), 4),
+            ("wrong_node", 0, report("ok", [wrong_node, peer]), 4),
+            ("missing_days", 0, report("ok", [missing_days, peer]), 4),
+            ("negative_days", 0, report("ok", [negative_days, peer]), 4),
             ("malformed", 0, "not json\n", 4),
             ("wrong_exit", 1, report("ok", [node_ok, peer]), 4),
         )
