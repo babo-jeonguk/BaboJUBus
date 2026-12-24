@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager, contextmanager, redirect_stdout
+from contextlib import asynccontextmanager, closing, contextmanager, redirect_stdout
 import grp
 import hashlib
 import importlib.util
@@ -16,6 +16,7 @@ import re
 import shutil
 import signal
 import socket
+import sqlite3
 import ssl
 import subprocess
 import sys
@@ -35,6 +36,8 @@ from mcp.client.streamable_http import streamable_http_client
 from babojubus import runtime
 from babojubus.core.config import Config
 from babojubus.core.task_snapshot import Task
+from babojubus.dispatch import remote
+from babojubus.prepare.manifest import MANIFEST_NAME
 from babojubus.queue.queue import HubQueue
 from babojubus.storage._storage import open_hub
 
@@ -112,8 +115,108 @@ def _wait_port(process: subprocess.Popen | None, port: int, *, timeout: float = 
     return False
 
 
+_HUB_TEST_ENTRY = """
+import sys
+import time
+from pathlib import Path
+
+from babojubus import runtime
+from babojubus.core.config import Config
+
+
+config_path = Path(sys.argv[1])
+offset_path = Path(sys.argv[2])
+
+
+def clock():
+    try:
+        offset = float(offset_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        offset = 0.0
+    return time.time() + offset
+
+
+runtime.start_hub(Config.load(config_path), clock=clock)
+"""
+
+
+class _CutResponseClient:
+    def __init__(self, inner, origin: str, path: str, state: dict):
+        self._inner = inner
+        self._origin = origin
+        self._path = path
+        self._state = state
+
+    def __enter__(self):
+        self._inner.__enter__()
+        return self
+
+    def __exit__(self, *exc_info):
+        return self._inner.__exit__(*exc_info)
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    @contextmanager
+    def stream(self, method, url, **kwargs):
+        if (
+            self._state["cut"] and method == "POST"
+            and url == self._origin + self._path
+        ):
+            with self._inner.stream(method, url, **kwargs) as response:
+                status = response.status_code
+            if status != 200:
+                raise AssertionError(f"Lost-reply cut expected HTTP 200, got {status}.")
+            self._state["status"] = status
+            self._state["cut"] = False
+            raise remote.httpx.ReadError("simulated lost reply after Hub commit")
+        with self._inner.stream(method, url, **kwargs) as response:
+            yield response
+
+
+@contextmanager
+def _patched_cut_client(origin: str, path: str, state: dict):
+    real_client = remote.httpx.Client
+
+    def factory(*args, **kwargs):
+        return _CutResponseClient(real_client(*args, **kwargs), origin, path, state)
+
+    with patch.object(remote.httpx, "Client", factory):
+        yield state
+
+
+@contextmanager
+def _lost_submit_reply(origin: str, path: str):
+    state = {"cut": True, "status": None}
+    with _patched_cut_client(origin, path, state) as cut_state:
+        yield cut_state
+
+
+def _write_cut_stdio_entry(root: Path, origin: str, path: str) -> Path:
+    script = root / "cut-stdio-entry.py"
+    script.write_text(
+        f"""
+import sys
+
+from babojubus.__main__ import main
+from tests.test_phase1_migration import _patched_cut_client
+
+ORIGIN = {origin!r}
+PATH = {path!r}
+state = {{"cut": True, "status": None}}
+
+with _patched_cut_client(ORIGIN, PATH, state):
+    sys.argv[0] = "babojubus"
+    main()
+""",
+        encoding="utf-8",
+    )
+    os.chmod(script, 0o600)
+    return script
+
+
 class _HubServer:
-    """Run the real Hub CLI process against one private config."""
+    """Run the real Hub runtime process against one private config and Hub clock."""
 
     def __init__(
         self, root: Path, config: Path, port: int, *, env: dict[str, str] | None = None,
@@ -124,11 +227,15 @@ class _HubServer:
         self.env = os.environ.copy() if env is None else env
         self.process: subprocess.Popen | None = None
         self.log = root / "hub-process.log"
+        self.clock_file = root / "hub-clock-offset"
 
     def start(self):
         with self.log.open("ab") as output:
             self.process = subprocess.Popen(
-                [sys.executable, "-m", "babojubus", "--config", str(self.config), "hub", "start"],
+                [
+                    sys.executable, "-c", _HUB_TEST_ENTRY,
+                    str(self.config), str(self.clock_file),
+                ],
                 cwd=ROOT, env=self.env, stdin=subprocess.DEVNULL,
                 stdout=output, stderr=subprocess.STDOUT, start_new_session=True,
             )
@@ -177,6 +284,11 @@ class _HubServer:
     def restart(self):
         self.stop()
         self.start()
+
+    def advance_clock(self, seconds: int):
+        temporary = self.clock_file.with_name(self.clock_file.name + ".tmp")
+        temporary.write_text(str(seconds), encoding="utf-8")
+        os.replace(temporary, self.clock_file)
 
 
 class _JwksServer:
@@ -241,13 +353,19 @@ class _Proxy(_IngressFixture):
         return False
 
 
-def _stdio_params(config: Path) -> StdioServerParameters:
+def _stdio_params(config: Path, *, entry: Path | None = None) -> StdioServerParameters:
     env = os.environ.copy()
     env["PYTHONPATH"] = str(ROOT) + os.pathsep + env.get("PYTHONPATH", "")
+    if entry is None:
+        command, args = (
+            sys.executable, ["-m", "babojubus", "--config", str(config), "dispatcher"],
+        )
+    else:
+        command, args = (
+            sys.executable, [str(entry), "--config", str(config), "dispatcher"],
+        )
     return StdioServerParameters(
-        command=sys.executable,
-        args=["-m", "babojubus", "--config", str(config), "dispatcher"],
-        cwd=str(ROOT), env=env,
+        command=command, args=args, cwd=str(ROOT), env=env,
     )
 
 
@@ -329,10 +447,12 @@ class _StagedCutoverCase:
         hub_dir = root / "hub"
         hub_dir.mkdir(mode=0o700)
         os.chmod(hub_dir, 0o700)
+        self.hub_database = hub_dir / "hub.sqlite3"
         self.hub_config = hub_dir / "config.json"
         _write_config(self.hub_config, {
             "mode": "hub",
             "database": "hub.sqlite3",
+            "completed_retention": 120 * 86400,
             "workers": {
                 "dot": {"oauth_subject": "subject-dot"},
                 "other": {"oauth_subject": "subject-other"},
@@ -384,6 +504,15 @@ class _StagedCutoverCase:
         self.testcase.assertTrue(connected["server_confirmed"])
         self.testcase.assertEqual(connected["origin"], self.n_origin)
         return config, connected
+
+    def node_generations(self):
+        nodes = runtime.open_hub_nodes(Config.load(self.hub_config))
+        return {item["node_id"]: item["generation"] for item in nodes.list_nodes()}
+
+    def invitation_count(self):
+        uri = f"file:{self.hub_database}?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            return db.execute("SELECT COUNT(*) FROM hub_node_invites").fetchone()[0]
 
     def prepare_task(self, node_config: Path, marker: str):
         repo = self.repo
@@ -467,9 +596,29 @@ class StagedCutoverTests(unittest.TestCase):
 
             work_a, task_file_a, digest_a = case.prepare_task(node_a, "A")
             work_b, task_file_b, digest_b = case.prepare_task(node_b, "B")
+            manifest_a_bytes = (work_a / MANIFEST_NAME).read_bytes()
+            manifest_b_bytes = (work_b / MANIFEST_NAME).read_bytes()
 
-            submitted_a = _run_cli_json(*case.submit_args(node_a, work_a, digest_a))
-            self.assertEqual(submitted_a["batch_id"], "shared")
+            if layout == "shared":
+                with _lost_submit_reply(
+                    case.n_origin, remote.WORK_PATHS["submit"],
+                ) as cut_state:
+                    unknown_a = _run_cli_raw(*case.submit_args(node_a, work_a, digest_a))
+                self.assertFalse(cut_state["cut"])
+                self.assertEqual(cut_state["status"], 200)
+                self.assertEqual(unknown_a.returncode, 2, unknown_a.stderr)
+                self.assertIn("Outcome is unknown for batch shared", unknown_a.stderr)
+                self.assertIn("retry the identical submission", unknown_a.stderr)
+                lost_a = _run_cli_json(node_a, "status", "shared")
+                self.assertEqual(len(lost_a["tasks"]), 1)
+                self.assertEqual(len(lost_a["notifications"]), 1)
+                lost_notice_a = lost_a["notifications"][0]
+                submitted_a = _run_cli_json(*case.submit_args(node_a, work_a, digest_a))
+                self.assertEqual(submitted_a["batch_id"], "shared")
+                self.assertEqual(submitted_a["notification"]["id"], lost_notice_a["id"])
+            else:
+                submitted_a = _run_cli_json(*case.submit_args(node_a, work_a, digest_a))
+                self.assertEqual(submitted_a["batch_id"], "shared")
             notice_a = submitted_a["notification"]
             self.assertIn("id", notice_a)
             self.assertIn("state", notice_a)
@@ -480,14 +629,47 @@ class StagedCutoverTests(unittest.TestCase):
             self.assertEqual(send_args["worker"], "dot")
             self.assertEqual(send_args["destination"]["origin"], case.n_origin)
 
-            async def send_stdio(args):
-                async with Client(_stdio_params(node_b), mode="legacy") as client:
-                    result = await client.call_tool("bridge_batch_send", args)
-                    if result.is_error:
-                        raise AssertionError(result.content)
-                    return result.structured_content
+            if layout == "split":
+                entry = _write_cut_stdio_entry(
+                    case.root, case.n_origin, remote.WORK_PATHS["submit"],
+                )
 
-            sent_b = asyncio.run(send_stdio(send_args))
+                async def send_stdio_cut(args):
+                    async with Client(_stdio_params(node_b, entry=entry), mode="legacy") as client:
+                        result = await client.call_tool("bridge_batch_send", args)
+                        if not result.is_error:
+                            raise AssertionError(result.structured_content)
+                        message = "".join(block.text for block in result.content)
+                        self.assertIn("Outcome is unknown", message)
+                        self.assertIn("shared", message)
+                        lost = await client.call_tool(
+                            "bridge_batch_status", {"batch_id": "shared"},
+                        )
+                        if lost.is_error:
+                            raise AssertionError(lost.content)
+                        document = lost.structured_content
+                        self.assertEqual(len(document["tasks"]), 1)
+                        self.assertEqual(len(document["notifications"]), 1)
+                        lost_notice_b = document["notifications"][0]
+                        replay = await client.call_tool("bridge_batch_send", args)
+                        if replay.is_error:
+                            raise AssertionError(replay.content)
+                        self.assertEqual(
+                            replay.structured_content["notification"]["id"],
+                            lost_notice_b["id"],
+                        )
+                        return replay.structured_content
+
+                sent_b = asyncio.run(send_stdio_cut(send_args))
+            else:
+                async def send_stdio(args):
+                    async with Client(_stdio_params(node_b), mode="legacy") as client:
+                        result = await client.call_tool("bridge_batch_send", args)
+                        if result.is_error:
+                            raise AssertionError(result.content)
+                        return result.structured_content
+
+                sent_b = asyncio.run(send_stdio(send_args))
             self.assertEqual(sent_b["batch_id"], "shared")
             notice_b = sent_b["notification"]
             self.assertIn("state", notice_b)
@@ -505,8 +687,13 @@ class StagedCutoverTests(unittest.TestCase):
             self.assertEqual(len(status_b["notifications"]), 1)
             self.assertEqual(status_a["notifications"][0]["id"], notice_a["id"])
             self.assertEqual(status_b["notifications"][0]["id"], notice_b["id"])
+            self.assertEqual(case.node_generations(), {
+                connected_a["node_id"]: 2,
+                connected_b["node_id"]: 2,
+            })
+            invites_before = case.invitation_count()
 
-            # Close the stdio client, leave the nodes unused, and restart the Hub.
+            # Close the clients, leave the nodes unused, and restart the real Hub.
             case.hub.restart()
 
             token = case.worker_token()
@@ -569,59 +756,122 @@ class StagedCutoverTests(unittest.TestCase):
             with case.resolved_worker_name():
                 asyncio.run(worker_round_trip())
 
-            for node, expected, marker in (
-                (node_a, task_a, "A"), (node_b, task_b, "B"),
-            ):
-                status = _run_cli_json(node, "status", "shared")
-                self.assertEqual(len(status["tasks"]), 1)
-                self.assertEqual(len(status["notifications"]), 1)
-                task = status["tasks"][0]
-                self.assertEqual(task["task_id"], expected["task_id"])
-                self.assertEqual(task["state"], "completed")
-                self.assertEqual(task["result"]["body"], f"Findings: {marker}.")
-                self.assertEqual(task["worker"], "dot")
-                self.assertEqual(status["notifications"][0]["id"],
-                                 notice_a["id"] if marker == "A" else notice_b["id"])
-                report = _run_cli_json(node, "remote", "status")
-                self.assertTrue(report["server_confirmed"])
-                self.assertEqual(report["node_id"],
-                                 connected_a["node_id"] if marker == "A" else connected_b["node_id"])
-                self.assertEqual(report["hub_id"], connected_a["hub_id"])
-                self.assertEqual(report["origin"], case.n_origin)
+            case.hub.advance_clock(61 * 86400)
 
-            replay_a = _run_cli_json(*case.submit_args(node_a, work_a, digest_a))
-            self.assertEqual(replay_a["notification"]["id"], notice_a["id"])
+            returned_a = _run_cli_json(node_a, "status", "shared")
+            self.assertEqual(returned_a["batch_id"], "shared")
+            self.assertEqual(len(returned_a["tasks"]), 1)
+            self.assertEqual(returned_a["tasks"][0]["task_id"], task_a["task_id"])
+            self.assertEqual(returned_a["tasks"][0]["state"], "completed")
+            self.assertEqual(returned_a["tasks"][0]["result"]["body"], "Findings: A.")
+            self.assertEqual(returned_a["tasks"][0]["worker"], "dot")
+            self.assertEqual(len(returned_a["notifications"]), 1)
+            self.assertEqual(returned_a["notifications"][0]["id"], notice_a["id"])
+            self.assertEqual(case.node_generations(), {
+                connected_a["node_id"]: 3,
+                connected_b["node_id"]: 2,
+            })
 
-            async def status_replay_and_negative_destination():
+            maintained_b = _run_cli_raw(node_b, "remote", "maintain")
+            # The synthetic fixture leaf lives for two days, below the seven-day
+            # critical TLS threshold, so peer_tls is failed and the exit is 1
+            # even though the node renewal itself is OK.
+            self.assertEqual(maintained_b.returncode, 1, maintained_b.stderr)
+            maintain_report = json.loads(maintained_b.stdout)
+            self.assertEqual(maintain_report["version"], 1)
+            self.assertEqual(maintain_report["role"], "dispatcher")
+            self.assertEqual(maintain_report["outcome"], "failed")
+            node_checks = [
+                check for check in maintain_report["checks"]
+                if check["subject"] == "node"
+            ]
+            self.assertEqual(len(node_checks), 1)
+            node_check = node_checks[0]
+            self.assertEqual(node_check["code"], "OK")
+            self.assertEqual(node_check["node_id"], connected_b["node_id"])
+            self.assertEqual(node_check["generation"], 3)
+            peer_checks = [
+                check for check in maintain_report["checks"]
+                if check["subject"] == "peer_tls"
+            ]
+            self.assertEqual(len(peer_checks), 1)
+            self.assertEqual(peer_checks[0]["code"], "TLS_EXPIRING")
+            self.assertEqual(peer_checks[0]["severity"], "failed")
+            self.assertEqual(peer_checks[0]["days_left"], 2)
+            self.assertIn("RENEWED generation=3", maintained_b.stderr)
+            self.assertIn("expires in 2 days", maintained_b.stderr)
+            self.assertEqual(case.node_generations(), {
+                connected_a["node_id"]: 3,
+                connected_b["node_id"]: 3,
+            })
+            self.assertEqual(case.invitation_count(), invites_before)
+            self.assertEqual((work_a / MANIFEST_NAME).read_bytes(), manifest_a_bytes)
+            self.assertEqual((work_b / MANIFEST_NAME).read_bytes(), manifest_b_bytes)
+
+            surface_a = _run_cli_json(node_a, "status", "shared")
+            self.assertEqual(len(surface_a["tasks"]), 1)
+            self.assertEqual(len(surface_a["notifications"]), 1)
+            surface_task_a = surface_a["tasks"][0]
+            self.assertEqual(surface_task_a["task_id"], task_a["task_id"])
+            self.assertEqual(surface_task_a["state"], "completed")
+            self.assertEqual(surface_task_a["result"]["body"], "Findings: A.")
+            self.assertEqual(surface_task_a["worker"], "dot")
+            self.assertEqual(surface_a["notifications"][0]["id"], notice_a["id"])
+            self.assertEqual(surface_a["batch_id"], "shared")
+            remote_a = _run_cli_json(node_a, "remote", "status")
+            self.assertTrue(remote_a["server_confirmed"])
+            self.assertEqual(remote_a["node_id"], connected_a["node_id"])
+            self.assertEqual(remote_a["hub_id"], connected_a["hub_id"])
+            self.assertEqual(remote_a["origin"], case.n_origin)
+
+            async def read_b_surface():
                 async with Client(_stdio_params(node_b), mode="legacy") as client:
-                    status = await client.call_tool("bridge_batch_status", {"batch_id": "shared"})
+                    status = await client.call_tool(
+                        "bridge_batch_status", {"batch_id": "shared"},
+                    )
                     if status.is_error:
                         raise AssertionError(status.content)
                     document = status.structured_content
+                    self.assertEqual(document["batch_id"], "shared")
                     self.assertEqual(len(document["tasks"]), 1)
                     self.assertEqual(len(document["notifications"]), 1)
-                    self.assertEqual(document["tasks"][0]["task_id"], task_b["task_id"])
-                    self.assertEqual(document["tasks"][0]["state"], "completed")
-                    self.assertEqual(document["tasks"][0]["result"]["body"], "Findings: B.")
-                    self.assertEqual(document["tasks"][0]["worker"], "dot")
+                    surface_task_b = document["tasks"][0]
+                    self.assertEqual(surface_task_b["task_id"], task_b["task_id"])
+                    self.assertNotEqual(surface_task_b["task_id"], task_a["task_id"])
+                    self.assertEqual(surface_task_b["state"], "completed")
+                    self.assertEqual(surface_task_b["result"]["body"], "Findings: B.")
+                    self.assertEqual(surface_task_b["worker"], "dot")
                     self.assertEqual(document["notifications"][0]["id"], notice_b["id"])
 
                     replay = await client.call_tool("bridge_batch_send", send_args)
                     if replay.is_error:
                         raise AssertionError(replay.content)
-                    self.assertEqual(replay.structured_content["notification"]["id"],
-                                     notice_b["id"])
+                    self.assertEqual(
+                        replay.structured_content["notification"]["id"], notice_b["id"],
+                    )
 
                     bad_destination = json.loads(json.dumps(send_args))
                     bad_destination["destination"]["node_id"] = "node-not-enrolled"
                     rejected = await client.call_tool("bridge_batch_send", bad_destination)
                     self.assertTrue(rejected.is_error)
 
-                    after = await client.call_tool("bridge_batch_status", {"batch_id": "shared"})
+                    after = await client.call_tool(
+                        "bridge_batch_status", {"batch_id": "shared"},
+                    )
+                    if after.is_error:
+                        raise AssertionError(after.content)
                     self.assertEqual(len(after.structured_content["tasks"]), 1)
                     self.assertEqual(len(after.structured_content["notifications"]), 1)
 
-            asyncio.run(status_replay_and_negative_destination())
+            asyncio.run(read_b_surface())
+
+            replay_a = _run_cli_json(*case.submit_args(node_a, work_a, digest_a))
+            self.assertEqual(replay_a["notification"]["id"], notice_a["id"])
+            self.assertEqual(case.node_generations(), {
+                connected_a["node_id"]: 3,
+                connected_b["node_id"]: 3,
+            })
+            self.assertEqual(case.invitation_count(), invites_before)
 
             rejected_worker = _run_cli_raw(*case.submit_args(
                 node_a, work_a, digest_a, worker="other",
@@ -649,6 +899,10 @@ class StagedCutoverTests(unittest.TestCase):
                 self.assertEqual(final["tasks"][0]["task_id"], expected["task_id"])
                 self.assertEqual(final["tasks"][0]["result"]["body"],
                                  "Findings: A." if node == node_a else "Findings: B.")
+            self.assertEqual(case.node_generations(), {
+                connected_a["node_id"]: 3,
+                connected_b["node_id"]: 3,
+            })
 
 
 class FailedGateTests(unittest.TestCase):
