@@ -798,7 +798,7 @@ class ReleaseApprovalTests(unittest.TestCase):
         export_block, = [block for block in blocks if "export phase1_save=" in block]
         step3_block, = [
             block for block in blocks
-            if '*.timer) systemctl stop "$unit"' in block
+            if "for pass in timer other" in block
         ]
 
         case = Path(tempfile.mkdtemp(dir=self.root, prefix="first-install-"))
@@ -863,6 +863,12 @@ class ReleaseApprovalTests(unittest.TestCase):
             "if [ -e \"$active_file\" ] || [ -e \"$enabled_file\" ]; then known=1; fi\n"
             "case \"$cmd\" in\n"
             "  show)\n"
+            "    case \" $* \" in\n"
+            "      *' -p ActiveState --value '*)\n"
+            "        cat \"$active_file\" 2>/dev/null || printf 'inactive\\n'; exit 0 ;;\n"
+            "      *' -p UnitFileState --value '*)\n"
+            "        cat \"$enabled_file\" 2>/dev/null || printf '\\n'; exit 0 ;;\n"
+            "    esac\n"
             "    if [ \"$known\" = 1 ]; then\n"
             "      active_state=\"$(cat \"$active_file\" 2>/dev/null || true)\"\n"
             "      [ -n \"$active_state\" ] || active_state=inactive\n"
@@ -1206,7 +1212,9 @@ class ReleaseApprovalTests(unittest.TestCase):
                 "sysroot": str(fail_root),
                 "phase1_save": str(fail_save),
                 "render_map": str(fail_render_map),
-                "commissioned_units": "bb-hub.service bb-hub-window.timer bb-unknown.service",
+                "commissioned_units": (
+                    "bb-hub.service bb-hub-window.timer bb-unknown.service bb-unknown.timer"
+                ),
             }
             saved_early = subprocess.run(
                 ["bash", "-c", save_block], env=fail_env, capture_output=True, text=True,
@@ -1477,7 +1485,7 @@ class ReleaseApprovalTests(unittest.TestCase):
                 ["bash", str(cap_stop)], env=cap_env, capture_output=True, text=True,
             )
             self.assertNotEqual(stopped_cap.returncode, 0)
-            self.assertIn("activating", stopped_cap.stderr)
+            self.assertIn("is running; wait", stopped_cap.stderr)
             self.assertEqual(
                 (cap_state / "active" / "bb-capture@hub.service").read_text(
                     encoding="ascii",

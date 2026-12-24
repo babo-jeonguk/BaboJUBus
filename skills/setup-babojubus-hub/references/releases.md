@@ -667,9 +667,10 @@ ordinary [Operator procedure](releases.md#operator-procedure).
    block as `bash file` before any live file is replaced; it refuses without
    `$phase1_save/complete`. Disabling every recorded-enabled unit is what keeps units off
    after a reboot; `units.tsv` holds the original state, which the return block restores.
-   If a capture service is `activating`, wait and run the block again. Keep the external
-   fence closed and the lock held through step 7; returning is allowed only under the
-   rule next to the return block. Reopen routes and clients only as step 8 says.
+   Units that Phase 1 does not have yet are skipped. If a capture service is
+   `activating`, wait and run the block again. Keep the external fence closed and the lock
+   held through step 7; returning is allowed only under the rule next to the return block.
+   Reopen routes and clients only as step 8 says.
 
    ```bash
    set -euo pipefail
@@ -683,56 +684,36 @@ ordinary [Operator procedure](releases.md#operator-procedure).
        systemctl disable "$unit"
      fi
    done < "$phase1_save/units.tsv"
+   for pass in timer other; do
+     while IFS=$'\t' read -r unit old_active old_enabled; do
+       case "$unit" in *.timer) kind=timer ;; *) kind=other ;; esac
+       [ "$kind" = "$pass" ] || continue
+       state="$(systemctl show -p ActiveState --value "$unit")"
+       case "$unit:$state" in
+         *:inactive|*:failed) ;;
+         *:)
+           echo "failed to read state for $unit" >&2
+           exit 1
+           ;;
+         bb-capture@*.service:activating)
+           echo "$unit is running; wait and run again" >&2
+           exit 1
+           ;;
+         *) systemctl stop "$unit" ;;
+       esac
+     done < "$phase1_save/units.tsv"
+   done
    while IFS=$'\t' read -r unit old_active old_enabled; do
-     case "$unit" in
-       *.timer) systemctl stop "$unit" ;;
+     state="$(systemctl show -p ActiveState --value "$unit")"
+     enabled="$(systemctl show -p UnitFileState --value "$unit")"
+     case "$state" in
+       inactive|failed) ;;
+       *) echo "unit $unit is not stopped: $state" >&2; exit 1 ;;
      esac
-   done < "$phase1_save/units.tsv"
-   while IFS=$'\t' read -r unit old_active old_enabled; do
-     case "$unit" in
-       *.timer) continue ;;
-     esac
-     unit_state="$(systemctl is-active "$unit" 2>/dev/null || true)"
-     if [ -z "$unit_state" ]; then
-       echo "failed to read state for $unit" >&2
-       exit 1
-     fi
-     case "$unit_state" in
-       inactive|failed|unknown) ;;
-       activating)
-         case "$unit" in
-           *capture*.service)
-             echo "capture $unit is activating; wait and run again" >&2
-             exit 1
-             ;;
-         esac
-         systemctl stop "$unit"
-         ;;
-       *) systemctl stop "$unit" ;;
-     esac
-   done < "$phase1_save/units.tsv"
-   while IFS=$'\t' read -r unit old_active old_enabled; do
-     unit_enabled="$(systemctl is-enabled "$unit" 2>/dev/null || true)"
-     if [ -z "$unit_enabled" ]; then
-       echo "failed to read enabled state for $unit" >&2
-       exit 1
-     fi
-     if [ "$unit_enabled" = enabled ]; then
+     if [ "$enabled" = enabled ]; then
        echo "unit $unit is still enabled" >&2
        exit 1
      fi
-     unit_state="$(systemctl is-active "$unit" 2>/dev/null || true)"
-     if [ -z "$unit_state" ]; then
-       echo "failed to read state for $unit" >&2
-       exit 1
-     fi
-     case "$unit_state" in
-       inactive|failed|unknown) ;;
-       *)
-         echo "unit $unit is still $unit_state" >&2
-         exit 1
-         ;;
-     esac
    done < "$phase1_save/units.tsv"
    ```
 
@@ -814,10 +795,10 @@ nothing until it is clear. Then:
   continue at step 4, or return.
 - If `/opt/bb/current` exists, check all commissioned units first. If none is enabled,
   step 8 did not start: stop the serving unit if it runs, repeat step 3, then either redo
-  steps 4 to 7 or return under the rule below. Repeat step 4 with a fresh
-  `/opt/bb/.current-first` and `mv -T`, step 5 with the `ln -sfn` links, then steps 6 and
-  7. If any unit is enabled, or its state cannot be read, treat step 8 as started: no
-  return to Phase 1.
+  steps 4 to 7 or return under the rule for the return block. Before repeating step 4,
+  remove a leftover `/opt/bb/.current-first`; its `mv -T` and the `ln -sfn` links of
+  step 5 replace existing links. If any unit is enabled, or its state cannot be read,
+  treat step 8 as started: no return to Phase 1.
 
 On a Dispatcher, the return check after a started `remote maintain` still applies; if it
 is not certain whether it was started, treat it as started.
