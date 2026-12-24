@@ -3,6 +3,7 @@ import concurrent.futures
 import datetime
 import errno
 import getpass
+import hashlib
 import io
 import ipaddress
 import json
@@ -2650,7 +2651,7 @@ class DispatcherRenewalTests(unittest.TestCase):
                 config=remote._bound_config_path(config_path), origin=hub.origin,
                 hub_id=connected["hub_id"], node_id=connected["node_id"],
                 from_generation=1,
-                old_tag=__import__("hashlib").sha256(old_secret.encode()).hexdigest(),
+                old_tag=hashlib.sha256(old_secret.encode()).hexdigest(),
                 candidate=_credential("Q"),
             ),
         )
@@ -2724,7 +2725,7 @@ class DispatcherRenewalTests(unittest.TestCase):
             remote.RenewalIntent(
                 config=remote._bound_config_path(config_path), origin=origin,
                 hub_id="hub_x", node_id="node_x", from_generation=1,
-                old_tag=__import__("hashlib").sha256(old_secret.encode()).hexdigest(),
+                old_tag=hashlib.sha256(old_secret.encode()).hexdigest(),
                 candidate=_credential("C"),
             ),
         )
@@ -2762,6 +2763,423 @@ class DispatcherRenewalTests(unittest.TestCase):
                 self.assertIn("hub rotate node_x --output FILE", message)
                 self.assertEqual(self._read_secret(config_path), old_secret)
                 self.assertIsInstance(self._state(config_path), remote.RenewalIntent)
+
+    def test_ordinary_connect_requires_newer_recorded_generation(self):
+        row_root = self.root / "connect-generation-floor"
+        row_root.mkdir(mode=0o700)
+        cases = (
+            ("ready_lower", "ready", 5, False),
+            ("ready_equal", "ready", 3, False),
+            ("ready_higher", "ready", 2, True),
+            ("intent_lower", "intent", 5, False),
+            ("intent_equal", "intent", 3, False),
+            ("intent_higher", "intent", 1, True),
+        )
+        for name, kind, floor, accepted in cases:
+            with self.subTest(case=name):
+                config_path, credential_path, _, connected = self._connect_managed(
+                    self.hub, row_root, name,
+                )
+                old_secret = self._read_secret(config_path)
+                if kind == "ready":
+                    remote.write_renewal_state(
+                        credential_path,
+                        remote.RenewalReady(
+                            config=remote._bound_config_path(config_path),
+                            origin=self.hub.origin, hub_id=connected["hub_id"],
+                            node_id=connected["node_id"], generation=floor,
+                            expires_at=9_000_000,
+                        ),
+                    )
+                else:
+                    remote.write_renewal_state(
+                        credential_path,
+                        remote.RenewalIntent(
+                            config=remote._bound_config_path(config_path),
+                            origin=self.hub.origin, hub_id=connected["hub_id"],
+                            node_id=connected["node_id"], from_generation=floor,
+                            old_tag=hashlib.sha256(old_secret.encode()).hexdigest(),
+                            candidate=_credential("Q"),
+                        ),
+                    )
+                before = {
+                    path.name: path.read_bytes()
+                    for path in sorted(credential_path.parent.iterdir())
+                    if path.is_file()
+                }
+                invitation = self.hub.nodes().rotate(
+                    connected["node_id"], ttl=60,
+                ).invitation
+                if accepted:
+                    result = remote.connect(
+                        Config.load(config_path), config_path, invitation,
+                    )
+                    self.assertTrue(result["connected"])
+                    state = self._state(config_path)
+                    self.assertIsInstance(state, remote.RenewalReady)
+                    self.assertEqual(state.generation, 3)
+                else:
+                    with self.assertRaises(PublicBridgeError) as caught:
+                        remote.connect(Config.load(config_path), config_path, invitation)
+                    self.assertEqual(caught.exception.code, "REMOTE_RENEWAL_CONFLICT")
+                    self.assertIn(
+                        f"hub rotate {connected['node_id']} --output FILE",
+                        str(caught.exception),
+                    )
+                    after = {
+                        path.name: path.read_bytes()
+                        for path in sorted(credential_path.parent.iterdir())
+                        if path.is_file()
+                    }
+                    self.assertEqual(after, before)
+
+    def test_ca_replacement_never_releases_work(self):
+        from contextlib import contextmanager
+
+        for mode in ("while_lock_held", "between_fingerprint_and_context"):
+            with self.subTest(case=mode):
+                row_root = self.root / f"ca-{mode}"
+                row_root.mkdir(mode=0o700)
+                hub = _LocalTlsHub(row_root / "hub", record_requests=True).start()
+                self.addCleanup(hub.stop)
+                config_path, credential_path, destination, connected = (
+                    self._connect_managed(hub, row_root)
+                )
+                other_ca = (hub.root / "other-ca.crt").read_bytes()
+                hub.requests.clear()
+                if mode == "while_lock_held":
+                    holder_ready = threading.Event()
+                    release_lock = threading.Event()
+                    real_lock = remote._credential_lock
+
+                    def hold_lock():
+                        with real_lock(credential_path):
+                            holder_ready.set()
+                            release_lock.wait(5)
+
+                    holder = threading.Thread(target=hold_lock)
+                    holder.start()
+                    self.assertTrue(holder_ready.wait(5))
+                    waiting = threading.Event()
+
+                    @contextmanager
+                    def observed_lock(target):
+                        waiting.set()
+                        with real_lock(target):
+                            yield
+
+                    result = {}
+
+                    def run_worker():
+                        try:
+                            result["value"] = remote.ensure_remote_identity(
+                                config_path, destination, maintain=True,
+                            )
+                        except BaseException as error:
+                            result["error"] = error
+
+                    with patch.object(remote, "_credential_lock", observed_lock):
+                        worker = threading.Thread(target=run_worker)
+                        worker.start()
+                        self.assertTrue(waiting.wait(5))
+                        hub.ca_cert.write_bytes(other_ca)
+                        os.chmod(hub.ca_cert, 0o600)
+                        release_lock.set()
+                        worker.join(10)
+                    holder.join(10)
+                    self.assertFalse(worker.is_alive())
+                    self.assertFalse(holder.is_alive())
+                    self.assertIn("error", result)
+                    self.assertIsInstance(result["error"], PublicBridgeError)
+                    self.assertEqual(
+                        result["error"].code, "REMOTE_TLS_UNVERIFIED",
+                    )
+                    self.assertEqual(hub.requests, [])
+                else:
+                    before_primary = credential_path.read_bytes()
+                    state_path = credential_path.with_name(
+                        f".{credential_path.name}.renewal",
+                    )
+                    before_state = state_path.read_bytes()
+                    real_tls = remote._tls_context
+                    swapped = {"done": False}
+
+                    def swap_then_context(ca_file):
+                        if not swapped["done"]:
+                            hub.ca_cert.write_bytes(other_ca)
+                            os.chmod(hub.ca_cert, 0o600)
+                            swapped["done"] = True
+                        return real_tls(ca_file)
+
+                    with patch.object(remote, "_tls_context", side_effect=swap_then_context):
+                        with self.assertRaises(PublicBridgeError) as caught:
+                            remote.ensure_remote_identity(
+                                config_path, destination, maintain=True,
+                            )
+                    self.assertEqual(caught.exception.code, "REMOTE_TLS_CONFIG")
+                    self.assertTrue(swapped["done"])
+                    self.assertEqual(hub.requests, [])
+                    self.assertEqual(credential_path.read_bytes(), before_primary)
+                    self.assertEqual(state_path.read_bytes(), before_state)
+
+    def test_first_intent_publication_recovers_after_process_cuts(self):
+        import signal
+
+        script = (
+            "import os, signal, sys\n"
+            "from pathlib import Path\n"
+            "from babojubus.core.config import Config\n"
+            "from babojubus.dispatch import remote\n"
+            "from babojubus.dispatch import _renewal_state\n"
+            "path = Path(sys.argv[1])\n"
+            "mode = sys.argv[2]\n"
+            "def die():\n"
+            "    os.kill(os.getpid(), signal.SIGKILL)\n"
+            "if mode == 'before_publish':\n"
+            "    real_fsync = os.fsync\n"
+            "    calls = {'count': 0}\n"
+            "    def cut_fsync(fd):\n"
+            "        result = real_fsync(fd)\n"
+            "        calls['count'] += 1\n"
+            "        if calls['count'] == 1:\n"
+            "            die()\n"
+            "        return result\n"
+            "    os.fsync = cut_fsync\n"
+            "elif mode == 'after_publish':\n"
+            "    real_link = os.link\n"
+            "    real_replace = os.replace\n"
+            "    def cut_link(src, dst, *args, **kwargs):\n"
+            "        result = real_link(src, dst, *args, **kwargs)\n"
+            "        if str(dst).endswith('.renewal'):\n"
+            "            die()\n"
+            "        return result\n"
+            "    def cut_replace(src, dst, *args, **kwargs):\n"
+            "        result = real_replace(src, dst, *args, **kwargs)\n"
+            "        if str(dst).endswith('.renewal'):\n"
+            "            die()\n"
+            "        return result\n"
+            "    os.link = cut_link\n"
+            "    os.replace = cut_replace\n"
+            "elif mode == 'after_dir_sync':\n"
+            "    real_sync = _renewal_state._sync_directory\n"
+            "    def cut_sync(parent):\n"
+            "        real_sync(parent)\n"
+            "        die()\n"
+            "    _renewal_state._sync_directory = cut_sync\n"
+            "config = Config.load_verified(path)\n"
+            "destination = remote.bound_destination(config, path)\n"
+            "remote.ensure_remote_identity(path, destination, maintain=True)\n"
+        )
+        for mode in ("before_publish", "after_publish", "after_dir_sync"):
+            with self.subTest(case=mode):
+                row_root = self.root / f"journal-{mode}"
+                row_root.mkdir(mode=0o700)
+                hub = _LocalTlsHub(row_root / "hub").start()
+                self.addCleanup(hub.stop)
+                config_path, credential_path, destination, connected = (
+                    self._connect_legacy(hub, row_root)
+                )
+                old_secret = self._read_secret(config_path)
+                sidecar = credential_path.with_name(
+                    f".{credential_path.name}.renewal",
+                )
+                result = subprocess.run(
+                    [sys.executable, "-c", script, str(config_path), mode],
+                    cwd=ROOT, capture_output=True, text=True, timeout=60,
+                )
+                self.assertEqual(result.returncode, -signal.SIGKILL, result.stderr)
+                if mode in ("after_publish", "after_dir_sync"):
+                    self.assertTrue(sidecar.exists())
+                    self.assertEqual(sidecar.lstat().st_nlink, 1)
+                recovered = remote.ensure_remote_identity(
+                    config_path, destination, maintain=True,
+                )
+                self.assertEqual(
+                    (recovered.generation, recovered.lease, recovered.renewed),
+                    (2, "fresh", True),
+                )
+                self.assertEqual(self._whoami_status(hub, old_secret), 401)
+                ready = self._state(config_path)
+                self.assertIsInstance(ready, remote.RenewalReady)
+                self.assertEqual(ready.generation, 2)
+
+    def test_restore_connect_refuses_unreadable_renewal_state(self):
+        row_root = self.root / "restore-unreadable-state"
+        row_root.mkdir(mode=0o700)
+        hub = _LocalTlsHub(row_root / "hub", record_requests=True).start()
+        self.addCleanup(hub.stop)
+
+        def snapshot(directory):
+            result = {}
+            for path in sorted(directory.iterdir()):
+                if path.is_symlink():
+                    result[path.name] = ("link", os.readlink(path))
+                else:
+                    result[path.name] = (
+                        "file", path.read_bytes(), path.stat().st_mode & 0o777,
+                    )
+            return result
+
+        for name in ("wrong_mode", "symlink", "malformed", "foreign"):
+            with self.subTest(case=name):
+                config_path, credential_path, _, connected = self._connect_managed(
+                    hub, row_root, f"bad-{name}",
+                )
+                sidecar = credential_path.with_name(
+                    f".{credential_path.name}.renewal",
+                )
+                if name == "wrong_mode":
+                    os.chmod(sidecar, 0o644)
+                elif name == "symlink":
+                    sidecar.unlink()
+                    sidecar.symlink_to(credential_path)
+                elif name == "malformed":
+                    _write_private(sidecar, "{not-json")
+                else:
+                    _write_private(sidecar, json.dumps({
+                        "v": 1, "state": "ready",
+                        "config": str(config_path) + ".foreign",
+                        "origin": hub.origin, "hub_id": connected["hub_id"],
+                        "node_id": connected["node_id"], "generation": 2,
+                        "expires_at": 9_000_000,
+                    }))
+                before = snapshot(credential_path.parent)
+                hub.requests.clear()
+                with self.assertRaises(PublicBridgeError) as caught:
+                    remote.connect(
+                        Config.load(config_path), config_path,
+                        "inv_restore_unreadable",
+                        restore_node=connected["node_id"],
+                        expect_hub_id=connected["hub_id"],
+                    )
+                self.assertEqual(caught.exception.code, "REMOTE_CREDENTIAL_CONFLICT")
+                self.assertEqual(hub.requests, [])
+                self.assertEqual(snapshot(credential_path.parent), before)
+
+        for name, remove_sidecar in (("missing", True), ("valid", False)):
+            with self.subTest(case=f"success_{name}"):
+                config_path, credential_path, _, connected = self._connect_managed(
+                    hub, row_root, f"good-{name}",
+                )
+                sidecar = credential_path.with_name(
+                    f".{credential_path.name}.renewal",
+                )
+                if remove_sidecar:
+                    sidecar.unlink()
+                invitation = hub.nodes().rotate(
+                    connected["node_id"], ttl=60,
+                ).invitation
+                hub.requests.clear()
+                restored = remote.connect(
+                    Config.load(config_path), config_path, invitation,
+                    restore_node=connected["node_id"],
+                    expect_hub_id=connected["hub_id"],
+                )
+                self.assertTrue(restored["connected"])
+                state = self._state(config_path)
+                self.assertIsInstance(state, remote.RenewalReady)
+                self.assertEqual(state.generation, 3)
+
+    def test_fifo_credential_and_state_fail_closed_without_blocking(self):
+        primary_dir = self.root / "fifo-primary"
+        primary_dir.mkdir(mode=0o700)
+        primary_config = primary_dir / "config.json"
+        _write_config(primary_config, {"mode": "remote", "remote": {
+            "origin": self.hub.origin, "ca_file": str(self.hub.ca_cert),
+            "credential_file": "credential.json",
+        }})
+        os.mkfifo(primary_dir / "credential.json", 0o600)
+        os.chmod(primary_dir / "credential.json", 0o600)
+        status_script = (
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            "from babojubus.core.config import Config\n"
+            "from babojubus.dispatch import remote\n"
+            "path = Path(sys.argv[1])\n"
+            "print(json.dumps(remote.status(Config.load(path), path)))\n"
+        )
+        primary_result = subprocess.run(
+            [sys.executable, "-c", status_script, str(primary_config)],
+            cwd=ROOT, capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(primary_result.returncode, 0, primary_result.stderr)
+        report = json.loads(primary_result.stdout)
+        self.assertEqual(report["local_credential"], "invalid")
+
+        state_dir = self.root / "fifo-state"
+        state_dir.mkdir(mode=0o700)
+        state_config = state_dir / "config.json"
+        _write_config(state_config, {"mode": "remote", "remote": {
+            "origin": self.hub.origin, "ca_file": str(self.hub.ca_cert),
+            "credential_file": "credential.json",
+        }})
+        config = Config.load(state_config)
+        remote._persist_credential(
+            config, state_config, origin=self.hub.origin,
+            hub_id="hub_fifo", node_id="node_fifo",
+            credential=_credential("F"), replacing=False,
+        )
+        state_fifo = state_dir / ".credential.json.renewal"
+        os.mkfifo(state_fifo, 0o600)
+        os.chmod(state_fifo, 0o600)
+        ensure_script = (
+            "import sys\n"
+            "from pathlib import Path\n"
+            "from babojubus.core.config import Config\n"
+            "from babojubus.core.errors import BridgeError\n"
+            "from babojubus.dispatch import remote\n"
+            "path = Path(sys.argv[1])\n"
+            "try:\n"
+            "    config = Config.load_verified(path)\n"
+            "    destination = remote.bound_destination(config, path)\n"
+            "    remote.ensure_remote_identity(path, destination, maintain=False)\n"
+            "except BridgeError as error:\n"
+            "    print(error.code)\n"
+            "    sys.exit(3)\n"
+        )
+        state_result = subprocess.run(
+            [sys.executable, "-c", ensure_script, str(state_config)],
+            cwd=ROOT, capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(state_result.returncode, 3, state_result.stderr)
+        self.assertIn("REMOTE_CREDENTIAL_PROTECTION", state_result.stdout)
+
+    def test_summary_early_failures_redact_config_path(self):
+        missing = self.root / "missing-summary-config-7f3a.json"
+        invalid = self.root / "invalid-summary-config-7f3a.json"
+        _write_private(invalid, "{not-json")
+        standalone = self.root / "standalone-summary-config-7f3a.json"
+        _write_config(standalone, {"mode": "standalone", "workers": {"dot": {}}})
+        for config_path, label, expected_codes in (
+            (missing, "missing", {
+                ("hub", "credential-health"): "CONFIG_INVALID",
+                ("remote", "maintain"): "CONFIG_INVALID",
+                ("remote", "credential-health"): "CONFIG_INVALID",
+            }),
+            (invalid, "invalid", {
+                ("hub", "credential-health"): "CONFIG_INVALID",
+                ("remote", "maintain"): "CONFIG_INVALID",
+                ("remote", "credential-health"): "CONFIG_INVALID",
+            }),
+            (standalone, "wrong_mode", {
+                ("hub", "credential-health"): "HUB_MODE_REQUIRED",
+                ("remote", "maintain"): "REMOTE_MODE_REQUIRED",
+                ("remote", "credential-health"): "REMOTE_MODE_REQUIRED",
+            }),
+        ):
+            for command, expected_code in expected_codes.items():
+                with self.subTest(config=label, command=command):
+                    code, out, err = _invoke_cli(
+                        config_path, *command, "--summary",
+                    )
+                    self.assertEqual(code, 2, err)
+                    self.assertEqual(
+                        json.loads(err),
+                        {"error": {"code": expected_code, "retryable": False}},
+                    )
+                    combined = out + err
+                    self.assertNotIn(str(config_path), combined)
+                    self.assertNotIn(config_path.name, combined)
 
     def _scripted_server(self, respond, *, tls_root: Path | None = None):
         server = ThreadingHTTPServer(("127.0.0.1", 0), _ScriptedLeaseHandler)
@@ -3110,7 +3528,7 @@ class DispatcherRenewalTests(unittest.TestCase):
                 config=remote._bound_config_path(config_path), origin=self.hub.origin,
                 hub_id=self.hub.nodes().hub_id, node_id="node_disconnect",
                 from_generation=2,
-                old_tag=__import__("hashlib").sha256(secret.encode()).hexdigest(),
+                old_tag=hashlib.sha256(secret.encode()).hexdigest(),
                 candidate=_credential("E"),
             ),
         )
@@ -3252,7 +3670,7 @@ class DispatcherRenewalTests(unittest.TestCase):
                             config=remote._bound_config_path(config_path), origin=hub.origin,
                             hub_id=connected["hub_id"], node_id=connected["node_id"],
                             from_generation=2,
-                            old_tag=__import__("hashlib").sha256(old_secret.encode()).hexdigest(),
+                            old_tag=hashlib.sha256(old_secret.encode()).hexdigest(),
                             candidate=_credential("Q"),
                         ),
                     )

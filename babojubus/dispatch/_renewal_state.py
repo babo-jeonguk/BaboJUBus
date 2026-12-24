@@ -119,7 +119,10 @@ def _read_private_bytes(path: Path, *, max_bytes: int) -> bytes | None:
     """Read one private single-link regular file without following symlinks."""
     if os.name != "posix":
         raise _LocalCredentialError("Local credential protection cannot be verified on this platform.")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    flags = (
+        os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     try:
         descriptor = os.open(path, flags)
     except FileNotFoundError:
@@ -439,18 +442,14 @@ def write_renewal_state(target: Path, state: RenewalReady | RenewalIntent) -> No
     try:
         path.lstat()
     except FileNotFoundError:
-        replacing = False
+        pass
     except OSError:
         raise _LocalCredentialError("Local renewal state is inaccessible.") from None
     else:
         _private_file(path)
-        replacing = True
-    _write_credential_file(path, payload, replacing=replacing)
+    _write_credential_file(path, payload, replacing=True)
 
 
 def remove_renewal_state(target: Path) -> bool:
-    try:
-        path = _renewal_state_path(target)
-    except FileNotFoundError:
-        return False
+    path = _renewal_state_path(target)
     return _remove_private_file(path)

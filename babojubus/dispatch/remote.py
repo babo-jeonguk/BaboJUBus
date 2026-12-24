@@ -186,6 +186,18 @@ def _tls_context(ca_file: str | None) -> ssl.SSLContext:
     return context
 
 
+def _checked_tls_context(config: Config) -> tuple[ssl.SSLContext, tuple[int, int, int, int] | None]:
+    remote = _require_remote(config)
+    fingerprint = _ca_fingerprint(config)
+    context = _tls_context(remote.ca_file)
+    if _ca_fingerprint(config) != fingerprint:
+        raise PublicBridgeError(
+            "REMOTE_TLS_CONFIG",
+            "Configured Hub CA trust changed during the identity check; no work was sent.",
+        )
+    return context, fingerprint
+
+
 def _is_tls_failure(error: BaseException) -> bool:
     seen: set[int] = set()
     current: BaseException | None = error
@@ -965,10 +977,9 @@ def ensure_remote_identity(
     destination, primary = _bound_credential(
         config, path, expected=expected_destination, pinned=False,
     )
-    context = _tls_context(remote.ca_file)
-    fingerprint = _ca_fingerprint(config)
     try:
         if not maintain:
+            context, _fingerprint = _checked_tls_context(config)
             state = read_renewal_state(
                 target, config=_bound_config_path(path), origin=remote.origin,
             )
@@ -998,6 +1009,7 @@ def ensure_remote_identity(
             )
             if state is not None:
                 _validate_state_binding(state, primary, config, path)
+            context, fingerprint = _checked_tls_context(config)
             with httpx.Client(
                 verify=context, follow_redirects=False, trust_env=False, timeout=_NODE_TIMEOUT,
             ) as client:
@@ -1358,18 +1370,15 @@ def _preflight_connect(
                 "refusing to overwrite it and no invitation was redeemed.",
             )
     replacing = existing is not None
-    state = None
     try:
         state = read_renewal_state(
             target, config=_bound_config_path(config_path), origin=remote.origin,
         ) if target.parent.exists() else None
     except _LocalCredentialError:
-        if restore_node is None:
-            raise PublicBridgeError(
-                "REMOTE_CREDENTIAL_CONFLICT",
-                "Existing local renewal state is invalid; refusing to overwrite it and no invitation was redeemed.",
-            ) from None
-        state = None
+        raise PublicBridgeError(
+            "REMOTE_CREDENTIAL_CONFLICT",
+            "Existing local renewal state is invalid; refusing to overwrite it and no invitation was redeemed.",
+        ) from None
     if restore_node is not None:
         if existing is not None and (
             existing.hub_id != expect_hub_id or existing.node_id != restore_node
@@ -1431,13 +1440,13 @@ def connect(
             "REMOTE_CREDENTIAL_PROTECTION",
             "Local credential protection cannot be assured; no invitation was redeemed.",
         ) from None
-    context = _tls_context(remote.ca_file)
     try:
         with _credential_lock(target):
             replacing, existing, stored_state = _preflight_connect(
                 config, config_path, target,
                 restore_node=restore_node, expect_hub_id=expect_hub_id,
             )
+            context, _fingerprint = _checked_tls_context(config)
             try:
                 with httpx.Client(
                     verify=context, follow_redirects=False, trust_env=False,
@@ -1514,6 +1523,20 @@ def connect(
                         "this Hub cannot confirm the managed lease of this node",
                     ),
                 )
+            if restore_node is None and isinstance(stored_state, (RenewalReady, RenewalIntent)):
+                floor = (
+                    stored_state.generation if isinstance(stored_state, RenewalReady)
+                    else stored_state.from_generation
+                )
+                if lease is not None and lease.generation <= floor:
+                    raise PublicBridgeError(
+                        "REMOTE_RENEWAL_CONFLICT",
+                        _replacement_refused_message(
+                            enrollment.node_id,
+                            "this Hub returned a node credential generation that does not advance "
+                            "the recorded state",
+                        ),
+                    )
             try:
                 _persist_credential(
                     config, config_path, origin=origin, hub_id=enrollment.hub_id,

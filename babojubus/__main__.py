@@ -595,7 +595,7 @@ def main():
             status = dispatcher.batch_status(args.batch_id, wait=args.wait)
             print(json.dumps(status, ensure_ascii=False, indent=2))
     except (OSError, ValueError, sqlite3.Error, subprocess.TimeoutExpired) as error:
-        if args.json_errors:
+        if args.json_errors or getattr(args, "summary", False):
             if isinstance(error, BridgeError):
                 code = error.code
             elif isinstance(error, sqlite3.Error):
