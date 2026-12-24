@@ -13,7 +13,7 @@ base components, not release files.
 
 ## Operator order
 
-1. An independent custodian approves and signs the exact release ([Independent approval](releases.md#independent-approval), [Release contents and grammar](releases.md#release-contents-and-grammar), [Prepare and sign the release](releases.md#prepare-and-sign-the-release)).
+1. The disposable builder prepares the unsigned candidate and prints its manifest digest. An independent custodian verifies and signs the exact release on a separate offline signing system ([Independent approval](releases.md#independent-approval), [Release contents and grammar](releases.md#release-contents-and-grammar), [Prepare and sign the release](releases.md#prepare-and-sign-the-release)).
 2. The host administrator bootstraps the trusted verifier, switch program, signer policy, runtime paths, hold drop-ins, host profile and approval ([Host bootstrap](releases.md#host-bootstrap)).
 3. The host administrator verifies the candidate, installs it offline, renders only approved host files and writes the render map and receipt ([Verify the candidate](releases.md#verify-the-candidate), [Offline install into the final directory](releases.md#offline-install-into-the-final-directory), [Render map and receipt](releases.md#render-map-and-receipt)).
 4. The operator switches, tests, commits, rejects or rolls back with external fences closed ([Operator procedure](releases.md#operator-procedure)).
@@ -92,9 +92,12 @@ unique, and exactly `<64-lowercase-hex><two ASCII spaces><path><LF>`.
 
 ## Prepare and sign the release
 
-In the disposable builder, with the reviewed source at `$source_tree`, the trusted build
-interpreter at `$builder_python`, the isolated target wheel cache at `$wheelhouse`, and a
-fresh release directory at `$stage`:
+### Builder: prepare the unsigned candidate
+
+Work only in the disposable, isolated builder. The builder never receives the approval
+key, private signing key or a signing agent. Set the reviewed source at `$source_tree`,
+the trusted build interpreter at `$builder_python`, the isolated target wheel cache at
+`$wheelhouse`, and a fresh release directory at `$stage`.
 
 1. Build the project wheel from the exact reviewed source with pinned build tools and no
    dependency resolution:
@@ -106,12 +109,14 @@ fresh release directory at `$stage`:
 2. Copy only the locked third-party wheels for the exact target, with the complete
    transitive closure, into `$stage/wheels/`. Do not include source distributions.
 3. Set the approved values in these shell variables: `release_id`, `sequence`,
-   `source_commit`, `role`, `target`, `offline_approval_key`. Run the inventory block
-   from the reviewed source tree. It writes `RELEASE.txt`, derives `requirements.txt`
-   from the selected wheels, copies the exact role kit, writes the bytewise-sorted
-   `SHA256SUMS`, prints the manifest digest, and signs that file in place.
+   `source_commit`, `role`, `target`. Run the inventory block from the reviewed source
+   tree. It needs Bash. It writes `RELEASE.txt`, derives `requirements.txt` from the
+   selected wheels, copies the exact role kit, writes the bytewise-sorted `SHA256SUMS`,
+   and prints the manifest digest. It does not sign, and a failed command produces no
+   digest.
 
-```sh
+```bash
+set -euo pipefail
 install -d -m 0700 "$stage/wheels" "$stage/kit"
 cat > "$stage/RELEASE.txt" <<EOF
 product: babojubus
@@ -202,17 +207,45 @@ done
     printf '%s\0' RELEASE.txt requirements.txt
     find wheels kit -type f -print0
   } | LC_ALL=C sort -z | while IFS= read -r -d '' rel; do
-    printf '%s  %s\n' "$(sha256sum "$rel" | cut -d' ' -f1)" "$rel"
+    digest="$(sha256sum "$rel")"
+    digest="${digest%% *}"
+    printf '%s  %s\n' "$digest" "$rel"
   done > SHA256SUMS
   sha256sum SHA256SUMS | cut -d' ' -f1
-  ssh-keygen -Y sign -f "$offline_approval_key" -n babojubus-release-v1 SHA256SUMS
 )
 ```
 
-4. Send the completed directory, the printed manifest digest, `release_id`, `sequence`,
-   `target`, `role`, and `compatibility_epoch` over a separate authenticated channel
-   independent of the repository. The digest is the SHA-256 of the exact `SHA256SUMS`
-   bytes.
+4. Transfer the completed unsigned directory and the printed manifest digest,
+   `release_id`, `sequence`, `target`, `role`, and `compatibility_epoch` to the
+   independent custodian over a separate authenticated channel independent of the
+   repository. The manifest digest is the SHA-256 of the exact `SHA256SUMS` bytes.
+
+### Custodian: verify and sign on the offline signing system
+
+Receive the candidate directory on the separate offline signing system, not in the
+build environment. Set `$candidate` to the received directory and
+`$offline_approval_key` to the offline approval key. First recompute the digest of
+`SHA256SUMS` and check every listed hash. Then review the source commit, target, role and
+values against the independent approval. Compare the recomputed digest with the digest
+received over the separate authenticated channel and stop on any difference before
+signing.
+
+```bash
+set -euo pipefail
+cd "$candidate"
+manifest_digest="$(sha256sum SHA256SUMS | cut -d' ' -f1)"
+printf '%s\n' "$manifest_digest"
+sha256sum --strict --check SHA256SUMS
+```
+
+After reviewing the source commit, values and checked output, sign `SHA256SUMS` on this
+offline signing system only:
+
+```bash
+set -euo pipefail
+cd "$candidate"
+ssh-keygen -Y sign -f "$offline_approval_key" -n babojubus-release-v1 SHA256SUMS
+```
 
 ## Signing and delivery
 
@@ -274,6 +307,26 @@ target as untrusted files, verify it locally, then read the installed verified g
 `bundle/kit/skills/setup-babojubus-hub/references/releases.md`. Use the stable launcher;
 do not require a checkout, a network dependency install or an installer copied from the
 candidate.
+
+### Stable launchers and helpers
+
+Keep the stable entry points outside release directories as root-owned links into the
+active release. Create them once for the baseline and keep them across switches. On a host
+with managed releases, do not replace them with copies. The archive and window helpers
+follow `/opt/bb/current`, so a switch changes them with the release.
+
+```sh
+install -d -m 0755 -o root -g root /opt/bb/bin /usr/local/libexec/bb
+ln -sfn /opt/bb/current/venv/bin/babojubus /opt/bb/bin/babojubus
+ln -sfn /opt/bb/current/bundle/kit/skills/setup-babojubus-hub/assets/phase1/archive.py /usr/local/libexec/bb/archive.py
+ln -sfn /opt/bb/current/bundle/kit/skills/setup-babojubus-hub/assets/phase1/window /usr/local/libexec/bb/window
+```
+
+The `/usr/local/libexec/bb/window` link is for the Hub role only; omit it on a Dispatcher
+host. The mirror host has no release switch and keeps its own reviewed `archive.py` copy.
+Verify each link resolves to the active release before starting services. The Hub kit
+`window` helper must be mode `0755` before its receipt is computed, as shown under
+[Offline install into the final directory](releases.md#offline-install-into-the-final-directory).
 
 ### Runtime paths and hold drop-ins
 
@@ -376,18 +429,26 @@ release="/opt/bb/releases/<sequence>-<digest>"
 chown -hR root:root "$release"
 find "$release" -type d -exec chmod 0755 {} +
 find "$release" -type f -exec chmod go-w,a+rX {} +
+if [ -f "$release/bundle/kit/skills/setup-babojubus-hub/assets/phase1/window" ]; then
+  chmod 0755 "$release/bundle/kit/skills/setup-babojubus-hub/assets/phase1/window"
+fi
 ```
+
+`a+rX` does not add execute permission to a file that had none. Set the Hub's `window`
+helper to mode `0755` before computing the receipt, as above.
 
 Keep the receipt itself mode `0600`. The installed release is not yet active.
 
 Do not copy from the mutable original transfer directory; use the verified stage. Do not
 place rendered host-specific config, keys, credentials or local policy in the release
 bundle. Stable launchers live outside the release: `/opt/bb/bin/babojubus` resolves
-through `/opt/bb/current/venv/bin/babojubus`, and `/usr/local/libexec/bb/archive.py` plus
-`window` resolve to their files under the active release bundle. Regular installed units,
-drop-ins and templates are rendered for this host with reviewed substitutions and
-recorded digests; they are not replaced by a symlink to the signed template. Unchanged
-rendered files must verify unchanged, and a partial, drifted or mixed install must halt.
+through `/opt/bb/current/venv/bin/babojubus`; `/usr/local/libexec/bb/archive.py`, and
+`/usr/local/libexec/bb/window` on the Hub, resolve through the active release kit using
+the exact commands under [Stable launchers and helpers](releases.md#stable-launchers-and-helpers).
+Regular installed units, drop-ins and templates are rendered for this host with reviewed
+substitutions and recorded digests; they are not replaced by a symlink to the signed
+template. Unchanged rendered files must verify unchanged, and a partial, drifted or mixed
+install must halt.
 
 ## Render map and receipt
 
@@ -395,15 +456,19 @@ After offline install, write the root-owned render map for this release.
 `/etc/bb/release/renders/<id>.json` is a strict array of objects with exact keys
 `source`, `source_sha256`, `dest`, `rendered_sha256`, `mode`. Source is a kit-relative path
 in that release. Destinations are fixed commissioned host paths. `mode` is `0644`. The map
-lists one row per fixed destination and cannot be supplied by the bundle. Render changed
-host files only while held, using reviewed substitutions. Do not rewrite unchanged files.
-Do not accept a partial or drifted file.
+lists one row per fixed destination, including every installed unit and every installed
+drop-in of each commissioned unit. Any other drop-in under a commissioned unit is refused.
+The map cannot be supplied by the bundle. Render changed host files only while held, using
+reviewed substitutions. Do not rewrite unchanged files. Do not accept a partial or drifted
+file.
 
 `/opt/bb/releases/<id>/receipt.json` records the installed tree and render map. Set
-`role` and `target` from the approved host profile before this block. It sets
-`release_name` and `release`, prints the tree digest, and writes the mode `0600` receipt:
+`role` and `target` from the approved host profile before this block. It needs Bash. It
+sets `release_name` and `release`, prints the tree digest, and writes the mode `0600`
+receipt. A failed command produces no digest or receipt.
 
-```sh
+```bash
+set -euo pipefail
 release_name="<sequence>-<digest>"
 release="${release:-/opt/bb/releases/$release_name}"
 tree_sha256=$(
@@ -437,6 +502,101 @@ The receipt has exact keys `v`, `id`, `role`, `target`, `epoch`, `renders_sha256
 `tree_sha256`. The tree listing is bytewise path-sorted over `bundle/` and `venv/`, one
 line per regular file or symbolic link.
 
+## First managed installation
+
+A host with no active `lease-v1` release cannot run `bb-release-switch begin`: `begin`
+requires an already active `lease-v1` `FROM`. Use this section once, before the host's
+first managed exchange, to activate the baseline release. After the first managed
+exchange, this section and a Phase 1 installation are never an accepted fallback; use the
+ordinary [Operator procedure](releases.md#operator-procedure).
+
+1. **Approve, verify and install two releases.** Independently approve and verify two
+   compatible `lease-v1` releases for this host role: the baseline `BASELINE_ID` and a
+   compatible successor or approved fallback `FALLBACK_ID`. Verify and install both
+   offline, and build render maps and receipts for both. Do not change the running Phase 1
+   launcher, helpers, units or drop-ins yet.
+2. **Close the fence and stop.** Keep the existing Phase 1 installation and its recorded
+   files unchanged. Close external N/W ingress and egress, outbound delivery, client
+   launches and established tunnels through reboot. Stop the serving unit and timers.
+   Confirm the operation lock is free and the Phase 1 `owned` and `fence` markers are
+   clear.
+3. **Save the Phase 1 installation.** Save the Phase 1 launcher, helpers, units,
+   drop-ins and their modes in a root-only directory. Set `phase1_save` to a root-only
+   directory such as `/etc/bb/release/phase1-save` and copy the present files with their
+   paths preserved:
+
+   ```sh
+   phase1_save=/etc/bb/release/phase1-save
+   install -d -m 0700 -o root -g root "$phase1_save"
+   for path in /opt/bb/bin/babojubus /usr/local/libexec/bb/archive.py /usr/local/libexec/bb/window; do
+     if [ -e "$path" ] || [ -L "$path" ]; then
+       cp -a --parents -- "$path" "$phase1_save/"
+     fi
+   done
+   cp -a --parents -- /etc/systemd/system/bb-* "$phase1_save/"
+   ```
+
+4. **Create `/opt/bb/current`.** Create it as a root-owned symlink to the baseline release
+   directory and sync its parent:
+
+   ```sh
+   ln -s -- "releases/<baseline-id>" /opt/bb/.current-first
+   mv -T -- /opt/bb/.current-first /opt/bb/current
+   sync -f /opt/bb
+   ```
+
+5. **Create the stable links.** Create the launcher and helper links from
+   [Stable launchers and helpers](releases.md#stable-launchers-and-helpers) now that
+   `/opt/bb/current` exists.
+6. **Install host state.** Install only the baseline's rendered units and files listed in
+   its render map, including every drop-in of every commissioned unit and the root-managed
+   hold drop-ins. Write `/etc/bb/release/host.json` and
+   `/var/lib/bb-release/high-water` as root-owned `0600`:
+   `{"v":1,"role":"<role>","max":"<baseline-id>"}`. Do not create `hold` or `transition`;
+   no `approval.json` is used until a later switch between releases.
+7. **Load and check.** Run `systemctl daemon-reload`, start the serving unit and the
+   approved timers, and run the role check. On the Hub, `hub status` must report
+   `ready: true` with the expected origin and Hub ID. On the Dispatcher, `remote status`
+   must report `server_confirmed: true` with the expected N, Hub ID and node ID. Confirm
+   the stable launcher and helper links resolve to the baseline.
+8. **First exchange and reopen.** Reopen the approved routes. On a Dispatcher, run
+   `remote maintain` on the Dispatcher and confirm `remote credential-health` on the
+   Dispatcher shows a managed lease instead of `NODE_LEGACY` and the generation advanced
+   once. On the Hub, let the first eligible node exchange complete and check the Hub with
+   `hub credential-health` on the Hub. A Dispatcher must not use `bb-release-switch begin`
+   until its first managed exchange has finished, because its probe refuses
+   `NODE_LEGACY`. The Hub probe requires only `ready: true`, so the Hub may use `begin`
+   after this check while node exchanges finish later in the migration order.
+
+If installation or the role check fails before any managed exchange, stop and fence the
+baseline, remove the baseline state, restore the saved Phase 1 files, and reopen only the
+Phase 1 path. With `$phase1_save` still set, remove `/opt/bb/current`, the stable links
+(`/opt/bb/bin/babojubus`, `/usr/local/libexec/bb/archive.py`,
+`/usr/local/libexec/bb/window`), every installed hold drop-in
+`10-bb-release-hold.conf`, and `/var/lib/bb-release/high-water`; remove any baseline unit
+or other drop-in not present in `$phase1_save`; then restore the launcher, helpers, units
+and drop-ins from `$phase1_save` with their modes:
+
+```sh
+rm -f /opt/bb/current /opt/bb/bin/babojubus /usr/local/libexec/bb/archive.py /usr/local/libexec/bb/window
+rm -f /var/lib/bb-release/high-water
+find /etc/systemd/system -maxdepth 2 -name 10-bb-release-hold.conf -delete
+install -d -m 0755 -o root -g root /opt/bb/bin /usr/local/libexec/bb
+for path in /opt/bb/bin/babojubus /usr/local/libexec/bb/archive.py /usr/local/libexec/bb/window; do
+  if [ -e "$phase1_save$path" ] || [ -L "$phase1_save$path" ]; then
+    cp -a -- "$phase1_save$path" "$path"
+  fi
+done
+cp -a -- "$phase1_save/etc/systemd/system/." /etc/systemd/system/
+systemctl daemon-reload
+```
+
+Start only the restored Phase 1 service and timers, verify the Phase 1 role check, and
+reopen only the Phase 1 path. This return is allowed only before the first managed
+exchange. Once any managed exchange has happened, a Phase 1 build is never an accepted
+fallback. Then the ordinary `begin` procedure applies to later switches with the approved
+releases.
+
 ## Operator procedure
 
 ### Switch state and phases
@@ -462,7 +622,7 @@ state in queue backups. Marker contents have no secrets:
 | Hold without transition | `hold`; crash before the transition record | Run `bb-release-switch resume hub|dispatcher`; it reconstructs preparing from the hold and actual `FROM`. |
 | `preparing` | Hold, transition selected `to` or `from` | The program stops timers then the serving unit, raises high-water to attempted `TO`, updates `/opt/bb/current`, reloads units and advances to `switched`. Exit `6` means a rendered host file is missing or changed: review, render only approved paths, sync files and parents, then `resume`. An interrupted preparing may observe `FROM` or `TO` (reverting: observed `TO` or selected `FROM`); complete only the recorded selection under the fence, resync before advancing, and stop on a third pointer, wrong type or mismatched digest. |
 | `switched` | Pointer points to selected release and rendered files verify | `resume` marks `testing`. |
-| `testing` | Probe permit created and serving unit started | The fixed role probe must pass. Exit `6` means waiting for operator commit or external verification. After checks run `commit` or `reject`. |
+| `testing` | Probe permit created and serving unit started | The fixed role probe must pass. Exit `6` means waiting for operator commit or external verification. Re-entry stops and restarts the serving unit on purpose before repeating the probe. After checks run `commit` or `reject`. |
 | `committed` | Commit recorded; probe removed and cleanup may remain after a crash | Re-entry through `resume` or `commit` re-applies recorded desired state and removes `hold` then `transition`; never infer new approval from a committed-only record. |
 
 Before the first switch, verify both independently approved `lease-v1` builds, receipts,
@@ -472,6 +632,22 @@ predecessor as a fallback once managed operation is armed; once managed operatio
 switch, rollback and reject refuse a Phase 1 predecessor on either role even if no local
 ready file exists. If no compatible approved fallback exists, defer rollout. Never remove
 config keys or credentials to pass a gate.
+
+The switch runs the installed verifier with the current signer policy and revocation list
+before creating the hold, at every continuation and before commit:
+
+```sh
+/usr/local/sbin/bb-release-verify --recheck /opt/bb/releases/<selected-id>/bundle --expected-manifest <64-lowercase-hex>
+```
+
+A revoked or otherwise untrusted signer keeps the transaction held and refuses selection
+or commit. Old eligibility does not authorize activation. If a release is re-signed with
+a new key, its `SHA256SUMS.sig` changes inside the bundle; write the receipt again as
+described under [Signer rotation and loss](releases.md#signer-rotation-and-loss).
+
+On a Dispatcher, the switch probe accepts only a confirmed managed lease with generation
+and expiry. It refuses an unmanaged (`NODE_LEGACY`) credential. Finish the first managed
+exchange with `remote maintain` before switching between releases.
 
 Outside the program, before any switch, fence ingress and egress including ordinary N/W
 routes, outbound deliveries and non-probe CLI/MCP launches through reboot; stop clients
@@ -529,15 +705,17 @@ drop-ins and independent Phase 1 fences in place; never clear Phase 1 markers.
    mark. A Phase 1 or unapproved predecessor is refused; no archived state is restored.
 
 5. **Interruption:** After any crash or reboot, keep external fences and clients closed
-   and run `bb-release-switch resume hub|dispatcher`. Hold, transition, probe and
-   high-water files are durable; never delete or edit them, `/opt/bb/current`, units or
+   and run `bb-release-switch resume hub|dispatcher`. Hold, transition and high-water
+   files are durable; the probe permit under `/run/bb-release/probe` is volatile and
+   disappears on reboot. Never delete or edit state files, `/opt/bb/current`, units or
    hold drop-ins by hand. Resume reconstructs preparing from hold and the actual `FROM`
-   when transition is missing, completes only the recorded selection, and never starts a
-   unit twice. A committed transition left after a crash only reapplies its recorded
-   restoration and cleanup after validating current, floor and approval. Continue with
-   `reject` or `commit` as the held state requires; an inconsistent state is refused with
-   exit `3` while remaining fenced. An exact already-active request with no open
-   transition is a checked no-op; an interrupted request must use `resume`.
+   when transition is missing, and completes only the recorded selection. Resume in
+   `testing` stops and restarts the serving unit on purpose before repeating the probe. A
+   committed transition left after a crash only reapplies its recorded restoration and
+   cleanup after validating current, floor and approval. Continue with `reject` or
+   `commit` as the held state requires; an inconsistent state is refused with exit `3`
+   while remaining fenced. An exact already-active request with no open transition is a
+   checked no-op; an interrupted request must use `resume`.
 
 ### Exit codes and refusal
 
@@ -563,7 +741,7 @@ file copied from the repository or a candidate release.
 | Situation | Required response |
 | --- | --- |
 | Planned rotation | Provision the new approved public key with an explicit authorized overlap, then retire the old key after the window. |
-| Compromise or loss | Freeze activations; remove or revoke the old key in independently approved root policy or KRL; independently reapprove the known-good predecessor and any new target on the new key if needed. |
+| Compromise or loss | Freeze activations; remove or revoke the old key in independently approved root policy or KRL; independently reapprove the known-good predecessor and any new target on the new key if needed. Re-signing changes `bundle/SHA256SUMS.sig` and the installed tree; after confirming no other bundle file changed, write `receipt.json` again with the Render map and receipt block before any further verification or switch recheck. |
 | Lost key with an installed release | The installed release is not automatically newly approved by the loss. Treat continuation versus isolation as a separate incident decision and do not ignore verification. |
 | Replay or rollback attempt | Require a strictly increasing approved sequence for ordinary adoption. Only explicit approval tied to exact from/to digests, role, target and compatibility epoch permits rollback; never lower high-water or trust an old signature alone. |
 

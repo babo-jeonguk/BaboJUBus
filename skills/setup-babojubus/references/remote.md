@@ -98,11 +98,20 @@ Report the node ID, Hub ID, origin, fixed warning code, generation and whether t
 
 ### Dispatcher timer
 
-The managed Dispatcher installs daily `bb-expiry@dispatcher.timer`. Render it from the verified operations kit `assets/phase1/expiry@.service` and `expiry@.timer`.
+The managed Dispatcher installs daily `bb-expiry@dispatcher.timer`. Render the role copies from the verified operations kit templates `assets/phase1/expiry@.service` and `expiry@.timer`.
 
 - It runs `remote maintain --summary` as the enrolled Dispatcher user and group.
 - Its sandbox uses `ProtectHome=read-only` and puts only the credential directory in `ReadWritePaths`. If enrolled paths need another writable path, test the effective sandbox or do not enable the timer.
 - The timer is daily, persistent across missed runs and randomized within 30 minutes. A reboot or outage catch-up runs maintenance again.
+- Install the rendered files, reload systemd and enable the timer:
+
+```sh
+install -o root -g root -m 0644 <rendered-expiry-service> /etc/systemd/system/bb-expiry@.service
+install -o root -g root -m 0644 <rendered-expiry-timer> /etc/systemd/system/bb-expiry@.timer
+systemctl daemon-reload
+systemctl enable --now bb-expiry@dispatcher.timer
+```
+
 - Verify it is enabled and inspect its unit status and journal:
 
 ```sh
@@ -116,7 +125,7 @@ journalctl -u bb-expiry@dispatcher.service
 
 ## Restricted tunnel
 
-For a restricted deployment the Hub operator uses the `setup-babojubus-hub` skill (install with `npx skills add babo-jeonguk/BaboJUBus --skill setup-babojubus-hub`) to give this node one nonlogin server account, one dedicated Dispatcher key and a rendered client config and service from that skill's `tunnel.ssh_config` and `tunnel.service`. Run the service so SSH establishes and maintains the path without a Dispatcher process, terminal, agent or input:
+On a managed (unattended) host, the Hub operator provisions the node's tunnel from the verified operations kit supplied with the approved release, using its rendered `tunnel.ssh_config` and `tunnel.service`. Do not use `npx skills add`, a repository checkout or an unverified skill copy on a managed host. On an unmanaged local or development install only, the operator uses the `setup-babojubus-hub` skill (install with `npx skills add babo-jeonguk/BaboJUBus --skill setup-babojubus-hub`) to give this node one nonlogin server account, one dedicated Dispatcher key and a rendered client config and service from that skill's `tunnel.ssh_config` and `tunnel.service`. Run the service so SSH establishes and maintains the path without a Dispatcher process, terminal, agent or input:
 
 ```sh
 ssh -F /etc/bb/tunnel/ssh_config -NT bb-node-path
@@ -141,7 +150,7 @@ Pin the SSH server host key from an independent administrator channel, not trust
 bb-hub-transport ssh-ed25519 <trusted-host-public-key>
 ```
 
-Keep the config's `HostKeyAlias bb-hub-transport`, `HostKeyAlgorithms ssh-ed25519`, `StrictHostKeyChecking yes`, `GlobalKnownHostsFile /dev/null` and `UpdateHostKeys no`. A changed host key stops the tunnel before any work is sent; obtain a replacement key through the independent channel and update the pin only with operator approval. On a Dispatcher with scheduled backups, the tunnel pin in `/etc/bb/tunnel/known_hosts` and the captured `known_hosts_file` may be different files; change pins and other captured settings (config, profiles and public CA) only through the change procedure in the installed `setup-babojubus-hub` skill's `references/recovery.md` section "Change captured Dispatcher files" (install with `npx skills add babo-jeonguk/BaboJUBus --skill setup-babojubus-hub`).
+Keep the config's `HostKeyAlias bb-hub-transport`, `HostKeyAlgorithms ssh-ed25519`, `StrictHostKeyChecking yes`, `GlobalKnownHostsFile /dev/null` and `UpdateHostKeys no`. A changed host key stops the tunnel before any work is sent; obtain a replacement key through the independent channel and update the pin only with operator approval. On a Dispatcher with scheduled backups, the tunnel pin in `/etc/bb/tunnel/known_hosts` and the captured `known_hosts_file` may be different files. On a managed host, change pins and other captured settings (config, profiles and public CA) only through the captured-file change procedure supplied by the Hub operator from the verified operations kit; the Dispatcher kit does not contain `references/recovery.md`, so ask the Hub operator to perform and supply that procedure. On an unmanaged local install only, it is in the installed `setup-babojubus-hub` skill's `references/recovery.md` section "Change captured Dispatcher files" (install with `npx skills add babo-jeonguk/BaboJUBus --skill setup-babojubus-hub`).
 
 TLS verification is separate: `remote.origin` must match the Hub's enrolled origin, `remote.ca_file` names the verified trust anchor when a private CA is used, and the Hub certificate name and chain must verify. A changed server key or a certificate outside the trust anchor fails TLS before HTTP work reaches the Hub. Routine renewal of a valid same-name certificate under that trust anchor is not an identity change. Do not bypass either check or point the client at public ingress; require `remote status` to report `server_confirmed: true` with the recorded IDs after any transport change, and confirm current managed state with `remote credential-health`.
 

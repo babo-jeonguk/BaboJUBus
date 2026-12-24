@@ -53,6 +53,7 @@ Once managed operation begins, a Phase 1 build is never an accepted fallback on 
 
 **Actions**
 - Root-install the reviewed pinned launcher, new service and config paths with the [hardened deployment profile](deploy.md#hardened-deployment-profile), the staged proxy, the same canonical origin, new bounded tunnel and transfer accounts, separate backup recipients, restore station and read-only export. Kit and unit copies come only from an independently verified release kit (see [releases](releases.md)), never from an arbitrary checkout.
+- Prepare the managed bootstrap from [First managed installation](releases.md#first-managed-installation): approve and verify two compatible `lease-v1` releases, install both, create their render maps and receipts, stable links, rendered units, drop-ins, `host.json` and baseline `high-water` while keeping the Phase 1 installation unchanged under external fence.
 - Use synthetic work against a disposable instance. Check that restricted identities cannot read administrator or each other's files and have no sudo, agent socket or write tokens. Ensure no two active senders share one queue.
 - If needed, allow only the identified migration operator to use the legacy path before replacing it. Do not disable independent administrator rescue.
 
@@ -68,6 +69,7 @@ Once managed operation begins, a Phase 1 build is never an accepted fallback on 
 
 **Actions**
 - Preserve the protected original: matching database and sidecars, config, key and bind state, and compare the stage with the original. Never reset or initialize existing state.
+- Activate the baseline Hub with [First managed installation](releases.md#first-managed-installation): external fences closed, stable launcher and helper links, rendered units and drop-ins, `host.json`, `high-water` set to the baseline ID, role check, then reopen. Keep the original Phase 1 installation under fence as the fallback until the first managed exchange completes.
 - Put one Hub under `bb-hub` with the correct files and live key. Start one sender only after reconciliation.
 - Keep N and W pinned independently: node Host, node identity and destination, and restore `--expected-origin` use N; OAuth audience, discovery, front certificate and public ingress use W. Do not rewrite either authority. Keep one loopback backend and use the [deploy verification](deploy.md#what-to-verify).
 
@@ -75,7 +77,7 @@ Once managed operation begins, a Phase 1 build is never an accepted fallback on 
 
 **Failure.** Stop the new writer and fence both routes. Record the failing check before any further action.
 
-**Rollback.** Before new writes or external effects, restore the old protected config and permissions and start one original sender, never re-enabling compromised authority. After writes or notices, preserve latest state and reconcile accepted work, delivery outcomes and revocations before one sender resumes.
+**Rollback.** Before the first managed exchange, stop and fence the baseline and return the kept Phase 1 installation and its recorded files. Once a managed exchange has completed, a Phase 1 build is never an accepted fallback: use the approved ordinary rollback procedure and preserve latest state. Before new writes or external effects, restore the old protected config and permissions and start one original sender, never re-enabling compromised authority. After writes or notices, preserve latest state and reconcile accepted work, delivery outcomes and revocations before one sender resumes.
 
 ## 4. Move each node
 

@@ -272,7 +272,7 @@ The report has these exact fields:
 | --- | --- | --- |
 | `OK` | `ok` | Check passed. No action. |
 | `NODE_DUE` | `warning` or `failed` | Node credential is nearing expiry. Bring the private path online and run `remote maintain`. Failed when 7 days or less remain. |
-| `NODE_LEGACY` | `warning` | Automatic expiry is not verified. Upgrade both the Hub and this Dispatcher, then run `remote maintain`. |
+| `NODE_LEGACY` | `warning` | Automatic expiry is not verified. Upgrade both the Hub and this Dispatcher, then run `remote maintain`. Finish this first exchange before switching between releases; the Dispatcher switch probe refuses an unmanaged credential. |
 | `RENEWAL_PENDING` | `unverified` | Renewal was interrupted. Keep the credential files; restore the original private path and run `remote maintain`. |
 | `NODE_AUTH_REQUIRED` | `failed` | Node access was rejected. Check `hub nodes` with the operator. If active, issue a same-node replacement with `hub rotate NODE_ID --output FILE` and use `remote connect`. If revoked, stop. |
 | `NODE_EXPIRED` | `failed` | The recorded expiry has passed; confirm with the operator. |

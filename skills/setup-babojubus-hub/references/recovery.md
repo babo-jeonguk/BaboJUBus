@@ -124,7 +124,7 @@ until the last step passes.
 
 ## Encrypted environment backups
 
-The Hub, Dispatcher and mirror are separate machines. Install only the role's own policy, directories, units and timer on each host; install the kit helper files only from an independently verified release kit (see [releases](releases.md)), never from a checkout. Routine capture and pull never receive a private age identity or recovery key; keep recovery identities offline in separate custody.
+The Hub, Dispatcher and mirror are separate machines. Install only the role's own policy, directories, units and timer on each host. On managed Hub and Dispatcher hosts, install the role's kit helper files only from an independently verified release kit (see [releases](releases.md)), never from a checkout. A mirror host has no release switch: set it up from a separately authenticated, reviewed copy that supplies its mirror inputs, as described under [Install on the mirror host](recovery.md#install-on-the-mirror-host). Routine capture and pull never receive a private age identity or recovery key; keep recovery identities offline in separate custody.
 
 ### Policy files and recipients
 
@@ -192,7 +192,15 @@ The Hub live store key (`hub.key_file`, 32 bytes, `0600` under the service ident
 
 ### Install on the Hub host
 
-Set `kit` to the installed `setup-babojubus-hub` skill directory. Both fetch accounts use `usermod -p '*'` below: `useradd --system` leaves a locked `!` password that `sshd` with `UsePAM no` rejects even for key authentication, while `*` has no matchable password and allows public-key login. Install the Hub policy, shared helper scripts, units and only the Hub timer:
+Set `kit` to the verified operations kit directory supplied for the role. Both fetch accounts use `usermod -p '*'` below: `useradd --system` leaves a locked `!` password that `sshd` with `UsePAM no` rejects even for key authentication, while `*` has no matchable password and allows public-key login. On a managed Hub host, create the stable launcher and helper links once with the commands under [Stable launchers and helpers](releases.md#stable-launchers-and-helpers) instead of installing copies of `archive.py` or `window`; those links follow `/opt/bb/current` across release switches. Only on a host without managed releases, install the local helper copies instead:
+
+```sh
+install -d -m 0755 -o root -g root /usr/local/libexec/bb
+install -m 0755 -o root -g root "$kit/assets/phase1/archive.py" /usr/local/libexec/bb/archive.py
+install -m 0755 -o root -g root "$kit/assets/phase1/window" /usr/local/libexec/bb/window
+```
+
+Install the Hub policy, units and only the Hub timer from the verified kit:
 
 ```sh
 groupadd --system bb-read-hub
@@ -204,8 +212,6 @@ install -m 0644 -o root -g root /secure/keys/fetch-hub.pub /etc/ssh/bb-authorize
 install -d -m 0755 -o root -g root /usr/local/libexec/bb /etc/bb/backup
 install -m 0640 -o root -g bb-hub <rendered-hub-policy> /etc/bb/backup/hub.json
 install -m 0644 -o root -g root <rendered-export-sshd-hub> /etc/ssh/bb-export-hub.conf
-install -m 0755 -o root -g root "$kit/assets/phase1/archive.py" /usr/local/libexec/bb/archive.py
-install -m 0755 -o root -g root "$kit/assets/phase1/window" /usr/local/libexec/bb/window
 install -m 0644 -o root -g root "$kit/assets/phase1/hub-window.service" /etc/systemd/system/bb-hub-window.service
 install -m 0644 -o root -g root "$kit/assets/phase1/hub-window.timer" /etc/systemd/system/bb-hub-window.timer
 install -m 0644 -o root -g root "$kit/assets/phase1/capture@.service" /etc/systemd/system/bb-capture@.service
@@ -229,7 +235,12 @@ The window runs preflight first, then stops the Hub, runs capture, restores only
 
 ### Install on the Dispatcher host
 
-Install only the Dispatcher policy, helper script, capture unit, timer and rendered drop-in:
+Install the Dispatcher policy, capture unit, timer and rendered drop-in from the verified kit. On a managed Dispatcher host, create the stable launcher and `/usr/local/libexec/bb/archive.py` links with the commands under [Stable launchers and helpers](releases.md#stable-launchers-and-helpers) instead of installing a copy. Only on a host without managed releases, install the local helper copy instead:
+
+```sh
+install -d -m 0755 -o root -g root /usr/local/libexec/bb
+install -m 0755 -o root -g root "$kit/assets/phase1/archive.py" /usr/local/libexec/bb/archive.py
+```
 
 ```sh
 groupadd --system bb-read-dispatcher
@@ -241,7 +252,6 @@ install -m 0644 -o root -g root /secure/keys/fetch-dispatcher.pub /etc/ssh/bb-au
 install -d -m 0755 -o root -g root /usr/local/libexec/bb /etc/bb/backup
 install -m 0640 -o root -g <dispatcher-group> <rendered-dispatcher-policy> /etc/bb/backup/dispatcher.json
 install -m 0644 -o root -g root <rendered-export-sshd-dispatcher> /etc/ssh/bb-export-dispatcher.conf
-install -m 0755 -o root -g root "$kit/assets/phase1/archive.py" /usr/local/libexec/bb/archive.py
 install -m 0644 -o root -g root "$kit/assets/phase1/capture@.service" /etc/systemd/system/bb-capture@.service
 install -m 0644 -o root -g root "$kit/assets/phase1/dispatcher-capture.timer" /etc/systemd/system/bb-capture@dispatcher.timer
 install -d -m 0755 -o root -g root /etc/systemd/system/bb-capture@dispatcher.service.d
@@ -281,7 +291,9 @@ systemctl start bb-capture@dispatcher.timer
 
 ### Install on the mirror host
 
-Render `assets/phase1/mirror.ssh_config` by replacing only the source hostnames and ports; pin each source host key from an independent channel, writing `bb-export-hub <pinned-host-key>` to `hub.known_hosts` and `bb-export-dispatcher <pinned-host-key>` to `dispatcher.known_hosts`. Put only each mirror public key in the matching source's root-owned authorized-key file. Install the mirror policy, helper script, units and both mirror timers. Initialize each role store explicitly with its empty-state marker; pull never treats an uninitialized head as empty.
+Neither role release kit contains `mirror.ssh_config`, `mirror@.service` or `mirror@.timer`. Set up a mirror from a separately authenticated, reviewed copy that supplies those mirror inputs and `archive.py`; do not take mirror units or configuration from a release kit or checkout. Render `mirror.ssh_config` by replacing only the source hostnames and ports. Pin each source host key from an independent channel, writing `bb-export-hub <pinned-host-key>` to `hub.known_hosts` and `bb-export-dispatcher <pinned-host-key>` to `dispatcher.known_hosts`. Put only each mirror public key in the matching source's root-owned authorized-key file. A mirror host has no release switch and keeps its own copy `/usr/local/libexec/bb/archive.py` from that reviewed copy. Install the mirror policy, helper script, units and both mirror timers. Initialize each role store explicitly with its empty-state marker; pull never treats an uninitialized head as empty.
+
+Set `mirror_inputs` to the root-only directory containing the separately authenticated, reviewed mirror copy:
 
 ```sh
 groupadd --system bb-mirror
@@ -294,9 +306,9 @@ install -m 0644 -o root -g root <rendered-known-hosts-dispatcher> /etc/bb/mirror
 install -m 0644 -o root -g root <rendered-mirror-ssh-config> /etc/bb/mirror/ssh_config
 install -d -m 0755 -o root -g root /usr/local/libexec/bb /etc/bb/backup
 install -m 0640 -o root -g bb-mirror <rendered-mirror-policy> /etc/bb/backup/mirror.json
-install -m 0755 -o root -g root "$kit/assets/phase1/archive.py" /usr/local/libexec/bb/archive.py
-install -m 0644 -o root -g root "$kit/assets/phase1/mirror@.service" /etc/systemd/system/bb-mirror@.service
-install -m 0644 -o root -g root "$kit/assets/phase1/mirror@.timer" /etc/systemd/system/bb-mirror@.timer
+install -m 0755 -o root -g root "$mirror_inputs/archive.py" /usr/local/libexec/bb/archive.py
+install -m 0644 -o root -g root "$mirror_inputs/mirror@.service" /etc/systemd/system/bb-mirror@.service
+install -m 0644 -o root -g root "$mirror_inputs/mirror@.timer" /etc/systemd/system/bb-mirror@.timer
 install -d -m 0700 -o bb-mirror -g bb-mirror /var/lib/bb-mirror /var/lib/bb-mirror/hub /var/lib/bb-mirror/hub/objects /var/lib/bb-mirror/hub/history /var/lib/bb-mirror/dispatcher /var/lib/bb-mirror/dispatcher/objects /var/lib/bb-mirror/dispatcher/history
 printf 'v1\n' > /var/lib/bb-mirror/hub/empty
 printf 'v1\n' > /var/lib/bb-mirror/dispatcher/empty

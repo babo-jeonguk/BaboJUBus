@@ -571,8 +571,11 @@ class ReleaseApprovalTests(unittest.TestCase):
         text = (REPO_ROOT / "skills/setup-babojubus-hub/references/releases.md").read_text(
             encoding="utf-8",
         )
-        blocks = re.findall(r"```sh\n(.*?)\n```", text, re.DOTALL)
+        blocks = re.findall(r"```bash\n(.*?)\n```", text, re.DOTALL)
         inventory, = [block for block in blocks if "kit_files=(" in block]
+        check_block, = [block for block in blocks if "sha256sum --strict --check" in block]
+        sign_block, = [block for block in blocks if "ssh-keygen -Y sign" in block]
+        self.assertTrue(inventory.startswith("set -euo pipefail\n"))
         for role in ("hub", "dispatcher"):
             with self.subTest(role=role):
                 case = Path(tempfile.mkdtemp(dir=self.root, prefix="guide-"))
@@ -597,20 +600,61 @@ class ReleaseApprovalTests(unittest.TestCase):
                     "release_id": original["release_id"],
                     "sequence": original["sequence"],
                     "source_commit": "0123456789abcdef0123456789abcdef01234567",
-                    "offline_approval_key": str(self.key_path),
                 }
                 result = subprocess.run(
-                    ["bash", "-eu", "-c", inventory],
+                    ["bash", "-c", inventory],
                     cwd=source, env=env, capture_output=True, text=True, check=True,
                 )
                 digests = re.findall(r"(?m)^([0-9a-f]{64})$", result.stdout)
                 self.assertEqual(len(digests), 1, result.stdout + result.stderr)
+                self.assertFalse((stage / "SHA256SUMS.sig").exists())
+
+                custodian_env = {
+                    "PATH": "/usr/bin:/bin",
+                    "LC_ALL": "C",
+                    "candidate": str(stage),
+                }
+                checked = subprocess.run(
+                    ["bash", "-c", check_block],
+                    env=custodian_env, capture_output=True, text=True, check=True,
+                )
+                self.assertIn(digests[0], checked.stdout.splitlines())
+                self.assertFalse((stage / "SHA256SUMS.sig").exists())
+                subprocess.run(
+                    ["bash", "-c", sign_block],
+                    env={**custodian_env, "offline_approval_key": str(self.key_path)},
+                    capture_output=True, text=True, check=True,
+                )
+                self.assertTrue((stage / "SHA256SUMS.sig").is_file())
                 verified = {
                     **original,
                     "input": stage,
                     "manifest_digest": digests[0],
                 }
                 self.assert_verified(verified)
+
+        failed = Path(tempfile.mkdtemp(dir=self.root, prefix="guide-failed-"))
+        stage = failed / "stage"
+        (stage / "wheels").mkdir(parents=True)
+        result = subprocess.run(
+            ["bash", "-c", inventory],
+            cwd=failed,
+            env={
+                "PATH": "/usr/bin:/bin",
+                "LC_ALL": "C",
+                "stage": str(stage),
+                "source_tree": str(failed / "missing-source"),
+                "builder_python": sys.executable,
+                "role": "hub",
+                "target": host_target("hub"),
+                "release_id": "failed",
+                "sequence": "42",
+                "source_commit": "0123456789abcdef0123456789abcdef01234567",
+            },
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIsNone(re.search(r"(?m)^[0-9a-f]{64}$", result.stdout))
 
     def test_kit_paths_required_by_verifier_exist_in_repository(self):
         for role, paths in VERIFY.KIT.items():
@@ -1829,11 +1873,12 @@ class SwitchTests(unittest.TestCase):
         guide = (
             REPO_ROOT / "skills/setup-babojubus-hub/references/releases.md"
         ).read_text(encoding="utf-8")
-        blocks = re.findall(r"```sh\n(.*?)\n```", guide, re.DOTALL)
+        blocks = re.findall(r"```bash\n(.*?)\n```", guide, re.DOTALL)
         pipeline = [block for block in blocks if "tree_sha256=" in block]
         self.assertEqual(len(pipeline), 1)
+        self.assertTrue(pipeline[0].startswith("set -euo pipefail\n"))
         result = subprocess.run(
-            ["bash", "-eu", "-c", pipeline[0]],
+            ["bash", "-c", pipeline[0]],
             env={"PATH": "/usr/bin:/bin", "LC_ALL": "C", "release": str(release)},
             capture_output=True, text=True, check=True,
         )
@@ -1845,7 +1890,7 @@ class SwitchTests(unittest.TestCase):
         script = script.replace("/etc/bb/release/renders", str(fixture["renders_dir"]))
         script = script.replace("/opt/bb/releases", str(fixture["releases_dir"]))
         subprocess.run(
-            ["bash", "-eu", "-c", script],
+            ["bash", "-c", script],
             env={"PATH": "/usr/bin:/bin", "LC_ALL": "C", "tree_sha256": digest,
                  "role": "hub", "target": fixture["target"]},
             capture_output=True, text=True, check=True,
