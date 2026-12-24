@@ -2162,6 +2162,7 @@ class Phase1DisposableTests(unittest.TestCase):
         _make_root_dir(Path("/etc/bb"), mode=0o755)
         _make_root_dir(Path("/etc/bb/hub"), mode=0o700, uid=hub_entry.pw_uid, gid=hub_gid)
         _make_root_dir(Path("/var/lib/bb-hub"), mode=0o700, uid=hub_entry.pw_uid, gid=hub_gid)
+        _make_root_dir(Path("/opt/bb"), mode=0o755)
         _make_root_dir(Path("/opt/bb/bin"), mode=0o755)
         if not Path("/usr/local/libexec").exists():
             cls._created_usr_local_libexec = True
