@@ -524,9 +524,12 @@ ordinary [Operator procedure](releases.md#operator-procedure).
    to the approved host profile `units` list as space-separated names. Save before
    stopping the units, because the saved active state must record what was running while
    Phase 1 was still serving. The blocks use `sysroot` (default `/`) as the root prefix
-   and `trusted_python` from verifier setup. Record and save every render-map destination,
-   launcher and helper that exists, with its owner and mode, and record the active state
-   and printed enabled state of each commissioned unit:
+   and `trusted_python` from verifier setup. Refuse before making any change if a
+   commissioned unit is `activating`, `deactivating` or `reloading`, or if its printed
+   enabled state is not exactly `enabled`, `disabled`, `static` or `not-found` (not
+   installed). Record and save every render-map destination, launcher and helper that
+   exists, with its owner and mode, and record the active state and printed enabled state
+   of each commissioned unit:
 
    ```bash
    set -euo pipefail
@@ -539,6 +542,27 @@ ordinary [Operator procedure](releases.md#operator-procedure).
      echo "phase1 save directory already exists" >&2
      exit 1
    fi
+   unit_rows=""
+   for unit in $commissioned_units; do
+     unit_active="$(systemctl is-active "$unit" 2>/dev/null || true)"
+     [ -n "$unit_active" ] || unit_active=unknown
+     case "$unit_active" in
+       activating|deactivating|reloading)
+         echo "unit $unit is in transition: $unit_active" >&2
+         exit 1
+         ;;
+     esac
+     unit_enabled="$(systemctl is-enabled "$unit" 2>/dev/null || true)"
+     [ -n "$unit_enabled" ] || unit_enabled=not-found
+     case "$unit_enabled" in
+       enabled|disabled|static|not-found) ;;
+       *)
+         echo "unsupported enabled state for $unit: $unit_enabled" >&2
+         exit 1
+         ;;
+     esac
+     unit_rows+="$unit"$'\t'"$unit_active"$'\t'"$unit_enabled"$'\n'
+   done
    install -d -m 0700 "$phase1_save"
    install -d -m 0700 "$phase1_save/files"
    "$trusted_python" - "$sysroot" "$render_map" > "$phase1_save/paths.tsv" <<'PY'
@@ -572,13 +596,15 @@ ordinary [Operator procedure](releases.md#operator-procedure).
      install -d -m 0700 "$phase1_save/files$(dirname "$dest")"
      cp -a -- "$sysroot$dest" "$phase1_save/files$dest"
    done < "$phase1_save/paths.tsv"
-   : > "$phase1_save/units.tsv"
-   for unit in $commissioned_units; do
-     if systemctl is-active --quiet "$unit"; then unit_active=active; else unit_active=inactive; fi
-     unit_enabled="$(systemctl is-enabled "$unit" 2>/dev/null || true)"
-     printf '%s\t%s\t%s\n' "$unit" "$unit_active" "$unit_enabled" >> "$phase1_save/units.tsv"
-   done
+   printf '%s' "$unit_rows" > "$phase1_save/units.tsv"
+   find "$phase1_save" -type f -exec sync -f {} +
+   : > "$phase1_save/complete"
+   sync -f "$phase1_save"
    ```
+
+   The save block changes nothing outside `$phase1_save`. If it is interrupted before
+   `$phase1_save/complete` exists, it has changed nothing on the host: delete that save
+   directory and save again with a fresh `phase1_save` path.
 
 3. **Close the fence and stop.** Close external N/W ingress and egress, outbound delivery,
    client launches and established tunnels through reboot. Stop the serving unit and
@@ -612,11 +638,20 @@ ordinary [Operator procedure](releases.md#operator-procedure).
    baseline. Confirm the compatible second release `FALLBACK_ID` is installed and
    verified with its receipt and render map present.
 
-   The next step is the point of no return: once a managed exchange happens, Phase 1 is
-   never an accepted fallback. On a Dispatcher, run `remote maintain` on the Dispatcher
-   over the restricted private path before enabling timers or reopening general routes.
-   Check the result and confirm `remote credential-health` on the Dispatcher shows a
-   managed lease instead of `NODE_LEGACY` and the generation advanced once.
+   Before `remote maintain` is started, returning to Phase 1 is allowed. On a Dispatcher,
+   run `remote maintain` over the restricted private path before enabling timers or
+   reopening general routes. Once `remote maintain` has been started, the return is no
+   longer allowed without confirmation from the Hub: the Hub can commit a renewal even if
+   the reply or the local save fails, so a failed `remote maintain` does not prove that
+   Phase 1 is still safe. If it fails or its outcome is uncertain, keep the fence, the
+   baseline and all credential files, run `remote maintain` again, and compare the
+   generation with `hub credential-health` or `hub nodes` on the original Hub. Return to
+   Phase 1 only if the Hub confirms that this node's generation did not advance and it is
+   still a legacy node. After a successful exchange, confirm `remote credential-health`
+   on the Dispatcher shows a managed lease instead of `NODE_LEGACY` and the generation
+   advanced once. A capable Dispatcher's first work request also exchanges the credential,
+   so the Hub's point of no return is the first exchange of any node, not only an explicit
+   `remote maintain`.
 
 8. **Enable timers, then reopen routes and clients.** After the Dispatcher's first
    `remote maintain` succeeds, or after the Hub role check and release confirmation on
@@ -627,15 +662,17 @@ ordinary [Operator procedure](releases.md#operator-procedure).
    ```
 
    Use `systemctl enable --now bb-capture@dispatcher.timer bb-expiry@dispatcher.timer`
-   on a Dispatcher. Then reopen the approved routes and clients. On the Hub, node
-   exchanges happen when Dispatchers connect and run `remote maintain`, so the Hub
-   reaches the point of no return when the first Dispatcher runs `remote maintain`.
-   Check the Hub with `hub credential-health` on the Hub after that exchange.
+   on a Dispatcher. Then reopen the approved routes and clients. Check the Hub with
+   `hub credential-health` on the Hub after the first exchange.
 
-If installation, a role check, or a Dispatcher first exchange fails before any managed
-exchange, stop and fence the baseline, run the return block below, verify the restored
-Phase 1 role check, and reopen only the Phase 1 path. The return block stops only active
-commissioned units, disables every commissioned unit while the baseline files are still
+If installation or a role check fails before any managed exchange has started, stop and
+fence the baseline, run the return block below, verify the restored Phase 1 role check,
+and reopen only the Phase 1 path. If a Dispatcher `remote maintain` or a capable
+Dispatcher's first work request has been started and fails or is uncertain, do not run the
+return block until the Hub confirms that this node's generation did not advance and it is
+still a legacy node as described in step 7. The return block refuses to run without the
+`complete` marker, stops every commissioned unit whose state is neither `inactive` nor
+`failed` nor unknown, disables every commissioned unit while the baseline files are still
 present (ignoring unknown units), restores the saved files and their modes, removes
 destinations that did not exist and hold drop-ins, reloads systemd, enables only units
 whose recorded state is exactly `enabled`, reloads changed SSH or nginx services after
@@ -645,10 +682,16 @@ their syntax checks, and starts only the units that were active:
 set -euo pipefail
 sysroot="${sysroot:-/}"
 phase1_save="${phase1_save:?set phase1_save to the saved directory}"
+if [ ! -f "$phase1_save/complete" ]; then
+  echo "incomplete Phase 1 save" >&2
+  exit 1
+fi
 while IFS=$'\t' read -r unit old_active old_enabled; do
-  if systemctl is-active --quiet "$unit"; then
-    systemctl stop "$unit"
-  fi
+  unit_state="$(systemctl is-active "$unit" 2>/dev/null || true)"
+  case "$unit_state" in
+    inactive|failed|unknown) ;;
+    *) systemctl stop "$unit" ;;
+  esac
 done < "$phase1_save/units.tsv"
 while IFS=$'\t' read -r unit old_active old_enabled; do
   systemctl disable "$unit" 2>/dev/null || true
@@ -685,6 +728,9 @@ while IFS=$'\t' read -r unit old_active old_enabled; do
   fi
 done < "$phase1_save/units.tsv"
 ```
+
+Before reopening, compare `systemctl is-active` and `systemctl is-enabled` output for
+every commissioned unit with `units.tsv`.
 
 This return is allowed only before the first managed exchange. Once any managed exchange
 has happened, a Phase 1 build is never an accepted fallback. Then the ordinary `begin`

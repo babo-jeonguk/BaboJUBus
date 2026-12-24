@@ -854,7 +854,14 @@ class ReleaseApprovalTests(unittest.TestCase):
             "if [ -e \"$active_file\" ] || [ -e \"$enabled_file\" ]; then known=1; fi\n"
             "case \"$cmd\" in\n"
             "  is-active)\n"
-            "    if [ \"$known\" = 1 ] && [ \"$(cat \"$active_file\" 2>/dev/null)\" = active ]; then exit 0; fi\n"
+            "    if [ \"$known\" = 1 ]; then\n"
+            "      state=\"$(cat \"$active_file\" 2>/dev/null || true)\"\n"
+            "      [ -n \"$state\" ] || state=inactive\n"
+            "    else\n"
+            "      state=unknown\n"
+            "    fi\n"
+            "    printf '%s\\n' \"$state\"\n"
+            "    [ \"$state\" = active ] && exit 0\n"
             "    exit 3 ;;\n"
             "  is-enabled)\n"
             "    if [ \"$known\" = 1 ]; then\n"
@@ -934,6 +941,29 @@ class ReleaseApprovalTests(unittest.TestCase):
         self.assertNotEqual(existing.returncode, 0)
         self.assertIn("already exists", existing.stderr)
 
+        complete = save_dir / "complete"
+        self.assertTrue(complete.is_file())
+        complete.rename(save_dir / "incomplete")
+        calls.write_text("", encoding="ascii")
+        incomplete_return = subprocess.run(
+            ["bash", "-c", return_block], env=env, capture_output=True, text=True,
+        )
+        self.assertNotEqual(incomplete_return.returncode, 0)
+        self.assertIn("incomplete Phase 1 save", incomplete_return.stderr)
+        self.assertEqual(calls.read_text(encoding="ascii"), "")
+        for dest, (content, mode) in old_files.items():
+            path = root / dest.lstrip("/")
+            self.assertEqual(path.read_bytes(), content, dest)
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), mode, dest)
+        for unit, (active, enabled) in old_units.items():
+            self.assertEqual(
+                (state_dir / "active" / unit).read_text(encoding="ascii").strip(), active, unit,
+            )
+            self.assertEqual(
+                (state_dir / "enabled" / unit).read_text(encoding="ascii").strip(), enabled, unit,
+            )
+        (save_dir / "incomplete").rename(complete)
+
         for unit, (active, _enabled) in old_units.items():
             if active == "active":
                 stopped = subprocess.run(
@@ -973,7 +1003,7 @@ class ReleaseApprovalTests(unittest.TestCase):
             "bb-hub-window.timer": ("inactive", "disabled"),
             "bb-expiry@hub.service": ("active", "static"),
             "bb-expiry@hub.timer": ("active", "enabled"),
-            "bb-capture@hub.service": ("active", "enabled"),
+            "bb-capture@hub.service": ("activating", "enabled"),
         }
         for unit, (active, enabled) in baseline_units.items():
             (state_dir / "active" / unit).write_text(active + "\n", encoding="ascii")
@@ -1019,6 +1049,7 @@ class ReleaseApprovalTests(unittest.TestCase):
             "systemctl enable bb-hub-window.timer",
             "systemctl start bb-hub.service",
             "systemctl start bb-hub-window.timer",
+            "systemctl stop bb-capture@hub.service",
         ):
             self.assertIn(expected, recorded)
         self.assertEqual(
@@ -1100,7 +1131,7 @@ class ReleaseApprovalTests(unittest.TestCase):
             )
             self.assertEqual(saved_early.returncode, 0, saved_early.stderr)
             self.assertIn(
-                "bb-unknown.service\tinactive\tnot-found",
+                "bb-unknown.service\tunknown\tnot-found",
                 (fail_save / "units.tsv").read_text(encoding="utf-8"),
             )
             for unit in known:
@@ -1145,6 +1176,51 @@ class ReleaseApprovalTests(unittest.TestCase):
                 [line for line in early_calls if line.startswith("systemctl start ")],
                 ["systemctl start bb-hub.service", "systemctl start bb-hub-window.timer"],
             )
+
+        for name, active_state, enabled_state, expected_error in (
+            ("transitional", "activating", "enabled", "in transition"),
+            ("enabled-runtime", "active", "enabled-runtime", "unsupported enabled state"),
+        ):
+            with self.subTest(case=f"save refuses {name}"):
+                refuse_case = Path(tempfile.mkdtemp(dir=self.root, prefix=f"first-install-{name}-"))
+                refuse_root = refuse_case / "root"
+                refuse_root.mkdir(mode=0o700)
+                refuse_map = refuse_root / "etc/bb/release/renders" / f"{render_id}.json"
+                refuse_map.parent.mkdir(parents=True)
+                refuse_map.write_text("[]\n", encoding="ascii")
+                refuse_launcher = refuse_root / "opt/bb/bin/babojubus"
+                refuse_launcher.parent.mkdir(parents=True)
+                refuse_launcher.write_bytes(b"original\n")
+                refuse_launcher.chmod(0o750)
+                refuse_state = refuse_case / "state"
+                (refuse_state / "active").mkdir(parents=True)
+                (refuse_state / "enabled").mkdir(parents=True)
+                refuse_calls = refuse_case / "calls.log"
+                (refuse_state / "active" / "bb-hub.service").write_text(
+                    active_state + "\n", encoding="ascii",
+                )
+                (refuse_state / "enabled" / "bb-hub.service").write_text(
+                    enabled_state + "\n", encoding="ascii",
+                )
+                refuse_save = refuse_case / "save"
+                refuse_env = {
+                    **env,
+                    "CALLS_LOG": str(refuse_calls),
+                    "SYSTEMCTL_STATE": str(refuse_state),
+                    "sysroot": str(refuse_root),
+                    "phase1_save": str(refuse_save),
+                    "render_map": str(refuse_map),
+                    "commissioned_units": "bb-hub.service",
+                }
+                refused = subprocess.run(
+                    ["bash", "-c", save_block], env=refuse_env,
+                    capture_output=True, text=True,
+                )
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn(expected_error, refused.stderr)
+                self.assertFalse(refuse_save.exists())
+                self.assertEqual(refuse_launcher.read_bytes(), b"original\n")
+                self.assertEqual(stat.S_IMODE(refuse_launcher.stat().st_mode), 0o750)
 
     def test_kit_paths_required_by_verifier_exist_in_repository(self):
         for role, paths in VERIFY.KIT.items():
