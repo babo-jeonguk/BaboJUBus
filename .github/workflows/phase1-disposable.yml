@@ -97,6 +97,29 @@ jobs:
               return " > ".join(locations) if locations else None
 
 
+          DIAGNOSTIC_EXCEPTION_NAMES = (
+              "DisposablePrerequisiteFailure",
+              "DisposableHostRefusal",
+              "DisposableProbeFailure",
+          )
+
+
+          def _diagnostic_exception_message(err):
+              module = sys.modules.get("tests.test_phase1_deployment")
+              if module is None:
+                  return None
+              for name in DIAGNOSTIC_EXCEPTION_NAMES:
+                  exception_type = getattr(module, name, None)
+                  if (
+                      exception_type is not None
+                      and getattr(exception_type, "__module__", None)
+                      == "tests.test_phase1_deployment"
+                      and type(err[1]) is exception_type
+                  ):
+                      return str(err[1])
+              return None
+
+
           class RedactedResult(unittest.TestResult):
               def __init__(self):
                   super().__init__()
@@ -113,6 +136,9 @@ jobs:
                       location = _tests_location(err[2])
                       if location is not None:
                           fields.append(location)
+                      message = _diagnostic_exception_message(err)
+                      if message is not None:
+                          fields.append(message)
                   print(" ".join(fields), flush=True)
 
               def addSuccess(self, test):
