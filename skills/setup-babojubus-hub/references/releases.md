@@ -727,16 +727,21 @@ ordinary [Operator procedure](releases.md#operator-procedure).
 
 Run the return block only inside the Phase 1 return window: while the operation lock from
 step 2 is still held and the external fence is still closed, inside steps 2–7. Step 8 ends
-that window for both roles; after `exec 9>&-`, or once any capable Dispatcher traffic has
-been admitted, never run the return block, even if every node still looks legacy. A
-report read later cannot prove that no request is still in flight or that a since-revoked
-node never exchanged. If that window has ended, stay fenced and recover with the
-compatible approved `lease-v1` release `FALLBACK_ID` through the ordinary Operator
-procedure.
+that window for both roles; after it, never run the return block, even if every node still
+looks legacy. A report read later cannot prove that no request is still in flight or that
+a since-revoked node never exchanged. If that window has ended, stay fenced, release the
+operation lock with `exec 9>&-` if this shell still holds it, because `bb-release-switch`
+takes it itself, and recover with the compatible approved `lease-v1` release
+`FALLBACK_ID` through the ordinary Operator procedure.
+
+If the locked shell is lost before step 8, for example by a disconnect or reboot, keep the
+external fence closed. Open a new root shell, repeat the lock and marker checks and the
+exports from step 2 without saving again, and then continue or return. If the lock is busy
+or a marker is set, change nothing until it is clear.
 
 For the Hub, no capable traffic was admitted before step 8, so no report is needed;
-confirm the external fence stayed closed since the baseline started, and if that is not
-certain treat it as past the boundary. For a Dispatcher, return is allowed before
+confirm the external fence stayed closed since the baseline started. If that is not
+certain, the window has ended. For a Dispatcher, return is allowed before
 `remote maintain` starts; afterward, only if no maintain or work request of this node may
 still be running when the report is read and the full (without `--summary`) `hub
 credential-health` report on the original Hub shows this node as `NODE_LEGACY` with an
