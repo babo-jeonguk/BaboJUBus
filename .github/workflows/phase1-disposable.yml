@@ -54,6 +54,9 @@ jobs:
           nginx -v 2>&1 | head -n 1
           age --version
           systemctl --version | head -n 1
+          echo "runner_umask=$(umask)"
+          echo "sudo_umask=$(sudo -n sh -c 'umask')"
+          stat -c '%a %n' /etc /opt /usr/local
 
       - name: Write redacted phase 1 result runner
         shell: bash
@@ -77,7 +80,7 @@ jobs:
           def _tests_location(tb):
               tests_root = (Path.cwd() / "tests").resolve()
               cwd = Path.cwd().resolve()
-              location = None
+              locations = []
               while tb is not None:
                   filename = Path(tb.tb_frame.f_code.co_filename)
                   try:
@@ -89,9 +92,9 @@ jobs:
                           relative = resolved.relative_to(cwd)
                       except ValueError:
                           relative = resolved
-                      location = f"{relative.as_posix()}:{tb.tb_lineno}"
+                      locations.append(f"{relative.as_posix()}:{tb.tb_lineno}")
                   tb = tb.tb_next
-              return location
+              return " > ".join(locations) if locations else None
 
 
           class RedactedResult(unittest.TestResult):
