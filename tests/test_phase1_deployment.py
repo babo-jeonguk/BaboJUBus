@@ -2566,6 +2566,164 @@ class ReleaseFixtureHelperTests(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, "Rendered unit syntax failed verification.")
 
+    def test_expiry_guard_command_keeps_lock_until_child_stops(self):
+        guard = (ASSETS / "expiry-hub-guard.service").read_text(encoding="utf-8")
+        self.assertNotIn("ExecStopPost=", guard)
+        exec_line = next(line for line in guard.splitlines() if line.startswith("ExecStart="))
+        self.assertIn(
+            'trap "/usr/bin/systemctl stop bb-expiry@hub.service; exit 143" TERM',
+            exec_line,
+        )
+        self.assertIn("child=$$!", exec_line)
+        self.assertIn('wait "$$child"', exec_line)
+        template = exec_line[len("ExecStart="):]
+        flock_bin = shutil.which("flock") or "/usr/bin/flock"
+        with tempfile.TemporaryDirectory(dir="/tmp") as temporary:
+            root = Path(temporary)
+            lock = root / "bb-ops.lock"
+            lock.write_bytes(b"")
+            lock.chmod(0o600)
+            window = root / "bb-window"
+            window.mkdir(mode=0o700)
+            control = root / "control"
+            control.mkdir(mode=0o700)
+            systemctl = root / "systemctl"
+            systemctl.write_text(
+                "#!/bin/sh\n"
+                'case "$1" in\n'
+                "  start)\n"
+                "    printf 'start\\n' >> \"$TEST_CONTROL/calls\"\n"
+                "    if [ -e \"$TEST_CONTROL/slow-start\" ]; then\n"
+                "      : > \"$TEST_CONTROL/start-started\"\n"
+                "      sleep 60\n"
+                "      exit 0\n"
+                "    fi\n"
+                "    if [ -r \"$TEST_CONTROL/start-exit\" ]; then\n"
+                "      read code < \"$TEST_CONTROL/start-exit\"\n"
+                "      exit \"$code\"\n"
+                "    fi\n"
+                "    exit 0\n"
+                "    ;;\n"
+                "  stop)\n"
+                "    printf 'stop\\n' >> \"$TEST_CONTROL/calls\"\n"
+                "    : > \"$TEST_CONTROL/stop-started\"\n"
+                "    if [ -e \"$TEST_CONTROL/wait-stop\" ]; then\n"
+                "      while [ ! -e \"$TEST_CONTROL/stop-release\" ]; do\n"
+                "        sleep 0.01\n"
+                "      done\n"
+                "    fi\n"
+                f"    if {flock_bin} -n \"$TEST_LOCK\" true; then\n"
+                "      printf 'unlocked\\n' > \"$TEST_CONTROL/stop-lock\"\n"
+                "    else\n"
+                "      printf 'locked\\n' > \"$TEST_CONTROL/stop-lock\"\n"
+                "    fi\n"
+                "    : > \"$TEST_CONTROL/stop-finished\"\n"
+                "    exit 0\n"
+                "    ;;\n"
+                "esac\n"
+                "exit 2\n",
+                encoding="ascii",
+            )
+            systemctl.chmod(0o755)
+            command = template.replace("$$", "$")
+            command = command.replace("/run/lock/bb-ops.lock", str(lock))
+            command = command.replace("/run/bb-window", str(window))
+            command = command.replace("/usr/bin/systemctl", str(systemctl))
+            argv = shlex.split(command)
+            env = {**os.environ, "TEST_CONTROL": str(control), "TEST_LOCK": str(lock)}
+
+            def reset():
+                shutil.rmtree(control)
+                control.mkdir(mode=0o700)
+
+            def run():
+                return subprocess.run(
+                    argv, env=env, capture_output=True, text=True, timeout=20,
+                )
+
+            def calls():
+                path = control / "calls"
+                return path.read_text(encoding="ascii") if path.exists() else ""
+
+            def lock_busy():
+                descriptor = os.open(lock, os.O_RDWR)
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return True
+                else:
+                    fcntl.flock(descriptor, fcntl.LOCK_UN)
+                    return False
+                finally:
+                    os.close(descriptor)
+
+            self.assertEqual((run().returncode, calls()), (0, "start\n"))
+            reset()
+            (control / "start-exit").write_text("7\n", encoding="ascii")
+            self.assertEqual((run().returncode, calls()), (7, "start\n"))
+            reset()
+            descriptor = os.open(lock, os.O_RDWR)
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.assertEqual((run().returncode, calls()), (5, ""))
+            finally:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+                os.close(descriptor)
+            for marker in ("owned", "fence"):
+                reset()
+                (window / marker).write_text("active\n", encoding="ascii")
+                self.assertEqual((run().returncode, calls()), (5, ""))
+                (window / marker).unlink()
+            reset()
+            window.rename(root / "moved-window")
+            self.assertEqual((run().returncode, calls()), (4, ""))
+            (root / "moved-window").rename(window)
+            reset()
+            (control / "slow-start").write_text("1\n", encoding="ascii")
+            (control / "wait-stop").write_text("1\n", encoding="ascii")
+            process = subprocess.Popen(
+                argv, env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            try:
+                deadline = time.monotonic() + 10.0
+                while not (control / "start-started").exists():
+                    self.assertIsNone(
+                        process.poll(), "guard exited before slow start began.",
+                    )
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.01)
+                self.assertTrue(lock_busy())
+                os.killpg(process.pid, signal.SIGTERM)
+                deadline = time.monotonic() + 10.0
+                while not (control / "stop-started").exists():
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.01)
+                self.assertTrue(lock_busy())
+                time.sleep(0.1)
+                self.assertTrue(lock_busy())
+                (control / "stop-release").write_text("1\n", encoding="ascii")
+                deadline = time.monotonic() + 15.0
+                while not (control / "stop-finished").exists():
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.01)
+                self.assertEqual(
+                    (control / "stop-lock").read_text(encoding="ascii").strip(),
+                    "locked",
+                )
+                while lock_busy():
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.01)
+            finally:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.wait(timeout=5)
+
     def test_hub_database_scripts_against_temporary_hub(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -5579,10 +5737,10 @@ if len(claims) != 1:
         units = list(RELEASE_SWITCH.HUB_UNITS)
         def configure_baseline(highwater: str) -> dict:
             for action in (
-                ("enable", "bb-expiry@hub.timer"),
+                ("disable", "bb-expiry@hub.timer"),
                 ("start", "bb-expiry@hub.timer"),
                 ("stop", "bb-hub-window.timer"),
-                ("disable", "bb-hub-window.timer"),
+                ("enable", "bb-hub-window.timer"),
                 ("stop", "bb-unrelated-release-probe.service"),
                 ("reset-failed", "bb-unrelated-release-probe.service")
             ):
@@ -5607,7 +5765,7 @@ if len(claims) != 1:
                 base["enabled"]["bb-expiry@hub.timer"],
                 base["enabled"]["bb-hub-window.timer"]
             ),
-            ("active", "inactive", "enabled", "disabled")
+            ("active", "inactive", "disabled", "enabled")
         )
         initial_pid, initial_nodes = assert_active(from_id), inventory()
         initial_hw = Path("/var/lib/bb-release/high-water").read_bytes()

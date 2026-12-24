@@ -4352,13 +4352,16 @@ class DispatcherRenewalTests(unittest.TestCase):
             "User=root", "Group=root", "Type=oneshot", "UMask=0077",
             "Wants=network-online.target", "After=network-online.target",
             "ExecStart=/usr/bin/flock -n -E 5 /run/lock/bb-ops.lock",
-            "ExecStopPost=/usr/bin/systemctl stop bb-expiry@hub.service",
+            'trap "/usr/bin/systemctl stop bb-expiry@hub.service; exit 143" TERM',
+            "child=$$!",
+            'wait "$$child"',
             "TimeoutStartSec=90s", "NoNewPrivileges=yes", "ProtectSystem=strict",
             "ReadWritePaths=/run/lock/bb-ops.lock", "ProtectHome=yes",
             "PrivateNetwork=yes", "RestrictAddressFamilies=AF_UNIX",
             "StandardOutput=journal", "StandardError=journal",
         ):
             self.assertIn(line, guard)
+        self.assertNotIn("ExecStopPost=", guard)
         self.assertNotIn("[Install]", guard)
 
     def test_remote_diagnostics_are_read_only(self):

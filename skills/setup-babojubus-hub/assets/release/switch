@@ -373,26 +373,35 @@ def _probe(profile, timeout):
     ):
         return False
     code, output, timed_out = _run(
-        [*base, "remote", "credential-health", "--summary"], timeout, account,
+        [*base, "remote", "credential-health"], timeout, account,
     )
     if timed_out or code not in (0, 3):
         return False
     try:
-        summary = json.loads(output.decode("utf-8"))
+        report = json.loads(output.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
         return False
     if (
-        not isinstance(summary, dict)
-        or summary.get("role") != "dispatcher"
-        or summary.get("outcome") not in ("ok", "warning")
-        or not isinstance(summary.get("checks"), list)
+        not isinstance(report, dict)
+        or report.get("role") != "dispatcher"
+        or report.get("outcome") not in ("ok", "warning")
+        or not isinstance(report.get("checks"), list)
     ):
         return False
-    for check in summary["checks"]:
-        if not isinstance(check, dict) or not isinstance(check.get("code"), str):
-            return False
-        if check["code"] == "NODE_LEGACY":
-            return False
+    nodes = [
+        check for check in report["checks"]
+        if isinstance(check, dict) and check.get("subject") == "node"
+    ]
+    if len(nodes) != 1:
+        return False
+    node = nodes[0]
+    if (
+        node.get("severity") not in ("ok", "warning")
+        or type(node.get("generation")) is not int
+        or not isinstance(node.get("code"), str)
+        or node.get("code") == "NODE_LEGACY"
+    ):
+        return False
     return True
 
 
@@ -767,18 +776,29 @@ def _show(unit, prop):
 
 def _effective_units(profile, rows):
     """Require loaded fragments and drop-ins to match the selected release renders."""
-    allowed = {os.path.normpath(row["dest"]) for row in rows}
+    destinations = [os.path.normpath(row["dest"]) for row in rows]
     for unit in profile["units"]:
-        expected_fragment = str(SYSTEMD_DIR / _unit_file(unit))
+        expected_fragment = os.path.normpath(str(SYSTEMD_DIR / _unit_file(unit)))
         _need(
-            os.path.normpath(_show(unit, "FragmentPath")) == os.path.normpath(expected_fragment),
+            os.path.normpath(_show(unit, "FragmentPath")) == expected_fragment,
             "unit", "invalid", 3,
         )
         _need(_show(unit, "NeedDaemonReload") == "no", "unit", "invalid", 3)
-        hold_dropin = os.path.normpath(str(SYSTEMD_DIR / f"{unit}.d" / "10-bb-release-hold.conf"))
-        for dropin in _show(unit, "DropInPaths").split():
-            normalized = os.path.normpath(dropin)
-            _need(normalized == hold_dropin or normalized in allowed, "unit", "invalid", 3)
+        directories = {
+            os.path.normpath(str(SYSTEMD_DIR / f"{unit}.d")),
+            os.path.normpath(str(SYSTEMD_DIR / f"{_unit_file(unit)}.d")),
+        }
+        hold_dropin = os.path.normpath(
+            str(SYSTEMD_DIR / f"{unit}.d" / "10-bb-release-hold.conf")
+        )
+        expected = {hold_dropin} | {
+            dest for dest in destinations if os.path.dirname(dest) in directories
+        }
+        loaded = {
+            os.path.normpath(dropin)
+            for dropin in _show(unit, "DropInPaths").split()
+        }
+        _need(loaded == expected, "unit", "invalid", 3)
 
 
 def _prepare(loaded, transition):
@@ -813,7 +833,6 @@ def _prepare(loaded, transition):
             _sync_dir(CURRENT_LINK.parent)
         code, _ = _systemctl("daemon-reload")
         _need(code == 0, "unit", "failed", 4)
-        _effective_units(profile, rows)
         transition = _write_transition(plan, transition["hold_sha256"], selected, "switched")
         phase = "switched"
     if phase == "switched":
@@ -827,6 +846,7 @@ def _prepare(loaded, transition):
         if serving is not None:
             _stop(serving)
         _need(_current() == target and _installed(rows), "render", "changed", 3)
+        _effective_units(profile, rows)
         _require_dir(PROBE_PATH.parent, 0o700)
         if not _exists(PROBE_PATH):
             _atomic_write(PROBE_PATH, b"")
@@ -961,6 +981,8 @@ def _cleanup(loaded, transition):
         _durable_unlink(PROBE_PATH)
     profile = loaded["profile"]
     serving = _serving_unit(profile)
+    if serving is not None and serving not in plan["active"]:
+        _stop(serving)
     if _exists(STATE_DIR / "hold"):
         _durable_unlink(STATE_DIR / "hold")
     for unit in profile["units"]:

@@ -9,8 +9,7 @@ Type=oneshot
 User=root
 Group=root
 UMask=0077
-ExecStart=/usr/bin/flock -n -E 5 /run/lock/bb-ops.lock /bin/sh -ec 'test -d /run/bb-window && test ! -L /run/bb-window && test -r /run/bb-window && test -x /run/bb-window || exit 4; for p in /run/bb-window/owned /run/bb-window/fence; do test ! -e "$$p" && test ! -L "$$p" || exit 5; done; exec /usr/bin/systemctl start bb-expiry@hub.service'
-ExecStopPost=/usr/bin/systemctl stop bb-expiry@hub.service
+ExecStart=/usr/bin/flock -n -E 5 /run/lock/bb-ops.lock /bin/sh -ec 'test -d /run/bb-window && test ! -L /run/bb-window && test -r /run/bb-window && test -x /run/bb-window || exit 4; for p in /run/bb-window/owned /run/bb-window/fence; do test ! -e "$$p" && test ! -L "$$p" || exit 5; done; trap "/usr/bin/systemctl stop bb-expiry@hub.service; exit 143" TERM; /usr/bin/systemctl start bb-expiry@hub.service & child=$$!; wait "$$child"'
 TimeoutStartSec=90s
 NoNewPrivileges=yes
 CapabilityBoundingSet=

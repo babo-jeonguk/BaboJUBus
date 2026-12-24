@@ -1434,12 +1434,14 @@ case "$*" in
   *" remote status")
     printf '{"server_confirmed":true,"origin":"https://hub.example.invalid","hub_id":"hub-1","node_id":"node-1"}\\n'
     ;;
-  *" remote credential-health --summary")
+  *" remote credential-health")
     if [ -r "$root/credential-health" ]; then
       cat "$root/credential-health"
     else
-      printf '{"version":1,"role":"dispatcher","outcome":"ok",'
-      printf '"checks":[{"code":"OK","severity":"ok","days_left":60,"count":1}]}\\n'
+      printf '{"version":1,"role":"dispatcher","outcome":"ok","checks":['
+      printf '{"subject":"node","code":"OK","severity":"ok","days_left":60,'
+      printf '"node_id":"node-1","generation":3},'
+      printf '{"subject":"peer_tls","code":"OK","severity":"ok","days_left":60}]}\\n'
     fi
     if [ -r "$root/credential-health-exit" ]; then
       read status < "$root/credential-health-exit"
@@ -2140,7 +2142,8 @@ class SwitchTests(unittest.TestCase):
         ]
         self.assertTrue(any(" remote status" in line for line in launcher_calls))
         self.assertTrue(
-            any("remote credential-health --summary" in line for line in launcher_calls),
+            any(line.endswith(" remote credential-health") and "--summary" not in line
+                for line in launcher_calls),
         )
         code, output, _ = self.run_switch(fixture, "commit", "dispatcher")
         self.assertEqual(code, 0, output)
@@ -2422,27 +2425,58 @@ class SwitchTests(unittest.TestCase):
                 self.assertEqual(sorted(p.name for p in fixture["state_dir"].iterdir()),
                                  ["high-water"])
 
-    def test_probe_parses_dispatcher_credential_summary(self):
-        ok = (
-            '{"version":1,"role":"dispatcher","outcome":"ok",'
-            '"checks":[{"code":"OK","severity":"ok","days_left":60,"count":1}]}\n'
-        )
-        warning = (
-            '{"version":1,"role":"dispatcher","outcome":"warning",'
-            '"checks":[{"code":"NODE_DUE","severity":"warning","days_left":2,"count":1}]}\n'
-        )
-        legacy = (
-            '{"version":1,"role":"dispatcher","outcome":"warning",'
-            '"checks":[{"code":"NODE_LEGACY","severity":"warning","days_left":null,'
-            '"count":1}]}\n'
-        )
-        for name, exit_code, payload, expected in (
-            ("ok", 0, ok, 6),
-            ("near_warning", 3, warning, 6),
-            ("legacy", 3, legacy, 4),
+    def test_probe_requires_managed_node_check_in_full_report(self):
+        def report(outcome, checks):
+            return json.dumps(
+                {
+                    "version": 1,
+                    "role": "dispatcher",
+                    "outcome": outcome,
+                    "checks": checks,
+                    "last_unused_invite_expires_at": None,
+                },
+                separators=(",", ":"),
+            ) + "\n"
+        peer = {"subject": "peer_tls", "code": "OK", "severity": "ok", "days_left": 60}
+        node_ok = {
+            "subject": "node",
+            "code": "OK",
+            "severity": "ok",
+            "days_left": 60,
+            "node_id": "node-1",
+            "generation": 3,
+        }
+        node_due = {
+            "subject": "node",
+            "code": "NODE_DUE",
+            "severity": "warning",
+            "days_left": 2,
+            "node_id": "node-1",
+            "generation": 3,
+        }
+        node_legacy = {
+            "subject": "node",
+            "code": "NODE_LEGACY",
+            "severity": "warning",
+            "days_left": None,
+            "node_id": "node-1",
+            "generation": 3,
+        }
+        missing_generation = dict(node_ok)
+        missing_generation.pop("generation")
+        boolean_generation = {**node_ok, "generation": True}
+        cases = (
+            ("ok", 0, report("ok", [node_ok, peer]), 6),
+            ("near_warning", 3, report("warning", [node_due, peer]), 6),
+            ("legacy", 3, report("warning", [node_legacy, peer]), 4),
+            ("empty", 0, report("ok", []), 4),
+            ("tls_only", 0, report("ok", [peer]), 4),
+            ("missing_generation", 0, report("ok", [missing_generation, peer]), 4),
+            ("boolean_generation", 0, report("ok", [boolean_generation, peer]), 4),
             ("malformed", 0, "not json\n", 4),
-            ("wrong_exit", 1, ok, 4),
-        ):
+            ("wrong_exit", 1, report("ok", [node_ok, peer]), 4),
+        )
+        for name, exit_code, payload, expected in cases:
             with self.subTest(case=name):
                 fixture = self.make_fixture(role="dispatcher")
                 (fixture["standin"] / "credential-health").write_text(
@@ -2456,6 +2490,12 @@ class SwitchTests(unittest.TestCase):
                     probe_timeout=0.05, probe_interval=0.01,
                 )
                 self.assertEqual(code, expected, output)
+                self.assertNotIn("subject", output)
+                health_calls = [
+                    line for line in self.calls(fixture)
+                    if line.endswith("remote credential-health")
+                ]
+                self.assertTrue(health_calls)
                 if expected == 6:
                     self.assertEqual(
                         os.readlink(fixture["current_link"]), "releases/" + fixture["to_id"],
@@ -2505,14 +2545,17 @@ class SwitchTests(unittest.TestCase):
 
         cases = (
             ("enabled_timer", "bb-hub-window.timer", set(SWITCH.HUB_UNITS),
-             {"bb-hub.service"}, "enabled"),
+             {"bb-hub.service"}, "enabled", False),
             ("disabled_timer", "bb-hub-window.timer",
              set(SWITCH.HUB_UNITS) - {"bb-hub-window.timer"},
-             {"bb-hub.service"}, "disabled"),
+             {"bb-hub.service"}, "disabled", False),
             ("inactive_serving", "bb-hub.service", set(SWITCH.HUB_UNITS),
-             set(), "enabled"),
+             set(), "enabled", False),
+            ("active_disabled_timer", "bb-hub-window.timer",
+             set(SWITCH.HUB_UNITS) - {"bb-hub-window.timer"},
+             {"bb-hub.service", "bb-hub-window.timer"}, "disabled", True),
         )
-        for name, target, enabled, active, expected_enabled in cases:
+        for name, target, enabled, active, expected_enabled, final_active in cases:
             with self.subTest(case=name):
                 fixture = self.make_fixture(active=active, enabled=enabled)
                 code, output, _ = self.run_switch(
@@ -2534,13 +2577,25 @@ class SwitchTests(unittest.TestCase):
                     json.loads((fixture["state_dir"] / "transition").read_bytes())["phase"],
                     "committed",
                 )
-                (fixture["standin"] / "active" / target).write_text("active\n", encoding="ascii")
-                (fixture["standin"] / "pid" / target).write_text("4321\n", encoding="ascii")
+                if name == "inactive_serving":
+                    self.assertEqual(
+                        (fixture["standin"] / "active" / target).read_text(
+                            encoding="ascii"
+                        ).strip(),
+                        "inactive",
+                    )
+                if not final_active:
+                    (fixture["standin"] / "active" / target).write_text(
+                        "active\n", encoding="ascii",
+                    )
+                    (fixture["standin"] / "pid" / target).write_text(
+                        "4321\n", encoding="ascii",
+                    )
                 code, output, _ = self.run_switch(fixture, "resume", "hub")
                 self.assertEqual(code, 0, output)
                 self.assertEqual(
                     (fixture["standin"] / "active" / target).read_text(encoding="ascii").strip(),
-                    "inactive",
+                    "active" if final_active else "inactive",
                 )
                 self.assertEqual(
                     (fixture["standin"] / "enabled" / target).read_text(
@@ -2616,6 +2671,89 @@ class SwitchTests(unittest.TestCase):
             "inactive",
         )
         self.assertNotIn(f"systemctl start {fixture['serving']}", self.calls(fixture))
+
+        def add_template_dropin_row(fixture):
+            dest = fixture["systemd_dir"] / "bb-capture@.service.d" / "expected.conf"
+            source_rel = "skills/setup-babojubus-hub/assets/phase1/capture@hub-preflight.conf"
+            content = b"rendered template dropin\n"
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(content)
+            dest.chmod(0o644)
+            for release_id in (fixture["from_id"], fixture["to_id"]):
+                release = fixture["releases_dir"] / release_id
+                source = release / "bundle/kit" / source_rel
+                source_bytes = content + b" source\n"
+                source.write_bytes(source_bytes)
+                source.chmod(0o644)
+                render_path = fixture["renders_dir"] / f"{release_id}.json"
+                rows = json.loads(render_path.read_bytes())
+                rows.append({
+                    "source": source_rel,
+                    "source_sha256": sha256_bytes(source_bytes),
+                    "dest": str(dest),
+                    "rendered_sha256": sha256_bytes(content),
+                    "mode": "0644",
+                })
+                render_bytes = (json.dumps(rows, separators=(",", ":")) + "\n").encode("ascii")
+                self.write_pinned(render_path, render_bytes)
+                self.write_json(
+                    release / "receipt.json",
+                    {
+                        "v": 1,
+                        "id": release_id,
+                        "role": fixture["role"],
+                        "target": fixture["target"],
+                        "epoch": "lease-v1",
+                        "renders_sha256": sha256_bytes(render_bytes),
+                        "tree_sha256": reference_tree_digest(release),
+                    },
+                )
+            return dest
+
+        fixture = self.make_fixture()
+        add_template_dropin_row(fixture)
+        before = self.state_bytes(fixture)
+        code, output, _ = self.run_switch(
+            fixture, "begin", "hub", fixture["from_id"], fixture["to_id"],
+        )
+        self.assertEqual((code, output), (3, "stage=unit result=invalid\n"))
+        self.assertEqual(self.state_bytes(fixture), before)
+
+    def test_resume_from_switched_or_testing_rechecks_effective_units(self):
+        for phase in ("switched", "testing"):
+            with self.subTest(phase=phase):
+                fixture = self.make_fixture()
+                code, output, _ = self.run_switch(
+                    fixture, "begin", "hub", fixture["from_id"], fixture["to_id"],
+                )
+                self.assertEqual(code, 6, output)
+                if phase == "switched":
+                    transition_path = fixture["state_dir"] / "transition"
+                    transition = json.loads(transition_path.read_bytes())
+                    transition["phase"] = "switched"
+                    self.write_json(transition_path, transition)
+                    fixture["probe_path"].unlink()
+                    serving_state = fixture["standin"] / "active" / fixture["serving"]
+                    serving_state.write_text("inactive\n", encoding="ascii")
+                extra = fixture["systemd_dir"] / f"{fixture['serving']}.d/unlisted.conf"
+                extra.write_bytes(b"[Service]\nEnvironment=BAD=1\n")
+                extra.chmod(0o644)
+                links_before = os.readlink(fixture["current_link"])
+                before_calls = len(self.calls(fixture))
+                code, output, _ = self.run_switch(fixture, "resume", "hub")
+                self.assertEqual((code, output), (3, "stage=unit result=invalid\n"))
+                self.assertTrue((fixture["state_dir"] / "hold").exists())
+                self.assertTrue((fixture["state_dir"] / "transition").exists())
+                self.assertFalse(fixture["probe_path"].exists())
+                self.assertEqual(
+                    (fixture["standin"] / "active" / fixture["serving"]).read_text(
+                        encoding="ascii"
+                    ).strip(),
+                    "inactive",
+                )
+                self.assertEqual(os.readlink(fixture["current_link"]), links_before)
+                new_calls = self.calls(fixture)[before_calls:]
+                self.assertNotIn(f"systemctl start {fixture['serving']}", new_calls)
 
     def test_render_map_requires_every_commissioned_unit_file(self):
         def add_extra_row(fixture, content):
