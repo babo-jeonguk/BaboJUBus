@@ -668,10 +668,10 @@ ordinary [Operator procedure](releases.md#operator-procedure).
    `systemctl daemon-reload` and refuses without `$phase1_save/complete` or once `closed`
    exists. Disabling every currently enabled unit is what keeps units off after a reboot;
    `units.tsv` holds the original state, which the return block restores. Units that
-   Phase 1 does not have yet are skipped. If a capture service is queued or running, wait
-   and run the block again. Keep the external fence closed and the lock held through
-   step 7; returning is allowed only under the rule next to the return block. Reopen
-   routes and clients only as step 8 says.
+   Phase 1 does not have yet are skipped; a unit that still runs without its file is
+   stopped. If a capture service is queued or running, wait and run the block again. Keep
+   the external fence closed and the lock held through step 7; returning is allowed only
+   under the rule next to the return block. Reopen routes and clients only as step 8 says.
 
    ```bash
    set -euo pipefail
@@ -699,16 +699,16 @@ ordinary [Operator procedure](releases.md#operator-procedure).
        [ "$kind" = "$pass" ] || continue
        load="$(systemctl show -p LoadState --value "$unit")" || exit 1
        [ -n "$load" ] || { echo "missing load state for $unit" >&2; exit 1; }
-       [ "$load" = not-found ] && continue
+       state="$(systemctl show -p ActiveState --value "$unit")" || exit 1
+       [ -n "$state" ] || { echo "missing state for $unit" >&2; exit 1; }
+       case "$load:$state" in not-found:inactive|not-found:failed) continue ;; esac
        if [ "$pass" = timer ]; then
          systemctl stop "$unit"
          continue
        fi
        case "$unit" in
          bb-capture@*.service)
-           state="$(systemctl show -p ActiveState --value "$unit")" || exit 1
            job="$(systemctl show -p Job --value "$unit")" || exit 1
-           [ -n "$state" ] || { echo "missing state for $unit" >&2; exit 1; }
            case "$state" in
              inactive|failed) ;;
              *) echo "$unit is queued or running; wait and run again" >&2; exit 1 ;;
@@ -722,8 +722,8 @@ ordinary [Operator procedure](releases.md#operator-procedure).
    while IFS=$'\t' read -r unit old_active old_enabled; do
      load="$(systemctl show -p LoadState --value "$unit")" || exit 1
      [ -n "$load" ] || { echo "missing load state for $unit" >&2; exit 1; }
-     [ "$load" = not-found ] && continue
      state="$(systemctl show -p ActiveState --value "$unit")" || exit 1
+     case "$load:$state" in not-found:inactive|not-found:failed) continue ;; esac
      enabled="$(systemctl show -p UnitFileState --value "$unit")" || exit 1
      job="$(systemctl show -p Job --value "$unit")" || exit 1
      [ -n "$state" ] && [ -n "$enabled" ] || { echo "missing state for $unit" >&2; exit 1; }
@@ -826,10 +826,11 @@ nothing until it is clear. Then:
 - If `$phase1_save` exists without `closed`, step 8 did not start because the marker is
   written before the lock is released. If `$phase1_save/complete` is missing, nothing was
   changed: start again at step 2 with a fresh save. If `complete` exists and
-  `/opt/bb/current` does not, finish any partial file copy, repeat step 3 and continue
-  at step 4, or return. If `/opt/bb/current` exists, stop the serving unit if it runs,
-  finish or repeat any partial file copy, repeat step 3, then either redo steps 4 to 7 or
-  return under the rule for the return block.
+  `/opt/bb/current` does not, repeat step 3 and continue at step 4, or return. If
+  `/opt/bb/current` exists, repeat step 3, which also stops the serving unit, then either
+  redo steps 4 to 7 or return under the rule for the return block. Change no file before
+  step 3 succeeds; it also works after an interrupted copy, and both ways write every file
+  again.
 
 On a Dispatcher, the return check after a started `remote maintain` still applies; if it
 is not certain whether it was started, treat it as started.
@@ -867,8 +868,8 @@ fi
 while IFS=$'\t' read -r unit old_active old_enabled; do
   load="$(systemctl show -p LoadState --value "$unit")" || exit 1
   [ -n "$load" ] || { echo "missing load state for $unit" >&2; exit 1; }
-  [ "$load" = not-found ] && continue
   state="$(systemctl show -p ActiveState --value "$unit")" || exit 1
+  case "$load:$state" in not-found:inactive|not-found:failed) continue ;; esac
   enabled="$(systemctl show -p UnitFileState --value "$unit")" || exit 1
   job="$(systemctl show -p Job --value "$unit")" || exit 1
   [ -n "$state" ] && [ -n "$enabled" ] || { echo "missing state for $unit" >&2; exit 1; }

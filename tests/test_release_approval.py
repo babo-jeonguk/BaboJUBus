@@ -940,7 +940,7 @@ class ReleaseApprovalTests(unittest.TestCase):
             "    printf 'not-found\\n'\n"
             "    exit 1 ;;\n"
             "  stop)\n"
-            "    [ \"$known\" = 1 ] || exit 1\n"
+            "    [ \"$known\" = 1 ] || [ \"$(cat \"$active_file\" 2>/dev/null)\" = active ] || exit 1\n"
             "    printf 'inactive\\n' > \"$active_file\"\n"
             "    if [ \"${SYSTEMCTL_KEEP_JOB_UNIT:-}\" != \"$unit\" ]; then\n"
             "      rm -f \"$SYSTEMCTL_STATE/jobs/$unit\"\n"
@@ -1841,10 +1841,25 @@ class ReleaseApprovalTests(unittest.TestCase):
             restored_hub.write_bytes(b"old hub unit\n")
             restored_hub.chmod(0o640)
             (int_root / "etc/systemd/system/bb-other.service").unlink()
+            (int_state / "active/bb-other.service").write_text("active\n", encoding="ascii")
+            unsafe_return = subprocess.run(
+                ["bash", str(int_return)], env=int_env, capture_output=True, text=True,
+            )
+            self.assertNotEqual(unsafe_return.returncode, 0)
+            self.assertFalse((int_root / "etc/systemd/system/bb-other.service").exists())
             repeat_stop = subprocess.run(
                 ["bash", str(int_stop)], env=int_env, capture_output=True, text=True,
             )
             self.assertEqual(repeat_stop.returncode, 0, repeat_stop.stderr)
+            self.assertEqual(
+                (int_state / "active/bb-other.service").read_text(encoding="ascii").strip(),
+                "inactive",
+            )
+            (int_state / "active/bb-other.service").write_text("failed\n", encoding="ascii")
+            failed_stop = subprocess.run(
+                ["bash", str(int_stop)], env=int_env, capture_output=True, text=True,
+            )
+            self.assertEqual(failed_stop.returncode, 0, failed_stop.stderr)
             repeat_return = subprocess.run(
                 ["bash", str(int_return)], env=int_env, capture_output=True, text=True,
             )
