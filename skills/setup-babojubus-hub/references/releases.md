@@ -663,11 +663,78 @@ ordinary [Operator procedure](releases.md#operator-procedure).
 
 3. **Close the fence and stop.** Keep holding the operation lock from step 2; the lock
    and markers were already checked there. Close external N/W ingress and egress,
-   outbound delivery, client launches and established tunnels through reboot. Stop the
-   serving unit and timers. Never wait on or stop a running backup: if step 2 found the
-   lock busy or a marker set, stop there. Keep the external fence closed and the lock
-   held through step 7; returning is allowed only under the rule next to the return
-   block. Reopen routes and clients only as step 8 says.
+   outbound delivery, client launches and established tunnels through reboot. Run this
+   block as `bash file` before any live file is replaced; it refuses without
+   `$phase1_save/complete`. Disabling every recorded-enabled unit is what keeps units off
+   after a reboot; `units.tsv` holds the original state, which the return block restores.
+   If a capture service is `activating`, wait and run the block again. Keep the external
+   fence closed and the lock held through step 7; returning is allowed only under the
+   rule next to the return block. Reopen routes and clients only as step 8 says.
+
+   ```bash
+   set -euo pipefail
+   phase1_save="${phase1_save:?set phase1_save to the saved directory}"
+   if [ ! -f "$phase1_save/complete" ]; then
+     echo "incomplete Phase 1 save" >&2
+     exit 1
+   fi
+   while IFS=$'\t' read -r unit old_active old_enabled; do
+     if [ "$old_enabled" = enabled ]; then
+       systemctl disable "$unit"
+     fi
+   done < "$phase1_save/units.tsv"
+   while IFS=$'\t' read -r unit old_active old_enabled; do
+     case "$unit" in
+       *.timer) systemctl stop "$unit" ;;
+     esac
+   done < "$phase1_save/units.tsv"
+   while IFS=$'\t' read -r unit old_active old_enabled; do
+     case "$unit" in
+       *.timer) continue ;;
+     esac
+     unit_state="$(systemctl is-active "$unit" 2>/dev/null || true)"
+     if [ -z "$unit_state" ]; then
+       echo "failed to read state for $unit" >&2
+       exit 1
+     fi
+     case "$unit_state" in
+       inactive|failed|unknown) ;;
+       activating)
+         case "$unit" in
+           *capture*.service)
+             echo "capture $unit is activating; wait and run again" >&2
+             exit 1
+             ;;
+         esac
+         systemctl stop "$unit"
+         ;;
+       *) systemctl stop "$unit" ;;
+     esac
+   done < "$phase1_save/units.tsv"
+   while IFS=$'\t' read -r unit old_active old_enabled; do
+     unit_enabled="$(systemctl is-enabled "$unit" 2>/dev/null || true)"
+     if [ -z "$unit_enabled" ]; then
+       echo "failed to read enabled state for $unit" >&2
+       exit 1
+     fi
+     if [ "$unit_enabled" = enabled ]; then
+       echo "unit $unit is still enabled" >&2
+       exit 1
+     fi
+     unit_state="$(systemctl is-active "$unit" 2>/dev/null || true)"
+     if [ -z "$unit_state" ]; then
+       echo "failed to read state for $unit" >&2
+       exit 1
+     fi
+     case "$unit_state" in
+       inactive|failed|unknown) ;;
+       *)
+         echo "unit $unit is still $unit_state" >&2
+         exit 1
+         ;;
+     esac
+   done < "$phase1_save/units.tsv"
+   ```
 
 4. **Create `/opt/bb/current`.** Create it as a root-owned symlink to the baseline release
    directory and sync its parent:
@@ -714,16 +781,18 @@ ordinary [Operator procedure](releases.md#operator-procedure).
 
    ```sh
    exec 9>&-
-   systemctl enable --now bb-hub-window.timer bb-expiry@hub.timer
+   systemctl enable --now bb-hub.service bb-hub-window.timer bb-expiry@hub.timer
    ```
 
    Use `exec 9>&-` then
-   `systemctl enable --now bb-capture@dispatcher.timer bb-expiry@dispatcher.timer` on a
-   Dispatcher. Then reopen the approved routes and clients. Check the Hub with
-   `hub credential-health` on the Hub after the first exchange. If any command in step 8
-   fails, for example the second timer, the return block is no longer available: repair
-   forward or switch to the approved `FALLBACK_ID` through the ordinary Operator
-   procedure.
+   `systemctl enable --now bb-tunnel.service bb-capture@dispatcher.timer bb-expiry@dispatcher.timer`
+   on a Dispatcher when `bb-tunnel.service` is commissioned; without a commissioned
+   tunnel omit `bb-tunnel.service`. These serving and timer units are the enabled units
+   that the approved host profile and a later `bb-release-switch begin` expect. Then
+   reopen the approved routes and clients. Check the Hub with `hub credential-health` on
+   the Hub after the first exchange. If any command in step 8 fails, for example the
+   second timer, the return block is no longer available: repair forward or switch to the
+   approved `FALLBACK_ID` through the ordinary Operator procedure.
 
 Run the return block only inside the Phase 1 return window: while the operation lock from
 step 2 is still held and the external fence is still closed, inside steps 2–7. Step 8 ends
@@ -736,8 +805,22 @@ takes it itself, and recover with the compatible approved `lease-v1` release
 
 If the locked shell is lost before step 8, for example by a disconnect or reboot, keep the
 external fence closed. Open a new root shell, repeat the lock and marker checks and the
-exports from step 2 without saving again, and then continue or return. If the lock is busy
-or a marker is set, change nothing until it is clear.
+exports from step 2 without saving again; if the lock is busy or a marker is set, change
+nothing until it is clear. Then:
+
+- If `$phase1_save/complete` is missing, nothing was changed: start again at step 2 with a
+  fresh save.
+- If `complete` exists and `/opt/bb/current` does not, repeat the step 3 block and
+  continue at step 4, or return.
+- If `/opt/bb/current` exists, check all commissioned units first. If none is enabled,
+  step 8 did not start: stop the serving unit if it runs, repeat step 3, then either redo
+  steps 4 to 7 or return under the rule below. Repeat step 4 with a fresh
+  `/opt/bb/.current-first` and `mv -T`, step 5 with the `ln -sfn` links, then steps 6 and
+  7. If any unit is enabled, or its state cannot be read, treat step 8 as started: no
+  return to Phase 1.
+
+On a Dispatcher, the return check after a started `remote maintain` still applies; if it
+is not certain whether it was started, treat it as started.
 
 For the Hub, no capable traffic was admitted before step 8, so no report is needed;
 confirm the external fence stayed closed since the baseline started. If that is not

@@ -796,6 +796,10 @@ class ReleaseApprovalTests(unittest.TestCase):
         ]
         return_block, = [block for block in blocks if "systemctl reload ssh.service" in block]
         export_block, = [block for block in blocks if "export phase1_save=" in block]
+        step3_block, = [
+            block for block in blocks
+            if '*.timer) systemctl stop "$unit"' in block
+        ]
 
         case = Path(tempfile.mkdtemp(dir=self.root, prefix="first-install-"))
         root = case / "root"
@@ -1015,15 +1019,23 @@ class ReleaseApprovalTests(unittest.TestCase):
             )
         (save_dir / "incomplete").rename(complete)
 
-        for unit, (active, _enabled) in old_units.items():
-            if active == "active":
-                stopped = subprocess.run(
-                    ["systemctl", "stop", unit], env=env, capture_output=True, text=True,
-                )
-                self.assertEqual(stopped.returncode, 0, stopped.stderr)
+        stop_file = case / "first-stop.sh"
+        stop_file.write_text(step3_block + "\n", encoding="utf-8")
+        for attempt in range(2):
+            stopped = subprocess.run(
+                ["bash", str(stop_file)], env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(stopped.returncode, 0, stopped.stderr)
+            for unit in old_units:
                 self.assertEqual(
                     (state_dir / "active" / unit).read_text(encoding="ascii").strip(),
                     "inactive",
+                    unit,
+                )
+                self.assertNotEqual(
+                    (state_dir / "enabled" / unit).read_text(encoding="ascii").strip(),
+                    "enabled",
+                    unit,
                 )
 
         for dest in render_destinations:
@@ -1204,12 +1216,12 @@ class ReleaseApprovalTests(unittest.TestCase):
                 "bb-unknown.service\tunknown\tnot-found",
                 (fail_save / "units.tsv").read_text(encoding="utf-8"),
             )
-            for unit in known:
-                stopped = subprocess.run(
-                    ["systemctl", "stop", unit], env=fail_env,
-                    capture_output=True, text=True,
-                )
-                self.assertEqual(stopped.returncode, 0, stopped.stderr)
+            early_stop = fail_case / "first-stop.sh"
+            early_stop.write_text(step3_block + "\n", encoding="utf-8")
+            stopped_early = subprocess.run(
+                ["bash", str(early_stop)], env=fail_env, capture_output=True, text=True,
+            )
+            self.assertEqual(stopped_early.returncode, 0, stopped_early.stderr)
             (fail_root / "opt/bb/current").symlink_to("releases/" + render_id)
             for command in (
                 ["systemctl", "stop", "bb-unknown.service"],
@@ -1420,6 +1432,120 @@ class ReleaseApprovalTests(unittest.TestCase):
                     line for line in failed_calls
                     if line.startswith(("systemctl stop ", "systemctl disable "))
                 ],
+            )
+
+        with self.subTest(case="step 3 waits for an activating capture service"):
+            cap_case = Path(tempfile.mkdtemp(dir=self.root, prefix="first-install-capture-"))
+            cap_root = cap_case / "root"
+            cap_root.mkdir(mode=0o700)
+            cap_map = cap_root / "etc/bb/release/renders" / f"{render_id}.json"
+            cap_map.parent.mkdir(parents=True)
+            cap_map.write_text("[]\n", encoding="ascii")
+            cap_state = cap_case / "state"
+            (cap_state / "active").mkdir(parents=True)
+            (cap_state / "enabled").mkdir(parents=True)
+            cap_units = {
+                "bb-hub.service": ("active", "enabled"),
+                "bb-hub-window.timer": ("active", "enabled"),
+                "bb-capture@hub.service": ("inactive", "disabled"),
+            }
+            for unit, (active, enabled) in cap_units.items():
+                (cap_state / "active" / unit).write_text(active + "\n", encoding="ascii")
+                (cap_state / "enabled" / unit).write_text(enabled + "\n", encoding="ascii")
+            cap_calls = cap_case / "calls.log"
+            cap_save = cap_case / "save"
+            cap_env = {
+                **env,
+                "CALLS_LOG": str(cap_calls),
+                "SYSTEMCTL_STATE": str(cap_state),
+                "sysroot": str(cap_root),
+                "phase1_save": str(cap_save),
+                "render_map": str(cap_map),
+                "commissioned_units": " ".join(cap_units),
+            }
+            saved_cap = subprocess.run(
+                ["bash", "-c", save_block], env=cap_env, capture_output=True, text=True,
+            )
+            self.assertEqual(saved_cap.returncode, 0, saved_cap.stderr)
+            (cap_state / "active" / "bb-capture@hub.service").write_text(
+                "activating\n", encoding="ascii",
+            )
+            cap_calls.write_text("", encoding="ascii")
+            cap_stop = cap_case / "first-stop.sh"
+            cap_stop.write_text(step3_block + "\n", encoding="utf-8")
+            stopped_cap = subprocess.run(
+                ["bash", str(cap_stop)], env=cap_env, capture_output=True, text=True,
+            )
+            self.assertNotEqual(stopped_cap.returncode, 0)
+            self.assertIn("activating", stopped_cap.stderr)
+            self.assertEqual(
+                (cap_state / "active" / "bb-capture@hub.service").read_text(
+                    encoding="ascii",
+                ).strip(),
+                "activating",
+            )
+            self.assertEqual(
+                (cap_state / "active" / "bb-hub-window.timer").read_text(
+                    encoding="ascii",
+                ).strip(),
+                "inactive",
+            )
+            cap_recorded = cap_calls.read_text(encoding="ascii").splitlines()
+            self.assertNotIn("systemctl stop bb-capture@hub.service", cap_recorded)
+
+        with self.subTest(case="step 3 aborts on failed disable"):
+            dis_case = Path(tempfile.mkdtemp(dir=self.root, prefix="first-install-disable-"))
+            dis_root = dis_case / "root"
+            dis_root.mkdir(mode=0o700)
+            dis_map = dis_root / "etc/bb/release/renders" / f"{render_id}.json"
+            dis_map.parent.mkdir(parents=True)
+            dis_map.write_text("[]\n", encoding="ascii")
+            dis_state = dis_case / "state"
+            (dis_state / "active").mkdir(parents=True)
+            (dis_state / "enabled").mkdir(parents=True)
+            (dis_state / "active" / "bb-hub.service").write_text(
+                "active\n", encoding="ascii",
+            )
+            (dis_state / "enabled" / "bb-hub.service").write_text(
+                "enabled\n", encoding="ascii",
+            )
+            dis_calls = dis_case / "calls.log"
+            dis_save = dis_case / "save"
+            dis_env = {
+                **env,
+                "CALLS_LOG": str(dis_calls),
+                "SYSTEMCTL_STATE": str(dis_state),
+                "sysroot": str(dis_root),
+                "phase1_save": str(dis_save),
+                "render_map": str(dis_map),
+                "commissioned_units": "bb-hub.service",
+            }
+            saved_dis = subprocess.run(
+                ["bash", "-c", save_block], env=dis_env, capture_output=True, text=True,
+            )
+            self.assertEqual(saved_dis.returncode, 0, saved_dis.stderr)
+            dis_marker = dis_case / "fail"
+            dis_marker.write_text("", encoding="ascii")
+            dis_env.update(
+                SYSTEMCTL_FAIL_MARKER=str(dis_marker),
+                SYSTEMCTL_FAIL_UNIT="bb-hub.service",
+            )
+            dis_calls.write_text("", encoding="ascii")
+            dis_stop = dis_case / "first-stop.sh"
+            dis_stop.write_text(step3_block + "\n", encoding="utf-8")
+            stopped_dis = subprocess.run(
+                ["bash", str(dis_stop)], env=dis_env, capture_output=True, text=True,
+            )
+            self.assertNotEqual(stopped_dis.returncode, 0)
+            self.assertEqual(
+                (dis_state / "active" / "bb-hub.service").read_text(
+                    encoding="ascii",
+                ).strip(),
+                "active",
+            )
+            self.assertIn(
+                "systemctl disable bb-hub.service",
+                dis_calls.read_text(encoding="ascii").splitlines(),
             )
 
     def test_kit_paths_required_by_verifier_exist_in_repository(self):
