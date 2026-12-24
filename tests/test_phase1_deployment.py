@@ -7,6 +7,7 @@ import ast
 from contextlib import asynccontextmanager, closing, redirect_stderr, redirect_stdout
 import ctypes
 import datetime
+import errno
 import fcntl
 import grp
 import hashlib
@@ -531,6 +532,13 @@ def _disposable_prerequisite_problems() -> list[str]:
             break
     if not loopback_ok:
         problems.append("isolated loopback addresses 127.0.0.1-127.0.0.3 are required")
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("127.0.0.2", 443))
+    except OSError as error:
+        if error.errno == errno.EADDRINUSE:
+            problems.append("127.0.0.2:443 is already in use on this host")
     return problems
 
 
@@ -1153,7 +1161,12 @@ def _wait_until(predicate, *, timeout: float, message: str) -> None:
         if predicate():
             return
         time.sleep(0.05)
-    raise AssertionError(message)
+    raise DisposableProbeFailure(message)
+
+
+def _unit_outcome(unit: str) -> str:
+    values = [_systemctl_show(unit, prop) for prop in ("ActiveState", "Result", "ExecMainStatus")]
+    return f"{unit} {' '.join(value or '-' for value in values)}"
 
 
 def _wait_unit_state(unit: str, states: set[str], *, timeout: float, message: str) -> str:
@@ -3674,7 +3687,43 @@ class Phase1DisposableTests(unittest.TestCase):
     @classmethod
     def _require_ok(cls, result: subprocess.CompletedProcess, label: str) -> None:
         if result.returncode != 0:
-            raise AssertionError(f"{label} failed with exit status {result.returncode}.")
+            raise DisposableProbeFailure(f"{label} failed with exit status {result.returncode}.")
+
+    def _preserve_hub_database(self) -> None:
+        """Give the Hub back its database, so seeded work never reaches another case."""
+        hub_entry = pwd.getpwnam("bb-hub")
+        paths = [Path(HUB_DB + suffix) for suffix in ("", "-wal", "-shm")]
+
+        def stop_hub() -> None:
+            self._require_ok(
+                _systemctl_command("stop", "bb-hub.service"), "stop Hub to preserve its database",
+            )
+            _wait_unit_state(
+                "bb-hub.service", {"inactive", "failed"}, timeout=20.0,
+                message="Hub did not stop to preserve its database.",
+            )
+
+        def start_hub() -> None:
+            self._require_ok(
+                _systemctl_command("start", "bb-hub.service"), "start Hub with its database",
+            )
+            self._wait_hub_ready()
+
+        stop_hub()
+        saved = {path: path.read_bytes() for path in paths[:2] if path.exists()}
+
+        def restore() -> None:
+            stop_hub()
+            for path in paths:
+                _remove_path_quiet(path)
+            for path, data in saved.items():
+                _write_root_file(
+                    path, data, mode=0o600, uid=hub_entry.pw_uid, gid=hub_entry.pw_gid,
+                )
+            start_hub()
+
+        self.addCleanup(restore)
+        start_hub()
 
     @classmethod
     def _hub_status(cls) -> subprocess.CompletedProcess:
@@ -5104,6 +5153,7 @@ if len(claims) != 1:
         return {"id": switch_id, "rows": rows, "rendered": rendered, "target": fixture["target"]}
 
     def _prepare_release_fixture(self) -> None:
+        self._preserve_hub_database()
         self.addCleanup(self._cleanup_release_fixture)
         launcher = Path("/opt/bb/bin/babojubus")
         self._release_base_launcher = (
@@ -5743,8 +5793,7 @@ if len(claims) != 1:
                 ("start", "bb-expiry@hub.timer"),
                 ("stop", "bb-hub-window.timer"),
                 ("enable", "bb-hub-window.timer"),
-                ("stop", "bb-unrelated-release-probe.service"),
-                ("reset-failed", "bb-unrelated-release-probe.service")
+                ("stop", "bb-unrelated-release-probe.service")
             ):
                 self._require_ok(_systemctl_command(*action), f"systemctl {action[0]} {action[1]}")
             _wait_unit_state(
@@ -6083,11 +6132,12 @@ if len(claims) != 1:
                 and invocation != before
                 and _systemctl_show(unit, "ActiveState") in ("inactive", "failed")
             )
-        _wait_until(
-            finished,
-            timeout=timeout,
-            message=f"Unit {unit} did not finish a new invocation."
-        )
+        try:
+            _wait_until(finished, timeout=timeout, message="")
+        except DisposableProbeFailure:
+            raise DisposableProbeFailure(
+                f"No new finished invocation: {_unit_outcome(unit)}"
+            ) from None
 
     def _cleanup_expiry_fixture(self, original_config: bytes, original_credential: bytes) -> None:
         for unit in (
@@ -6144,6 +6194,7 @@ if len(claims) != 1:
         credential_path = Path("/home/bb-dispatcher/private/credential.json")
         original_config, original_credential = self.dispatcher_config.read_bytes(
         ), credential_path.read_bytes()
+        self._preserve_hub_database()
         self.addCleanup(self._cleanup_expiry_fixture, original_config, original_credential)
         self._start_forwarder()
         public_cert, window_dir, ops_lock = Path(
@@ -6363,6 +6414,12 @@ if len(claims) != 1:
             self.assertTrue(wal_path.is_file(), "Live writer did not leave a WAL file.")
             db_before, wal_before = db_path.read_bytes(), wal_path.read_bytes()
             write_catchup("bb-expiry@hub.timer")
+            # systemd unloads a finished unit that nothing refers to, and its result with it.
+            _write_root_file(
+                systemd_dir / "bb-expiry@hub.timer.d" / "test-keep-result.conf",
+                "[Unit]\nAfter=bb-expiry@hub.service\n",
+                mode=0o644
+            )
             self._require_ok(_systemctl_command("daemon-reload"), "daemon-reload for Hub timer")
             for unit in ("bb-expiry-hub-guard.service", "bb-expiry@hub.service"):
                 _systemctl_quiet("reset-failed", unit, timeout=20)
@@ -6376,6 +6433,12 @@ if len(claims) != 1:
                 "start Hub expiry timer"
             )
             self._wait_expiry_unit_finished("bb-expiry-hub-guard.service", before=guard_before)
+            guard_status = _systemctl_show("bb-expiry-hub-guard.service", "ExecMainStatus")
+            if (guard_status == "0") != (direct_code == 0):
+                raise DisposableProbeFailure(
+                    f"Direct check exited {direct_code}: "
+                    + _unit_outcome("bb-expiry-hub-guard.service")
+                )
             self._wait_expiry_unit_finished("bb-expiry@hub.service", before=hub_before)
             self.assertEqual(
                 _systemctl_show("bb-expiry@hub.service", "ExecMainStatus"),
@@ -6392,7 +6455,6 @@ if len(claims) != 1:
             self.assertTrue(
                 db_path.read_bytes() == db_before and wal_path.read_bytes() == wal_before
             )
-            _systemctl_quiet("stop", "bb-expiry@hub.timer", timeout=20)
             hub_journal = self._journal_text("bb-expiry@hub.service", hub_started)
             start_index = hub_journal.find("{")
             end_index = hub_journal.find("\n}", start_index)
