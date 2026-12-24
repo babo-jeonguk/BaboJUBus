@@ -12,6 +12,11 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from ._encoding import DuplicateJsonKeyError, load_unique_json
+from ._node_protocol import (
+    CREDENTIAL_LIFETIME_DEFAULT_DAYS,
+    CREDENTIAL_LIFETIME_MAX_DAYS,
+    CREDENTIAL_LIFETIME_MIN_DAYS,
+)
 from ._retention_policy import DEFAULT_COMPLETED_RETENTION, valid_completed_retention
 from .errors import BridgeError, BridgeRejection, PublicBridgeError
 
@@ -286,6 +291,24 @@ class HubSettings(BaseModel):
     key_file: str
     shared_profiles_file: str | None = None
     listen: HubListen = Field(default_factory=HubListen)
+    node_credential_lifetime_days: int = Field(
+        default=CREDENTIAL_LIFETIME_DEFAULT_DAYS,
+        ge=CREDENTIAL_LIFETIME_MIN_DAYS,
+        le=CREDENTIAL_LIFETIME_MAX_DAYS,
+    )
+
+    @field_validator("node_credential_lifetime_days", mode="before")
+    @classmethod
+    def validate_lifetime_days(cls, value) -> int:
+        if (
+            isinstance(value, bool) or not isinstance(value, int)
+            or not CREDENTIAL_LIFETIME_MIN_DAYS <= value <= CREDENTIAL_LIFETIME_MAX_DAYS
+        ):
+            raise ValueError(
+                "node_credential_lifetime_days must be an integer from "
+                f"{CREDENTIAL_LIFETIME_MIN_DAYS} to {CREDENTIAL_LIFETIME_MAX_DAYS}."
+            )
+        return value
 
     @field_validator("origin")
     @classmethod

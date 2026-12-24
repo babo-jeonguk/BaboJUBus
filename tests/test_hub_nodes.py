@@ -31,15 +31,18 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
+from starlette.applications import Starlette
 
 from babojubus.hub import hub_instance
 from babojubus import runtime
 from babojubus.dispatch import remote
-from babojubus.hub._hub_nodes import HubNodes
+from babojubus.hub._hub_nodes import HubNodes, NodeAuthenticationError
 from babojubus.core._node_protocol import PROTOCOL_VERSION
 from babojubus.hub._hub_operator import require_hub_operator
+from babojubus.hub.server import hub_node_routes
+from babojubus.maintenance import hub_maintenance
 from babojubus.storage._hub_storage import HubStorageError, generate_hub_key
-from babojubus.storage._storage import _Store, open_hub
+from babojubus.storage._storage import HUB_STORAGE_VERSION, _Store, open_hub
 from babojubus.core.config import Config
 from babojubus.core.errors import BridgeError, BridgeRejection
 from babojubus.queue.queue import HubQueue, Queue
@@ -175,6 +178,24 @@ class HubNodeLifecycleTests(unittest.TestCase):
         self.origin = "https://hub.example.test"
         self.nodes = HubNodes(self.store, origin=self.origin, clock=self.clock)
 
+    def _node_request(self, method, path, *, token=None, body=None, content=None, headers=None):
+        app = Starlette(routes=hub_node_routes(self.nodes))
+        request_headers = dict(headers or {})
+        if token is not None:
+            request_headers["Authorization"] = f"Bearer {token}"
+
+        async def call():
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url=self.origin,
+                follow_redirects=False,
+            ) as client:
+                return await client.request(
+                    method, path, content=content,
+                    json=body if content is None else None, headers=request_headers,
+                )
+
+        return asyncio.run(call())
+
     def test_invite_exact_expiry_concurrent_redeem_rotation_revocation_and_markers(self):
         expiring = self.nodes.issue_invite(ttl=10)
         self.now += 10
@@ -266,6 +287,466 @@ class HubNodeLifecycleTests(unittest.TestCase):
                 self.assertNotIn(marker.encode(), data)
         for value in reopened.list_nodes():
             self.assertNotIn("credential", json.dumps(value))
+
+    def test_lease_upgrade_rotates_once_and_preserves_owner(self):
+        a = self.nodes.redeem(self.nodes.issue_invite(ttl=60).invitation)
+        b = self.nodes.redeem(self.nodes.issue_invite(ttl=60).invitation)
+        queue_a = HubQueue(self.store, 1800, a.node_id, clock=self.clock)
+        queue_b = HubQueue(self.store, 1800, b.node_id, clock=self.clock)
+        queue_a.enqueue("shared", "dot", [_task()], "none")
+        queue_b.enqueue("shared", "dot", [_task()], "none")
+
+        whoami = self._node_request("GET", "/hub/v1/nodes/whoami", token=a.credential)
+        self.assertEqual(whoami.status_code, 200)
+        self.assertEqual(set(whoami.json()), {"hub_id", "origin", "node_id", "protocol_version"})
+        self.assertEqual(whoami.json()["node_id"], a.node_id)
+        self.assertEqual(whoami.headers["BB-Renewal"], "1")
+        self.assertEqual(whoami.headers["BB-Generation"], "1")
+        self.assertEqual(whoami.headers["BB-Lease"], "legacy")
+        self.assertEqual(whoami.headers["BB-Server-Time"], str(self.now))
+        self.assertEqual(whoami.headers["Cache-Control"], "no-store")
+        self.assertNotIn("BB-Expires-At", whoami.headers)
+        self.assertEqual(self.nodes.authenticate(a.credential).generation, 1)
+
+        destination = {
+            "kind": "remote", "origin": self.origin, "hub_id": self.nodes.hub_id,
+            "node_id": a.node_id, "protocol_version": PROTOCOL_VERSION,
+        }
+        candidate = _credential("N")
+        renewed = self._node_request(
+            "POST", "/hub/v1/nodes/renew", token=a.credential,
+            body={"destination": destination, "generation": 1, "next_credential": candidate},
+        )
+        self.assertEqual(renewed.status_code, 200, renewed.text)
+        self.assertEqual(set(renewed.json()), {"hub_id", "origin", "node_id", "protocol_version"})
+        self.assertEqual(renewed.json()["node_id"], a.node_id)
+        self.assertEqual(renewed.headers["BB-Generation"], "2")
+        self.assertEqual(renewed.headers["BB-Lease"], "fresh")
+        expires_at = self.now + 90 * 86400
+        self.assertEqual(renewed.headers["BB-Expires-At"], str(expires_at))
+        self.assertEqual(renewed.headers["BB-Server-Time"], str(self.now))
+        self.assertNotIn(candidate, renewed.text)
+
+        replay = self._node_request(
+            "POST", "/hub/v1/nodes/renew", token=a.credential,
+            body={"destination": destination, "generation": 1, "next_credential": candidate},
+        )
+        self.assertEqual(replay.status_code, 401)
+        self.assertEqual(replay.json()["error"]["code"], "NODE_AUTH_REQUIRED")
+        old_whoami = self._node_request("GET", "/hub/v1/nodes/whoami", token=a.credential)
+        self.assertEqual(old_whoami.status_code, 401)
+        self.assertFalse(any(name.startswith("BB-") for name in old_whoami.headers))
+        with self.assertRaises(BridgeRejection):
+            self.nodes.authenticate(a.credential)
+        fresh = self._node_request(
+            "POST", "/hub/v1/nodes/renew", token=candidate,
+            body={"destination": destination, "generation": 2, "next_credential": _credential("M")},
+        )
+        self.assertEqual(fresh.status_code, 409)
+        self.assertEqual(fresh.json()["error"]["code"], "RENEW_CONFLICT")
+        new_whoami = self._node_request("GET", "/hub/v1/nodes/whoami", token=candidate)
+        self.assertEqual(new_whoami.status_code, 200)
+        self.assertEqual(new_whoami.headers["BB-Generation"], "2")
+        self.assertEqual(new_whoami.headers["BB-Expires-At"], str(expires_at))
+
+        principal_a = self.nodes.authenticate(candidate)
+        self.assertEqual(principal_a.node_id, a.node_id)
+        bound_a = self.nodes.queue_for(principal_a, 1800, clock=self.clock)
+        self.assertEqual(bound_a.owner, a.node_id)
+        status_a = bound_a.status("shared")
+        status_b = queue_b.status("shared")
+        self.assertEqual((status_a["batch_id"], status_b["batch_id"]), ("shared", "shared"))
+        self.assertNotEqual(status_a["tasks"][0]["task_id"], status_b["tasks"][0]["task_id"])
+        self.assertEqual(self.nodes.authenticate(b.credential).generation, 1)
+        self.assertEqual(
+            self.nodes.queue_for(
+                self.nodes.authenticate(b.credential), 1800, clock=self.clock,
+            ).status("shared")["batch_id"],
+            "shared",
+        )
+        generations = {item["node_id"]: item["generation"] for item in self.nodes.list_nodes()}
+        self.assertEqual(generations, {a.node_id: 2, b.node_id: 1})
+        with closing(sqlite3.connect(self.database)) as db:
+            self.assertEqual(
+                db.execute(
+                    "SELECT COUNT(*) FROM hub_node_credentials WHERE node_id = ?", (a.node_id,),
+                ).fetchone()[0],
+                1,
+            )
+
+    def test_due_expiry_revoke_and_inflight_linearization(self):
+        b = self.nodes.redeem(self.nodes.issue_invite(ttl=60).invitation)
+        a = self.nodes.redeem(self.nodes.issue_invite(ttl=60).invitation)
+        destination = {
+            "kind": "remote", "origin": self.origin, "hub_id": self.nodes.hub_id,
+            "node_id": a.node_id, "protocol_version": PROTOCOL_VERSION,
+        }
+        base = self.now
+        credential = _credential("1")
+        upgraded = self.nodes.renew(a.credential, destination, 1, credential)
+        self.assertEqual((upgraded.generation, upgraded.lease), (2, "fresh"))
+        expires = base + 90 * 86400
+        renew_at = expires - (expires - base) // 3
+
+        self.now = renew_at - 1
+        early = self.nodes.authenticate(credential)
+        self.assertEqual((early.lease, early.generation), ("fresh", 2))
+        with self.assertRaisesRegex(BridgeRejection, "conflicts"):
+            self.nodes.renew(credential, destination, 2, _credential("2"))
+
+        self.now = renew_at
+        due = self._node_request("GET", "/hub/v1/nodes/whoami", token=credential)
+        self.assertEqual(due.headers["BB-Lease"], "due")
+        pending_invite = self.nodes.rotate(a.node_id, ttl=60)
+        captured_rotation = self.nodes.authenticate(credential)
+        candidate = _credential("3")
+        valid_body = {"destination": destination, "generation": 2, "next_credential": candidate}
+        raw_duplicate = (
+            '{"destination":' + json.dumps(destination) + ',"generation":2,"generation":2,'
+            '"next_credential":"' + candidate + '"}'
+        )
+        rejected_cases = (
+            ("duplicate", {"content": raw_duplicate,
+                          "headers": {"Content-Type": "application/json"}}, 400),
+            ("extra", {"body": {**valid_body, "extra": True}}, 400),
+            ("malformed", {"content": b"{", "headers": {"Content-Type": "application/json"}}, 400),
+            ("content-type", {"content": json.dumps(valid_body),
+                              "headers": {"Content-Type": "text/plain"}}, 415),
+            ("oversized", {"content": b'{"x":"' + b"a" * 2200 + b'"}',
+                           "headers": {"Content-Type": "application/json"}}, 413),
+            ("host", {"body": valid_body, "headers": {"Host": "other.example.test"}}, 421),
+            ("wrong-origin", {"body": {**valid_body, "destination": {
+                **destination, "origin": "https://other.example.test"}}}, 409),
+            ("wrong-node", {"body": {**valid_body, "destination": {
+                **destination, "node_id": b.node_id}}}, 409),
+            ("stale-generation", {"body": {**valid_body, "generation": 1}}, 409),
+            ("bad-candidate", {"body": {**valid_body, "next_credential": "cred_short"}}, 400),
+            ("same-candidate", {"body": {**valid_body, "next_credential": credential}}, 409),
+            ("live-candidate", {"body": {**valid_body, "next_credential": b.credential}}, 409),
+            ("wrong-query", {"path": "/hub/v1/nodes/renew?x=1", "body": valid_body}, 400),
+        )
+        for label, kwargs, status in rejected_cases:
+            with self.subTest(label=label):
+                response = self._node_request(
+                    "POST", kwargs.pop("path", "/hub/v1/nodes/renew"), token=credential, **kwargs,
+                )
+                self.assertEqual(response.status_code, status, response.text)
+                if status == 409:
+                    expected = "DESTINATION_MISMATCH" if label.startswith("wrong") else "RENEW_CONFLICT"
+                    self.assertEqual(response.json()["error"]["code"], expected)
+                self.assertNotIn(candidate, response.text)
+        anonymous = self._node_request(
+            "POST", "/hub/v1/nodes/renew", token=_credential("U"), body=valid_body,
+        )
+        self.assertEqual(anonymous.status_code, 401)
+        self.assertFalse(any(name.startswith("BB-") for name in anonymous.headers))
+        self.assertEqual(self.nodes.authenticate(credential).generation, 2)
+
+        barrier = threading.Barrier(2)
+
+        def renew_once():
+            store = open_hub(self.database, key_source=self.key_path, clock=self.clock)
+            nodes = HubNodes(store, origin=self.origin, clock=self.clock)
+            barrier.wait(timeout=5)
+            try:
+                return nodes.renew(credential, destination, 2, candidate)
+            except BridgeRejection as error:
+                return error
+
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            outcomes = list(pool.map(lambda _: renew_once(), range(2)))
+        winners = [item for item in outcomes if not isinstance(item, BaseException)]
+        denials = [item for item in outcomes if isinstance(item, BaseException)]
+        self.assertEqual((len(winners), len(denials)), (1, 1))
+        self.assertEqual((winners[0].generation, winners[0].lease), (3, "fresh"))
+        with self.assertRaisesRegex(BridgeRejection, "invalid or expired"):
+            self.nodes.redeem(pending_invite.invitation)
+        with self.assertRaises(BridgeRejection):
+            self.nodes.authenticate(credential)
+        with self.assertRaises(NodeAuthenticationError):
+            self.nodes.queue_for(captured_rotation, 1800, clock=self.clock).enqueue(
+                "after-rotation", "dot", [_task()], "none",
+            )
+        with closing(sqlite3.connect(self.database)) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM batches").fetchone()[0], 0)
+
+        credential = candidate
+        live_principal = self.nodes.authenticate(credential)
+        self.assertEqual(live_principal.generation, 3)
+        live_queue = self.nodes.queue_for(live_principal, 1800, clock=self.clock)
+        live_queue.enqueue("kept", "dot", [_task()], "none")
+        expires_at = renew_at + 90 * 86400
+        self.now = expires_at - 1
+        due_expiry = self._node_request("GET", "/hub/v1/nodes/whoami", token=credential)
+        self.assertEqual((due_expiry.status_code, due_expiry.headers["BB-Lease"]), (200, "due"))
+        captured_expiry = self.nodes.authenticate(credential)
+        self.now = expires_at
+        expired = self._node_request("GET", "/hub/v1/nodes/whoami", token=credential)
+        self.assertEqual(expired.status_code, 401)
+        self.assertFalse(any(name.startswith("BB-") for name in expired.headers))
+        with self.assertRaises(BridgeRejection):
+            self.nodes.authenticate(credential)
+        expired_renew = self._node_request(
+            "POST", "/hub/v1/nodes/renew", token=credential,
+            body={"destination": destination, "generation": 3, "next_credential": _credential("4")},
+        )
+        self.assertEqual(expired_renew.status_code, 401)
+        with self.assertRaises(NodeAuthenticationError):
+            self.nodes.queue_for(captured_expiry, 1800, clock=self.clock).enqueue(
+                "after-expiry", "dot", [_task()], "none",
+            )
+        self.assertEqual(
+            HubQueue(self.store, 1800, a.node_id, clock=self.clock)
+            .status("kept")["tasks"][0]["state"],
+            "queued",
+        )
+        with closing(sqlite3.connect(self.database)) as db:
+            self.assertEqual(
+                db.execute("SELECT local_id FROM dispatcher_batches").fetchall(), [("kept",)],
+            )
+
+        rotated = self.nodes.redeem(self.nodes.rotate(a.node_id, ttl=60).invitation)
+        rotated_whoami = self._node_request("GET", "/hub/v1/nodes/whoami", token=rotated.credential)
+        self.assertEqual(rotated_whoami.status_code, 200)
+        self.assertEqual(rotated_whoami.headers["BB-Generation"], "4")
+        self.assertEqual(rotated_whoami.headers["BB-Lease"], "fresh")
+        self.assertEqual(rotated_whoami.headers["BB-Expires-At"], str(self.now + 90 * 86400))
+        with self.assertRaises(BridgeRejection):
+            self.nodes.authenticate(credential)
+
+        captured_revoke = self.nodes.authenticate(rotated.credential)
+        self.nodes.revoke(a.node_id)
+        for token, generation in ((credential, 3), (rotated.credential, 4)):
+            response = self._node_request("GET", "/hub/v1/nodes/whoami", token=token)
+            self.assertEqual(response.status_code, 401)
+            self.assertFalse(any(name.startswith("BB-") for name in response.headers))
+            with self.assertRaises(BridgeRejection):
+                self.nodes.authenticate(token)
+            exchange = self._node_request(
+                "POST", "/hub/v1/nodes/renew", token=token,
+                body={"destination": destination, "generation": generation,
+                      "next_credential": _credential("5")},
+            )
+            self.assertEqual(exchange.status_code, 401)
+        with self.assertRaises(NodeAuthenticationError):
+            self.nodes.queue_for(captured_revoke, 1800, clock=self.clock).enqueue(
+                "after-revoke", "dot", [_task()], "none",
+            )
+        with self.assertRaises(NodeAuthenticationError):
+            self.nodes.queue_for(captured_revoke, 1800, clock=self.clock).status("kept")
+        with self.assertRaisesRegex(BridgeRejection, "revoked"):
+            self.nodes.rotate(a.node_id, ttl=60)
+        with closing(sqlite3.connect(self.database)) as db:
+            self.assertEqual(
+                db.execute("SELECT local_id FROM dispatcher_batches").fetchall(), [("kept",)],
+            )
+        b_whoami = self._node_request("GET", "/hub/v1/nodes/whoami", token=b.credential)
+        self.assertEqual((b_whoami.status_code, b_whoami.headers["BB-Lease"]), (200, "legacy"))
+        self.assertEqual(self.nodes.authenticate(b.credential).generation, 1)
+
+    def test_image_lease_validation(self):
+        a = self.nodes.redeem(self.nodes.issue_invite(ttl=60).invitation)
+        b = self.nodes.redeem(self.nodes.issue_invite(ttl=60).invitation)
+        destination = {
+            "kind": "remote", "origin": self.origin, "hub_id": self.nodes.hub_id,
+            "node_id": a.node_id, "protocol_version": PROTOCOL_VERSION,
+        }
+        managed_credential = _credential("G")
+        self.nodes.renew(a.credential, destination, 1, managed_credential)
+        HubQueue(self.store, 1800, a.node_id, clock=self.clock).enqueue(
+            "work", "dot", [_task()], "none",
+        )
+
+        def config_for(name, database_name):
+            path = self.root / f"{name}.json"
+            _write_config(path, {
+                "mode": "hub", "database": database_name, "workers": {"dot": {}},
+                "hub": {
+                    "origin": self.origin, "key_file": "hub.key",
+                    "listen": {
+                        "mode": "ingress", "trusted_upstream": True,
+                        "host": "127.0.0.1", "port": 8743,
+                    },
+                },
+            })
+            return path
+
+        def copy_db(name):
+            target = self.root / name
+            with closing(sqlite3.connect(self.database)) as source, \
+                    closing(sqlite3.connect(target)) as duplicate:
+                source.backup(duplicate)
+            os.chmod(target, 0o600)
+            return target
+
+        def rewrite(name, change):
+            target = copy_db(name)
+            store = open_hub(str(target), key_source=str(self.key_path), clock=self.clock)
+            with store.transaction() as db:
+                row = db.execute(
+                    "SELECT record FROM hub_node_credentials WHERE node_id = ?", (a.node_id,),
+                ).fetchone()
+                accessor = store.accessor(db)
+                record = json.loads(accessor.open_node_credential(a.node_id, row["record"]))
+                change(record)
+                stored = accessor.seal_node_credential(
+                    a.node_id,
+                    json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+                )
+                updated = db.execute(
+                    "UPDATE hub_node_credentials SET record = ? WHERE node_id = ?",
+                    (stored, a.node_id),
+                )
+                self.assertEqual(updated.rowcount, 1)
+            return target
+
+        for label, change in (
+            ("legacy", lambda record: record.pop("expires_at")),
+            ("30-days", lambda record: record.__setitem__(
+                "expires_at", record["issued_at"] + 30 * 86400)),
+            ("365-days", lambda record: record.__setitem__(
+                "expires_at", record["issued_at"] + 365 * 86400)),
+        ):
+            with self.subTest(valid=label):
+                target = rewrite(f"valid-{label}.sqlite3", change)
+                valid_store = open_hub(str(target), key_source=str(self.key_path), clock=self.clock)
+                principal = HubNodes(
+                    valid_store, origin=self.origin, clock=self.clock,
+                ).authenticate(managed_credential)
+                self.assertEqual(principal.generation, 2)
+                valid_config = config_for(f"valid-{label}", target.name)
+                report = hub_maintenance.backup(
+                    valid_config, self.root / f"valid-backup-{label}",
+                    stopped=True, clock=self.clock,
+                )
+                self.assertEqual(report["status"], "backed_up")
+
+        invalid_changes = (
+            ("null", lambda record: record.__setitem__("expires_at", None)),
+            ("bool", lambda record: record.__setitem__("expires_at", True)),
+            ("string", lambda record: record.__setitem__("expires_at", str(record["expires_at"]))),
+            ("not-later", lambda record: record.__setitem__("expires_at", record["issued_at"])),
+            ("short", lambda record: record.__setitem__(
+                "expires_at", record["issued_at"] + 29 * 86400)),
+            ("long", lambda record: record.__setitem__(
+                "expires_at", record["issued_at"] + 366 * 86400)),
+            ("partial-day", lambda record: record.__setitem__(
+                "expires_at", record["issued_at"] + 90 * 86400 + 1)),
+            ("negative-issued", lambda record: record.update(
+                issued_at=-1, expires_at=90 * 86400 - 1)),
+            ("too-large", lambda record: record.update(
+                issued_at=10**19 - 30 * 86400, expires_at=10**19)),
+        )
+        live_before = Path(self.database).read_bytes()
+        for label, change in invalid_changes:
+            with self.subTest(invalid=label):
+                target = rewrite(f"invalid-{label}.sqlite3", change)
+                image_before = target.read_bytes()
+                with self.assertRaises(HubStorageError):
+                    open_hub(str(target), key_source=str(self.key_path), clock=self.clock)
+                self.assertEqual(target.read_bytes(), image_before)
+                invalid_config = config_for(f"invalid-{label}", target.name)
+                out = self.root / f"invalid-backup-{label}"
+                with self.assertRaises(BridgeError) as caught:
+                    hub_maintenance.backup(invalid_config, out, stopped=True, clock=self.clock)
+                self.assertEqual(caught.exception.code, "MAINTENANCE_KEY_INVALID")
+                self.assertFalse(out.exists())
+                self.assertEqual(Path(self.database).read_bytes(), live_before)
+
+        config_path = config_for("hub", "hub.sqlite3")
+        backup_dir = self.root / "backup"
+        report = hub_maintenance.backup(config_path, backup_dir, stopped=True, clock=self.clock)
+        self.assertEqual(report["status"], "backed_up")
+        backup_bytes = (backup_dir / "hub.sqlite3").read_bytes()
+        checked = hub_maintenance.stage_restore(
+            config_path, backup_dir, self.root / "checked", check_only=True,
+            expected_hub_id=self.nodes.hub_id, expected_origin=self.origin, clock=self.clock,
+        )
+        self.assertEqual(checked["status"], "checked")
+        self.assertFalse((self.root / "checked").exists())
+        restored_dir = self.root / "restored"
+        restored = hub_maintenance.stage_restore(
+            config_path, backup_dir, restored_dir,
+            expected_hub_id=self.nodes.hub_id, expected_origin=self.origin, clock=self.clock,
+        )
+        self.assertEqual(restored["status"], "staged")
+        self.assertEqual((backup_dir / "hub.sqlite3").read_bytes(), backup_bytes)
+        self.assertEqual(Path(self.database).read_bytes(), live_before)
+        restored_store = open_hub(
+            str(restored_dir / "hub.sqlite3"), key_source=str(self.key_path), clock=self.clock,
+        )
+        restored_nodes = HubNodes(restored_store, origin=self.origin, clock=self.clock)
+        restored_a = restored_nodes.authenticate(managed_credential)
+        restored_b = restored_nodes.authenticate(b.credential)
+        self.assertEqual((restored_a.generation, restored_a.lease), (2, "fresh"))
+        self.assertEqual(restored_a.expires_at, self.now + 90 * 86400)
+        self.assertEqual(
+            (restored_b.generation, restored_b.lease, restored_b.expires_at), (1, "legacy", None),
+        )
+        self.assertEqual(
+            HubQueue(restored_store, 1800, a.node_id, clock=self.clock)
+            .status("work")["tasks"][0]["state"],
+            "queued",
+        )
+        for database in (self.database, backup_dir / "hub.sqlite3", restored_dir / "hub.sqlite3"):
+            with closing(sqlite3.connect(str(database))) as db:
+                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], HUB_STORAGE_VERSION)
+                counts = dict(db.execute(
+                    "SELECT node_id, COUNT(*) FROM hub_node_credentials GROUP BY node_id",
+                ).fetchall())
+            self.assertEqual(counts, {a.node_id: 1, b.node_id: 1})
+
+        source_db = self.root / "source.sqlite3"
+        source_store = _Store(str(source_db), clock=self.clock)
+        Queue(source_store, 1800, clock=self.clock).enqueue(
+            "source-batch", "dot", [_task()], "none",
+        )
+        source_config = self.root / "source.json"
+        _write_config(source_config, {
+            "mode": "standalone", "database": "source.sqlite3", "workers": {"dot": {}},
+        })
+        owners = self.root / "owners.json"
+        _write_config(owners, {"source-batch": a.node_id})
+        migration_check = hub_maintenance.stage_migration(
+            config_path, source_config, owners, self.root / "migration-check",
+            check_only=True, stopped=True, clock=self.clock,
+        )
+        self.assertEqual(migration_check["status"], "checked")
+        self.assertFalse((self.root / "migration-check").exists())
+        migration = hub_maintenance.stage_migration(
+            config_path, source_config, owners, self.root / "migration",
+            stopped=True, clock=self.clock,
+        )
+        self.assertEqual(migration["status"], "staged")
+        migrated_path = self.root / "migration" / "hub.sqlite3"
+        migrated_store = open_hub(
+            str(migrated_path), key_source=str(self.key_path), clock=self.clock,
+        )
+        migrated_nodes = HubNodes(migrated_store, origin=self.origin, clock=self.clock)
+        self.assertEqual(migrated_nodes.authenticate(managed_credential).generation, 2)
+        self.assertEqual(migrated_nodes.authenticate(b.credential).generation, 1)
+        with closing(sqlite3.connect(str(migrated_path))) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], HUB_STORAGE_VERSION)
+            counts = dict(db.execute(
+                "SELECT node_id, COUNT(*) FROM hub_node_credentials GROUP BY node_id",
+            ).fetchall())
+        self.assertEqual(counts, {a.node_id: 1, b.node_id: 1})
+
+        invalid_target = self.root / "invalid-bool.sqlite3"
+        invalid_stage = self.root / "invalid-migration"
+        source_before = source_db.read_bytes()
+        invalid_target_before = invalid_target.read_bytes()
+        live_after = Path(self.database).read_bytes()
+        with self.assertRaises(BridgeError) as caught:
+            hub_maintenance.stage_migration(
+                self.root / "invalid-bool.json", source_config, owners, invalid_stage,
+                stopped=True, clock=self.clock,
+            )
+        self.assertEqual(caught.exception.code, "MAINTENANCE_KEY_INVALID")
+        self.assertFalse(invalid_stage.exists())
+        self.assertEqual(source_db.read_bytes(), source_before)
+        self.assertEqual(invalid_target.read_bytes(), invalid_target_before)
+        self.assertEqual(Path(self.database).read_bytes(), live_after)
 
     def test_wrong_key_refused_without_writes(self):
         invite = self.nodes.issue_invite(ttl=60)

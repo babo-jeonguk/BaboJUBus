@@ -84,7 +84,10 @@ def hub_parts(config: Config, *, clock=time.time) -> HubParts:
     queue = Queue(store, config.lease_seconds, clock=clock)
     events = EventSubscriptions(store, clock=clock)
     doorbell = Doorbell(store, config, clock=clock, events=events)
-    nodes = HubNodes(store, origin=config.hub.origin, clock=clock)
+    nodes = HubNodes(
+        store, origin=config.hub.origin, clock=clock,
+        lifetime_days=config.hub.node_credential_lifetime_days,
+    )
     return HubParts(store, queue, events, doorbell, nodes, clock)
 
 
@@ -95,7 +98,10 @@ def open_hub_nodes(config: Config, *, clock=time.time) -> HubNodes:
         config.database, key_source=config.hub.key_file,
         completed_retention=config.completed_retention, clock=clock,
     )
-    return HubNodes(store, origin=config.hub.origin, clock=clock)
+    return HubNodes(
+        store, origin=config.hub.origin, clock=clock,
+        lifetime_days=config.hub.node_credential_lifetime_days,
+    )
 
 
 def hub_status(config: Config) -> dict[str, Any]:
