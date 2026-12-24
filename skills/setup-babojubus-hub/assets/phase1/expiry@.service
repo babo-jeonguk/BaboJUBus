@@ -1,0 +1,37 @@
+# bb-expiry@.service
+# Render one exact role copy; replace every <angle-bracket> field.
+# Dispatcher ExecStart:
+#   ExecStart=/opt/bb/bin/babojubus --config <absolute-node-config> remote maintain --summary
+# Hub ExecStart:
+#   ExecStart=/opt/bb/bin/babojubus --config /etc/bb/hub/config.json hub credential-health --public-cert <public-leaf-copy> --summary
+# Dispatcher sandbox lines:
+#   ProtectHome=read-only
+#   ReadWritePaths=<credential-dir>
+# Hub sandbox lines:
+#   ProtectHome=yes
+#   PrivateNetwork=yes
+[Unit]
+Description=BaboJUBus credential and TLS expiry check %i
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=<role-uid>
+Group=<role-gid>
+UMask=0077
+ExecStart=/opt/bb/bin/babojubus --config <absolute-config> <role-command>
+TimeoutStartSec=60s
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=<role-home>
+<role-extra>
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LimitCORE=0
+StandardOutput=journal
+StandardError=null
+UnsetEnvironment=SSH_AUTH_SOCK GIT_ASKPASS

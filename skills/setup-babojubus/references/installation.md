@@ -3,12 +3,15 @@
 ## 1. Prerequisites
 
 - **Local host:** Python 3.11+ and Git.
+- **Managed (unattended) host:** an independently approved, verified release and its verified operations kit from the operator. `uv`, `pipx`, `git+` and a checkout at a pinned ref are for local or development use only; they are not sufficient for a managed host and have no in-place upgrade path. If the verified operations kit is absent on a Dispatcher host, stop and ask the operator for the verified kit; never fall back to `pipx`, `uv`, `git+` or a checkout.
 - **Standalone ChatGPT Dot connection:** Public HTTPS endpoint (TLS reverse proxy or supported Secure MCP Tunnel) and an OAuth 2.1 provider supporting authorization code + PKCE with `RS256` access tokens.
 - Verify available tools before installing: `python3 --version`, `git --version`, and `command -v uv pipx babojubus` (on Windows PowerShell: `py -3 --version`, `git --version`, `where.exe babojubus`).
 
-## 2. Choose one installation method
+## 2. Choose one installation method (local or development only)
 
-### Option A: Tool install without cloning (recommended)
+These methods are for local, standalone or development testing. Do not use them to install or upgrade a managed Hub or Dispatcher.
+
+### Option A: Tool install without cloning (recommended for local use)
 
 Pin a reviewed Git tag or full commit SHA.
 

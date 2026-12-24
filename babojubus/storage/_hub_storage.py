@@ -25,6 +25,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from ..core._retention_policy import valid_completed_retention
+from ..core._node_protocol import valid_node_credential_lease
 from ..core._task_outcome import RESULT_STATES
 
 
@@ -515,6 +516,7 @@ def _authenticate_node_records(accessor: RecordAccessor, db: Any) -> None:
             or isinstance(data.get("generation"), bool) or not isinstance(data.get("generation"), int)
             or data.get("generation") != generation
             or isinstance(data.get("issued_at"), bool) or not isinstance(data.get("issued_at"), int)
+            or not valid_node_credential_lease(data)
             or node_id not in nodes
             or nodes[node_id]["state"] != "active"
             or nodes[node_id]["generation"] != generation

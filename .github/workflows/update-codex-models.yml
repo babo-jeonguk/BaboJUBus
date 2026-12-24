@@ -10,54 +10,70 @@ on:
         required: false
         default: ""
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
   group: update-codex-models
   cancel-in-progress: false
 
 jobs:
-  generate:
+  baseline:
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 5
     outputs:
-      changed: ${{ steps.generate.outputs.changed }}
       base_sha: ${{ steps.expectation.outputs.base_sha }}
       branch_exists: ${{ steps.expectation.outputs.branch_exists }}
       branch_sha: ${{ steps.expectation.outputs.branch_sha }}
 
     steps:
-      - name: Check out trusted default branch
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
       - name: Capture expected base and updater branch state
         id: expectation
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          BASE_BRANCH: ${{ github.event.repository.default_branch }}
           BRANCH: chore/update-codex-models
         run: |
           set -euo pipefail
-          echo "base_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          remote="$(git ls-remote "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "refs/heads/${BRANCH}")"
-          if [ -n "$remote" ]; then
+          base_sha="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/${BASE_BRANCH}" --jq .object.sha)"
+          [[ "$base_sha" =~ ^[0-9a-f]{40}$ ]] || { echo "Default branch ref is invalid." >&2; exit 1; }
+          echo "base_sha=${base_sha}" >> "$GITHUB_OUTPUT"
+          refs="$(gh api "repos/${GITHUB_REPOSITORY}/git/matching-refs/heads/${BRANCH}")"
+          branch_sha="$(jq -r --arg ref "refs/heads/${BRANCH}" '.[] | select(.ref == $ref) | .object.sha' <<< "$refs")"
+          if [ -n "$branch_sha" ]; then
+            [[ "$branch_sha" =~ ^[0-9a-f]{40}$ ]] || { echo "Updater branch ref is invalid." >&2; exit 1; }
             echo "branch_exists=true" >> "$GITHUB_OUTPUT"
-            echo "branch_sha=${remote%%[[:space:]]*}" >> "$GITHUB_OUTPUT"
           else
             echo "branch_exists=false" >> "$GITHUB_OUTPUT"
-            echo "branch_sha=" >> "$GITHUB_OUTPUT"
           fi
+          echo "branch_sha=${branch_sha}" >> "$GITHUB_OUTPUT"
+
+  generate:
+    needs: baseline
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      changed: ${{ steps.generate.outputs.changed }}
+
+    steps:
+      - name: Check out trusted default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
 
       - name: Set up Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
 
@@ -99,16 +115,18 @@ jobs:
 
       - name: Upload proposed catalog
         if: steps.generate.outputs.changed == 'true'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: codex-model-catalog
+          name: codex-model-catalog-${{ github.run_attempt }}
           path: babojubus/codex_models.json
           if-no-files-found: error
           retention-days: 7
 
   publish:
-    needs: generate
-    if: needs.generate.outputs.changed == 'true'
+    needs: [baseline, generate]
+    if: >-
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      needs.generate.outputs.changed == 'true'
     permissions:
       contents: write
       pull-requests: write
@@ -117,60 +135,103 @@ jobs:
 
     steps:
       - name: Check out trusted default branch
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
       - name: Set up Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
 
-      - name: Install base package for catalog validation
-        run: python -m pip install -e .
+      - name: Prepare validator and private artifact directory
+        id: prepare
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m venv "$RUNNER_TEMP/catalog-venv"
+          "$RUNNER_TEMP/catalog-venv/bin/python" -m pip --isolated install --disable-pip-version-check --no-input --only-binary=:all: --require-hashes --no-deps -r .github/locks/catalog-publisher-cp311-linux.txt
+          directory="$(mktemp -d "$RUNNER_TEMP/catalog-artifact.XXXXXX")"
+          chmod 700 "$directory"
+          echo "path=${directory}" >> "$GITHUB_OUTPUT"
 
       - name: Download proposed catalog
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: codex-model-catalog
-          path: proposed
+          name: codex-model-catalog-${{ github.run_attempt }}
+          path: ${{ steps.prepare.outputs.path }}
 
-      - name: Validate and publish one reviewable pull request
+      - name: Validate and stage proposed catalog
+        id: validate
+        shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
-          BASE_BRANCH: ${{ github.event.repository.default_branch }}
-          EXPECTED_BASE_SHA: ${{ needs.generate.outputs.base_sha }}
-          EXPECTED_BRANCH_EXISTS: ${{ needs.generate.outputs.branch_exists }}
-          EXPECTED_BRANCH_SHA: ${{ needs.generate.outputs.branch_sha }}
+          PROPOSED_DIR: ${{ steps.prepare.outputs.path }}
         run: |
           set -euo pipefail
           base_sha="$(git rev-parse HEAD)"
-          if [ "$base_sha" != "$EXPECTED_BASE_SHA" ]; then
-            echo "Default branch changed during generation; refusing stale catalog update." >&2
-            exit 1
-          fi
-          python scripts/apply_proposed_codex_catalog.py
+          "$RUNNER_TEMP/catalog-venv/bin/python" -I scripts/apply_proposed_codex_catalog.py "$PROPOSED_DIR"
           if git diff --quiet -- babojubus/codex_models.json; then
             exit 0
           fi
-          branch="chore/update-codex-models"
-          git switch -C "$branch"
+          if [ "$(git status --porcelain=v1 --untracked-files=all)" != " M babojubus/codex_models.json" ]; then
+            echo "Unexpected worktree changes." >&2
+            exit 1
+          fi
           git add babojubus/codex_models.json
+          if [ "$(git diff --cached --name-only)" != "babojubus/codex_models.json" ] \
+            || [ "$(git ls-files --stage -- babojubus/codex_models.json | awk '{print $1}')" != "100644" ] \
+            || [ -n "$(git diff --cached --summary)" ]; then
+            echo "Unexpected staged changes." >&2
+            exit 1
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -m "chore: update bundled Codex model catalog"
-          git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          remote_base_sha="$(git ls-remote origin "refs/heads/${BASE_BRANCH}" | awk '{print $1}')"
-          if [ "$remote_base_sha" != "$base_sha" ]; then
+          echo "base_sha=${base_sha}" >> "$GITHUB_OUTPUT"
+          echo "committed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Publish one reviewable pull request
+        if: steps.validate.outputs.committed == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_BRANCH: ${{ github.event.repository.default_branch }}
+          CHECKOUT_BASE_SHA: ${{ steps.validate.outputs.base_sha }}
+          EXPECTED_BASE_SHA: ${{ needs.baseline.outputs.base_sha }}
+          EXPECTED_BRANCH_EXISTS: ${{ needs.baseline.outputs.branch_exists }}
+          EXPECTED_BRANCH_SHA: ${{ needs.baseline.outputs.branch_sha }}
+        run: |
+          set -euo pipefail
+          branch="chore/update-codex-models"
+          if [ "$CHECKOUT_BASE_SHA" != "$GITHUB_SHA" ] || [ "$CHECKOUT_BASE_SHA" != "$EXPECTED_BASE_SHA" ] \
+            || [ "$(git rev-parse HEAD^)" != "$CHECKOUT_BASE_SHA" ] \
+            || ! [[ "$EXPECTED_BASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
             echo "Default branch changed during generation; refusing stale catalog update." >&2
             exit 1
           fi
-          if [ "$EXPECTED_BRANCH_EXISTS" = "true" ]; then
-            git push --force-with-lease="refs/heads/${branch}:${EXPECTED_BRANCH_SHA}" origin "HEAD:${branch}"
-          else
-            git push --force-with-lease="refs/heads/${branch}:" origin "HEAD:${branch}"
+          case "$EXPECTED_BRANCH_EXISTS" in
+            true)
+              [[ "$EXPECTED_BRANCH_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "Expected updater branch SHA is invalid." >&2; exit 1; }
+              lease="refs/heads/${branch}:${EXPECTED_BRANCH_SHA}" ;;
+            false)
+              [ -z "$EXPECTED_BRANCH_SHA" ] || { echo "Expected updater branch state is inconsistent." >&2; exit 1; }
+              lease="refs/heads/${branch}:" ;;
+            *)
+              echo "Expected updater branch state is invalid." >&2
+              exit 1 ;;
+          esac
+          current_base_sha="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/${BASE_BRANCH}" --jq .object.sha)"
+          if [ "$current_base_sha" != "$CHECKOUT_BASE_SHA" ]; then
+            echo "Default branch changed during generation; refusing stale catalog update." >&2
+            exit 1
           fi
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}"
+          git push --force-with-lease="$lease" origin "HEAD:refs/heads/${branch}"
           if ! gh pr list --head "$branch" --state open --json number --jq '.[0].number' | grep -q .; then
             gh pr create \
               --base "$BASE_BRANCH" \

@@ -68,6 +68,11 @@ _KEY_TYPE = re.compile(
 )
 _DESCRIPTOR = re.compile(rb"\Av1 (hub|dispatcher) ([0-9]{20}) ([1-9][0-9]*) ([0-9a-f]{64})\n\Z")
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
+_CREDENTIAL_LOCK_NAME = ".babojubus-credential.lock"
+_RESERVED_CREDENTIAL_NAME_PATTERNS = (
+    re.compile(r"\..+\.renewal\Z"),
+    re.compile(r"\..+\.\d+\.[0-9a-f]+\.tmp\Z"),
+)
 EXIT_OK = 0
 EXIT_INVALID = 2
 EXIT_DEFERRED = 3
@@ -1144,12 +1149,94 @@ def _hub_backup_paths(
     return paths
 
 
+def _dispatcher_reserved_paths(
+    config_path: Path, payload: dict,
+) -> list[tuple[str, Path]]:
+    remote = payload.get("remote")
+    if not isinstance(remote, dict) or not isinstance(remote.get("credential_file"), str) or not remote["credential_file"]:
+        raise _fail("config", "invalid", EXIT_INVALID)
+    credential = _resolve_path(remote["credential_file"], config_path, "config")
+    if (
+        not credential.name
+        or credential.name == _CREDENTIAL_LOCK_NAME
+        or any(
+            pattern.fullmatch(credential.name)
+            for pattern in _RESERVED_CREDENTIAL_NAME_PATTERNS
+        )
+    ):
+        raise _fail("config", "invalid", EXIT_INVALID)
+    parent = credential.parent
+    paths = [
+        ("Dispatcher credential", credential),
+        ("Dispatcher credential lock", parent / _CREDENTIAL_LOCK_NAME),
+        ("Dispatcher renewal state", parent / f".{credential.name}.renewal"),
+    ]
+    normalized = [os.path.normpath(os.fspath(path)) for _label, path in paths]
+    if len(set(normalized)) != len(normalized):
+        raise _fail("config", "invalid", EXIT_INVALID)
+    return paths
+
+
+def _check_dispatcher_protected(
+    inputs: list[tuple[str, Path]], reserved: list[tuple[str, Path]],
+) -> None:
+    reserved_forms: list[tuple[str, set[str]]] = []
+    reserved_inodes: set[tuple[int, int]] = set()
+    for label, path in reserved:
+        forms = {os.path.normpath(os.path.abspath(os.fspath(path)))}
+        try:
+            forms.add(os.path.realpath(path))
+        except OSError:
+            pass
+        reserved_forms.append((label, forms))
+        try:
+            info = os.stat(path)
+        except OSError:
+            continue
+        reserved_inodes.add((info.st_dev, info.st_ino))
+    for label, path in inputs:
+        forms = {os.path.normpath(os.path.abspath(os.fspath(path)))}
+        try:
+            forms.add(os.path.realpath(path))
+        except OSError:
+            pass
+        if any(forms & guarded for _guarded_label, guarded in reserved_forms):
+            raise _fail("config", "invalid", EXIT_INVALID)
+        try:
+            info = os.stat(path)
+        except OSError:
+            continue
+        if (info.st_dev, info.st_ino) in reserved_inodes:
+            raise _fail("config", "invalid", EXIT_INVALID)
+
+
+def _dispatcher_input_checks(
+    config_path: Path,
+    payload: dict,
+    known_path: Path,
+    profiles_path: Path | None,
+    ca_path: Path | None,
+) -> None:
+    reserved = _dispatcher_reserved_paths(config_path, payload)
+    checks: list[tuple[str, Path]] = [
+        ("Dispatcher config", config_path),
+        ("Dispatcher known hosts", known_path),
+    ]
+    if ca_path is not None:
+        checks.append(("Dispatcher CA", ca_path))
+    if profiles_path is not None:
+        checks.append(("Dispatcher profiles", profiles_path))
+    else:
+        checks.append(("Dispatcher profiles", config_path.with_name("profiles.json")))
+    _check_dispatcher_protected(checks, reserved)
+
+
 def _dispatcher_backup_paths(
     policy: dict, payload: dict, inputs: dict[str, tuple[Path, bytes]]
 ) -> list[tuple[str, Path]]:
     config_path = policy["config_file"]
-    credential = _resolve_path(payload["remote"]["credential_file"], config_path, "config")
-    paths = [("Dispatcher config", config_path), ("Dispatcher credential", credential)]
+    paths = [("Dispatcher config", config_path)]
+    paths.extend(_dispatcher_reserved_paths(config_path, payload))
     for name, (path, _content) in inputs.items():
         paths.append((f"Dispatcher input {name}", path))
     return paths
@@ -1426,14 +1513,15 @@ def _validate_dispatcher_inputs(
     elif policy_ca is not None:
         raise _fail("policy", "invalid", EXIT_INVALID)
     known_path = policy["known_hosts_file"]
-    known_bytes = _read_file(known_path, step="input", max_bytes=MAX_SMALL_BYTES, trusted=True)
-    _validate_known_hosts(known_bytes, step="input", code=EXIT_INVALID)
-    inputs: dict[str, tuple[Path, bytes]] = {"ssh-known-hosts": (known_path, known_bytes)}
     profiles_path = policy.get("profiles_file")
     if profiles_path is None:
         candidate = config_path.with_name("profiles.json")
         if os.path.lexists(candidate):
             profiles_path = candidate
+    _dispatcher_input_checks(config_path, payload, known_path, profiles_path, ca_path)
+    known_bytes = _read_file(known_path, step="input", max_bytes=MAX_SMALL_BYTES, trusted=True)
+    _validate_known_hosts(known_bytes, step="input", code=EXIT_INVALID)
+    inputs: dict[str, tuple[Path, bytes]] = {"ssh-known-hosts": (known_path, known_bytes)}
     if profiles_path is not None:
         inputs["profiles.json"] = (
             profiles_path,
@@ -2009,11 +2097,12 @@ def _capture_dispatcher(
 ) -> None:
     with _at("capture"):
         policy = _load_role_policy("dispatcher", policy_path)
-        payload, config_bytes, inputs, _ = _validate_dispatcher_inputs(policy, cli)
+        payload, config_bytes, inputs, profiles_path = _validate_dispatcher_inputs(policy, cli)
         _validate_recipient(age_bin, policy["hub_recipient"], "capture")
         _validate_recipient(age_bin, policy["dispatcher_recipient"], "capture")
         _require_private_dir(stage_root, "capture")
         _require_private_dir(runtime_dir, "capture")
+        ca_input = inputs["node-ca.pem"][0] if "node-ca.pem" in inputs else None
         _check_backup_aliases(
             _dispatcher_backup_paths(policy, payload, inputs),
             [stage_root, export_root / "published", runtime_dir],
@@ -2040,6 +2129,9 @@ def _capture_dispatcher(
                     != expected
                 ):
                     raise _fail("capture", "integrity", EXIT_INTEGRITY)
+            _dispatcher_input_checks(
+                policy["config_file"], payload, policy["known_hosts_file"], profiles_path, ca_input,
+            )
             members: list[tuple[str, bytes | Path]] = [
                 ("node-config.json", config_bytes),
                 ("ssh-known-hosts", inputs["ssh-known-hosts"][1]),

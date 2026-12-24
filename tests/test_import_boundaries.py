@@ -31,6 +31,7 @@ FOLDER_IMPORTS = {
 ALLOWED_IMPORTS = {
     "core._batch_admission": {"core.config", "core.errors", "core.task_snapshot"},
     "core._delivery": {"core._wire_rules"},
+    "core._expiry": set(),
     "core._node_protocol": set(),
     "core._profile_contract": set(),
     "core._retention_policy": set(),

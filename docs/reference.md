@@ -42,6 +42,7 @@ If the database format is unsupported, pause submissions and reconcile outstandi
 | `smtp` | For Dot Mail | `null` | Outbound SMTP settings (`host`, `port` default `465`, `implicit_tls` default `true`, `password_env_by_sender` map of sender email → env var name). |
 | `mode` | No | `"standalone"` | Explicit `"standalone"`, `"hub"` or `"remote"`. Contradictory combinations of `hub`, `remote`, local storage or Worker/notification settings are rejected. |
 | `hub` | For `mode: "hub"` | `null` | Required Hub settings: canonical HTTPS `origin`, separate protected `key_file`, and `listen` (`direct-tls` with `tls.cert_file`/`tls.key_file`, or `ingress` with `trusted_upstream: true` and a loopback `host` or `unix_socket`). Paths resolve relative to the config file. |
+| `hub.node_credential_lifetime_days` | No | `90` | Hub only. Whole integer from `30` to `365` days for newly issued or renewed managed node credentials. Booleans, floats, strings and out-of-range values are rejected. Existing legacy records and already issued expiries are not reinterpreted. |
 | `remote` | For `mode: "remote"` | `null` | Required remote node settings: canonical HTTPS `origin`, optional `ca_file`, and protected local `credential_file`. Remote configs forbid Hub database, key, local `workers`, OAuth, SMTP and lease settings. Paths resolve relative to the config file. |
 | `remote.default_worker` | No | `null` | Remote only. Omit or set to `null` for no default. Otherwise use a case-sensitive ID matching the `workers` key rules. Invalid values fail config validation even with `--worker`. |
 
@@ -171,7 +172,7 @@ Run `babojubus doctor` for text or `babojubus --config "$config" doctor --json` 
 
 The command checks the config path, POSIX ownership and permissions before loading the file. It applies the same size, unique JSON key and schema checks as `submit`. Failures report `CONFIG_INVALID`. It also checks OAuth subject availability and configured SMTP sender credentials in the current environment.
 
-`oauth_workers` lists IDs with both global OAuth configuration and a subject. Mixed authentication passes with `OAUTH_PARTIAL`. Check the target ID even on exit 0. Use a canonical path without symlinks or parent traversal.
+`oauth_workers` lists IDs with both global OAuth configuration and a subject. Mixed authentication passes with `OAUTH_PARTIAL`. Check the target ID even on exit 0. Use a canonical path without symlinks or parent traversal. Fresh server-confirmed identity proves only the current authenticated request, not that the credential will remain valid or keep renewing.
 
 Add `--profiles` to also validate the profiles catalog locally. It reports `PROFILES_VALID` with a profile count, `PROFILES_INVALID` on a malformed, legacy-version, or unsafe catalog, or `PROFILES` skipped when the optional default catalog is absent. Values and raw validation errors are not printed; an explicit `--profiles-file PATH` must exist and be valid.
 
@@ -190,9 +191,10 @@ Use `mode: "hub"` and an owner-only key file. Only one Hub can serve a database.
 Opening a compatible encrypted Hub v2 database with its original key authenticates it and upgrades the schema to v3 while preserving the Hub ID and data. The Hub rejects plaintext and unsupported databases unchanged. A stopped standalone v2 queue requires a separate [staged import](#migrate-a-stopped-standalone-queue).
 
 - `hub init-key` creates a random 32-byte key at `hub.key_file` for a fresh database. Use a dedicated owner-only directory. The command creates a new `0600` file exclusively and reports only creation status. Existing databases require their original key.
-- `hub start` opens the protected Hub store, reuses the existing Worker MCP/OAuth and notification wiring, and serves the versioned node identity routes (`/hub/v1/nodes/enroll`, `/hub/v1/nodes/whoami`) beside `/mcp`. Direct TLS requires certificate and key; ingress mode requires explicit `trusted_upstream` and a loopback or Unix-socket upstream. Access logging is disabled and unexpected errors return fixed messages.
+- `hub start` opens the protected Hub store, reuses the existing Worker MCP/OAuth and notification wiring, and serves the versioned node identity routes (`/hub/v1/nodes/enroll`, `/hub/v1/nodes/whoami`, `/hub/v1/nodes/renew`) beside `/mcp`. Direct TLS requires certificate and key; ingress mode requires explicit `trusted_upstream` and a loopback or Unix-socket upstream. Access logging is disabled and unexpected errors return fixed messages.
 - `hub invite --output FILE [--ttl SECONDS]` writes a single-use invitation to a new private file (`0600` in a `0700` directory). Transfer it securely. Standard output contains metadata only.
-- `hub rotate NODE_ID --output FILE [--ttl SECONDS]` issues a replacement. The old credential remains valid until redemption, which preserves the node ID. For compromise, revoke immediately.
+- `hub rotate NODE_ID --output FILE [--ttl SECONDS]` issues a same-node replacement invitation. Use it only for an active node that needs manual replacement, such as an expired offline node or lost local credential; routine renewal is automatic. A revoked node cannot be rotated. The old credential is valid only until expiry, revocation or a finished exchange, not indefinitely until redemption.
+- `hub credential-health [--public-cert FILE] [--summary]` is a local operator-only read-only check, never an HTTP route. It opens the existing Hub database read-only without creating or migrating it, reports node lease state and `last_unused_invite_expires_at`, reads the configured direct-TLS `tls.cert_file` date without reading the private key, and checks a supplied public certificate copy for an ingress terminator.
 
 ```sh
 babojubus --config /absolute/private/hub.json hub invite --output /absolute/private/invite.txt
@@ -210,9 +212,95 @@ Use `mode: "remote"` and a private credential directory (`0700`). Check the prin
 
 | Command | Effect |
 | --- | --- |
-| `remote connect` | Read hidden input or protected stdin. Confirm identity through `whoami` before storing a `0600` credential bound to the config path, origin, Hub and node. See [enrollment recovery](#hub) if interrupted. |
-| `remote status` | Show local credential state separately. Exit 0 only for fresh server confirmation, otherwise 1. No batch lookup. |
-| `remote disconnect` | Remove only the bound local credential. Leave config, mode and Hub data intact. Removal failure returns a nonzero exit. Revoke lost devices on the Hub. |
+| `remote connect [--restore-node NODE_ID --expect-hub-id HUB_ID]` | Read hidden input or protected stdin. Confirm identity through `whoami` before storing a `0600` credential bound to the config path, origin, Hub and node. The two restore options must be used together and apply only to the operator stale-restore ceremony; see [recovery](../skills/setup-babojubus-hub/references/recovery.md#stale-hub-backup-restore). See [enrollment recovery](#hub) if interrupted. |
+| `remote maintain [--summary]` | Reconcile an interrupted renewal or renew this node credential once, then report the credential and verified peer-certificate expiry report. Exit codes and report fields are below. |
+| `remote credential-health [--summary]` | Return the same report read-only, without locking, writing, renewing or sending work. It still requests one verified live `whoami` and peer-certificate observation. |
+| `remote status` | Show local credential state separately with exactly the seven fields (`origin`, `local_credential`, `hub_id`, `node_id`, `protocol_version`, `server_confirmed`, `error`). Exit 0 only for fresh server confirmation, otherwise 1. It writes a fixed redacted warning to stderr where known and performs no batch lookup. It is unchanged by the health report. |
+| `remote disconnect` | Remove only the bound local credential and renewal state. Leave config, mode and Hub data intact. Removal failure returns a nonzero exit. Revoke lost devices on the Hub. |
+
+### Credential and certificate health
+
+`remote maintain`, `remote credential-health`, `hub credential-health` and remote stdio MCP `bridge_connection_health()` share one report format.
+
+A legacy Dispatcher credential upgrades on its first live exchange when both sides support managed leases. Managed credentials renew when one third of their lifetime remains. The default lifetime is 90 days, so renewal opens at 30 days remaining. Only one credential is valid at a time. Expiry, revocation or a finished exchange invalidates the old credential. An offline managed node whose credential expired cannot self-renew. The operator confirms it is active and runs `hub rotate`. A compromised node is revoked instead.
+
+The report has these exact fields:
+
+```json
+{
+  "version": 1,
+  "role": "dispatcher",
+  "outcome": "warning",
+  "checks": [
+    {
+      "subject": "node",
+      "code": "NODE_DUE",
+      "severity": "warning",
+      "days_left": 29,
+      "node_id": "node.example",
+      "generation": 3
+    },
+    {
+      "subject": "peer_tls",
+      "code": "TLS_EXPIRING",
+      "severity": "warning",
+      "days_left": 20
+    }
+  ],
+  "last_unused_invite_expires_at": null
+}
+```
+
+- `version` is `1`. `role` is `hub` or `dispatcher`.
+- `outcome` is the worst severity in `ok`, `warning`, `unverified`, `failed` order. Severity order is `ok < warning < unverified < failed`.
+- Each check has `subject` (`node`, `peer_tls`, `hub_tls`, `public_tls`), `code`, `severity` (`ok`, `warning`, `unverified`, `failed`) and non-negative integer `days_left` or `null`.
+- A `node` check also has the confirmed `node_id` and `generation` where available. `bridge_connection_health()` returns only this Dispatcher's own confirmed node data, never Hub inventory.
+- `last_unused_invite_expires_at` is a Unix timestamp or `null`. Hub reports include the authenticated maximum over unused invitations. Dispatcher reports use `null`.
+- `days_left` is `max(0, ceil(remaining seconds / 86400))`. Node days use the verified Hub server time and lease decision. Certificate days use trusted system UTC.
+- Certificate checks fail at zero or past expiry. They fail at 7 days or less, warn at 30 days or less, and otherwise pass.
+- A node lease due at the Hub's one-third threshold warns early. It fails within 7 days remaining.
+- A legacy node warns until exchanged. A revoked node reports `NODE_REVOKED` with severity `ok`.
+- With `--summary`, standard output is the redacted summary: `{"version":1,"role":"hub|dispatcher","outcome":"...","checks":[{"code":"...","severity":"...","days_left":null,"count":1}]}` with checks sorted by code. It omits node IDs, paths, URLs, configuration and certificate data.
+- Without `--summary`, fixed guidance lines go to stderr. `remote maintain` also writes `RENEWED generation=N` to stderr after a successful renewal, including with `--summary`.
+- `remote credential-health` is read-only. It creates no directory, lock, state file or renewal. It changes no credential.
+- `remote maintain` renews only when legacy or due. It reports after reconciliation.
+- `bridge_connection_health()` is exposed only by remote mode stdio `babojubus dispatcher`. It takes no parameters, is annotated read-only and never renews. Standalone Dispatcher and Worker servers do not expose it.
+- `doctor`, `prepare`, dry runs and `hub status` stay offline. They never create or change credential state.
+- Other JSON contracts stay unchanged. `remote status` keeps its seven fields and success rule. Work request and response JSON, `doctor --json`, `hub status`, `hub nodes` and MCP mutation and status receipts keep their shapes.
+
+| Code | Severity | Meaning and next action |
+| --- | --- | --- |
+| `OK` | `ok` | Check passed. No action. |
+| `NODE_DUE` | `warning` or `failed` | Node credential is nearing expiry. Bring the private path online and run `remote maintain`. Failed when 7 days or less remain. |
+| `NODE_LEGACY` | `warning` | Automatic expiry is not verified. Upgrade both the Hub and this Dispatcher, then run `remote maintain`. Finish this first exchange before switching between releases; the Dispatcher switch probe refuses an unmanaged credential. |
+| `RENEWAL_PENDING` | `unverified` | Renewal was interrupted. Keep the credential files; restore the original private path and run `remote maintain`. |
+| `NODE_AUTH_REQUIRED` | `failed` | Node access was rejected. Check `hub nodes` with the operator. If active, issue a same-node replacement with `hub rotate NODE_ID --output FILE` and use `remote connect`. If revoked, stop. |
+| `NODE_EXPIRED` | `failed` | The recorded expiry has passed; confirm with the operator. |
+| `GENERATION_CONFLICT` | `failed` | The recorded node generation changed unexpectedly. Stop and verify it with the operator; revoke the node and tunnel if compromise is suspected. |
+| `TLS_EXPIRING` | `warning` or `failed` | The checked certificate expires in `days_left` days. Renew it at its terminator, reload it, and repeat the verified check. Failed at 7 days or less or expired. |
+| `TLS_UNVERIFIED` | `unverified` | The certificate or hostname could not be verified. Check the original hostname, CA, clock and tunnel. Do not disable verification. |
+| `CERT_NOT_CHECKED` | `unverified` | No verified certificate date is available. Check the configured terminator certificate before relying on this report. |
+| `DESTINATION_CHANGED` | `failed` | The Hub or node is not the approved destination. Restore the original binding; no work was sent. |
+| `NODE_REVOKED` | `ok` | The node is revoked. |
+| `NODE_CREDENTIAL_MISSING` | `failed` | No local node credential is available. Restore the approved private binding. |
+| `NODE_STATE_UNVERIFIED` | `unverified` | Local credential files or their lock could not be verified. Keep them; check owner, mode and directory, then repeat. |
+| `HUB_UNREACHABLE` | `unverified` | The Hub could not be reached over verified HTTPS. Check the private path, tunnel and Hub, then retry. |
+| `HUB_BUSY` | `unverified` | The credential lock or Hub is busy. Retry later. |
+| `HUB_RESPONSE_INVALID` | `unverified` | The Hub returned an invalid response. Check the Hub and tunnel, then retry. |
+| `HUB_STORAGE_UNVERIFIED` | `unverified` | The Hub storage inventory could not be verified. Check the database, key and WAL state without changing them. |
+
+The health commands use these exit codes:
+
+| Exit | Meaning |
+| --- | --- |
+| `0` | Checked OK; `remote maintain` completed without actionable warning. |
+| `1` | Actionable failure, expired credential or certificate, or critical result (`outcome: failed`). |
+| `2` | CLI misuse or invalid command configuration (normal argument/config error). |
+| `3` | Warning: expiring certificate within 30 days, node lease due at the Hub renewal threshold (including 30 days or less), legacy node or advisory result. |
+| `4` | Unverified result other than the retryable codes below, including a missing certificate date or missing ingress public certificate evidence. Takes precedence over a warning. |
+| `5` | Retryable busy or outage with no work sent (`HUB_UNREACHABLE` or `HUB_BUSY`). Also takes precedence over a warning. |
+
+When several checks exist, a `failed` check gives exit `1`. Otherwise any `unverified` check gives exit `5` when a check code is `HUB_UNREACHABLE` or `HUB_BUSY`, and exit `4` otherwise. Otherwise a `warning` gives exit `3`. Otherwise the exit is `0`. `remote status` keeps its separate success criterion and JSON fields.
 
 ### `prepare`
 
@@ -321,7 +409,7 @@ Both dry-run and live `submit` select the Worker again and require an exact matc
 
 Confirm the queue separately. A running standalone Dispatcher keeps its resolved path even if an alias changes. Replacing the database at that same path cannot be detected by path checks.
 
-Rotating credentials for the same remote identity preserves the binding. A changed destination or v2 remote manifest fails before sending. Preserve the original approval and follow [troubleshooting](#troubleshooting).
+Rotating credentials for the same remote identity preserves the binding. Routine managed renewal also preserves the node ID and owner. A changed destination or v2 remote manifest fails before sending. Preserve the original approval and follow [troubleshooting](#troubleshooting).
 
 ### `status`
 
@@ -368,7 +456,7 @@ Use database paths without `..` components or symbolic links for both Hub and st
 
 If you see `MAINTENANCE_PARTIAL_OUTPUT`, the protected configuration copy was published but the database bundle could not be confirmed. Keep the copy private and leave the original Hub stopped. Retry with a fresh `--out` directory. Use a new `--config-out` path or omit it if the saved configuration still matches. Verify the new bundle with `hub restore --check-only` before relying on it.
 
-The backup includes committed WAL content. The Hub key authenticates the manifest, including the Hub ID, origin, capture time, image digest, configuration binding and inventory. Check the identity against independent records. Keep the key separate and retain both the backup and the key. Historical snapshots can contain content that has expired on the live Hub.
+The backup includes committed WAL content. The Hub key authenticates the manifest, including the Hub ID, origin, capture time, image digest, configuration binding and inventory. Check the identity against independent records. Keep the key separate and retain both the backup and the key. Historical snapshots can contain content that has expired on the live Hub. Backups exclude the material listed under [backup exclusions](../skills/setup-babojubus-hub/references/recovery.md#backup-exclusions). Restoring an older Hub backup does not establish current authorization; follow [stale Hub backup restore](../skills/setup-babojubus-hub/references/recovery.md#stale-hub-backup-restore).
 
 Standalone v2 databases, their sidecars, configuration and backups are plaintext and contain task content and claim tokens. Protect them with owner-only permissions and encrypted storage, and delete or securely treat them as retained plaintext after a verified migration. Hub encryption does not protect the original standalone files.
 
@@ -381,7 +469,7 @@ babojubus --config /absolute/private/hub.json hub restore --from /absolute/priva
 
 `--check-only` validates and inventories without creating the stage. Without it, restore writes a new private directory containing `hub.sqlite3` and a protected receipt (`maintenance.json`), refuses existing unknown or conflicting destinations, and leaves the snapshot, backup, live database and configuration unchanged. A missing or wrong key, tampered manifest or ciphertext, changed configuration binding, corrupt image, incompatible standalone or legacy database, sidecar alias or unexpected snapshot content fails closed without replacing existing data. An identical retry validates the receipt and existing generation without appending. Changed or unknown inputs fail closed.
 
-A restored Hub preserves its Hub ID, node IDs/owners/generations/invitations, ownership mappings, task work, claim verifiers and terminal replay state, changes, tombstones, subscriptions and delivery attempts as of the snapshot. Validation never prunes the original snapshot or backup. Before reopening access, reconcile state using independent records.
+A restored Hub preserves its Hub ID, node IDs/owners/generations/invitations, ownership mappings, task work, claim verifiers and terminal replay state, changes, tombstones, subscriptions and delivery attempts as of the snapshot. Validation never prunes the original snapshot or backup. Reading a stopped Hub database can leave empty `-wal` and `-shm` files owned by the Hub user. Before reopening access, reconcile state using independent records; restoring an older snapshot follows [stale Hub backup restore](../skills/setup-babojubus-hub/references/recovery.md#stale-hub-backup-restore).
 
 - Apply credential revocations or rotations that happened after the snapshot before activating. `--revoke-node NODE_ID` applies a known revocation to the staged copy only. Review `hub nodes` and other audit records for later changes.
 - Reconcile work accepted, instructions/reassignments, deliveries, invites and other side effects that happened after the snapshot. Staging starts no service or sender. Until reconciliation is complete, keep writers and senders stopped.
@@ -453,6 +541,7 @@ Expired tasks show `expired` without a result. Unfinished tasks remain available
 | `bridge_add_instruction` | Append in-scope guidance to an active task and increment its revision. Expanded scope requires a new task. |
 | `bridge_reassign_task` | Requeue for another worker, invalidate the claim, increment revision and notify affected workers. Share only with the named worker or authorized pool. Clarify any new destination first. |
 | `bridge_batch_status` | Read a batch and expire stale claims across the queue. |
+| `bridge_connection_health` | Remote mode only. Return this Dispatcher's credential and verified peer-certificate expiry report with no parameters and no renewal. Absent in standalone mode and on Worker servers. |
 
 ### Worker (`babojubus worker`, Streamable HTTP)
 

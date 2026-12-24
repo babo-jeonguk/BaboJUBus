@@ -34,7 +34,6 @@ from babojubus.core.model_catalog import (
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = REPO_ROOT / "scripts" / "update_codex_models.py"
 APPLY_SCRIPT = REPO_ROOT / "scripts" / "apply_proposed_codex_catalog.py"
-UPDATE_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "update-codex-models.yml"
 UPSTREAM_FIXTURE = REPO_ROOT / "tests" / "fixtures" / "codex_models_upstream_fixture.json"
 
 
@@ -380,65 +379,95 @@ class ModelCatalogTests(unittest.TestCase):
             self.assertEqual(bad_input.returncode, 2)
             self.assertEqual(out_path.read_bytes(), initial)
 
-    def test_apply_proposed_catalog_writes_only_semantic_changes(self):
+    def test_apply_proposed_catalog_requires_one_private_regular_file(self):
         bundled = load_bundled_catalog()
         bundled_bytes = (REPO_ROOT / "babojubus" / "codex_models.json").read_bytes()
         changed_payload = catalog_payload(bundled)
-        first_model = changed_payload["models"][0]
-        first_model["visibility"] = "list" if first_model["visibility"] == "hide" else "hide"
-        changed_bytes = json.dumps(changed_payload, indent=4).encode("utf-8")
-        identical_payload = catalog_payload(bundled)
-        identical_payload["source"]["version"] = "0.0.0-source-only"
-        identical_payload["source"]["artifact_sha256"] = "f" * 64
-        identical_bytes = json.dumps(identical_payload, indent=2).encode("utf-8")
-        oversized_bytes = changed_bytes + b" " * (MAX_CATALOG_BYTES + 1 - len(changed_bytes))
-
-        cases = (
-            ("semantic change", (("nested/deeper/codex_models.json", changed_bytes),), True),
-            ("zero artifacts", (), False),
-            (
-                "two artifacts",
-                (
-                    ("a/codex_models.json", changed_bytes),
-                    ("b/codex_models.json", changed_bytes),
-                ),
-                False,
-            ),
-            ("invalid JSON", (("nested/codex_models.json", b"{not json"),), False),
-            ("oversized", (("nested/codex_models.json", oversized_bytes),), False),
-            ("semantically identical", (("nested/codex_models.json", identical_bytes),), False),
+        changed_payload["models"][0]["visibility"] = (
+            "list" if changed_payload["models"][0]["visibility"] == "hide" else "hide"
         )
+        changed_bytes = json.dumps(changed_payload, indent=4).encode("utf-8")
+        rendered = render_model_catalog(parse_model_catalog(changed_bytes)).encode("utf-8")
+        identical_payload = catalog_payload(bundled)
+        identical_payload["source"].update(version="0.0.0-source-only", artifact_sha256="f" * 64)
 
-        for name, artifacts, expect_success in cases:
+        def run_case(name, setup, expect_success):
             with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
-                helper = root / "scripts" / "apply_proposed_codex_catalog.py"
-                helper.parent.mkdir(parents=True)
-                helper.write_bytes(APPLY_SCRIPT.read_bytes())
-                destination = root / "babojubus" / "codex_models.json"
-                destination.parent.mkdir(parents=True)
+                work = root / "checkout"
+                (work / "babojubus").mkdir(parents=True)
+                destination = work / "babojubus" / "codex_models.json"
                 destination.write_bytes(bundled_bytes)
+                unrelated = work / "babojubus" / "unrelated.txt"
+                unrelated.write_bytes(b"keep\n")
                 proposed = root / "proposed"
-                proposed.mkdir()
-                for relative, data in artifacts:
-                    artifact = proposed / relative
-                    artifact.parent.mkdir(parents=True, exist_ok=True)
-                    artifact.write_bytes(data)
+                proposed.mkdir(mode=0o700)
+                setup(root, proposed)
                 result = subprocess.run(
-                    [sys.executable, "scripts/apply_proposed_codex_catalog.py"],
-                    cwd=root, capture_output=True, text=True,
-                    env={**os.environ, "PYTHONPATH": str(REPO_ROOT)},
+                    [sys.executable, "-I", str(APPLY_SCRIPT), str(proposed)],
+                    cwd=work, capture_output=True, text=True,
                 )
                 if expect_success:
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(destination.read_bytes(), changed_bytes)
+                    self.assertEqual(destination.read_bytes(), rendered)
+                    files = sorted(path.relative_to(work).as_posix() for path in work.rglob("*") if path.is_file())
+                    self.assertEqual(files, ["babojubus/codex_models.json", "babojubus/unrelated.txt"])
                 else:
                     self.assertNotEqual(result.returncode, 0)
                     self.assertEqual(destination.read_bytes(), bundled_bytes)
+                self.assertEqual(unrelated.read_bytes(), b"keep\n")
 
-    def test_update_workflow_invokes_apply_script(self):
-        lines = [line.strip() for line in UPDATE_WORKFLOW.read_text(encoding="utf-8").splitlines()]
-        self.assertIn("python scripts/apply_proposed_codex_catalog.py", lines)
+        def file(data):
+            return lambda root, directory: (directory / "codex_models.json").write_bytes(data)
+
+        def with_extra(relative, data):
+            def setup(root, directory):
+                (directory / "codex_models.json").write_bytes(changed_bytes)
+                path = directory / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+            return setup
+
+        def special(kind):
+            def setup(root, directory):
+                path = directory / "codex_models.json"
+                if kind in ("symlink", "hardlink"):
+                    target = root / "outside.json"
+                    target.write_bytes(changed_bytes)
+                    (path.symlink_to if kind == "symlink" else path.hardlink_to)(target)
+                elif kind == "fifo":
+                    os.mkfifo(path)
+                elif kind == "directory":
+                    path.mkdir()
+                elif kind == "oversized":
+                    with path.open("wb") as handle:
+                        handle.truncate(MAX_CATALOG_BYTES + 1)
+                elif kind == "not private":
+                    directory.chmod(0o755)
+                    path.write_bytes(changed_bytes)
+            return setup
+
+        run_case("semantic change", file(changed_bytes), True)
+        run_case("invalid JSON", file(b"{not json"), False)
+        run_case("semantically identical", file(json.dumps(identical_payload).encode("utf-8")), False)
+        run_case("empty directory", lambda root, directory: None, False)
+        for name, relative, data in (
+            ("extra file", "other.json", b"{}"),
+            ("nested file", "nested/codex_models.json", changed_bytes),
+        ):
+            run_case(name, with_extra(relative, data), False)
+        for kind in ("symlink", "hardlink", "fifo", "directory", "oversized", "not private"):
+            run_case(kind, special(kind), False)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proposed = Path(tmp) / "proposed"
+            proposed.mkdir(mode=0o700)
+            for arguments in ([], [str(proposed), str(proposed)]):
+                result = subprocess.run(
+                    [sys.executable, "-I", str(APPLY_SCRIPT), *arguments],
+                    cwd=tmp, capture_output=True, text=True,
+                )
+                self.assertNotEqual(result.returncode, 0)
 
     def test_profile_catalog_effort_tokens_are_bounded_not_enums(self):
         self.assertEqual(

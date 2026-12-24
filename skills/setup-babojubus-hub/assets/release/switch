@@ -1,0 +1,1058 @@
+#!/usr/bin/python3 -I
+"""Switch one host between independently approved BaboJUBus release builds."""
+
+import fcntl
+import hashlib
+import json
+import os
+import pwd
+import re
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+STATE_DIR = Path("/var/lib/bb-release")
+OPS_LOCK = Path("/run/lock/bb-ops.lock")
+WINDOW_DIR = Path("/run/bb-window")
+PROBE_PATH = Path("/run/bb-release/probe")
+HOST_PROFILE = Path("/etc/bb/release/host.json")
+APPROVAL = Path("/etc/bb/release/approval.json")
+RENDERS_DIR = Path("/etc/bb/release/renders")
+RELEASES_DIR = Path("/opt/bb/releases")
+CURRENT_LINK = Path("/opt/bb/current")
+SYSTEMD_DIR = Path("/etc/systemd/system")
+CGROUP_ROOT = Path("/sys/fs/cgroup")
+SYSTEMCTL = "/usr/bin/systemctl"
+LAUNCHER = "/opt/bb/bin/babojubus"
+VERIFIER = "/usr/local/sbin/bb-release-verify"
+HUB_CONFIG = "/etc/bb/hub/config.json"
+EPOCH = "lease-v1"
+MAX_JSON = 65536
+PROBE_TIMEOUT = 90.0
+PROBE_INTERVAL = 1.0
+ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "LANG": "C"}
+HOLD_DROPIN = b"[Unit]\nConditionPathExists=!/var/lib/bb-release/hold\n"
+SERVING_DROPIN = (
+    b"[Unit]\nConditionPathExists=|!/var/lib/bb-release/hold\n"
+    b"ConditionPathExists=|/run/bb-release/probe\n"
+)
+HUB_UNITS = tuple(sorted({
+    "bb-hub.service",
+    "bb-hub-window.service",
+    "bb-hub-window.timer",
+    "bb-capture@hub.service",
+    "bb-capture@hub-preflight.service",
+    "bb-expiry-hub-guard.service",
+    "bb-expiry@hub.service",
+    "bb-expiry@hub.timer",
+}))
+REQUIRED_DISPATCHER = (
+    "bb-capture@dispatcher.service",
+    "bb-capture@dispatcher.timer",
+    "bb-expiry@dispatcher.service",
+    "bb-expiry@dispatcher.timer",
+)
+DISPATCHER_UNITS = tuple(sorted(set(REQUIRED_DISPATCHER) | {"bb-tunnel.service"}))
+RELEASE_RE = re.compile(r"([1-9][0-9]*)-([0-9a-f]{64})")
+HEX_RE = re.compile(r"[0-9a-f]{64}")
+TARGET_RE = re.compile(r"[A-Za-z0-9._-]+")
+SOURCE_RE = re.compile(r"[A-Za-z0-9._@+-]+(?:/[A-Za-z0-9._@+-]+)*")
+MODE_RE = re.compile(r"0[0-7]{3}")
+TMP_RE = re.compile(r"^\.(high-water|hold|transition)\.[0-9a-f]{12}\.tmp$")
+HIGHWATER_KEYS = {"v", "role", "max"}
+HOLD_KEYS = {
+    "v", "role", "from", "to", "mode", "target",
+    "epoch", "active", "enabled", "approval",
+}
+TRANSITION_KEYS = {"v", "hold_sha256", "plan", "selected", "phase"}
+HOST_KEYS = {"v", "role", "target", "units", "user", "config", "expect"}
+EXPECT_KEYS = {"origin", "hub_id", "node_id"}
+APPROVAL_KEYS = {"v", "mode", "from", "to", "role", "target", "epoch"}
+RECEIPT_KEYS = {"v", "id", "role", "target", "epoch", "renders_sha256", "tree_sha256"}
+RENDER_KEYS = {"source", "source_sha256", "dest", "rendered_sha256", "mode"}
+PHASES = ("preparing", "switched", "testing", "committed")
+
+
+class Failure(Exception):
+    def __init__(self, stage, result, code):
+        super().__init__(f"{stage}:{result}")
+        self.stage = stage
+        self.result = result
+        self.code = code
+
+
+def _need(ok, stage="state", result="invalid", code=3):
+    if not ok:
+        raise Failure(stage, result, code)
+
+
+def _text(value):
+    return isinstance(value, str) and value.isascii() and bool(value)
+
+
+def _units_ok(value):
+    return (
+        isinstance(value, list)
+        and all(isinstance(unit, str) for unit in value)
+        and value == sorted(set(value))
+    )
+
+
+def _regular(info, mode=None):
+    return (
+        stat.S_ISREG(info.st_mode)
+        and info.st_nlink == 1
+        and info.st_uid in (0, os.geteuid())
+        and (mode is None or stat.S_IMODE(info.st_mode) == mode)
+    )
+
+
+def _keys(value, expected):
+    _need(isinstance(value, dict) and set(value) == expected)
+
+
+def _hex(value):
+    return _text(value) and bool(HEX_RE.fullmatch(value))
+
+
+def _rid(value, stage="args"):
+    _need(isinstance(value, str) and (match := RELEASE_RE.fullmatch(value)), stage)
+    return int(match[1]), match[2]
+
+
+def _sync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _read(path, mode=0o600, limit=MAX_JSON):
+    """Read a checked regular single-link file, optionally with a JSON size limit."""
+    try:
+        info = os.lstat(path)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        _need(False, "file", "invalid", 3)
+    try:
+        opened = os.fstat(fd)
+        _need(
+            _regular(info, mode)
+            and _regular(opened, mode)
+            and (opened.st_dev, opened.st_ino) == (info.st_dev, info.st_ino),
+            "file", "invalid", 3,
+        )
+        data = bytearray()
+        while chunk := os.read(fd, 65536):
+            data.extend(chunk)
+            _need(limit is None or len(data) <= limit, "file", "invalid", 3)
+        return bytes(data)
+    finally:
+        os.close(fd)
+
+
+def _sha(path):
+    return hashlib.sha256(_read(path, None, None)).hexdigest()
+
+
+def _json(raw, expected, stage="state"):
+    def hook(items):
+        _need(len(items) == len(dict(items)))
+        return dict(items)
+    try:
+        value = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=hook,
+            parse_constant=lambda _: None,
+        )
+    except (UnicodeDecodeError, ValueError):
+        _need(False, stage, "invalid", 3)
+    _need(type(value) is expected and len(raw) <= MAX_JSON, stage, "invalid", 3)
+    return value
+
+
+def _pinned(path, expected):
+    raw = _read(path)
+    return _json(raw, expected), raw
+
+
+def _json_bytes(value):
+    return (json.dumps(value, ensure_ascii=True, separators=(",", ":")) + "\n").encode("ascii")
+
+
+def _atomic_write(path, data):
+    """Durably replace a mode-0600 sibling file with one atomic rename."""
+    temp = path.parent / f".{path.name}.{os.urandom(6).hex()}.tmp"
+    try:
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view):]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(temp, path)
+        _sync_dir(path.parent)
+    except BaseException:
+        try:
+            os.unlink(temp)
+        except OSError:
+            pass
+        raise
+
+
+def _durable_unlink(path):
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        return
+    _sync_dir(path.parent)
+
+
+def _exists(path):
+    try:
+        os.lstat(path)
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        _need(False)
+
+
+def _require_dir(path, mode):
+    try:
+        info = os.lstat(path)
+    except OSError:
+        _need(False)
+    _need(
+        stat.S_ISDIR(info.st_mode)
+        and not stat.S_ISLNK(info.st_mode)
+        and info.st_uid in (0, os.geteuid())
+        and stat.S_IMODE(info.st_mode) == mode
+    )
+
+
+def _run(command, timeout, account=None):
+    """Run a bounded command, dropping to the account UID/GID and groups."""
+    options = {}
+    if account is not None and os.geteuid() == 0:
+        try:
+            entry = pwd.getpwnam(account)
+            options = {
+                "user": entry.pw_uid,
+                "group": entry.pw_gid,
+                "extra_groups": os.getgrouplist(account, entry.pw_gid),
+            }
+        except (KeyError, OSError):
+            _need(False, "probe", "failed", 4)
+    try:
+        completed = subprocess.run(
+            command,
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            env=ENV,
+            timeout=timeout,
+            start_new_session=True,
+            **options,
+        )
+    except subprocess.TimeoutExpired:
+        return None, b"", True
+    except OSError:
+        return None, b"", False
+    return completed.returncode, completed.stdout, False
+
+
+def _systemctl(*arguments):
+    code, output, _ = _run([SYSTEMCTL, *arguments], 30.0)
+    _need(code is not None, "unit", "failed", 4)
+    return code, output.decode("utf-8", "replace")
+
+
+def _active(unit):
+    code, output, _ = _run([SYSTEMCTL, "is-active", unit], 15.0)
+    _need(code is not None, "unit", "failed", 4)
+    state = output.decode("utf-8", "replace").strip()
+    _need(state not in ("activating", "deactivating"), "window", "busy", 5)
+    return code == 0 and state == "active"
+
+
+def _enabled(unit):
+    code, _, _ = _run([SYSTEMCTL, "is-enabled", unit], 15.0)
+    _need(code is not None, "unit", "failed", 4)
+    return code == 0
+
+
+def _cgroup_empty(unit):
+    code, output = _systemctl("show", "-p", "ControlGroup", "--value", unit)
+    value = output.strip()
+    if code != 0 or value in ("", "/", "-"):
+        return code == 0
+    parts = Path(value.lstrip("/")).parts
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        return False
+    start = CGROUP_ROOT.joinpath(*parts)
+    try:
+        info = os.lstat(start)
+        if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
+            return False
+        return all(
+            not (Path(current) / "cgroup.procs").read_text(encoding="ascii").strip()
+            for current, _, _ in os.walk(start, followlinks=False)
+        )
+    except OSError:
+        return False
+
+
+def _wait(check, timeout=15.0):
+    deadline = time.monotonic() + timeout
+    while not check():
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+def _stop(unit):
+    if not _active(unit):
+        return
+    code, _ = _systemctl("stop", unit)
+    _need(
+        code == 0
+        and _wait(lambda: not _active(unit))
+        and _wait(lambda: _cgroup_empty(unit)),
+        "unit", "failed", 4,
+    )
+
+
+def _start(unit):
+    code, _ = _systemctl("start", unit)
+    _need(code == 0 and _active(unit), "unit", "failed", 4)
+
+
+def _serving_unit(profile):
+    if profile["role"] == "hub":
+        return "bb-hub.service"
+    if "bb-tunnel.service" in profile["units"]:
+        return "bb-tunnel.service"
+    return None
+
+
+def _probe(profile, timeout):
+    config = profile["config"]
+    account = profile["user"]
+    expect = profile["expect"]
+    base = [LAUNCHER, "--config", config]
+
+    def report(arguments):
+        code, output, timed_out = _run([*base, *arguments], timeout, account)
+        if timed_out or code != 0:
+            return None
+        try:
+            value = json.loads(output.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return None
+        return value if isinstance(value, dict) else None
+
+    if profile["role"] == "hub":
+        value = report(["hub", "status"])
+        return (
+            value is not None
+            and value.get("ready") is True
+            and all(value[key] == expect[key] for key in ("origin", "hub_id") if key in value)
+        )
+    value = report(["remote", "status"])
+    if not (
+        value is not None
+        and value.get("server_confirmed") is True
+        and all(value.get(key) == expect[key] for key in ("origin", "hub_id", "node_id"))
+    ):
+        return False
+    code, output, timed_out = _run(
+        [*base, "remote", "credential-health"], timeout, account,
+    )
+    if timed_out or code not in (0, 3):
+        return False
+    try:
+        report = json.loads(output.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return False
+    if (
+        not isinstance(report, dict)
+        or report.get("role") != "dispatcher"
+        or report.get("outcome") not in ("ok", "warning")
+        or not isinstance(report.get("checks"), list)
+    ):
+        return False
+    nodes = [
+        check for check in report["checks"]
+        if isinstance(check, dict) and check.get("subject") == "node"
+    ]
+    if len(nodes) != 1:
+        return False
+    node = nodes[0]
+    generation = node.get("generation")
+    days_left = node.get("days_left")
+    if (
+        node.get("severity") not in ("ok", "warning")
+        or type(generation) is not int
+        or generation < 1
+        or node.get("node_id") != expect["node_id"]
+        or type(days_left) is not int
+        or days_left < 0
+        or not isinstance(node.get("code"), str)
+        or node.get("code") == "NODE_LEGACY"
+    ):
+        return False
+    return True
+
+
+def _probe_until(profile):
+    deadline = time.monotonic() + PROBE_TIMEOUT
+    while True:
+        if _probe(profile, min(30.0, max(0.1, deadline - time.monotonic()))):
+            return
+        remaining = deadline - time.monotonic()
+        _need(remaining > 0, "probe", "failed", 4)
+        time.sleep(min(PROBE_INTERVAL, remaining))
+
+
+def _profile(role):
+    data, _ = _pinned(HOST_PROFILE, dict)
+    _keys(data, HOST_KEYS)
+    _need(type(data["v"]) is int and data["v"] == 1 and data["role"] == role, "profile")
+    _need(
+        _text(data["target"])
+        and TARGET_RE.fullmatch(data["target"])
+        and _units_ok(data["units"]),
+        "profile",
+    )
+    units = data["units"]
+    if role == "hub":
+        _need(
+            tuple(units) == HUB_UNITS
+            and data["user"] == "bb-hub"
+            and data["config"] == HUB_CONFIG,
+            "profile",
+        )
+    else:
+        config = data["config"]
+        _need(
+            set(REQUIRED_DISPATCHER) <= set(units) <= set(DISPATCHER_UNITS)
+            and _text(data["user"])
+            and _text(config)
+            and os.path.isabs(config)
+            and os.path.normpath(config) == config,
+            "profile",
+        )
+    expect = data["expect"]
+    _keys(expect, EXPECT_KEYS)
+    _need(_text(expect["origin"]) and _text(expect["hub_id"]), "profile")
+    _need(
+        expect["node_id"] is None if role == "hub" else _text(expect["node_id"]),
+        "profile",
+    )
+    return data
+
+
+def _approval(profile):
+    data, raw = _pinned(APPROVAL, dict)
+    _keys(data, APPROVAL_KEYS)
+    _need(
+        type(data["v"]) is int
+        and data["v"] == 1
+        and data["mode"] in ("forward", "rollback")
+        and (data["role"], data["target"], data["epoch"]) ==
+        (profile["role"], profile["target"], EPOCH),
+        "approval",
+    )
+    from_seq, _ = _rid(data["from"], "approval")
+    to_seq, _ = _rid(data["to"], "approval")
+    _need(
+        data["from"] != data["to"]
+        and (from_seq < to_seq if data["mode"] == "forward" else to_seq < from_seq),
+        "approval",
+    )
+    return data, hashlib.sha256(raw).hexdigest()
+
+
+def _hold(data, profile, approval, approval_sha):
+    _keys(data, HOLD_KEYS)
+    _need(type(data["v"]) is int and data["v"] == 1 and data["approval"] == approval_sha)
+    _need(
+        all(
+            data[key] == approval[key]
+            for key in ("mode", "from", "to", "role", "target", "epoch")
+        ),
+        "approval", "changed", 3,
+    )
+    for key in ("active", "enabled"):
+        _need(_units_ok(data[key]) and set(data[key]) <= set(profile["units"]))
+    return data
+
+
+def _state():
+    _require_dir(STATE_DIR, 0o700)
+    for entry in os.listdir(STATE_DIR):
+        _need(entry in ("high-water", "hold", "transition") or TMP_RE.fullmatch(entry))
+    _need(_exists(STATE_DIR / "high-water"))
+    highwater, _ = _pinned(STATE_DIR / "high-water", dict)
+    hold = None
+    hold_raw = None
+    transition = None
+    if _exists(STATE_DIR / "hold"):
+        hold, hold_raw = _pinned(STATE_DIR / "hold", dict)
+    if _exists(STATE_DIR / "transition"):
+        transition, _ = _pinned(STATE_DIR / "transition", dict)
+    return highwater, hold, hold_raw, transition
+
+
+def _highwater(data, profile):
+    _keys(data, HIGHWATER_KEYS)
+    _need(type(data["v"]) is int and data["v"] == 1 and data["role"] == profile["role"])
+    _rid(data["max"], "state")
+    return data
+
+
+def _transition(data, profile, approval, approval_sha, hold, hold_raw):
+    _keys(data, TRANSITION_KEYS)
+    _need(
+        type(data["v"]) is int
+        and data["v"] == 1
+        and _hex(data["hold_sha256"])
+        and data["selected"] in ("to", "from")
+        and data["phase"] in PHASES,
+    )
+    _hold(data["plan"], profile, approval, approval_sha)
+    if hold is not None:
+        _need(
+            hashlib.sha256(hold_raw).hexdigest() == data["hold_sha256"]
+            and data["plan"] == hold,
+        )
+    else:
+        _need(data["phase"] == "committed")
+    return data
+
+
+def _dropins(profile):
+    serving = _serving_unit(profile)
+    for unit in profile["units"]:
+        directory = SYSTEMD_DIR / f"{unit}.d"
+        try:
+            parent = os.lstat(directory)
+            _need(
+                stat.S_ISDIR(parent.st_mode)
+                and not stat.S_ISLNK(parent.st_mode)
+                and parent.st_uid in (0, os.geteuid())
+                and not stat.S_IMODE(parent.st_mode) & 0o022,
+                "unit",
+            )
+            expected = SERVING_DROPIN if unit == serving else HOLD_DROPIN
+            _need(_read(directory / "10-bb-release-hold.conf", 0o644) == expected, "unit")
+        except (OSError, Failure):
+            _need(False, "unit", "invalid", 3)
+
+
+def _unit_file(unit):
+    """Map an instance unit name to its installed template or plain unit file."""
+    if "@" not in unit:
+        return unit
+    prefix, rest = unit.split("@", 1)
+    return f"{prefix}@.{rest.rsplit('.', 1)[-1]}"
+
+
+def _current():
+    try:
+        info = os.lstat(CURRENT_LINK)
+    except OSError:
+        _need(False)
+    _need(stat.S_ISLNK(info.st_mode) and info.st_uid in (0, os.geteuid()))
+    target = os.readlink(CURRENT_LINK)
+    _need(target.startswith("releases/"))
+    value = target[len("releases/"):]
+    _rid(value, "state")
+    _need(
+        os.path.normpath(CURRENT_LINK.parent / target)
+        == os.path.normpath(RELEASES_DIR / value)
+    )
+    return value
+
+
+def _replace_current(release_id):
+    temp = CURRENT_LINK.parent / f".switch-{os.urandom(6).hex()}"
+    try:
+        os.symlink("releases/" + release_id, temp)
+        os.replace(temp, CURRENT_LINK)
+        _sync_dir(CURRENT_LINK.parent)
+    except BaseException:
+        try:
+            os.unlink(temp)
+        except OSError:
+            pass
+        raise
+
+
+def _tree_digest(release_dir):
+    entries = []
+
+    def walk(root, prefix):
+        for name in sorted(os.listdir(root)):
+            path = root / name
+            rel = f"{prefix}/{name}"
+            info = os.lstat(path)
+            if stat.S_ISLNK(info.st_mode):
+                entries.append((rel, f"link  {rel} -> {os.readlink(path)}\n"))
+            elif stat.S_ISDIR(info.st_mode):
+                walk(path, rel)
+            else:
+                _need(stat.S_ISREG(info.st_mode), "release")
+                entries.append((rel, f"{_sha(path)}  {rel}\n"))
+
+    for name in ("bundle", "venv"):
+        root = release_dir / name
+        _need(root.is_dir() and not root.is_symlink(), "release")
+        walk(root, name)
+    entries.sort(key=lambda item: item[0].encode("utf-8", "surrogateescape"))
+    payload = "".join(line for _, line in entries).encode("utf-8", "surrogateescape")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _release(release_id, profile):
+    directory = RELEASES_DIR / release_id
+    try:
+        info = os.lstat(directory)
+    except OSError:
+        _need(False, "release", "invalid", 3)
+    _need(
+        stat.S_ISDIR(info.st_mode)
+        and not stat.S_ISLNK(info.st_mode)
+        and info.st_uid in (0, os.geteuid())
+        and not stat.S_IMODE(info.st_mode) & 0o022,
+        "release",
+    )
+    receipt, _ = _pinned(directory / "receipt.json", dict)
+    _keys(receipt, RECEIPT_KEYS)
+    _need(
+        type(receipt["v"]) is int
+        and receipt["v"] == 1
+        and receipt["id"] == release_id
+        and (receipt["role"], receipt["target"], receipt["epoch"]) ==
+        (profile["role"], profile["target"], EPOCH)
+        and _hex(receipt["renders_sha256"])
+        and _hex(receipt["tree_sha256"]),
+        "receipt",
+    )
+    rows, raw = _pinned(RENDERS_DIR / f"{release_id}.json", list)
+    _need(hashlib.sha256(raw).hexdigest() == receipt["renders_sha256"], "receipt")
+    _need(_tree_digest(directory) == receipt["tree_sha256"], "receipt")
+    expected = {str(SYSTEMD_DIR / _unit_file(unit)) for unit in profile["units"]}
+    dests = set()
+    for row in rows:
+        _keys(row, RENDER_KEYS)
+        _need(
+            _text(row["source"])
+            and SOURCE_RE.fullmatch(row["source"])
+            and not any(part in ("", ".", "..") for part in row["source"].split("/"))
+            and _hex(row["source_sha256"])
+            and _hex(row["rendered_sha256"])
+            and _text(row["dest"])
+            and os.path.isabs(row["dest"])
+            and os.path.normpath(row["dest"]) == row["dest"]
+            and row["dest"] not in dests
+            and _text(row["mode"])
+            and MODE_RE.fullmatch(row["mode"]),
+            "render",
+        )
+        dests.add(row["dest"])
+        source = directory / "bundle/kit" / row["source"]
+        _need(_sha(source) == row["source_sha256"], "render")
+    _need(expected <= dests, "render")
+    return rows
+
+
+def _installed(rows):
+    for row in rows:
+        try:
+            info = os.lstat(row["dest"])
+            if not (
+                stat.S_ISREG(info.st_mode)
+                and info.st_nlink == 1
+                and info.st_uid in (0, os.geteuid())
+                and stat.S_IMODE(info.st_mode) == int(row["mode"], 8)
+                and _sha(row["dest"]) == row["rendered_sha256"]
+            ):
+                return False
+        except (OSError, Failure):
+            return False
+    return True
+
+
+def _load(role):
+    profile = _profile(role)
+    approval, approval_sha = _approval(profile)
+    highwater, hold, hold_raw, transition = _state()
+    _highwater(highwater, profile)
+    if transition is not None:
+        _transition(transition, profile, approval, approval_sha, hold, hold_raw)
+    elif hold is not None:
+        _hold(hold, profile, approval, approval_sha)
+    current = _current()
+    _need(current in (approval["from"], approval["to"]))
+    releases = {key: _release(key, profile) for key in (approval["from"], approval["to"])}
+    from_dests = {row["dest"] for row in releases[approval["from"]]}
+    to_dests = {row["dest"] for row in releases[approval["to"]]}
+    _need(from_dests == to_dests, "render")
+    _dropins(profile)
+    matches = {key: _installed(rows) for key, rows in releases.items()}
+    _need(any(matches.values()), "render", "changed", 3)
+    return {
+        "profile": profile,
+        "approval": approval,
+        "approval_sha": approval_sha,
+        "highwater": highwater,
+        "hold": hold,
+        "hold_raw": hold_raw,
+        "transition": transition,
+        "current": current,
+        "releases": releases,
+        "matches": matches,
+    }
+
+
+def _lock():
+    try:
+        OPS_LOCK.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(OPS_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    except OSError:
+        _need(False, "lock", "io", 4)
+    try:
+        info = os.fstat(fd)
+        _need(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "lock")
+        os.fchmod(fd, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            _need(False, "lock", "busy", 5)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _id_max(first, second):
+    a_seq, a_digest = _rid(first, "state")
+    b_seq, b_digest = _rid(second, "state")
+    if a_seq == b_seq:
+        _need(a_digest == b_digest)
+        return first
+    return second if b_seq > a_seq else first
+
+
+def _write_transition(plan, hold_sha, selected, phase):
+    transition = {
+        "v": 1,
+        "hold_sha256": hold_sha,
+        "plan": plan,
+        "selected": selected,
+        "phase": phase,
+    }
+    _atomic_write(STATE_DIR / "transition", _json_bytes(transition))
+    return transition
+
+
+def _recheck(release_id):
+    """Recheck the selected installed manifest with current verifier signer policy."""
+    _, digest = _rid(release_id, "state")
+    bundle = RELEASES_DIR / release_id / "bundle"
+    code, _, timed_out = _run(
+        [VERIFIER, "--recheck", str(bundle), "--expected-manifest", digest], 30.0,
+    )
+    _need(not timed_out and code == 0, "verifier", "refused", 3)
+
+
+def _show(unit, prop):
+    code, output = _systemctl("show", "-p", prop, "--value", unit)
+    _need(code == 0, "unit", "failed", 4)
+    return output.strip()
+
+
+def _effective_units(profile, rows):
+    """Require loaded fragments and drop-ins to match the selected release renders."""
+    destinations = [os.path.normpath(row["dest"]) for row in rows]
+    for unit in profile["units"]:
+        expected_fragment = os.path.normpath(str(SYSTEMD_DIR / _unit_file(unit)))
+        _need(
+            os.path.normpath(_show(unit, "FragmentPath")) == expected_fragment,
+            "unit", "invalid", 3,
+        )
+        _need(_show(unit, "NeedDaemonReload") == "no", "unit", "invalid", 3)
+        directories = {
+            os.path.normpath(str(SYSTEMD_DIR / f"{unit}.d")),
+            os.path.normpath(str(SYSTEMD_DIR / f"{_unit_file(unit)}.d")),
+        }
+        hold_dropin = os.path.normpath(
+            str(SYSTEMD_DIR / f"{unit}.d" / "10-bb-release-hold.conf")
+        )
+        expected = {hold_dropin} | {
+            dest for dest in destinations if os.path.dirname(dest) in directories
+        }
+        loaded = {
+            os.path.normpath(dropin)
+            for dropin in _show(unit, "DropInPaths").split()
+        }
+        _need(loaded == expected, "unit", "invalid", 3)
+
+
+def _prepare(loaded, transition):
+    profile = loaded["profile"]
+    plan = transition["plan"]
+    selected = transition["selected"]
+    phase = transition["phase"]
+    target = plan[selected]
+    other = plan["from"] if selected == "to" else plan["to"]
+    _recheck(target)
+    rows = loaded["releases"][target]
+    if phase == "preparing":
+        _need(loaded["current"] in (plan["from"], plan["to"]))
+        for unit in plan["active"]:
+            if unit.endswith(".timer"):
+                _stop(unit)
+        serving = _serving_unit(profile)
+        if serving is not None:
+            _stop(serving)
+        maximum = _id_max(loaded["highwater"]["max"], plan["to"])
+        if maximum != loaded["highwater"]["max"]:
+            updated = {"v": 1, "role": profile["role"], "max": maximum}
+            _atomic_write(STATE_DIR / "high-water", _json_bytes(updated))
+        if not loaded["matches"][target]:
+            _need(loaded["matches"][other], "render")
+            _need(False, "waiting", "render", 6)
+        pointer = _current()
+        _need(pointer in (plan["from"], plan["to"]))
+        if pointer != target:
+            _replace_current(target)
+        else:
+            _sync_dir(CURRENT_LINK.parent)
+        code, _ = _systemctl("daemon-reload")
+        _need(code == 0, "unit", "failed", 4)
+        transition = _write_transition(plan, transition["hold_sha256"], selected, "switched")
+        phase = "switched"
+    if phase == "switched":
+        _need(_current() == target and _installed(rows), "render", "changed", 3)
+        transition = _write_transition(plan, transition["hold_sha256"], selected, "testing")
+        phase = "testing"
+    if phase == "testing":
+        if _exists(PROBE_PATH):
+            _durable_unlink(PROBE_PATH)
+        serving = _serving_unit(profile)
+        if serving is not None:
+            _stop(serving)
+        _need(_current() == target and _installed(rows), "render", "changed", 3)
+        _effective_units(profile, rows)
+        _require_dir(PROBE_PATH.parent, 0o700)
+        if not _exists(PROBE_PATH):
+            _atomic_write(PROBE_PATH, b"")
+        if serving is not None:
+            _start(serving)
+            code, output = _systemctl("show", "-p", "MainPID", "--value", serving)
+            _need(
+                code == 0
+                and output.strip().isdigit()
+                and int(output.strip()) > 0,
+                "unit", "failed", 4,
+            )
+        _probe_until(profile)
+        _need(False, "waiting", "commit", 6)
+    _need(False, "state", "invalid", 3)
+
+
+def _begin(verb, from_id, to_id, loaded):
+    _need(loaded["hold"] is None and loaded["transition"] is None)
+    approval = loaded["approval"]
+    mode = "forward" if verb == "begin" else "rollback"
+    _need(
+        (approval["mode"], approval["from"], approval["to"]) == (mode, from_id, to_id),
+        "approval",
+    )
+    from_seq, from_digest = _rid(from_id)
+    to_seq, _ = _rid(to_id)
+    hw_seq, hw_digest = _rid(loaded["highwater"]["max"], "state")
+    if loaded["current"] == to_id:
+        floor = from_seq if verb == "rollback" else to_seq
+        _need(hw_seq >= floor and loaded["matches"][to_id])
+        sys.stdout.write("stage=done result=noop\n")
+        return 0
+    _need(
+        loaded["current"] == from_id and loaded["matches"][from_id] is True,
+        "render", "changed", 3,
+    )
+    _need(not (hw_seq == from_seq and hw_digest != from_digest) and hw_seq >= from_seq)
+    _need(
+        to_seq > from_seq and to_seq > hw_seq if verb == "begin" else to_seq < from_seq,
+        "approval",
+    )
+    _recheck(to_id)
+    profile = loaded["profile"]
+    _effective_units(profile, loaded["releases"][from_id])
+    active = sorted(unit for unit in profile["units"] if _active(unit))
+    enabled = sorted(unit for unit in profile["units"] if _enabled(unit))
+    serving = _serving_unit(profile)
+    _need(
+        all(not (unit.endswith(".service") and unit != serving) for unit in active),
+        "window", "busy", 5,
+    )
+    plan = {
+        "v": 1,
+        "role": profile["role"],
+        "from": from_id,
+        "to": to_id,
+        "mode": mode,
+        "target": profile["target"],
+        "epoch": EPOCH,
+        "active": active,
+        "enabled": enabled,
+        "approval": loaded["approval_sha"],
+    }
+    raw = _json_bytes(plan)
+    _atomic_write(STATE_DIR / "hold", raw)
+    digest = hashlib.sha256(raw).hexdigest()
+    return _prepare(loaded, _write_transition(plan, digest, "to", "preparing"))
+
+
+def _resume(loaded):
+    if loaded["hold"] is None and loaded["transition"] is None:
+        sys.stdout.write("stage=done result=noop\n")
+        return 0
+    transition = loaded["transition"]
+    if transition is None:
+        _need(loaded["current"] == loaded["hold"]["from"])
+        digest = hashlib.sha256(loaded["hold_raw"]).hexdigest()
+        transition = _write_transition(loaded["hold"], digest, "to", "preparing")
+    if transition["phase"] == "committed":
+        return _cleanup(loaded, transition)
+    return _prepare(loaded, transition)
+
+
+def _reject(loaded):
+    hold = loaded["hold"]
+    transition = loaded["transition"]
+    _need(
+        hold is not None
+        and not (transition is not None and transition["phase"] == "committed")
+    )
+    if transition is None:
+        digest = hashlib.sha256(loaded["hold_raw"]).hexdigest()
+        transition = _write_transition(hold, digest, "from", "preparing")
+    elif transition["selected"] != "from" or transition["phase"] != "preparing":
+        transition = _write_transition(hold, transition["hold_sha256"], "from", "preparing")
+    if _exists(PROBE_PATH):
+        _durable_unlink(PROBE_PATH)
+    serving = _serving_unit(loaded["profile"])
+    if serving is not None:
+        _stop(serving)
+    return _prepare(loaded, transition)
+
+
+def _commit(loaded):
+    transition = loaded["transition"]
+    _need(transition is not None)
+    if transition["phase"] == "committed":
+        return _cleanup(loaded, transition)
+    _need(transition["phase"] == "testing")
+    plan = transition["plan"]
+    target = plan[transition["selected"]]
+    _need(loaded["current"] == target and loaded["matches"][target], "render", "changed", 3)
+    _recheck(target)
+    _effective_units(loaded["profile"], loaded["releases"][target])
+    _probe_until(loaded["profile"])
+    transition = _write_transition(
+        plan, transition["hold_sha256"], transition["selected"], "committed",
+    )
+    return _cleanup(loaded, transition)
+
+
+def _cleanup(loaded, transition):
+    plan = transition["plan"]
+    selected = transition["selected"]
+    target = plan[selected]
+    _need(_current() == target)
+    required = max(_rid(plan["from"], "state")[0], _rid(plan["to"], "state")[0])
+    _need(_rid(loaded["highwater"]["max"], "state")[0] >= required)
+    _need(_installed(loaded["releases"][target]), "render", "changed", 3)
+    profile = loaded["profile"]
+    _effective_units(profile, loaded["releases"][target])
+    if _exists(PROBE_PATH):
+        _durable_unlink(PROBE_PATH)
+    serving = _serving_unit(profile)
+    if serving is not None and serving not in plan["active"]:
+        _stop(serving)
+    if _exists(STATE_DIR / "hold"):
+        _durable_unlink(STATE_DIR / "hold")
+    for unit in profile["units"]:
+        if unit not in plan["active"] and (unit.endswith(".timer") or unit == serving):
+            _stop(unit)
+    for unit in plan["active"]:
+        if not _active(unit):
+            _start(unit)
+    _need(
+        sorted(unit for unit in profile["units"] if _enabled(unit)) == plan["enabled"],
+        "unit", "changed", 3,
+    )
+    _need(all(_active(unit) for unit in plan["active"]), "unit", "failed", 4)
+    for unit in profile["units"]:
+        if unit not in plan["active"] and (unit.endswith(".timer") or unit == serving):
+            _need(not _active(unit), "unit", "failed", 4)
+    _durable_unlink(STATE_DIR / "transition")
+    sys.stdout.write("stage=done result=ok\n")
+    return 0
+
+
+def _args(argv):
+    _need(len(argv) >= 2, "args", "invalid", 2)
+    verb = argv[0]
+    role = argv[1]
+    _need(role in ("hub", "dispatcher"), "args", "invalid", 2)
+    if verb in ("begin", "rollback"):
+        _need(len(argv) == 4, "args", "invalid", 2)
+        _need(isinstance(argv[2], str) and RELEASE_RE.fullmatch(argv[2]), "args", "invalid", 2)
+        _need(isinstance(argv[3], str) and RELEASE_RE.fullmatch(argv[3]), "args", "invalid", 2)
+        _need(argv[2] != argv[3], "args", "invalid", 2)
+        return verb, role, argv[2], argv[3]
+    _need(verb in ("resume", "reject", "commit") and len(argv) == 2, "args", "invalid", 2)
+    return verb, role, None, None
+
+
+def main(argv=None):
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    os.umask(0o077)
+    try:
+        verb, role, from_id, to_id = _args(arguments)
+        lock_fd = _lock()
+        try:
+            _require_dir(WINDOW_DIR, 0o700)
+            for name in ("owned", "fence"):
+                _need(not _exists(WINDOW_DIR / name), "window", "busy", 5)
+            loaded = _load(role)
+            if verb in ("begin", "rollback"):
+                return _begin(verb, from_id, to_id, loaded)
+            if verb == "resume":
+                return _resume(loaded)
+            if verb == "reject":
+                return _reject(loaded)
+            return _commit(loaded)
+        finally:
+            os.close(lock_fd)
+    except Failure as error:
+        sys.stdout.write(f"stage={error.stage} result={error.result}\n")
+        return error.code
+    except OSError:
+        sys.stdout.write("stage=io result=failed\n")
+        return 4
+
+
+if __name__ == "__main__":
+    sys.exit(main())

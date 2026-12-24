@@ -2,35 +2,73 @@
 
 ## Node access
 
-For the hardened deployment, set `$cli` and `$config`, then take the operation lock and check window ownership outside before running the CLI as `bb-hub` with the original config and its own output path:
+For the hardened deployment, set `$cli` and `$config`. Set `$invite` to a fresh private output path that `bb-hub` can create. Set `$node` to the verified node ID. Set `$public_cert` to a readable public certificate copy for an ingress terminator. Define one guarded operator function. It takes `/run/lock/bb-ops.lock` and refuses a backup marker (`owned` or `fence`), a release hold or an open release transition. It then runs the command as `bb-hub` with the original config and its own output path.
 
 ```sh
-flock -n /run/lock/bb-ops.lock sh -c \
-  'test ! -e /run/bb-window/owned || { echo "backup window owns the Hub" >&2; exit 1; }; exec "$@"' \
-  sh runuser -u bb-hub -- "$cli" --config "$config" hub nodes
-flock -n /run/lock/bb-ops.lock sh -c \
-  'test ! -e /run/bb-window/owned || { echo "backup window owns the Hub" >&2; exit 1; }; exec "$@"' \
-  sh runuser -u bb-hub -- "$cli" --config "$config" hub invite --output "$invite"
-flock -n /run/lock/bb-ops.lock sh -c \
-  'test ! -e /run/bb-window/owned || { echo "backup window owns the Hub" >&2; exit 1; }; exec "$@"' \
-  sh runuser -u bb-hub -- "$cli" --config "$config" hub rotate "$node" --output "$invite"
-flock -n /run/lock/bb-ops.lock sh -c \
-  'test ! -e /run/bb-window/owned || { echo "backup window owns the Hub" >&2; exit 1; }; exec "$@"' \
-  sh runuser -u bb-hub -- "$cli" --config "$config" hub revoke "$node"
+hub_locked() {
+  flock -n /run/lock/bb-ops.lock sh -ec '
+    test ! -e /run/bb-window/owned || { echo "backup window owns the Hub" >&2; exit 1; }
+    test ! -e /run/bb-window/fence || { echo "Hub backup fence is set" >&2; exit 1; }
+    test ! -e /var/lib/bb-release/hold || { echo "release hold is active" >&2; exit 1; }
+    test ! -e /var/lib/bb-release/transition || { echo "release transition is open" >&2; exit 1; }
+    exec "$@"
+  ' sh "$@"
+}
+hub_locked runuser -u bb-hub -- "$cli" --config "$config" hub nodes
+hub_locked runuser -u bb-hub -- "$cli" --config "$config" hub invite --output "$invite"
+hub_locked runuser -u bb-hub -- "$cli" --config "$config" hub rotate "$node" --output "$invite"
+hub_locked runuser -u bb-hub -- "$cli" --config "$config" hub revoke "$node"
+hub_locked runuser -u bb-hub -- "$cli" --config "$config" hub credential-health --public-cert "$public_cert" --summary
 ```
 
-Set `$invite` to a fresh private output path for each issuance that `bb-hub` can create, and `$node` to the verified node ID. For an operator-owned Hub that runs under the operator's own account only, not the hardened deployment, the plain form is:
+For an operator-owned Hub that runs under the operator's own account only, not the hardened deployment, the plain form is:
 
 ```sh
 "$cli" --config "$config" hub nodes
 "$cli" --config "$config" hub invite --output "$invite"
 "$cli" --config "$config" hub rotate "$node" --output "$invite"
 "$cli" --config "$config" hub revoke "$node"
+"$cli" --config "$config" hub credential-health
+"$cli" --config "$config" hub credential-health --public-cert "$public_cert" --summary
 ```
 
-- **Join** — invite once per environment. Give the developer the HTTPS origin, CA trust information, recorded Hub ID and Worker ID. Transfer the expiring single-use file privately. After redemption, compare the new entry in `hub nodes` with the developer’s server-confirmed node ID. On the node, use `/setup-babojubus` (install with `npx skills add babo-jeonguk/BaboJUBus --skill setup-babojubus`).
-- **Replace** — after a lost response inspect nodes first. Rotate an enrolled node to preserve ownership. The old credential remains valid until redemption. Confirm the new generation in the list and matching server-confirmed identity on the node.
-- **Compromise** — revoke immediately. Check revoked state. This invalidates access and pending rotations while retaining accepted work. For a restricted tunnel node, also [revoke its SSH access and live session](operations.md#revoke-a-node).
+- **Join**
+  - Invite once per environment. Give the developer the HTTPS origin, CA trust information, recorded Hub ID and Worker ID.
+  - Transfer the expiring single-use file privately.
+  - After redemption, compare the entry in `hub nodes` with the node ID confirmed by the node.
+  - On the node, use `/setup-babojubus` (install with `npx skills add babo-jeonguk/BaboJUBus --skill setup-babojubus`).
+- **Routine renewal**
+  - An enrolled managed node exchanges its own credential automatically through the Hub's finite lease while it is online. No invitation or operator action is needed.
+  - Renewal opens when one third of the stamped lifetime remains.
+  - `hub.node_credential_lifetime_days` defaults to 90 days. It accepts whole integers from 30 to 365 and affects future issuances only.
+  - Confirm managed state with `hub credential-health`, `remote credential-health` on the node, and the daily timers.
+- **Replace (exceptional manual recovery)**
+  - `hub rotate NODE_ID --output FILE` issues an invitation. It is not routine renewal.
+  - Use it only for an active node with a lost local credential, an offline managed credential that expired, or an interrupted enrollment.
+  - Check `hub nodes` and confirm the node is active. Rotation preserves the node ID and owner.
+  - One credential is valid at a time. The old credential is valid only until expiry, revocation or a finished exchange.
+  - Transfer the invitation privately, then run `remote connect` on the node.
+  - Confirm the generation in `hub nodes`. Confirm the credential's live identity and acceptance with `remote credential-health` or `remote maintain`. Identity confirmation alone does not prove later renewal or validity.
+  - Use the [stale restore ceremony](recovery.md#stale-hub-backup-restore) only when replacing a stale restored Hub snapshot.
+- **Compromise**
+  - Revoke immediately with `hub revoke NODE_ID`. Never use rotation for compromise recovery.
+  - Check the `revoked` state. Revocation removes the node's verifier and invalidates pending invitations and rotations while retaining accepted work.
+  - Revocation is permanent and cannot be undone. A revoked ID cannot be rotated.
+  - For a restricted tunnel node, also [revoke its SSH access and live session](operations.md#revoke-a-node).
+  - A replacement device or identity requires a separately approved enrollment. It does not inherit work by default.
+- **Legacy nodes**
+  - Legacy credentials have no stamped expiry. They remain usable until their first successful exchange or revocation.
+  - `hub credential-health` reports them as `NODE_LEGACY`.
+  - Upgrade the Hub and Dispatcher. Have the node run `remote maintain` or preflight work, then confirm its generation and finite expiry.
+- **Release transitions**
+  - A release transition is open from `begin` until `commit` cleanup.
+  - Do not run manual Hub changes and do not start `bb-hub-window.service` directly during that time.
+  - The guarded procedure above refuses both `/var/lib/bb-release/hold` and `/var/lib/bb-release/transition`.
+  - Use the [release switch procedure](releases.md#operator-procedure) and keep the guard and drop-ins in place.
+
+## Credential expiry timer
+
+Install the Hub timer and guard from the verified release kit as described in [deploy](deploy.md#install-the-expiry-timer-and-guard). `bb-expiry@hub.timer` starts `bb-expiry-hub-guard.service`, which starts the `bb-expiry@hub.service` check. Read the guard's status from its unit and journal. Read the check's diagnostic exit `1`, `3`, `4` or `5` from `systemctl show -p ExecMainStatus bb-expiry@hub.service` and its journal; a failed `systemctl start` does not reproduce that number. Alert on both guard and child nonzero results. Guard exit `5` means a busy lock or marker refusal. Guard exit `4` means an unavailable or unsafe `/run/bb-window`. Never treat exit `5` as success.
 
 ## Node tunnels
 
@@ -64,15 +102,13 @@ By default give each node its own `sshd` instance so its live transports can be 
 Record the node ID and generation, then deny both layers under the [manual change lock](recovery.md#manual-changes-and-the-operation-lock):
 
 1. **SSH** — remove `bb-tun-a`'s authorized-key lines, including pending replacements. Removing the key alone leaves an established tunnel open. Stop A's own `sshd` instance (or, on a qualified shared instance, terminate all A sessions and its monitor using verified sshd/session/cgroup records). Confirm A's forward no longer connects and reauthentication fails. Do not stop the global daemon, match arbitrary UIDs or affect B.
-2. **Hub** — in the same change freeze take the operation lock and check window ownership outside, then run as `bb-hub` with the original config:
+2. **Hub** — in the same change freeze use the guarded `hub_locked` command defined under [Node access](operations.md#node-access), with `$node` set to the verified node ID:
 
 ```sh
-flock -n /run/lock/bb-ops.lock sh -c \
-  'test ! -e /run/bb-window/owned || { echo "backup window owns the Hub" >&2; exit 1; }; exec "$@"' \
-  sh runuser -u bb-hub -- "$cli" --config "$config" hub revoke "$node"
+hub_locked runuser -u bb-hub -- "$cli" --config "$config" hub revoke "$node"
 ```
 
-Inspect `hub nodes` for `revoked` and invalidated rotations, and confirm the old A bearer is denied even through an independently authorized path. Preserve B's access and A's accepted work. Record the revocation privately; replace a lost key with a fresh key and same-node rotation, and never un-revoke a stolen credential.
+Inspect `hub nodes` for `revoked` and invalidated rotations, and confirm the old A bearer is denied even through an independently authorized path. Preserve B's access and A's accepted work. Record the revocation privately. Revocation is permanent: never rotate or re-enroll a revoked ID to restore it, and never un-revoke a stolen credential. A lost tunnel key is replaced with a fresh key only after removing the old key and sessions; a new device identity requires explicit approval and does not inherit A's work.
 
 ## Retention
 
@@ -84,13 +120,19 @@ Hub reminders default to on. Set top-level `"residual_reminder": false` to disab
 
 ## Upgrade an existing Hub
 
+On a managed (unattended) host, never upgrade in place or replace files from a checkout. Independently approve, verify, install and switch releases with [release approval and offline install](releases.md); the previous compatible release stays usable if a candidate is refused.
+
+For a local or development Hub, follow this check sequence:
+
 1. Verify the configured database exists at the recorded absolute path. Capture node IDs, states and generations with `hub nodes`. [Back up the stopped Hub](recovery.md#back-up) and match its Hub ID and origin to operator records.
 2. Keep the prior environment. Install the reviewed revision separately and [check the backup](recovery.md#restore) with the new launcher. Stage a disposable copy, point a private test config at its database and compare `hub nodes` with the captured list. Keep production access and outbound delivery blocked during testing.
-3. Resolve any discrepancies before switching launchers. With the original config, key and database path, run `doctor --json` and confirm the Worker in `oauth_workers`. [Start and verify the service](deploy.md#start-and-verify-the-service), then compare the production node list with the original. Coordinate node, skill and Dot instruction updates.
+3. Resolve any discrepancies before switching launchers. With the original config, key and database path, run `doctor --json` and confirm the Worker in `oauth_workers`. [Start and verify the service](deploy.md#start-and-verify-the-service), then compare the production node list with the original. Run `hub credential-health` to verify expiries and certificate dates. Coordinate node, skill and Dot instruction updates. After the node upgrades, confirm its first successful exchange and finite lease before enabling the daily timers.
 
 ## Diagnostics
 
 For startup failures check ownership, key availability, instance lock and listener conflicts. For delivery failures inspect sanitized notice state, service SMTP environment or Events subscription. Reconcile uncertain attempts before a reminder.
+
+For credential and certificate warnings use `hub credential-health [--public-cert FILE] [--summary]` on the Hub and `remote credential-health` or `remote maintain` on the Dispatcher. Missing ingress public certificate evidence is `CERT_NOT_CHECKED`, not OK; inspect the configured terminator certificate and pass a public copy. A warning is visible in the unit journal and exit status; it does not stop the service. Fix certificate expiry at the terminator and reload it, then repeat the verified check.
 
 ## Retire
 

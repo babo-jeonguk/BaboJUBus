@@ -34,7 +34,69 @@ When changing access guidance, review the installed skills alongside [review acc
 
 ### Automated checks
 
-Run `.venv/bin/python -B -m unittest tests.test_public_docs` for links, decision tables and configuration examples. For changes to commands or skills, run the relevant modules from `tests.test_skill_bundle`, `tests.test_setup_skill_bundle` and `tests.test_setup_modes`. These exercise copied bundles and CLI examples with temporary state. Live OAuth, TLS and transport delivery need separate authorization.
+Run `.venv/bin/python -B -m unittest tests.test_public_docs` for links, decision tables and configuration examples. For changes to commands, skills or CI evidence, run the relevant modules from `tests.test_skill_bundle`, `tests.test_setup_skill_bundle`, `tests.test_setup_modes` and `tests.test_release_approval`. These exercise copied bundles and CLI examples with temporary state, including the installed guides without a checkout and the documented credential-health, maintain and restore-node options. Live OAuth, TLS and transport delivery need separate authorization.
+
+Installed skills are tested as copies in a temporary directory: the setup guides' documented commands and JSON examples must work from the copied bundle, documented commands and options must parse and behave as specified against temporary state, and every relative link between installed guides must resolve without the repository checkout. Do not replace these behavioral checks with assertions on prose.
+
+## CI permissions and evidence
+
+Every workflow starts with `permissions: {}`. Every job declares only the permissions it needs. Every checkout uses `persist-credentials: false` and keeps `fetch-depth` only where required. No workflow uses `secrets: inherit`, a PAT, `id-token`, cloud credentials, SSH agents, deployment environments or self-hosted runners. No pull-request target trigger runs checkout or privileged jobs.
+
+| Workflow / job | Permission | Why it needs it | What it never does |
+| --- | --- | --- | --- |
+| `ci.yml` / `build` | `contents: read` | Checks out the reviewed commit, runs public-content checks and tests, then builds and checks the wheel in an isolated venv. | Write contents, packages or PRs; publish; deploy; persist credentials. |
+| `docs.yml` / `policy` | `contents: read` | Checks out the commit and runs the public-content test and tracked-file scan. | Write, publish or deploy. |
+| `phase1-disposable.yml` / `disposable` | `contents: read` | Checks out the exact reviewed commit on a fresh hosted throwaway VM and runs the required clean-host lane. | Write, deploy, run on a self-hosted or production host, or inherit secrets. Missing prerequisites, skips and missing required cases fail. |
+| `codeql.yml` / `analyze` | `contents: read`, `security-events: write` | Reads Python source and uploads SARIF findings for the default branch and its pull requests. | Touch contents, PRs, packages or deployments; build or install the project; run repository scripts or custom query packs; run pull-request target triggers. Fork pull requests require the operator settings below. |
+| `update-codex-models.yml` / `baseline` | `contents: read` | Reads the expected default-branch and updater-branch refs into outputs before generation. | Check out code, run producer code, write refs or PRs, or read secrets. |
+| `update-codex-models.yml` / `generate` | `contents: read` | Checks out the trusted default branch, runs the public Codex CLI and reviewed updater, tests the result and uploads one fixed-name artifact. | Write contents, PRs or packages; hold npm credentials or deployment secrets. Downloaded output is untrusted data. |
+| `update-codex-models.yml` / `publish` | `contents: write`, `pull-requests: write` | Pushes only the fixed updater branch with a reviewed lease and opens or reuses one reviewable PR. | Push the default branch; merge, release or deploy; accept producer-supplied repo, URL, path, ref or script arguments; run unbounded producer output. |
+
+The publisher records the default-branch and updater-branch expectations in the separate trusted read-only `baseline` job. It rechecks the default branch immediately before pushing and uses `--force-with-lease` against the recorded updater branch SHA or its absence. It rejects a changed default branch, inconsistent branch state or unexpected staged path or mode. The producer cannot supply repository, URL, path, ref or script arguments. Only the sole fixed artifact name from the same run and attempt is accepted.
+
+### Pinned Actions and updating them
+
+Every external `uses:` entry names an action at a reviewed full 40-character lowercase commit SHA with a version comment in the form `owner/repo[/path]@<40-hex> # vX.Y.Z`. A tag, branch, short SHA, moving major label or repository-written checksum is not a pin. Resolve the upstream peeled commit for the release. Verify the upstream owner, release contents, transitive requirements and compatibility before changing it.
+
+The weekly Dependabot `github-actions` entry owns pin update pull requests. There is no auto-merge. Review the exact diff, upstream provenance and runner requirements. Run the quality gates and, for CodeQL or artifact actions, the disposable rehearsal below. GitHub's full-SHA requirement and allowed-actions list help enforce policy. They do not prove the action behaves safely. Treat the artifact download or extract action as reviewed code whose confinement to its destination must be verified in rehearsal. Post-extraction checks cannot detect an out-of-directory write.
+
+### Dependency locks and updates
+
+Runtime dependencies live in `pyproject.toml` as reviewed ranges with one exact MCP SDK pin. Review weekly Dependabot pip updates with tests and public-content checks. A deployed host never updates itself from these ranges.
+
+`.github/locks/catalog-publisher-cp311-linux.txt` is a separate hash lock for the trusted publisher validator's complete transitive import closure on CPython 3.11 for Linux. The publish job installs it only with `--require-hashes --no-deps --only-binary=:all:` into a fresh validator venv. It is not a host deployment install lock. Update it only by reviewing the exact resolved versions and independently sourced SHA-256 hashes for that target. Keep sorted concrete pins with one hash per line and no options, URLs or source distributions. Re-run `tests.test_model_catalog` and the publisher rehearsal after any lock or validator change. Dependabot does not maintain this custom lock.
+
+### CodeQL arrangement
+
+CodeQL has one Python analysis job for the default branch and pull requests targeting it. It uses pinned init and analyze at the same reviewed commit, `build-mode: none`, default queries and default SARIF upload. It does not build the project, run repository scripts, fetch private query packs or grant package, PR or deploy write. Pull-request analysis receives `security-events: write` only so GitHub can publish findings. That is not permission to modify contents, packages or deployments.
+
+Fork pull requests need the operator settings below to keep fork tokens and secrets isolated. If the repository plan or settings do not support the arrangement, report the actual limitation. Do not add `pull_request_target` or pretend a scan uploaded findings. Verify a benign fixture alert on a same-repo pull request in the disposable repository.
+
+### Disposable CI rehearsal and operator settings
+
+A workflow file cannot prove effective GitHub permissions, fork token and secret behavior, protected-branch enforcement, artifact-action confinement or CodeQL upload. Rehearse in a throwaway fork or disposable repository with the same settings and a harmless doc or test change:
+
+1. Open a pull request. Observe `ci.yml` / `build`, `docs.yml` / `policy` and CodeQL analysis. Inspect the GitHub-issued permission summary and logs for no secret or host bindings, no updater publish, no root deployment and no release, ref or deploy change.
+2. In that disposable repository only, have an ordinary read-scoped job attempt a fixed, innocuous write to a disposable branch. Expect a platform `403` or resource denial without dumping a token or response headers. Repeat with an authorized administrator in the same disposable repository as a control, so branch protection alone is not mistaken for isolation.
+3. Run malformed and valid single-file publisher interfaces. Simulate a changed base or updater ref and confirm no unexpected push. Try the live token flow. If PR creation is restricted, record the limitation and do not add a PAT to “fix” it.
+4. Run the manual protected-default disposable lane separately on the exact reviewed SHA. Record guard checks, passed named root cases and any missing-case failure.
+
+Operator settings:
+
+- Default read-only workflow token.
+- Disable sending write tokens and secrets to fork pull requests.
+- Require approval for external contributions.
+- Enforce hosted runner isolation with no production runner groups.
+- Restrict Actions to full commit SHAs and an allowed list.
+- Protect the default branch and workflow/lock changes with independent CODEOWNER review.
+- Require checks and dismiss stale reviews.
+- Deny force pushes, deletions and bypasses.
+- Restrict who can dispatch sensitive jobs.
+- Enable bot PR creation only if intended, never as approval or auto-merge.
+- Keep private keys and host credentials out of GitHub and deployment runners.
+- Record GitHub plan and feature availability and effective permissions.
+
+Repository writers with administrator or settings authority are outside a YAML-only guarantee.
 
 ## Evidence tiers
 
@@ -46,12 +108,12 @@ The disposable root lane runs the same behavioral cases under `BB_PHASE1_DISPOSA
 BB_PHASE1_DISPOSABLE=required python -B -m unittest tests.test_phase1_deployment -v
 ```
 
-Start it only from a separate manual `workflow_dispatch` on the protected default branch at the reviewed SHA, on a fresh GitHub-hosted throwaway Ubuntu VM; never run it on a machine in use. Missing prerequisites or a skipped required case fail. Ordinary CI stays unchanged.
+Start it only from a separate manual `workflow_dispatch` on the protected default branch at the reviewed SHA, on a fresh GitHub-hosted throwaway Ubuntu VM; never run it on a machine in use. Missing prerequisites or a skipped required case fail. Ordinary CI stays unchanged. The required clean-host root lane includes the backup, restore, ingress, tunnel, mirror and hardened identity cases and the managed-operation cases `test_release_switch_restores_current_queue_and_binding`, `test_release_hold_survives_interruption` and `test_expiry_timer_repairs_pending_without_work`. They prove that switching keeps the queue and binding, that hold fences survive interruption, and that the rendered expiry timer repairs a pending renewal without sending work. The clean-host lane covers the release switch on the Hub role only. Dispatcher switching is covered by the ordinary release tests with a stand-in systemd. Offline installation with dependencies is covered by the ordinary release test. A missing or skipped required case fails the lane; it is not a pass.
 
 | Tier | Needs | Proves |
 | --- | --- | --- |
-| Ordinary suite | Python 3.11+, Git, temporary keys; optional `nginx`, `sshd`/`ssh-keygen`/`sftp`, `age`/`age-keygen` on `PATH`. | Parser, policy, local transport, CLI and some real tool positive paths. |
-| Disposable root lane | Root, working systemd as PID 1, Linux local filesystem, tested Python/SQLite WAL support, distro nginx, OpenSSH, age, isolated networking, `sudo`. | Fixture units, timers, SSH/nginx boundaries, both restores and CLI/stdio on the exercised guest. |
+| Ordinary suite | Python 3.11+, Git, temporary keys; optional `nginx`, `sshd`/`ssh-keygen`/`sftp`, `age`/`age-keygen` on `PATH`. | Parser, policy, local transport, CLI, copied installed guides and some real tool positive paths. |
+| Disposable root lane | Root, working systemd as PID 1, Linux local filesystem, tested Python/SQLite WAL support, distro nginx, OpenSSH, age, isolated networking, `sudo`. | Fixture units, timers, SSH/nginx boundaries, both restores, release switch/hold, expiry timer recovery and CLI/stdio on the exercised guest. |
 
 A missing prerequisite skips with a precise reason in the ordinary suite; a skipped check is never a pass. The root lane proves only the exercised guest, synthetic identities and topology, not a production host's ingress, revocation, host isolation, operator escrow or rollback records.
 
@@ -87,7 +149,7 @@ Before changing the pin, test clean installs on Python 3.11 and 3.12 with `pytho
 
 ## Updating the bundled Codex model catalog
 
-The scheduled or manually triggered catalog workflow proposes changes by pull request. Review model IDs, visibility, default effort and supported efforts before merging.
+The scheduled or manually triggered catalog workflow proposes changes by pull request through the `baseline`, `generate` and trusted `publish` jobs described under [CI permissions and evidence](#ci-permissions-and-evidence). The publisher records the default-branch and updater-branch expectations in the separate trusted read-only `baseline` job, rechecks the default branch before pushing and updates only the fixed updater branch with `--force-with-lease`. It accepts one same-run/same-attempt fixed-name artifact, runs the hash-locked validator in an isolated venv, and fails closed on a formatting-only or semantically unchanged catalog. Review model IDs, visibility, default effort and supported efforts before merging; no workflow publishes or deploys to a host.
 
 For a local refresh, select a trusted pinned Codex executable. Verify its version against the intended release and obtain the expected raw catalog SHA-256 independently. A locally computed digest alone cannot authenticate the source.
 

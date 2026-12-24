@@ -47,8 +47,8 @@ from babojubus.core.task_snapshot import Task
 from babojubus.notify.residual_reminder import RESIDUAL_REMINDER_IDLE_SECONDS
 
 from test_hub_nodes import (
-    ROOT, WORKER_TOKEN, _certificates, _credential, _free_port, _run_cli,
-    _write_config, _write_private,
+    ROOT, WORKER_TOKEN, _LocalTlsHub, _certificates, _credential, _free_port,
+    _run_cli, _write_config, _write_private,
 )
 from test_mcp_events import URL, ScriptedCallback, signing_secret
 
@@ -1294,6 +1294,27 @@ class _WorkFakeHandler(BaseHTTPRequestHandler):
         if mode == "auth_reject":
             self._respond(401, {"error": {"code": "NODE_AUTH_REQUIRED", "message": "no"}})
             return
+        if mode == "get_redirect":
+            try:
+                self.send_response(302)
+                self.send_header("Location", self.server.redirect_to)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            except OSError:
+                pass
+            return
+        if mode == "hub_mismatch":
+            self._respond(200, {
+                "hub_id": "hub_other", "origin": self.server.origin,
+                "node_id": self.server.node_id, "protocol_version": PROTOCOL_VERSION,
+            })
+            return
+        if mode == "node_mismatch":
+            self._respond(200, {
+                "hub_id": self.server.hub_id, "origin": self.server.origin,
+                "node_id": "node_other", "protocol_version": PROTOCOL_VERSION,
+            })
+            return
         self._respond(200, {
             "hub_id": "hub_one", "origin": self.server.origin,
             "node_id": "node_one", "protocol_version": PROTOCOL_VERSION,
@@ -1452,6 +1473,32 @@ class RemoteWorkClientTests(unittest.TestCase):
         _write_config(self.config_path, {"mode": "remote", "remote": {
             "origin": self.server.origin, "ca_file": ca, "credential_file": credential_file,
         }})
+
+    def _start_recording_endpoint(self, *, tls: bool, mode: str = "ok"):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _WorkFakeHandler)
+        port = server.server_address[1]
+        scheme = "https" if tls else "http"
+        server.origin = f"{scheme}://127.0.0.1:{port}"
+        server.mode = mode
+        server.requests = []
+        server.redirect_to = server.origin + "/hub/v1/work/submit"
+        if tls:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
+            context.load_cert_chain(
+                str(self.root / "tls.crt"), str(self.root / "tls.key"),
+            )
+            server.socket = context.wrap_socket(server.socket, server_side=True)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        def stop():
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+        self.addCleanup(stop)
+        return server
 
     def test_profile_lookup_failures_never_report_an_uncertain_write(self):
         from babojubus.dispatch.profiles import resolve_profile
@@ -2396,6 +2443,297 @@ class RemoteWorkClientTests(unittest.TestCase):
             asyncio.run(dispatcher.batch_send("b", "dot", [make_task("client")], channel="none"))
         self.assertEqual(caught.exception.code, "REMOTE_DESTINATION_MISMATCH")
         self.assertEqual(self.server.requests, [])
+
+    def test_renewed_node_rejects_untrusted_redirect_alternate_and_outage_with_zero_work(self):
+        hub = _LocalTlsHub(self.root / "renewed-hub").start()
+        self.addCleanup(hub.stop)
+        node_dir = self.root / "renewed-node"
+        node_dir.mkdir(mode=0o700)
+        os.chmod(node_dir, 0o700)
+        config_path = node_dir / "config.json"
+        credential_path = node_dir / "credential.json"
+        _write_config(config_path, {"mode": "remote", "remote": {
+            "origin": hub.origin, "ca_file": str(hub.ca_cert),
+            "credential_file": "credential.json",
+        }})
+        connected = remote.connect(Config.load(config_path), config_path, hub.invite())
+        self.assertTrue(connected["server_confirmed"])
+        destination = remote.bound_destination(Config.load(config_path), config_path)
+        upgraded = remote.ensure_remote_identity(config_path, destination, maintain=True)
+        self.assertEqual(
+            (upgraded.generation, upgraded.lease, upgraded.renewed), (2, "fresh", True),
+        )
+        managed_secret = remote._read_credential(Config.load(config_path), config_path).credential
+        hub.now += 61 * 86400
+        renewed = remote.ensure_remote_identity(config_path, destination, maintain=True)
+        self.assertEqual(
+            (renewed.generation, renewed.lease, renewed.renewed), (3, "fresh", True),
+        )
+        renewed_secret = remote._read_credential(Config.load(config_path), config_path).credential
+        self.assertNotEqual(renewed_secret, managed_secret)
+        ready = remote.read_renewal_state(
+            credential_path, config=remote._bound_config_path(config_path),
+            origin=hub.origin,
+        )
+        self.assertIsInstance(ready, remote.RenewalReady)
+        self.assertEqual(ready.generation, 3)
+
+        hub_id = connected["hub_id"]
+        node_id = connected["node_id"]
+        recording_tls = self._start_recording_endpoint(tls=True)
+        recording_plain = self._start_recording_endpoint(tls=False)
+        redirector = self._start_recording_endpoint(tls=True, mode="get_redirect")
+        redirector.redirect_to = recording_plain.origin + "/hub/v1/work/submit"
+        hub_mismatch = self._start_recording_endpoint(tls=True, mode="hub_mismatch")
+        hub_mismatch.node_id = node_id
+        node_mismatch = self._start_recording_endpoint(tls=True, mode="node_mismatch")
+        node_mismatch.hub_id = hub_id
+        endpoints = (
+            recording_tls, recording_plain, redirector, hub_mismatch, node_mismatch,
+        )
+        batch = admit_batch("renewed", [make_task("renewed")])
+        body = {
+            "batch_id": "renewed", "worker": "dot", "channel": "none",
+            "tasks": list(batch.payloads),
+        }
+        original_config = config_path.read_bytes()
+
+        def reset_recordings():
+            for endpoint in endpoints:
+                endpoint.requests.clear()
+
+        def assert_no_work_bodies():
+            for endpoint in endpoints:
+                for method, path, headers, raw in endpoint.requests:
+                    self.assertEqual(
+                        raw, b"", f"Work body reached {endpoint.origin}{path}",
+                    )
+
+        def assert_no_recorded_requests():
+            for endpoint in endpoints:
+                self.assertEqual(endpoint.requests, [], endpoint.origin)
+
+        variant_dirs = []
+
+        def make_variant(
+            name, *, config_origin, credential_origin=None, ca_file=None,
+            hub_value=hub_id, node_value=node_id,
+        ):
+            directory = self.root / f"variant-{name}"
+            directory.mkdir(mode=0o700)
+            os.chmod(directory, 0o700)
+            variant_dirs.append(directory)
+            path = directory / "config.json"
+            _write_config(path, {"mode": "remote", "remote": {
+                "origin": config_origin,
+                "ca_file": str(self.root / "ca.crt" if ca_file is None else ca_file),
+                "credential_file": "credential.json",
+            }})
+            config = Config.load(path)
+            credential_origin = config_origin if credential_origin is None else credential_origin
+            remote._persist_credential(
+                config, path, origin=credential_origin, hub_id=hub_value,
+                node_id=node_value, credential=renewed_secret, replacing=False,
+            )
+            expected = Remote(credential_origin, hub_value, node_value, PROTOCOL_VERSION)
+            return config, path, expected, directory
+
+        # An untrusted certificate sends nothing to any endpoint.
+        reset_recordings()
+        config, path, expected, _ = make_variant(
+            "untrusted", config_origin=recording_tls.origin,
+            ca_file=self.root / "other-ca.crt",
+        )
+        with self.assertRaises(PublicBridgeError) as caught:
+            remote.work_call(config, path, expected, "submit", body)
+        self.assertEqual(caught.exception.code, "REMOTE_TLS_UNVERIFIED")
+        self.assertIn("no work was sent", str(caught.exception).lower())
+        self.assertNotIn(renewed_secret, str(caught.exception))
+        assert_no_recorded_requests()
+
+        # A TLS redirect is not followed to another listener or plain HTTP.
+        reset_recordings()
+        config, path, expected, _ = make_variant("redirect", config_origin=redirector.origin)
+        with self.assertRaises(PublicBridgeError) as caught:
+            remote.work_call(config, path, expected, "submit", body)
+        self.assertEqual(caught.exception.code, "REMOTE_REDIRECTED")
+        self.assertIn("no work was sent", str(caught.exception).lower())
+        self.assertNotIn(renewed_secret, str(caught.exception))
+        assert_no_work_bodies()
+        self.assertEqual([request[0] for request in redirector.requests], ["GET"])
+        self.assertEqual(recording_plain.requests, [])
+        self.assertEqual(recording_tls.requests, [])
+        self.assertEqual(hub_mismatch.requests, [])
+        self.assertEqual(node_mismatch.requests, [])
+
+        # Another origin, Hub ID or node ID cannot receive work.
+        reset_recordings()
+        config, path, _, _ = make_variant(
+            "other-origin", config_origin=recording_tls.origin,
+        )
+        with self.assertRaises(PublicBridgeError) as caught:
+            remote.work_call(
+                config, path, Remote(hub.origin, hub_id, node_id, PROTOCOL_VERSION),
+                "submit", body,
+            )
+        self.assertEqual(caught.exception.code, "REMOTE_DESTINATION_MISMATCH")
+        self.assertIn("no work was sent", str(caught.exception).lower())
+        self.assertNotIn(renewed_secret, str(caught.exception))
+        assert_no_recorded_requests()
+
+        for name, endpoint in (("hub-id", hub_mismatch), ("node-id", node_mismatch)):
+            with self.subTest(case=name):
+                reset_recordings()
+                config, path, expected, _ = make_variant(
+                    name, config_origin=endpoint.origin,
+                )
+                with self.assertRaises(PublicBridgeError) as caught:
+                    remote.work_call(config, path, expected, "submit", body)
+                self.assertEqual(caught.exception.code, "REMOTE_IDENTITY_MISMATCH")
+                self.assertIn("no work was sent", str(caught.exception).lower())
+                self.assertNotIn(renewed_secret, str(caught.exception))
+                assert_no_work_bodies()
+                self.assertEqual(len(endpoint.requests), 1)
+                self.assertEqual(endpoint.requests[0][0], "GET")
+                for other_endpoint in endpoints:
+                    if other_endpoint is not endpoint:
+                        self.assertEqual(
+                            other_endpoint.requests, [], other_endpoint.origin,
+                        )
+
+        # Another mode or credential path cannot fall back to local storage.
+        reset_recordings()
+        try:
+            _write_config(config_path, {
+                "mode": "standalone", "database": "created.sqlite3",
+                "workers": {"dot": {}},
+            })
+            with self.assertRaises(BridgeError) as caught:
+                remote.work_call(
+                    Config.load(config_path), config_path, destination, "submit", body,
+                )
+            self.assertEqual(caught.exception.code, "REMOTE_MODE_REQUIRED")
+            self.assertFalse((node_dir / "created.sqlite3").exists())
+
+            existing_database = node_dir / "existing.sqlite3"
+            existing_database.write_bytes(b"standalone-database-sentinel")
+            try:
+                _write_config(config_path, {
+                    "mode": "standalone", "database": "existing.sqlite3",
+                    "workers": {"dot": {}},
+                })
+                with self.assertRaises(BridgeError) as caught:
+                    remote.work_call(
+                        Config.load(config_path), config_path, destination, "submit", body,
+                    )
+                self.assertEqual(caught.exception.code, "REMOTE_MODE_REQUIRED")
+                self.assertEqual(
+                    existing_database.read_bytes(), b"standalone-database-sentinel",
+                )
+            finally:
+                existing_database.unlink()
+        finally:
+            config_path.write_bytes(original_config)
+        assert_no_recorded_requests()
+
+        try:
+            _write_config(config_path, {"mode": "remote", "remote": {
+                "origin": hub.origin, "ca_file": str(hub.ca_cert),
+                "credential_file": "alternate-credential.json",
+            }})
+            alternate_config = Config.load(config_path)
+            remote._persist_credential(
+                alternate_config, config_path, origin=hub.origin,
+                hub_id=hub_id, node_id="node_other", credential=renewed_secret,
+                replacing=False,
+            )
+            with self.assertRaises(PublicBridgeError) as caught:
+                remote.work_call(
+                    alternate_config, config_path, destination, "submit", body,
+                )
+            self.assertEqual(caught.exception.code, "REMOTE_DESTINATION_MISMATCH")
+            self.assertIn("no work was sent", str(caught.exception).lower())
+            self.assertNotIn(renewed_secret, str(caught.exception))
+        finally:
+            config_path.write_bytes(original_config)
+        assert_no_recorded_requests()
+        self.assertFalse((node_dir / "state.sqlite3").exists())
+
+        # A pending candidate is never sent to an unapproved or untrusted endpoint.
+        hub.now += 61 * 86400
+        with patch.object(remote, "_resolve_intent_locked", side_effect=RuntimeError("cut after intent")):
+            with self.assertRaises(RuntimeError):
+                remote.ensure_remote_identity(config_path, destination, maintain=True)
+        intent = remote.read_renewal_state(
+            credential_path, config=remote._bound_config_path(config_path),
+            origin=hub.origin,
+        )
+        self.assertIsInstance(intent, remote.RenewalIntent)
+        candidate = intent.candidate
+        self.assertNotEqual(candidate, renewed_secret)
+        primary_before = credential_path.read_bytes()
+
+        reset_recordings()
+        try:
+            _write_config(config_path, {"mode": "remote", "remote": {
+                "origin": hub.origin, "ca_file": str(self.root / "other-ca.crt"),
+                "credential_file": "credential.json",
+            }})
+            with self.assertRaises(PublicBridgeError) as caught:
+                remote.ensure_remote_identity(config_path, destination, maintain=True)
+            self.assertEqual(caught.exception.code, "REMOTE_RENEWAL_PENDING")
+            self.assertIn("no work was sent", str(caught.exception).lower())
+            self.assertNotIn(candidate, str(caught.exception))
+            self.assertNotIn(renewed_secret, str(caught.exception))
+        finally:
+            config_path.write_bytes(original_config)
+        assert_no_recorded_requests()
+        self.assertEqual(credential_path.read_bytes(), primary_before)
+        self.assertEqual(
+            remote.read_renewal_state(
+                credential_path, config=remote._bound_config_path(config_path),
+                origin=hub.origin,
+            ).candidate,
+            candidate,
+        )
+
+        reset_recordings()
+        try:
+            _write_config(config_path, {"mode": "remote", "remote": {
+                "origin": recording_tls.origin, "ca_file": str(hub.ca_cert),
+                "credential_file": "credential.json",
+            }})
+            with self.assertRaises(PublicBridgeError) as caught:
+                remote.ensure_remote_identity(config_path, destination, maintain=True)
+            self.assertIn(
+                caught.exception.code,
+                ("REMOTE_DISPATCH_UNAVAILABLE", "REMOTE_DESTINATION_MISMATCH"),
+            )
+            self.assertIn("no work was sent", str(caught.exception).lower())
+            self.assertNotIn(candidate, str(caught.exception))
+            self.assertNotIn(renewed_secret, str(caught.exception))
+        finally:
+            config_path.write_bytes(original_config)
+        assert_no_recorded_requests()
+        self.assertEqual(credential_path.read_bytes(), primary_before)
+
+        # An outage falls back to no other listener, plain HTTP or local database.
+        outage_config, outage_path, outage_destination, outage_dir = make_variant(
+            "outage", config_origin=hub.origin, ca_file=hub.ca_cert,
+        )
+        hub.stop()
+        reset_recordings()
+        with self.assertRaises(PublicBridgeError) as caught:
+            remote.work_call(outage_config, outage_path, outage_destination, "submit", body)
+        self.assertEqual(caught.exception.code, "REMOTE_UNREACHABLE")
+        self.assertIn("no work was sent", str(caught.exception).lower())
+        self.assertNotIn(renewed_secret, str(caught.exception))
+        assert_no_recorded_requests()
+        self.assertEqual(list(outage_dir.glob("*.sqlite3")), [])
+        self.assertFalse((outage_dir / "state.sqlite3").exists())
+        for directory in [node_dir, *variant_dirs]:
+            self.assertEqual(list(directory.glob("*.sqlite3")), [], str(directory))
+        self.assertEqual(credential_path.read_bytes(), primary_before)
 
 
 class HubDeliveryLifecycleTests(unittest.IsolatedAsyncioTestCase):

@@ -34,10 +34,26 @@ from ..core._encoding import (
     bounded_utf8,
     load_unique_json,
 )
-from ._hub_nodes import HubNodes, NodeAuthenticationError
+from ._hub_nodes import (
+    HubNodes,
+    NodeAuthenticationError,
+    NodeDestinationMismatch,
+    NodeRenewalConflict,
+    NodeRenewalError,
+)
 from ..core._hub_status import validate_status
 from ._identity import authenticated_worker
-from ..core._node_protocol import ENROLL_PATH, WHOAMI_PATH
+from ..core._node_protocol import (
+    CREDENTIAL_PATTERN,
+    ENROLL_PATH,
+    EXPIRES_AT_HEADER,
+    GENERATION_HEADER,
+    LEASE_HEADER,
+    RENEWAL_HEADER,
+    RENEW_PATH,
+    SERVER_TIME_HEADER,
+    WHOAMI_PATH,
+)
 from ..notify._subscriptions import EventSubscriptions
 from ..core._task_outcome import Instruction, Result
 from ..core.config import Config, identifier, oauth_workers, worker_tokens
@@ -93,6 +109,7 @@ WORKER_INSTRUCTIONS = (
 )
 
 READ_ONLY = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
+READ_ONLY_NETWORK = ToolAnnotations(readOnlyHint=True, openWorldHint=True)
 LOCAL_IDEMPOTENT_WRITE = ToolAnnotations(
     readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False,
 )
@@ -232,6 +249,19 @@ def _hub_json_error(status: int, code: str, message: str) -> JSONResponse:
     )
 
 
+def _node_lease_headers(principal) -> dict[str, str]:
+    headers = {
+        "Cache-Control": "no-store",
+        RENEWAL_HEADER: "1",
+        GENERATION_HEADER: str(principal.generation),
+        LEASE_HEADER: principal.lease,
+        SERVER_TIME_HEADER: str(principal.server_time),
+    }
+    if principal.expires_at is not None:
+        headers[EXPIRES_AT_HEADER] = str(principal.expires_at)
+    return headers
+
+
 def hub_node_routes(nodes: HubNodes) -> list[Route]:
     """Versioned node identity endpoints; separate from Worker and operator authority."""
     authority = urlsplit(nodes.origin).netloc
@@ -272,11 +302,49 @@ def hub_node_routes(nodes: HubNodes) -> list[Route]:
             return _hub_json_error(401, "NODE_AUTH_REQUIRED", "Node authentication required.")
         except Exception:
             return _hub_json_error(500, "HUB_ERROR", "Hub request failed.")
-        return JSONResponse(principal.public(), headers={"Cache-Control": "no-store"})
+        return JSONResponse(principal.public(), headers=_node_lease_headers(principal))
+
+    async def renew(request: Request) -> JSONResponse:
+        rejected = host_error(request)
+        if rejected is not None:
+            return rejected
+        if request.url.query:
+            return _hub_json_error(400, "RENEW_INVALID", "Invalid renewal request.")
+        token = _hub_bearer(request)
+        if token is None:
+            return _hub_json_error(401, "NODE_AUTH_REQUIRED", "Node authentication required.")
+        media_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
+        if media_type != "application/json":
+            return _hub_json_error(415, "RENEW_INVALID", "Renew request must be JSON.")
+        try:
+            destination, generation, candidate = await _read_renew_body(request)
+        except _WorkRequestError as error:
+            return _hub_json_error(error.status, error.code, error.message)
+        try:
+            principal = await asyncio.to_thread(
+                nodes.renew, token, destination, generation, candidate,
+            )
+        except NodeAuthenticationError:
+            return _hub_json_error(401, "NODE_AUTH_REQUIRED", "Node authentication required.")
+        except NodeDestinationMismatch:
+            return _hub_json_error(
+                409, "DESTINATION_MISMATCH",
+                "Request destination does not match this authenticated Hub node.",
+            )
+        except NodeRenewalConflict:
+            return _hub_json_error(
+                409, "RENEW_CONFLICT", "Node renewal conflicts with the current credential.",
+            )
+        except NodeRenewalError:
+            return _hub_json_error(400, "RENEW_INVALID", "Invalid renewal request.")
+        except Exception:
+            return _hub_json_error(500, "HUB_ERROR", "Hub request failed.")
+        return JSONResponse(principal.public(), headers=_node_lease_headers(principal))
 
     return [
         Route(ENROLL_PATH, enroll, methods=["POST"]),
         Route(WHOAMI_PATH, whoami, methods=["GET"]),
+        Route(RENEW_PATH, renew, methods=["POST"]),
     ]
 
 
@@ -376,6 +444,49 @@ async def _read_work_body(request: Request) -> dict[str, Any]:
     if not isinstance(document, dict):
         raise _WorkRequestError(400, "INVALID_REQUEST", "Invalid request body.")
     return document
+
+
+_MAX_RENEW_REQUEST_BYTES = 2 * 1024
+_RENEW_DOCUMENT_KEYS = frozenset({"destination", "generation", "next_credential"})
+_RENEW_DESTINATION_KEYS = frozenset({
+    "kind", "origin", "hub_id", "node_id", "protocol_version",
+})
+
+
+async def _read_renew_body(request: Request) -> tuple[dict[str, Any], int, str]:
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        if not isinstance(chunk, (bytes, bytearray)):
+            raise _WorkRequestError(400, "RENEW_INVALID", "Invalid renewal request.")
+        total += len(chunk)
+        if total > _MAX_RENEW_REQUEST_BYTES:
+            raise _WorkRequestError(413, "RENEW_INVALID", "Renew request is too large.")
+        chunks.append(bytes(chunk))
+    raw = b"".join(chunks)
+    if not raw:
+        raise _WorkRequestError(400, "RENEW_INVALID", "Invalid renewal request.")
+    try:
+        document = load_unique_json(raw.decode("utf-8"), document="Renew request")
+    except (UnicodeError, ValueError, RecursionError):
+        raise _WorkRequestError(400, "RENEW_INVALID", "Invalid renewal request.") from None
+    if not isinstance(document, dict) or set(document) != _RENEW_DOCUMENT_KEYS:
+        raise _WorkRequestError(400, "RENEW_INVALID", "Invalid renewal request.")
+    destination = document["destination"]
+    if not isinstance(destination, dict) or set(destination) != _RENEW_DESTINATION_KEYS:
+        raise _WorkRequestError(400, "RENEW_INVALID", "Invalid renewal request.")
+    if any(
+        not bounded_utf8(destination.get(field))
+        for field in ("kind", "origin", "hub_id", "node_id")
+    ) or type(destination.get("protocol_version")) is not int:
+        raise _WorkRequestError(400, "RENEW_INVALID", "Invalid renewal request.")
+    generation = document["generation"]
+    if type(generation) is not int or generation < 1:
+        raise _WorkRequestError(400, "RENEW_INVALID", "Invalid renewal request.")
+    candidate = document["next_credential"]
+    if not isinstance(candidate, str) or not CREDENTIAL_PATTERN.fullmatch(candidate):
+        raise _WorkRequestError(400, "RENEW_INVALID", "Invalid renewal request.")
+    return destination, generation, candidate
 
 
 def _check_work_destination(document: dict[str, Any], principal, nodes: HubNodes) -> None:
@@ -562,7 +673,11 @@ def hub_work_routes(
     ]
 
 
-def dispatcher_server(dispatcher: DispatcherOperations) -> MCPServer:
+def dispatcher_server(
+    dispatcher: DispatcherOperations,
+    *,
+    connection_health: Callable[[], dict[str, Any]] | None = None,
+) -> MCPServer:
     server = MCPServer("dot-bridge dispatcher", instructions=DISPATCHER_INSTRUCTIONS)
 
     @server.tool(annotations=IDEMPOTENT_NOTIFICATION)
@@ -637,6 +752,15 @@ def dispatcher_server(dispatcher: DispatcherOperations) -> MCPServer:
             "Also requeues expired claims globally and clears their progress. Verify batch_id if unknown; poll with backoff."
         )
         return await bridge_call(asyncio.to_thread, dispatcher.batch_status, batch_id)
+
+    if connection_health is not None:
+        @server.tool(annotations=READ_ONLY_NETWORK)
+        async def bridge_connection_health() -> dict[str, Any]:
+            (
+                "Read this Dispatcher node's credential and verified TLS expiry report without renewal, "
+                "writes or work submission."
+            )
+            return await bridge_call(asyncio.to_thread, connection_health)
 
     return server
 
