@@ -2513,7 +2513,9 @@ class Phase1DisposableTests(unittest.TestCase):
         action = "open(path, 'ab').close()" if write else "open(path, 'rb').read(1)"
         code = f"import sys\npath = sys.argv[1]\ntry:\n    {action}\nexcept OSError:\n    raise SystemExit(7)\nraise SystemExit(0)\n"
         result = _run_as_user(user, [sys.executable, "-B", "-c", code, str(path)], timeout=15)
-        self.assertEqual(result.returncode, 7, f"Fixture identity {user} unexpectedly accessed a protected path.")
+        if result.returncode == 0:
+            self.fail(f"Fixture identity {user} unexpectedly accessed a protected path.")
+        self.assertEqual(result.returncode, 7)
 
     @classmethod
     def _oauth_token(cls, *, subject: str, scope: str) -> str:
@@ -3818,10 +3820,14 @@ if len(claims) != 1:
             with self.subTest(sentinel=label):
                 self._permission_denied_as("bb-hub", sentinel)
         self._permission_denied_as("bb-hub", self.hub_age_identity)
-        for target in (Path("/etc/bb-phase1-write-probe"), Path("/opt/bb/bb-phase1-write-probe")):
-            with self.subTest(target=target.name):
-                self._permission_denied_as("bb-hub", target, write=True)
-                self.assertFalse(target.exists())
+        etc_probe = Path("/etc/bb-phase1-write-probe")
+        self.assertFalse(os.path.lexists(etc_probe))
+        self._permission_denied_as("bb-hub", etc_probe, write=True)
+        self.assertFalse(etc_probe.exists())
+        opt_probe = Path("/opt/bb/bb-phase1-write-probe")
+        self.assertFalse(os.path.lexists(opt_probe))
+        self._permission_denied_as("bb-hub", opt_probe, write=True)
+        self.assertFalse(opt_probe.exists())
 
         self._seed_synthetic_queued_task("offline-restart", "offline-restart")
         old_pid = int(_systemctl_show("bb-hub.service", "MainPID"))
