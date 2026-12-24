@@ -787,7 +787,8 @@ class ReleaseApprovalTests(unittest.TestCase):
         blocks = [
             textwrap.dedent(block)
             for block in re.findall(
-                r"^[ \t]*```bash\n(.*?)\n[ \t]*```[ \t]*$", guide, re.DOTALL | re.M,
+                r"^[ \t]*```(?:bash|sh)\n(.*?)\n[ \t]*```[ \t]*$",
+                guide, re.DOTALL | re.M,
             )
         ]
         save_block, = [
@@ -799,6 +800,17 @@ class ReleaseApprovalTests(unittest.TestCase):
         step3_block, = [
             block for block in blocks
             if "for pass in timer other" in block
+        ]
+        step8_hub_block, = [
+            block for block in blocks
+            if ': > "$phase1_save/closed"' in block
+            and "bb-hub.service bb-hub-window.timer bb-expiry@hub.timer" in block
+        ]
+        step8_dispatcher_block, = [
+            block for block in blocks
+            if ': > "$phase1_save/closed"' in block
+            and "bb-tunnel.service bb-capture@dispatcher.timer bb-expiry@dispatcher.timer"
+            in block
         ]
 
         case = Path(tempfile.mkdtemp(dir=self.root, prefix="first-install-"))
@@ -864,10 +876,15 @@ class ReleaseApprovalTests(unittest.TestCase):
             "case \"$cmd\" in\n"
             "  show)\n"
             "    case \" $* \" in\n"
+            "      *' -p LoadState --value '*)\n"
+            "        if [ \"$known\" = 1 ]; then printf 'loaded\\n'; else printf 'not-found\\n'; fi\n"
+            "        exit 0 ;;\n"
             "      *' -p ActiveState --value '*)\n"
             "        cat \"$active_file\" 2>/dev/null || printf 'inactive\\n'; exit 0 ;;\n"
             "      *' -p UnitFileState --value '*)\n"
             "        cat \"$enabled_file\" 2>/dev/null || printf '\\n'; exit 0 ;;\n"
+            "      *' -p Job --value '*)\n"
+            "        cat \"$SYSTEMCTL_STATE/jobs/$unit\" 2>/dev/null || true; exit 0 ;;\n"
             "    esac\n"
             "    if [ \"$known\" = 1 ]; then\n"
             "      active_state=\"$(cat \"$active_file\" 2>/dev/null || true)\"\n"
@@ -901,12 +918,22 @@ class ReleaseApprovalTests(unittest.TestCase):
             "    exit 1 ;;\n"
             "  stop)\n"
             "    [ \"$known\" = 1 ] || exit 1\n"
-            "    printf 'inactive\\n' > \"$active_file\" ;;\n"
+            "    printf 'inactive\\n' > \"$active_file\"\n"
+            "    if [ \"${SYSTEMCTL_KEEP_JOB_UNIT:-}\" != \"$unit\" ]; then\n"
+            "      rm -f \"$SYSTEMCTL_STATE/jobs/$unit\"\n"
+            "    fi ;;\n"
             "  start)\n"
             "    [ \"$known\" = 1 ] || exit 1\n"
             "    printf 'active\\n' > \"$active_file\" ;;\n"
             "  enable)\n"
             "    [ \"$known\" = 1 ] || exit 1\n"
+            "    if [ -n \"${SYSTEMCTL_CLOSED_PATH:-}\" ]; then\n"
+            "      if [ -e \"$SYSTEMCTL_CLOSED_PATH\" ]; then\n"
+            "        printf 'closed-before-enable\\n' >> \"$CALLS_LOG\"\n"
+            "      else\n"
+            "        printf 'closed-missing-before-enable\\n' >> \"$CALLS_LOG\"\n"
+            "      fi\n"
+            "    fi\n"
             "    printf 'enabled\\n' > \"$enabled_file\" ;;\n"
             "  disable)\n"
             "    [ \"$known\" = 1 ] || exit 1\n"
@@ -1555,6 +1582,208 @@ class ReleaseApprovalTests(unittest.TestCase):
                 "systemctl disable bb-hub.service",
                 dis_calls.read_text(encoding="ascii").splitlines(),
             )
+
+        def make_saved_case(prefix, unit_states, *, jobs=()):
+            item = Path(tempfile.mkdtemp(dir=self.root, prefix=prefix))
+            item_root = item / "root"
+            item_root.mkdir(mode=0o700)
+            item_map = item_root / "etc/bb/release/renders" / f"{render_id}.json"
+            item_map.parent.mkdir(parents=True)
+            item_map.write_text("[]\n", encoding="ascii")
+            launcher = item_root / "opt/bb/bin/babojubus"
+            launcher.parent.mkdir(parents=True)
+            launcher.write_bytes(b"original\n")
+            launcher.chmod(0o750)
+            item_state = item / "state"
+            (item_state / "active").mkdir(parents=True)
+            (item_state / "enabled").mkdir(parents=True)
+            (item_state / "jobs").mkdir()
+            for unit, (active, enabled) in unit_states.items():
+                (item_state / "active" / unit).write_text(active + "\n", encoding="ascii")
+                (item_state / "enabled" / unit).write_text(enabled + "\n", encoding="ascii")
+            for unit in jobs:
+                (item_state / "jobs" / unit).write_text("start\n", encoding="ascii")
+            item_calls = item / "calls.log"
+            item_calls.write_text("", encoding="ascii")
+            item_save = item / "save"
+            item_env = {
+                **env,
+                "CALLS_LOG": str(item_calls),
+                "SYSTEMCTL_STATE": str(item_state),
+                "sysroot": str(item_root),
+                "phase1_save": str(item_save),
+                "render_map": str(item_map),
+                "commissioned_units": " ".join(unit_states),
+            }
+            saved_item = subprocess.run(
+                ["bash", "-c", save_block], env=item_env,
+                capture_output=True, text=True,
+            )
+            self.assertEqual(saved_item.returncode, 0, saved_item.stderr)
+            return item, item_root, item_state, item_calls, item_save, item_env, launcher
+
+        with self.subTest(case="step 3 stops inactive unit with pending job"):
+            job_case, _, job_state, job_calls, _, job_env, _ = make_saved_case(
+                "first-install-job-", {"bb-hub.service": ("inactive", "disabled")},
+                jobs=("bb-hub.service",),
+            )
+            job_stop = job_case / "first-stop.sh"
+            job_stop.write_text(step3_block + "\n", encoding="utf-8")
+            stopped_job = subprocess.run(
+                ["bash", str(job_stop)], env=job_env, capture_output=True, text=True,
+            )
+            self.assertEqual(stopped_job.returncode, 0, stopped_job.stderr)
+            self.assertEqual(
+                (job_state / "active" / "bb-hub.service").read_text(
+                    encoding="ascii",
+                ).strip(),
+                "inactive",
+            )
+            self.assertFalse((job_state / "jobs" / "bb-hub.service").exists())
+            self.assertIn(
+                "systemctl stop bb-hub.service",
+                job_calls.read_text(encoding="ascii").splitlines(),
+            )
+
+        with self.subTest(case="step 3 refuses a pending job after stop"):
+            keep_case, _, keep_state, keep_calls, _, keep_env, _ = make_saved_case(
+                "first-install-keep-job-", {"bb-hub.service": ("inactive", "disabled")},
+                jobs=("bb-hub.service",),
+            )
+            keep_env.update(SYSTEMCTL_KEEP_JOB_UNIT="bb-hub.service")
+            keep_stop = keep_case / "first-stop.sh"
+            keep_stop.write_text(step3_block + "\n", encoding="utf-8")
+            kept_job = subprocess.run(
+                ["bash", str(keep_stop)], env=keep_env, capture_output=True, text=True,
+            )
+            self.assertNotEqual(kept_job.returncode, 0)
+            self.assertIn("pending job", kept_job.stderr)
+            self.assertTrue((keep_state / "jobs" / "bb-hub.service").exists())
+            self.assertIn(
+                "systemctl stop bb-hub.service",
+                keep_calls.read_text(encoding="ascii").splitlines(),
+            )
+
+        with self.subTest(case="closed marker refuses step 3 and return"):
+            closed_case, closed_root, closed_state, closed_calls, closed_save, closed_env, closed_launcher = (
+                make_saved_case(
+                    "first-install-closed-",
+                    {"bb-hub.service": ("inactive", "disabled")},
+                )
+            )
+            (closed_save / "closed").write_text("", encoding="ascii")
+            closed_calls.write_text("", encoding="ascii")
+            before_files = {
+                path.relative_to(closed_root): (path.read_bytes(), stat.S_IMODE(path.stat().st_mode))
+                for path in closed_root.rglob("*") if path.is_file()
+            }
+            closed_stop = closed_case / "first-stop.sh"
+            closed_stop.write_text(step3_block + "\n", encoding="utf-8")
+            refused_stop = subprocess.run(
+                ["bash", str(closed_stop)], env=closed_env, capture_output=True, text=True,
+            )
+            self.assertNotEqual(refused_stop.returncode, 0)
+            closed_return = subprocess.run(
+                ["bash", "-c", return_block], env=closed_env,
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(closed_return.returncode, 0)
+            self.assertEqual(closed_calls.read_text(encoding="ascii"), "")
+            after_files = {
+                path.relative_to(closed_root): (path.read_bytes(), stat.S_IMODE(path.stat().st_mode))
+                for path in closed_root.rglob("*") if path.is_file()
+            }
+            self.assertEqual(after_files, before_files)
+            self.assertEqual(closed_launcher.read_bytes(), b"original\n")
+            self.assertEqual(
+                (closed_state / "enabled" / "bb-hub.service").read_text(
+                    encoding="ascii",
+                ).strip(),
+                "disabled",
+            )
+
+        with self.subTest(case="step 8 Hub block records closed before enabling"):
+            self.assertIn("bb-tunnel.service", step8_dispatcher_block)
+            self.assertIn("exec 9>&-", step8_dispatcher_block)
+            s8_case = Path(tempfile.mkdtemp(dir=self.root, prefix="first-install-step8-"))
+            s8_state = s8_case / "state"
+            (s8_state / "active").mkdir(parents=True)
+            (s8_state / "enabled").mkdir(parents=True)
+            (s8_state / "jobs").mkdir()
+            for unit in (
+                "bb-hub.service", "bb-hub-window.timer", "bb-expiry@hub.timer",
+            ):
+                (s8_state / "active" / unit).write_text("inactive\n", encoding="ascii")
+                (s8_state / "enabled" / unit).write_text("disabled\n", encoding="ascii")
+            s8_save = s8_case / "save"
+            s8_save.mkdir(mode=0o700)
+            s8_calls = s8_case / "calls.log"
+            s8_calls.write_text("", encoding="ascii")
+            s8_lock = s8_case / "lock"
+            s8_lock.write_text("", encoding="ascii")
+            s8_file = s8_case / "step8.sh"
+            s8_file.write_text(step8_hub_block + "\n", encoding="utf-8")
+            s8_wrapper = s8_case / "run-step8.sh"
+            s8_wrapper.write_text(
+                "set -euo pipefail\n"
+                f"exec 9<>{shlex.quote(str(s8_lock))}\n"
+                f"bash {shlex.quote(str(s8_file))}\n",
+                encoding="utf-8",
+            )
+            s8_env = {
+                **env,
+                "CALLS_LOG": str(s8_calls),
+                "SYSTEMCTL_STATE": str(s8_state),
+                "phase1_save": str(s8_save),
+                "SYSTEMCTL_CLOSED_PATH": str(s8_save / "closed"),
+            }
+            step8_result = subprocess.run(
+                ["bash", str(s8_wrapper)], env=s8_env, capture_output=True, text=True,
+            )
+            self.assertEqual(step8_result.returncode, 0, step8_result.stderr)
+            self.assertTrue((s8_save / "closed").exists())
+            s8_recorded = s8_calls.read_text(encoding="ascii").splitlines()
+            self.assertIn("closed-before-enable", s8_recorded)
+            self.assertNotIn("closed-missing-before-enable", s8_recorded)
+
+        with self.subTest(case="step 8 Hub block skips enable when closed cannot be written"):
+            s8_fail_case = Path(tempfile.mkdtemp(dir=self.root, prefix="first-install-step8-fail-"))
+            s8_state = s8_fail_case / "state"
+            (s8_state / "active").mkdir(parents=True)
+            (s8_state / "enabled").mkdir(parents=True)
+            (s8_state / "jobs").mkdir()
+            for unit in (
+                "bb-hub.service", "bb-hub-window.timer", "bb-expiry@hub.timer",
+            ):
+                (s8_state / "active" / unit).write_text("inactive\n", encoding="ascii")
+                (s8_state / "enabled" / unit).write_text("disabled\n", encoding="ascii")
+            blocked_save = s8_fail_case / "save-is-file"
+            blocked_save.write_text("not a directory\n", encoding="ascii")
+            s8_calls = s8_fail_case / "calls.log"
+            s8_calls.write_text("", encoding="ascii")
+            s8_lock = s8_fail_case / "lock"
+            s8_lock.write_text("", encoding="ascii")
+            s8_file = s8_fail_case / "step8.sh"
+            s8_file.write_text(step8_hub_block + "\n", encoding="utf-8")
+            s8_wrapper = s8_fail_case / "run-step8.sh"
+            s8_wrapper.write_text(
+                "set -euo pipefail\n"
+                f"exec 9<>{shlex.quote(str(s8_lock))}\n"
+                f"bash {shlex.quote(str(s8_file))}\n",
+                encoding="utf-8",
+            )
+            s8_env = {
+                **env,
+                "CALLS_LOG": str(s8_calls),
+                "SYSTEMCTL_STATE": str(s8_state),
+                "phase1_save": str(blocked_save),
+                "SYSTEMCTL_CLOSED_PATH": str(blocked_save / "closed"),
+            }
+            blocked_result = subprocess.run(
+                ["bash", str(s8_wrapper)], env=s8_env, capture_output=True, text=True,
+            )
+            self.assertNotEqual(blocked_result.returncode, 0)
+            self.assertEqual(s8_calls.read_text(encoding="ascii"), "")
 
     def test_kit_paths_required_by_verifier_exist_in_repository(self):
         for role, paths in VERIFY.KIT.items():

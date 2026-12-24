@@ -665,16 +665,20 @@ ordinary [Operator procedure](releases.md#operator-procedure).
    and markers were already checked there. Close external N/W ingress and egress,
    outbound delivery, client launches and established tunnels through reboot. Run this
    block as `bash file` before any live file is replaced; it refuses without
-   `$phase1_save/complete`. Disabling every recorded-enabled unit is what keeps units off
-   after a reboot; `units.tsv` holds the original state, which the return block restores.
-   Units that Phase 1 does not have yet are skipped. If a capture service is
-   `activating`, wait and run the block again. Keep the external fence closed and the lock
-   held through step 7; returning is allowed only under the rule next to the return block.
-   Reopen routes and clients only as step 8 says.
+   `$phase1_save/complete` or once `closed` exists. Disabling every recorded-enabled unit
+   is what keeps units off after a reboot; `units.tsv` holds the original state, which the
+   return block restores. Units that Phase 1 does not have yet are skipped. If a capture
+   service is `activating`, wait and run the block again. Keep the external fence closed
+   and the lock held through step 7; returning is allowed only under the rule next to the
+   return block. Reopen routes and clients only as step 8 says.
 
    ```bash
    set -euo pipefail
    phase1_save="${phase1_save:?set phase1_save to the saved directory}"
+   if [ -e "$phase1_save/closed" ] || [ -L "$phase1_save/closed" ]; then
+     echo "step 8 has started; closed marker exists" >&2
+     exit 1
+   fi
    if [ ! -f "$phase1_save/complete" ]; then
      echo "incomplete Phase 1 save" >&2
      exit 1
@@ -688,24 +692,44 @@ ordinary [Operator procedure](releases.md#operator-procedure).
      while IFS=$'\t' read -r unit old_active old_enabled; do
        case "$unit" in *.timer) kind=timer ;; *) kind=other ;; esac
        [ "$kind" = "$pass" ] || continue
+       load="$(systemctl show -p LoadState --value "$unit")"
+       if [ -z "$load" ]; then
+         echo "failed to read load state for $unit" >&2
+         exit 1
+       fi
+       [ "$load" = not-found ] && continue
        state="$(systemctl show -p ActiveState --value "$unit")"
        case "$unit:$state" in
-         *:inactive|*:failed) ;;
-         *:)
-           echo "failed to read state for $unit" >&2
-           exit 1
-           ;;
          bb-capture@*.service:activating)
            echo "$unit is running; wait and run again" >&2
            exit 1
            ;;
-         *) systemctl stop "$unit" ;;
+         *:)
+           echo "failed to read state for $unit" >&2
+           exit 1
+           ;;
        esac
+       systemctl stop "$unit"
      done < "$phase1_save/units.tsv"
    done
    while IFS=$'\t' read -r unit old_active old_enabled; do
+     load="$(systemctl show -p LoadState --value "$unit")"
+     if [ -z "$load" ]; then
+       echo "failed to read load state for $unit" >&2
+       exit 1
+     fi
+     [ "$load" = not-found ] && continue
      state="$(systemctl show -p ActiveState --value "$unit")"
      enabled="$(systemctl show -p UnitFileState --value "$unit")"
+     job="$(systemctl show -p Job --value "$unit")"
+     if [ -z "$state" ] || [ -z "$enabled" ]; then
+       echo "failed to read state for $unit" >&2
+       exit 1
+     fi
+     if [ -n "$job" ]; then
+       echo "unit $unit has a pending job" >&2
+       exit 1
+     fi
      case "$state" in
        inactive|failed) ;;
        *) echo "unit $unit is not stopped: $state" >&2; exit 1 ;;
@@ -754,51 +778,62 @@ ordinary [Operator procedure](releases.md#operator-procedure).
    On the Hub, apply the return rule next to the return block; no report is needed before
    step 8.
 
-8. **Enable timers, then reopen routes and clients.** Step 8 ends the Phase 1 return
+8. **Enable timers, then reopen routes and clients.** Step 8 starts by writing and
+   syncing `$phase1_save/closed`; never remove that marker, which ends the Phase 1 return
    window for both roles. After the Dispatcher's first `remote maintain` succeeds, or
-   after the Hub role check and release confirmation on the Hub, release the operation
-   lock with `exec 9>&-` only just before enabling timers, then enable and start the
-   approved timers on that host:
+   after the Hub role check and release confirmation on the Hub, run the block for that
+   role directly in the locked shell so `exec 9>&-` releases the lock. The `&&` chain keeps
+   the lock release and enable commands from running if the marker or sync fails:
+
+   Hub:
 
    ```sh
-   exec 9>&-
-   systemctl enable --now bb-hub.service bb-hub-window.timer bb-expiry@hub.timer
+   : > "$phase1_save/closed" && sync -f "$phase1_save" &&
+     exec 9>&- &&
+     systemctl enable --now bb-hub.service bb-hub-window.timer bb-expiry@hub.timer
    ```
 
-   Use `exec 9>&-` then
-   `systemctl enable --now bb-tunnel.service bb-capture@dispatcher.timer bb-expiry@dispatcher.timer`
-   on a Dispatcher when `bb-tunnel.service` is commissioned; without a commissioned
-   tunnel omit `bb-tunnel.service`. These serving and timer units are the enabled units
-   that the approved host profile and a later `bb-release-switch begin` expect. Then
-   reopen the approved routes and clients. Check the Hub with `hub credential-health` on
-   the Hub after the first exchange. If any command in step 8 fails, for example the
-   second timer, the return block is no longer available: repair forward or switch to the
-   approved `FALLBACK_ID` through the ordinary Operator procedure.
+   Dispatcher:
+
+   ```sh
+   : > "$phase1_save/closed" && sync -f "$phase1_save" &&
+     exec 9>&- &&
+     systemctl enable --now bb-tunnel.service bb-capture@dispatcher.timer bb-expiry@dispatcher.timer
+   ```
+
+   On a Dispatcher without a commissioned tunnel, omit `bb-tunnel.service`. These serving
+   and timer units are the enabled units that the approved host profile and a later
+   `bb-release-switch begin` expect. Then reopen the approved routes and clients. Check
+   the Hub with `hub credential-health` on the Hub after the first exchange. If any
+   command in step 8 fails, for example the second timer, the return block is no longer
+   available: repair forward or switch to the approved `FALLBACK_ID` through the ordinary
+   Operator procedure.
 
 Run the return block only inside the Phase 1 return window: while the operation lock from
-step 2 is still held and the external fence is still closed, inside steps 2–7. Step 8 ends
-that window for both roles; after it, never run the return block, even if every node still
-looks legacy. A report read later cannot prove that no request is still in flight or that
-a since-revoked node never exchanged. If that window has ended, stay fenced, release the
-operation lock with `exec 9>&-` if this shell still holds it, because `bb-release-switch`
-takes it itself, and recover with the compatible approved `lease-v1` release
-`FALLBACK_ID` through the ordinary Operator procedure.
+step 2 is still held and the external fence is still closed, inside steps 2–7. Step 8
+starts by writing and syncing `$phase1_save/closed` before releasing the lock; that marker
+is never removed and ends the window for both roles. After it, never run the return block,
+even if every node still looks legacy. A report read later cannot prove that no request is
+still in flight or that a since-revoked node never exchanged. If that window has ended,
+stay fenced, release the operation lock with `exec 9>&-` if this shell still holds it,
+because `bb-release-switch` takes it itself, and recover with the compatible approved
+`lease-v1` release `FALLBACK_ID` through the ordinary Operator procedure.
 
 If the locked shell is lost before step 8, for example by a disconnect or reboot, keep the
 external fence closed. Open a new root shell, repeat the lock and marker checks and the
 exports from step 2 without saving again; if the lock is busy or a marker is set, change
 nothing until it is clear. Then:
 
-- If `$phase1_save/complete` is missing, nothing was changed: start again at step 2 with a
-  fresh save.
-- If `complete` exists and `/opt/bb/current` does not, repeat the step 3 block and
-  continue at step 4, or return.
-- If `/opt/bb/current` exists, check all commissioned units first. If none is enabled,
-  step 8 did not start: stop the serving unit if it runs, repeat step 3, then either redo
-  steps 4 to 7 or return under the rule for the return block. Before repeating step 4,
-  remove a leftover `/opt/bb/.current-first`; its `mv -T` and the `ln -sfn` links of
-  step 5 replace existing links. If any unit is enabled, or its state cannot be read,
-  treat step 8 as started: no return to Phase 1.
+- If `$phase1_save/closed` exists or `$phase1_save` cannot be read, step 8 started: no
+  return to Phase 1, forward recovery only.
+- If `closed` does not exist, step 8 did not start because the marker is written before
+  the lock is released. If `$phase1_save/complete` is missing, nothing was changed: start
+  again at step 2 with a fresh save. If `complete` exists and `/opt/bb/current` does not,
+  repeat the step 3 block and continue at step 4, or return. If `/opt/bb/current` exists,
+  stop the serving unit if it runs, repeat step 3, then either redo steps 4 to 7 or return
+  under the rule for the return block. Before repeating step 4, remove a leftover
+  `/opt/bb/.current-first`; its `mv -T` and the `ln -sfn` links of step 5 replace existing
+  links.
 
 On a Dispatcher, the return check after a started `remote maintain` still applies; if it
 is not certain whether it was started, treat it as started.
@@ -813,17 +848,21 @@ unchanged generation.
 
 Run the return block as `bash file` from the locked shell; `phase1_save` and, if
 non-default, `sysroot` are already exported. It refuses to run without the `complete`
-marker, stops every commissioned unit whose state is neither `inactive` nor `failed` nor
-unknown, disables every commissioned unit while the baseline files are still present
-(ignoring unknown units), restores the saved files and their modes, removes destinations
-that did not exist and hold drop-ins, reloads systemd, enables only units whose recorded
-state is exactly `enabled`, reloads changed SSH or nginx services after their syntax
-checks, and starts only the units that were active:
+marker or once `closed` exists, stops every commissioned unit whose state is neither
+`inactive` nor `failed` nor unknown, disables every commissioned unit while the baseline
+files are still present (ignoring unknown units), restores the saved files and their
+modes, removes destinations that did not exist and hold drop-ins, reloads systemd, enables
+only units whose recorded state is exactly `enabled`, reloads changed SSH or nginx
+services after their syntax checks, and starts only the units that were active:
 
 ```bash
 set -euo pipefail
 sysroot="${sysroot:-/}"
 phase1_save="${phase1_save:?set phase1_save to the saved directory}"
+if [ -e "$phase1_save/closed" ] || [ -L "$phase1_save/closed" ]; then
+  echo "step 8 has started; closed marker exists" >&2
+  exit 1
+fi
 if [ ! -f "$phase1_save/complete" ]; then
   echo "incomplete Phase 1 save" >&2
   exit 1
