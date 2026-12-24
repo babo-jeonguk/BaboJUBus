@@ -6,6 +6,7 @@ import asyncio
 from contextlib import asynccontextmanager, contextmanager, redirect_stdout
 import grp
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -37,7 +38,7 @@ from babojubus.core.task_snapshot import Task
 from babojubus.queue.queue import HubQueue
 from babojubus.storage._storage import open_hub
 
-from tests.test_hub_nodes import ROOT, _write_config, _write_private
+from tests.test_hub_nodes import ROOT, _credential, _write_config, _write_private
 from tests.test_phase1_archive import (
     AGE,
     AGE_KEYGEN,
@@ -45,6 +46,7 @@ from tests.test_phase1_archive import (
     SSHD,
     SSH_KEYGEN,
     LocalSshd,
+    _decrypt_archive,
     _initialize_store,
     _make_age_identity,
     _run_pull,
@@ -1250,6 +1252,243 @@ class CopiedKitTests(unittest.TestCase):
             )
             self.assertEqual(window_run.returncode, 2)
             self.assertEqual(window_run.stdout, "role=hub step=args result=invalid\n")
+
+
+class DispatcherCaptureRenewalTests(unittest.TestCase):
+    def setUp(self):
+        if os.name != "posix":
+            self.skipTest("dispatcher capture checks require a POSIX host")
+        missing = [
+            name for name, value in (
+                ("age", AGE), ("age-keygen", AGE_KEYGEN), ("openssl", shutil.which("openssl")),
+            ) if value is None
+        ]
+        if missing:
+            self.skipTest(
+                "dispatcher capture checks require age, age-keygen and openssl on PATH (missing: "
+                + ", ".join(missing) + ")"
+            )
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        os.chmod(self.root, 0o700)
+        bundle = _copy_skill(self.root, "setup-babojubus-hub")
+        assets = bundle / "assets" / "phase1"
+        spec = importlib.util.spec_from_file_location(
+            "copied_phase1_archive_renewal", assets / "archive.py",
+        )
+        self.archive = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = self.archive
+        spec.loader.exec_module(self.archive)
+        self.cli = _write_cli_launcher(self.root)
+        self.hub_identity, self.hub_recipient = _make_age_identity(self.root, "hub")
+        self.dispatcher_identity, self.dispatcher_recipient = _make_age_identity(
+            self.root, "dispatcher",
+        )
+        certdir = self.root / "certs"
+        certdir.mkdir(mode=0o700)
+        ca_cert, _ = _make_ca(certdir, "ca", "Dispatcher Capture CA")
+        directory = self.root / "dispatcher"
+        directory.mkdir(mode=0o700)
+        os.chmod(directory, 0o700)
+        ca_path = directory / "node-ca.pem"
+        _write_private(ca_path, ca_cert.read_text(encoding="ascii"))
+        profiles_path = directory / "profiles.json"
+        self.profiles_bytes = json.dumps({
+            "version": 2,
+            "profiles": {"dispatcher-review": {"model": "custom-model-v2", "effort": "medium"}},
+        }).encode("utf-8")
+        _write_private(profiles_path, self.profiles_bytes.decode("utf-8"))
+        known_path = directory / "ssh-known-hosts"
+        self.known_bytes = (
+            "hub.example.invalid ssh-ed25519 "
+            + __import__("base64").b64encode(b"synthetic-public-host-key").decode("ascii")
+            + "\n"
+        ).encode("ascii")
+        _write_private(known_path, self.known_bytes.decode("ascii"))
+        self.credential_sentinel = _credential("A")
+        self.candidate_sentinel = _credential("B")
+        self.lock_marker = b"RENEWAL-LOCK-MARKER-SENTINEL"
+        self.config_path = directory / "config.json"
+        self.config_document = {
+            "mode": "remote",
+            "remote": {
+                "origin": "https://hub.example.test",
+                "ca_file": "node-ca.pem",
+                "credential_file": ".node-credential",
+            },
+        }
+        _write_config(self.config_path, self.config_document)
+        self.credential_path = directory / ".node-credential"
+        _write_private(self.credential_path, json.dumps({
+            "version": 1, "config": str(self.config_path), "origin": "https://hub.example.test",
+            "hub_id": "hub_example", "node_id": "node_example",
+            "credential": self.credential_sentinel,
+        }))
+        self.state_path = directory / "..node-credential.renewal"
+        _write_private(self.state_path, json.dumps({
+            "v": 1, "state": "intent", "config": str(self.config_path),
+            "origin": "https://hub.example.test", "hub_id": "hub_example",
+            "node_id": "node_example", "from_generation": 1,
+            "old_tag": hashlib.sha256(self.credential_sentinel.encode()).hexdigest(),
+            "candidate": self.candidate_sentinel,
+        }))
+        self.lock_path = directory / ".babojubus-credential.lock"
+        _write_private(self.lock_path, self.lock_marker.decode("ascii"))
+        self.ca_path = ca_path
+        self.known_path = known_path
+        self.profiles_path = profiles_path
+        self.policy_path = self.write_policy("dispatcher", {
+            "role": "dispatcher",
+            "hub_recipient": self.hub_recipient,
+            "dispatcher_recipient": self.dispatcher_recipient,
+            "config_file": str(self.config_path),
+            "known_hosts_file": str(self.known_path),
+            "profiles_file": str(self.profiles_path),
+            "ca_file": str(self.ca_path),
+        })
+
+    def write_policy(self, name: str, payload: dict) -> Path:
+        path = self.root / f"{name}-policy.json"
+        _write_private(path, json.dumps(payload))
+        return path
+
+    def run_capture(self, policy: Path, name: str):
+        export_parent = self.root / f"export-{name}"
+        export_parent.mkdir(mode=0o700)
+        os.chmod(export_parent, 0o700)
+        export = export_parent / "dispatcher"
+        export.mkdir(mode=0o755)
+        stage_parent = self.root / f"stage-{name}"
+        stage_parent.mkdir(mode=0o700)
+        os.chmod(stage_parent, 0o700)
+        stage = stage_parent / "dispatcher"
+        stage.mkdir(mode=0o700)
+        runtime_parent = self.root / f"run-{name}"
+        runtime_parent.mkdir(mode=0o700)
+        os.chmod(runtime_parent, 0o700)
+        runtime = runtime_parent / "bb-capture-dispatcher"
+        runtime.mkdir(mode=0o700)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            code = self.archive.run_capture(
+                "dispatcher", policy_path=policy, cli=str(self.cli), age_bin=AGE,
+                export_root=export, stage_root=stage, runtime_dir=runtime,
+                window_enabled=self.root / "window-enabled",
+            )
+        return code, output.getvalue(), export
+
+    def test_capture_never_archives_renewal_state(self):
+        import fcntl
+
+        descriptor = os.open(self.lock_path, os.O_RDWR)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            code, output, export = self.run_capture(self.policy_path, "valid")
+            self.assertEqual(code, self.archive.EXIT_OK, output)
+            self.assertEqual(output, "role=dispatcher step=capture result=ok\n")
+            descriptor_bytes = (export / "published" / "current").read_bytes()
+            parsed = self.archive.parse_descriptor(descriptor_bytes, role="dispatcher")
+            archive_path = export / "published" / "objects" / f"{parsed.digest}.age"
+            members, contents = _decrypt_archive(archive_path, self.dispatcher_identity)
+            self.assertEqual(
+                sorted(info.name for info in members),
+                ["node-ca.pem", "node-config.json", "profiles.json", "ssh-known-hosts"],
+            )
+            self.assertTrue(all(info.isfile() for info in members))
+            combined = b"".join(contents.values())
+            for marker in (
+                self.credential_sentinel.encode(), self.candidate_sentinel.encode(),
+                self.lock_marker, b"RENEWAL-LOCK-MARKER-SENTINEL",
+                b"old_tag", b"intent",
+            ):
+                self.assertNotIn(marker, combined)
+            self.assertTrue(self.credential_path.exists())
+            self.assertTrue(self.state_path.exists())
+            self.assertEqual(self.lock_path.read_bytes(), self.lock_marker)
+        finally:
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+            os.close(descriptor)
+
+        # Primary, lock, renewal state and their aliases are refused as inputs.
+        alias_root = self.root / "aliases"
+        alias_root.mkdir(mode=0o700)
+        hard_profiles = alias_root / "hard-profiles.json"
+        os.link(self.state_path, hard_profiles)
+        symlink_profiles = alias_root / "sym-profiles.json"
+        symlink_profiles.symlink_to(self.credential_path)
+        hard_known = alias_root / "hard-known"
+        os.link(self.lock_path, hard_known)
+        symlink_ca = alias_root / "sym-ca.pem"
+        symlink_ca.symlink_to(self.lock_path)
+        cases = (
+            ("direct_primary_profiles", {"profiles_file": str(self.credential_path)}),
+            ("direct_state_profiles", {"profiles_file": str(self.state_path)}),
+            ("hardlink_state_profiles", {"profiles_file": str(hard_profiles)}),
+            ("symlink_primary_profiles", {"profiles_file": str(symlink_profiles)}),
+            ("hardlink_lock_known", {"known_hosts_file": str(hard_known)}),
+            ("direct_lock_known", {"known_hosts_file": str(self.lock_path)}),
+        )
+        for name, override in cases:
+            with self.subTest(case=name):
+                payload = {
+                    "role": "dispatcher",
+                    "hub_recipient": self.hub_recipient,
+                    "dispatcher_recipient": self.dispatcher_recipient,
+                    "config_file": str(self.config_path),
+                    "known_hosts_file": str(self.known_path),
+                    "profiles_file": str(self.profiles_path),
+                    "ca_file": str(self.ca_path),
+                }
+                payload.update(override)
+                policy = self.write_policy(name, payload)
+                code, output, export = self.run_capture(policy, name)
+                self.assertEqual(code, self.archive.EXIT_INVALID, output)
+                self.assertFalse((export / "published").exists())
+
+        # A CA input that is a symlink to the credential lock is refused too.
+        ca_config_dir = self.root / "alias-ca-config"
+        ca_config_dir.mkdir(mode=0o700)
+        ca_config = ca_config_dir / "config.json"
+        _write_config(ca_config, {"mode": "remote", "remote": {
+            "origin": "https://hub.example.test", "ca_file": "alias-ca.pem",
+            "credential_file": str(self.credential_path),
+        }})
+        ca_policy = self.write_policy("symlink-ca", {
+            "role": "dispatcher",
+            "hub_recipient": self.hub_recipient,
+            "dispatcher_recipient": self.dispatcher_recipient,
+            "config_file": str(ca_config),
+            "known_hosts_file": str(self.known_path),
+            "profiles_file": str(self.profiles_path),
+            "ca_file": str(symlink_ca),
+        })
+        code, output, export = self.run_capture(ca_policy, "symlink-ca")
+        self.assertEqual(code, self.archive.EXIT_INVALID, output)
+        self.assertFalse((export / "published").exists())
+
+        # Missing private state paths are neither created nor probed as members.
+        hidden_dir = self.root / "hidden-case"
+        hidden_dir.mkdir(mode=0o700)
+        private_dir = hidden_dir / "private"
+        private_dir.mkdir(mode=0o700)
+        os.chmod(private_dir, 0o700)
+        hidden_config = hidden_dir / "config.json"
+        _write_config(hidden_config, {"mode": "remote", "remote": {
+            "origin": "https://hub.example.test", "ca_file": "node-ca.pem",
+            "credential_file": "private/credential.json",
+        }})
+        _write_private(hidden_dir / "node-ca.pem", self.ca_path.read_text(encoding="ascii"))
+        hidden_policy = self.write_policy("hidden", {
+            "role": "dispatcher",
+            "hub_recipient": self.hub_recipient,
+            "dispatcher_recipient": self.dispatcher_recipient,
+            "config_file": str(hidden_config),
+            "known_hosts_file": str(self.known_path),
+            "profiles_file": str(self.profiles_path),
+            "ca_file": str(hidden_dir / "node-ca.pem"),
+        })
+        code, output, _ = self.run_capture(hidden_policy, "hidden")
+        self.assertEqual(code, self.archive.EXIT_OK, output)
+        self.assertEqual(list(private_dir.iterdir()), [])
 
 
 if __name__ == "__main__":

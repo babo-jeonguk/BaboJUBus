@@ -233,7 +233,20 @@ def main():
     hub_revoke.add_argument("node_id")
     remote = commands.add_parser("remote", help="Connect a Dispatcher node to a Hub over verified HTTPS")
     remote_commands = remote.add_subparsers(dest="remote_command", required=True)
-    remote_commands.add_parser("connect", help="Redeem an invitation from hidden input and save a protected credential")
+    remote_connect = remote_commands.add_parser(
+        "connect", help="Redeem an invitation from hidden input and save a protected credential",
+    )
+    remote_connect.add_argument(
+        "--restore-node", metavar="NODE_ID",
+        help="Confirmed operator recovery of this existing node ID on a fenced Hub stage",
+    )
+    remote_connect.add_argument(
+        "--expect-hub-id", metavar="HUB_ID",
+        help="Independent Hub ID required with --restore-node",
+    )
+    remote_commands.add_parser(
+        "maintain", help="Reconcile or renew this node credential once and report a fixed result",
+    )
     remote_commands.add_parser("status", help="Show local remote settings and fresh server-confirmed node identity")
     remote_commands.add_parser("disconnect", help="Remove local remote connection credentials only")
     worker_help = "Destination worker ID; omit only in remote mode to use remote.default_worker"
@@ -361,10 +374,21 @@ def main():
             if config.mode != "remote":
                 raise BridgeError("REMOTE_MODE_REQUIRED", "Remote mode configuration is required for remote commands.")
             if args.remote_command == "connect":
+                if (args.restore_node is None) != (args.expect_hub_id is None):
+                    parser.error("--restore-node and --expect-hub-id must be used together.")
                 print(remote_client.trust_notice(config.remote.origin), file=sys.stderr, flush=True)
                 invitation = remote_client.read_invitation(sys.stdin)
-                result = remote_client.connect(config, config_path, invitation)
+                result = remote_client.connect(
+                    config, config_path, invitation,
+                    restore_node=args.restore_node, expect_hub_id=args.expect_hub_id,
+                )
                 print(json.dumps(result, ensure_ascii=False, indent=2))
+                return
+            if args.remote_command == "maintain":
+                report = remote_client.maintain(config, config_path)
+                print(json.dumps(report, ensure_ascii=False, indent=2))
+                if report["renewed"]:
+                    print(f"RENEWED generation={report['generation']}", file=sys.stderr)
                 return
             if args.remote_command == "status":
                 report = remote_client.status(config, config_path)
