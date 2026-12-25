@@ -15,7 +15,12 @@ Transport = Literal["mcp-events", "smtp"]
 CHANNELS: Final[frozenset[str]] = frozenset(get_args(Channel))
 TRANSPORTS: Final[frozenset[str]] = frozenset(get_args(Transport))
 NOTICE_KINDS: Final[frozenset[str]] = frozenset({"new", "manual", "update", "new_assignment", "revoked"})
+# Neither text claims that nothing was sent or that any work finished.
+SUSPENDED_NOTICE_DETAIL: Final = "Notification suppressed while Worker access was suspended."
+SUSPENDED_ATTEMPT_DETAIL: Final = "Delivery may have started before Worker access was suspended."
 _SAFE_DETAILS = frozenset({
+    SUSPENDED_NOTICE_DETAIL,
+    SUSPENDED_ATTEMPT_DETAIL,
     "Notification suppressed by channel=none.",
     "SMTP notification is disabled.",
     "No active MCP Events subscription.",

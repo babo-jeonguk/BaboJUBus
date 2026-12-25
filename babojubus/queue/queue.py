@@ -19,6 +19,7 @@ from ..core._hub_status import (
 )
 from ..core._retention_policy import DEFAULT_COMPLETED_RETENTION
 from ..storage._storage import _Store
+from ..storage._worker_access import require_worker_in
 from ..core._task_outcome import Result, TERMINAL_STATES, TerminalOutcome
 from ..core.config import identifier
 from ..core.errors import BridgeRejection, PublicBridgeError
@@ -138,8 +139,8 @@ class _Claims:
             token = secrets.token_urlsafe(24)
             stored_token = self._records.protect_claim(row["id"], worker, token)
             self._db.execute(
-                """UPDATE tasks SET state = 'claimed', claim_token = ?, claimed_at = ?, lease_until = ?
-                   WHERE id = ?""",
+                """UPDATE tasks SET state = 'claimed', claim_token = ?, claimed_at = ?, lease_until = ?,
+                          progress = NULL WHERE id = ?""",
                 (stored_token, self._now, expiration, row["id"]),
             )
             claim: Claim = {
@@ -397,17 +398,24 @@ class Queue(_DispatcherCore):
         store = database if isinstance(database, _Store) else _Store(database)
         super().__init__(store, lease_seconds, clock=clock)
 
+    @contextmanager
+    def _worker_transaction(self, worker: str, *, read_only: bool = False) -> Iterator[sqlite3.Connection]:
+        """Admit the Worker on the same snapshot that its operation reads or writes."""
+        with self._store.transaction(read_only=read_only) as db:
+            require_worker_in(db, worker, hub=self._store.is_hub)
+            yield db
+
     def claim(self, worker: str, limit: int, batch: str | None = None) -> list[Claim]:
         if not 1 <= limit <= MAX_ACTIVE_CLAIMS:
             raise BridgeRejection(f"Claim 1–{MAX_ACTIVE_CLAIMS} tasks at a time.")
-        with self._store.transaction() as db:
+        with self._worker_transaction(worker) as db:
             now = int(self._clock())
             self._store.prune_completed_in(db, now, limit=20)
             records = self._store.accessor(db)
             return _Claims(db, now, self.lease_seconds, records).acquire(worker, limit, batch)
 
     def get_task(self, worker: str, task_id: str, claim_token: str) -> TaskView:
-        with self._store.transaction(read_only=True) as db:
+        with self._worker_transaction(worker, read_only=True) as db:
             now = int(self._clock())
             records = self._store.accessor(db)
             return _Claims(db, now, self.lease_seconds, records).read(worker, task_id, claim_token)
@@ -416,7 +424,7 @@ class Queue(_DispatcherCore):
         self, worker: str, task_id: str, claim_token: str, revision: int,
         path: str, offset: int, limit: int,
     ) -> ArtifactChunk:
-        with self._store.transaction(read_only=True) as db:
+        with self._worker_transaction(worker, read_only=True) as db:
             now = int(self._clock())
             records = self._store.accessor(db)
             return _Claims(db, now, self.lease_seconds, records).read_artifact(
@@ -424,14 +432,14 @@ class Queue(_DispatcherCore):
             )
 
     def progress(self, worker: str, task_id: str, claim_token: str, progress: str) -> ProgressReceipt:
-        with self._store.transaction() as db:
+        with self._worker_transaction(worker) as db:
             now = int(self._clock())
             self._store.prune_completed_in(db, now, limit=20)
             records = self._store.accessor(db)
             return _Claims(db, now, self.lease_seconds, records).renew(worker, task_id, claim_token, progress)
 
     def submit(self, worker: str, task_id: str, claim_token: str, revision: int, result: Result) -> SubmitReceipt:
-        with self._store.transaction() as db:
+        with self._worker_transaction(worker) as db:
             now = int(self._clock())
             self._store.prune_completed_in(db, now, limit=20, priority=task_id.partition(":")[0])
             records = self._store.accessor(db)
