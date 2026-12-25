@@ -18,6 +18,8 @@ from ..core.errors import BridgeRejection
 
 
 CALLBACK_TIMEOUT = 5
+MAX_CHALLENGE_BYTES = 4096
+MAX_RESPONSE_BYTES = 65_536  # status line, headers, framing and body of one connection
 
 # Listed here because the ipaddress classification flags change between Python releases.
 _GLOBAL_IPV6 = ipaddress.ip_network("2000::/3")
@@ -107,6 +109,7 @@ def _allowed_address(value: str) -> bool:
 
 class _DeadlineSocket(ssl.SSLSocket):
     _deadline: float
+    _received = 0
 
     def do_handshake(self, block=False):
         self.settimeout(_remaining(self._deadline))
@@ -121,10 +124,13 @@ class _DeadlineSocket(ssl.SSLSocket):
         return written
 
     # SSLSocket.recv and recv_into (including socket.makefile) call read.
-    def read(self, len=1024, buffer=None):
+    def read(self, size=1024, buffer=None):
         self.settimeout(_remaining(self._deadline))
-        data = super().read(len, buffer)
+        data = super().read(size, buffer)
         _remaining(self._deadline)
+        self._received += len(data) if buffer is None else data
+        if self._received > MAX_RESPONSE_BYTES:
+            raise http.client.HTTPException("Webhook response is too large.")
         return data
 
 
@@ -188,8 +194,10 @@ def post_callback(
         connection.request("POST", path, body, headers)
         with closing(connection.getresponse()) as response:
             _remaining(connection._deadline)
-            challenge = response.read(4096) if read_challenge else b""
+            challenge = response.read(MAX_CHALLENGE_BYTES + 1) if read_challenge else b""
             _remaining(connection._deadline)
+            if len(challenge) > MAX_CHALLENGE_BYTES:
+                raise http.client.HTTPException("Webhook challenge response is too large.")
             return response.status, challenge
 
 

@@ -13,7 +13,7 @@ import tempfile
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -82,6 +82,61 @@ def dns_answer(ip):
     if ":" in ip:
         return socket.AF_INET6, socket.SOCK_STREAM, 6, "", (ip, 443, 0, 0)
     return socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 443)
+
+
+@contextmanager
+def simulated_receiver(*attempts):
+    """Script one DNS answer and one TLS reply per attempt; a reply of None allows no connection."""
+    calls = SimpleNamespace(destinations=[], hostnames=[], requests=[])
+    replies = [reply for _, reply in attempts if reply is not None]
+    pairs = [socket.socketpair() for _ in replies]
+
+    class Client(socket.socket):
+        def connect(self, address):
+            calls.destinations.append(address)
+
+    clients = [Client(fileno=client.detach()) for client, _ in pairs]
+    unused = iter(clients)
+
+    def create(*_):
+        sock = next(unused, None)
+        if sock is None:
+            raise AssertionError("Unexpected webhook connection")
+        return sock
+
+    def wrap(context, sock, server_side, hostname, **_):
+        reply = replies[len(calls.requests)]
+        request, pending = bytearray(), None
+        calls.hostnames.append(hostname)
+        calls.requests.append(request)
+
+        def write(data):
+            request.extend(data)
+            return len(data)
+
+        def read(size, buffer):
+            nonlocal pending
+            if pending is None:
+                pending = bytearray(reply(request) if callable(reply) else reply)
+            chunk = pending[:size]
+            del pending[:len(chunk)]
+            buffer[:len(chunk)] = chunk
+            return len(chunk)
+
+        return Mock(do_handshake=lambda: None, write=write, read=read)
+
+    try:
+        with (
+            patch("babojubus.notify._webhook.socket.getaddrinfo", side_effect=[
+                [dns_answer(ip) for ip in ips] for ips, _ in attempts
+            ]) as calls.lookup,
+            patch("babojubus.notify._webhook.socket.socket", side_effect=create),
+            patch.object(ssl.SSLContext, "_wrap_socket", new=wrap),
+        ):
+            yield calls
+    finally:
+        for sock in (*clients, *(peer for _, peer in pairs)):
+            sock.close()
 
 
 async def during_reserved_write(database, operation, *, writes):
@@ -882,7 +937,7 @@ class EventSubscriptionsTests(unittest.IsolatedAsyncioTestCase):
                 now = 10.0
                 stages = []
                 writes = bytearray()
-                reply = bytearray(b"HTTP/1.1 200 OK\r\nContent-Length: 4100\r\n\r\n" + b"x" * 4100)
+                reply = bytearray(b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\n\r\n" + b"x" * 4096)
                 destinations = []
                 wrapped = []
 
@@ -977,47 +1032,27 @@ class EventSubscriptionsTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(b"X-MCP-Subscription-Id: sub_1", head)
 
     def test_callback_ipv6_literal_default_port(self):
-        ipv6 = (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2606:4700::1111", 443, 0, 0))
-        writes = bytearray()
-        reply = bytearray(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
-        destinations = []
-
-        class Candidate(socket.socket):
-            def connect(self, address):
-                destinations.append(address)
-
-        def wrap(sock, server_side, hostname, *, owner, session):
-            self.assertEqual(hostname, "2606:4700::1111")
-            self.assertFalse(server_side)
-
-            def write(data):
-                writes.extend(data)
-                return len(data)
-
-            def read(size, buffer):
-                chunk = reply[:size]
-                del reply[:len(chunk)]
-                buffer[:len(chunk)] = chunk
-                return len(chunk)
-
-            return Mock(do_handshake=lambda: None, write=write, read=read)
-
-        client, peer = socket.socketpair()
-        with (
-            closing(peer),
-            closing(Candidate(fileno=client.detach())) as sock,
-            patch("babojubus.notify._webhook.socket.getaddrinfo", return_value=[ipv6]) as dns,
-            patch("babojubus.notify._webhook.socket.socket", return_value=sock),
-            patch.object(ssl.SSLContext, "_wrap_socket", new=lambda ctx, *args, **kw: wrap(*args, **kw)),
-        ):
-            status, body = post_callback(
-                "https://[2606:4700::1111]/callback", "sub_1", "evt_1",
-                {"eventId": "evt_1"}, (KEY,), clock=lambda: 12345.0,
+        with simulated_receiver((["2606:4700::1111"], b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")) as receiver:
+            result = post_callback(
+                "https://[2606:4700::1111]/callback", "sub_1", "evt_1", {"eventId": "evt_1"}, (KEY,),
             )
-        self.assertEqual((status, body), (200, b""))
-        dns.assert_called_once_with("2606:4700::1111", 443, type=socket.SOCK_STREAM)
-        self.assertEqual(destinations, [ipv6[4]])
-        self.assertIn(b"Host: [2606:4700::1111]\r\n", writes)
+        self.assertEqual(result, (200, b""))
+        receiver.lookup.assert_called_once_with("2606:4700::1111", 443, type=socket.SOCK_STREAM)
+        self.assertEqual(receiver.destinations, [("2606:4700::1111", 443, 0, 0)])
+        self.assertEqual(receiver.hostnames, ["2606:4700::1111"])
+        self.assertIn(b"Host: [2606:4700::1111]\r\n", receiver.requests[0])
+
+    def test_callback_refuses_oversized_responses(self):
+        # A chunked challenge without a declared length, then headers within the parser's own line and count limits.
+        for reply, read_challenge in (
+            (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1001\r\n" + b"x" * 4097 + b"\r\n0\r\n\r\n", True),
+            (b"HTTP/1.1 200 OK\r\n" + (b"X-Padding: " + b"x" * 33_000 + b"\r\n") * 2 + b"\r\n", False),
+        ):
+            with (
+                self.subTest(read_challenge=read_challenge), simulated_receiver((["8.8.8.8"], reply)),
+                self.assertRaisesRegex(http.client.HTTPException, "too large"),
+            ):
+                post_callback(URL, "sub", "event", {}, (KEY,), read_challenge=read_challenge)
 
     def test_callback_validates_all_addresses_and_charges_dns(self):
         # Loading the system certificates dominates the table and TLS is never reached.
@@ -1319,7 +1354,7 @@ class EventSubscriptionsTests(unittest.IsolatedAsyncioTestCase):
         ):
             response.read.side_effect = challenge
             subscription = await events.subscribe("dot", url=URL, secret=signing_secret())
-            response.read.assert_called_once_with(4096)
+            response.read.assert_called_once_with(4097)
             response.read.reset_mock()
             response.status = 503
 
