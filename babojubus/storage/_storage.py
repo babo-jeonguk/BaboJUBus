@@ -2,12 +2,14 @@ import hmac
 import os
 import secrets
 import sqlite3
+import stat
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from enum import Enum
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from ._hub_storage import (
     FORMAT_VERSION,
@@ -23,6 +25,7 @@ from ._hub_storage import (
     validate_retention,
 )
 from ..core._retention_policy import DEFAULT_COMPLETED_RETENTION
+from ..core.errors import BridgeError
 
 
 class StoreMode(str, Enum):
@@ -896,3 +899,67 @@ def open_hub(
         database, mode=StoreMode.HUB, key_source=key_source,
         completed_retention=completed_retention, clock=clock,
     )
+
+
+def _require_existing_files(path: str) -> None:
+    invalid = BridgeError("HUB_DATABASE_INVALID", "Hub database files are unsuitable.")
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        try:
+            info = os.lstat(path + suffix)
+        except FileNotFoundError:
+            if not suffix:
+                raise BridgeError("HUB_DATABASE_MISSING", "Hub database is missing.") from None
+            continue
+        except OSError:
+            raise invalid from None
+        if not stat.S_ISREG(info.st_mode) or (suffix and info.st_nlink != 1):
+            raise invalid
+
+
+@contextmanager
+def existing_hub_transaction(
+    database: str, *, key_source: Any, read_only: bool,
+) -> Iterator[sqlite3.Connection]:
+    """Join the operator to an existing current Hub database, whether or not its service is running.
+
+    Unlike opening a store, this never creates, upgrades or prunes the database. It checks the
+    format and key once instead of authenticating every sealed record.
+    """
+    path = os.path.abspath(database)
+    _require_existing_files(path)
+    db = None
+    try:
+        try:
+            view = _Store.for_existing_image(path, mode=StoreMode.HUB, key_source=key_source)
+            uri = "file:" + quote(path, safe="/") + ("?mode=ro" if read_only else "?mode=rw")
+            db = sqlite3.connect(uri, uri=True, timeout=5)
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA foreign_keys = ON")
+            db.execute("PRAGMA temp_store = MEMORY")
+            if read_only:
+                db.execute("PRAGMA query_only = ON")
+            db.execute("BEGIN" if read_only else "BEGIN IMMEDIATE")
+            application_id = db.execute("PRAGMA application_id").fetchone()[0]
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if application_id != HUB_STORAGE_APPLICATION_ID:
+                raise ValueError("Expected a Hub database.")
+            if version in (HUB_V2_STORAGE_VERSION, HUB_V3_STORAGE_VERSION):
+                raise BridgeError(
+                    "HUB_SCHEMA_UPGRADE_REQUIRED",
+                    "Hub database uses an older format. Upgrade the stopped Hub service first.",
+                )
+            if version != HUB_STORAGE_VERSION:
+                raise ValueError("Unsupported Hub database version.")
+            view._validate_hub_schema(db, view._schema_objects(db))
+            view._authenticate_hub_format(db)
+        except (BridgeError, sqlite3.OperationalError):
+            raise
+        except (ValueError, sqlite3.DatabaseError):
+            raise BridgeError(
+                "HUB_DATABASE_INVALID", "Hub database is incompatible, damaged or does not match its key.",
+            ) from None
+        with db:
+            yield db
+    finally:
+        if db is not None:
+            db.close()

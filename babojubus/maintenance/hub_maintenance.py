@@ -19,7 +19,7 @@ import sqlite3
 import stat
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any, Iterator
@@ -33,7 +33,8 @@ from ._image_inspection import inspect_hub_database, inspect_standalone_database
 from ._maintenance_errors import MaintenanceError, _fail
 from ._offline_migration import prepare_migration
 from ..storage._storage import HUB_STORAGE_VERSION, StoreMode, _Store
-from ..core.config import Config, canonical_https_origin
+from ..storage._worker_access import set_suspended_in
+from ..core.config import Config, canonical_https_origin, identifier
 from ..core.errors import BridgeError
 
 
@@ -47,15 +48,21 @@ _MANIFEST_KEYS = frozenset({
     "config_binding_sha256", "config_sha256", "config_backup",
     "counts", "inventory", "mac",
 })
-_RECEIPT_VERSION = 1
+_MIGRATION_RECEIPT_VERSION = 1
+_RESTORE_RECEIPT_VERSION = 2
 _RECEIPT_KIND_RESTORE = "babojubus-hub-restore-receipt"
 _RECEIPT_KIND_MIGRATION = "babojubus-hub-migration-receipt"
 _RESTORE_RECEIPT_KEYS = frozenset({
     "version", "kind", "hub_id", "origin", "input_binding_sha256",
     "source_image_sha256", "manifest_sha256", "config_binding_sha256",
-    "expected_hub_id", "expected_origin", "revoke_nodes", "apply_retention",
+    "expected_hub_id", "expected_origin", "revoke_nodes", "suspend_workers", "apply_retention",
     "output_image_sha256", "published_at", "inventory", "mac",
 })
+_NOT_STARTED_WARNING = "No Hub service or notification sender was started; reconcile before activation."
+_STALE_GRANTS_WARNING = (
+    "Snapshot Worker grants may predate suspension or recovery. Keep routes and senders closed; reconcile "
+    "current Worker identities, claims, subscriptions and later suspensions before activation."
+)
 _MIGRATION_RECEIPT_KEYS = frozenset({
     "version", "kind", "hub_id", "origin", "input_binding_sha256",
     "source_image_sha256", "target_image_sha256", "source_config_sha256",
@@ -836,14 +843,14 @@ def _inventory_summary(inventory: dict[str, Any]) -> dict[str, Any]:
 
 
 def _read_existing_receipt(
-    receipt_path: Path, *, key_path: Path, expected_kind: str, expected_keys: frozenset[str],
-    hub_id: str,
+    receipt_path: Path, *, key_path: Path, expected_kind: str, expected_version: int,
+    expected_keys: frozenset[str], hub_id: str,
 ) -> dict[str, Any]:
     raw = _read_bounded(receipt_path, "Maintenance receipt", MAX_MANIFEST_BYTES)
     document = _parse_json_unique(raw, "Maintenance receipt")
     if (
         not isinstance(document, dict) or set(document) != expected_keys
-        or document.get("version") != _RECEIPT_VERSION
+        or document.get("version") != expected_version
         or document.get("kind") != expected_kind
         or document.get("hub_id") != hub_id
     ):
@@ -1011,7 +1018,7 @@ def stage_restore(
     config_path: str | os.PathLike[str], snapshot: str | os.PathLike[str],
     stage: str | os.PathLike[str], *, check_only: bool = False,
     expected_hub_id: str | None = None, expected_origin: str | None = None,
-    revoke_nodes: list[str] | tuple[str, ...] = (),
+    revoke_nodes: list[str] | tuple[str, ...] = (), suspend_workers: Sequence[str] = (),
     apply_retention: bool = False, clock: Any = time.time,
 ) -> dict[str, Any]:
     """Validate a Hub backup and stage a restored copy without touching the backup."""
@@ -1035,6 +1042,10 @@ def stage_restore(
     ):
         raise _fail("MAINTENANCE_INVALID", "Revoke-node arguments must be bounded node IDs.")
     revoke_list = sorted(set(revoke_nodes))
+    try:
+        suspend_list = sorted({identifier(worker) for worker in suspend_workers})
+    except (TypeError, ValueError):
+        raise _fail("MAINTENANCE_INVALID", "Suspend-worker arguments must be Worker IDs.") from None
     output = _Stage(stage)
     stage_path, database_path, receipt_path = output.root, output.database, output.receipt
     inputs = [
@@ -1076,7 +1087,7 @@ def stage_restore(
         return _restore_report(
             stage_path, database_path, receipt_path, None, validate_input(), config,
             snapshot_manifest=manifest, replayed=False, check_only=True,
-            expected_origin=expected_origin,
+            suspend_workers=suspend_list,
         )
 
     def restore_binding() -> str:
@@ -1086,7 +1097,8 @@ def stage_restore(
             "config_binding_sha256": _config_binding_sha256(config),
             "config_sha256": _sha256_bytes(raw_config),
             "expected_hub_id": expected_hub_id, "expected_origin": expected_origin,
-            "revoke_nodes": revoke_list, "apply_retention": bool(apply_retention),
+            "revoke_nodes": revoke_list, "suspend_workers": suspend_list,
+            "apply_retention": bool(apply_retention),
         }).encode("utf-8"))
 
     def reuse() -> dict[str, Any]:
@@ -1095,7 +1107,8 @@ def stage_restore(
             restore_binding(),
             lambda path: _read_existing_receipt(
                 path, key_path=key_path, expected_kind=_RECEIPT_KIND_RESTORE,
-                expected_keys=_RESTORE_RECEIPT_KEYS, hub_id=manifest["hub_id"],
+                expected_version=_RESTORE_RECEIPT_VERSION, expected_keys=_RESTORE_RECEIPT_KEYS,
+                hub_id=manifest["hub_id"],
             ),
         )
         inventory = _validate_hub_snapshot_image(
@@ -1103,12 +1116,12 @@ def stage_restore(
         )
         return _restore_report(
             stage_path, database_path, receipt_path, receipt, inventory, config, snapshot_manifest=manifest,
-            replayed=True, check_only=False, expected_origin=expected_origin,
+            replayed=True, check_only=False, suspend_workers=suspend_list,
         )
 
     def build(temp_db: Path) -> tuple[dict[str, Any], dict[str, Any]]:
         inventory = validate_verified_copy(temp_db)
-        if revoke_list or apply_retention:
+        if revoke_list or suspend_list or apply_retention:
             view = _Store.for_existing_image(
                 temp_db, mode=StoreMode.HUB, key_source=key_path, store_id=manifest["hub_id"],
                 completed_retention=config.completed_retention, clock=clock,
@@ -1118,6 +1131,10 @@ def stage_restore(
                 nodes = HubNodes(view, origin=config.hub.origin, clock=clock)
                 for node_id in revoke_list:
                     nodes.revoke(node_id)
+            if suspend_list:
+                with view.transaction() as db:
+                    for worker in suspend_list:
+                        set_suspended_in(db, worker, True, int(clock()))
             if apply_retention and config.completed_retention is not None:
                 now = int(clock())
                 while True:
@@ -1134,7 +1151,7 @@ def stage_restore(
         input_binding = restore_binding()
         published_at = int(clock())
         receipt = {
-            "version": _RECEIPT_VERSION,
+            "version": _RESTORE_RECEIPT_VERSION,
             "kind": _RECEIPT_KIND_RESTORE,
             "hub_id": manifest["hub_id"],
             "origin": manifest["origin"],
@@ -1145,6 +1162,7 @@ def stage_restore(
             "expected_hub_id": expected_hub_id,
             "expected_origin": expected_origin,
             "revoke_nodes": revoke_list,
+            "suspend_workers": suspend_list,
             "apply_retention": bool(apply_retention),
             "output_image_sha256": _sha256_file(temp_db),
             "published_at": published_at,
@@ -1154,7 +1172,7 @@ def stage_restore(
         report = _restore_report(
             stage_path, database_path, receipt_path, receipt, restored_inventory, config,
             snapshot_manifest=manifest, replayed=False, check_only=False,
-            expected_origin=expected_origin,
+            suspend_workers=suspend_list,
         )
         return report, receipt
 
@@ -1164,7 +1182,7 @@ def stage_restore(
 def _restore_report(
     root: Path, database: Path, receipt_path: Path, receipt: dict[str, Any] | None,
     inventory: dict[str, Any], config: Config, *, snapshot_manifest: dict[str, Any],
-    replayed: bool, check_only: bool, expected_origin: str | None,
+    replayed: bool, check_only: bool, suspend_workers: list[str],
 ) -> dict[str, Any]:
     return {
         "status": "checked" if check_only else ("replayed" if replayed else "staged"),
@@ -1187,9 +1205,12 @@ def _restore_report(
         "retention_due_tasks": inventory.get("retention_due_tasks", 0),
         "retention_due_task_ids": inventory.get("retention_due_task_ids", []),
         "nodes": inventory.get("nodes", []),
+        "suspended_workers": inventory.get("suspended_workers", []),
+        "snapshot_suspended_workers": snapshot_manifest["inventory"].get("suspended_workers", []),
+        "requested_suspend_workers": suspend_workers,
         "published_at": None if receipt is None else receipt.get("published_at"),
         "senders_enabled": False,
-        "warning": "No Hub service or notification sender was started; reconcile before activation.",
+        "warning": f"{_NOT_STARTED_WARNING} {_STALE_GRANTS_WARNING}",
     }
 
 
@@ -1310,7 +1331,8 @@ def stage_migration(
             raise _fail("MAINTENANCE_CONFLICT", "Stage destination has an unknown receipt.")
         return _read_existing_receipt(
             path, key_path=key_path, expected_kind=_RECEIPT_KIND_MIGRATION,
-            expected_keys=_MIGRATION_RECEIPT_KEYS, hub_id=provisional["hub_id"],
+            expected_version=_MIGRATION_RECEIPT_VERSION, expected_keys=_MIGRATION_RECEIPT_KEYS,
+            hub_id=provisional["hub_id"],
         )
 
     def reuse() -> dict[str, Any]:
@@ -1383,7 +1405,7 @@ def stage_migration(
             raise _fail("MAINTENANCE_IMPORT_FAILED", "Migrated Hub node state did not verify.")
         summary = verified.summary
         receipt = {
-            "version": _RECEIPT_VERSION,
+            "version": _MIGRATION_RECEIPT_VERSION,
             "kind": _RECEIPT_KIND_MIGRATION,
             "hub_id": target_inventory["hub_id"],
             "origin": config.hub.origin,
@@ -1439,7 +1461,7 @@ def _migration_report(
         "nodes": inventory.get("nodes", []),
         "published_at": receipt.get("published_at"),
         "senders_enabled": False,
-        "warning": "No Hub service or notification sender was started; reconcile before activation.",
+        "warning": _NOT_STARTED_WARNING,
     }
     if source_inventory is not None:
         report["source_inventory"] = {

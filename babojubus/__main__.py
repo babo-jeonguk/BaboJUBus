@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import get_args
 
 from .hub import _hub_nodes, _hub_operator
+from .hub._hub_workers import HubWorkers
 from . import approved_submit
 from .dispatch import remote as remote_client
 from . import runtime
@@ -204,6 +205,10 @@ def main():
         help="Apply a known later credential revocation to the staged copy before activation",
     )
     hub_restore.add_argument(
+        "--suspend-worker", action="append", default=[], metavar="WORKER_ID",
+        help="Suspend a Worker on the staged copy before activation, whatever the backup recorded",
+    )
+    hub_restore.add_argument(
         "--apply-retention", action="store_true",
         help="Apply normal completion retention expiry to the staged copy only",
     )
@@ -235,6 +240,17 @@ def main():
         help="Required new owner-only private file receiving the raw one-time invitation line",
     )
     hub_commands.add_parser("nodes", help="List enrolled nodes without secrets")
+    hub_workers = hub_commands.add_parser("workers", help="Inspect, suspend or resume Worker access")
+    workers_commands = hub_workers.add_subparsers(dest="workers_command", required=True)
+    workers_commands.add_parser("list", help="List configured and suspended Workers without changing anything")
+    workers_suspend = workers_commands.add_parser(
+        "suspend", help="Stop one Worker's access and invalidate its claims, subscriptions and notices",
+    )
+    workers_suspend.add_argument("worker_id", metavar="WORKER_ID")
+    workers_resume = workers_commands.add_parser(
+        "resume", help="Allow a suspended Worker again after its credentials are secured",
+    )
+    workers_resume.add_argument("worker_id", metavar="WORKER_ID")
     hub_health = hub_commands.add_parser(
         "credential-health", help="Check node expiry and public certificates locally as the Hub operator",
     )
@@ -346,7 +362,8 @@ def main():
                     report = hub_maintenance.stage_restore(
                         config_path, args.source, args.stage, check_only=args.check_only,
                         expected_hub_id=args.expected_hub_id, expected_origin=args.expected_origin,
-                        revoke_nodes=args.revoke_node, apply_retention=args.apply_retention,
+                        revoke_nodes=args.revoke_node, suspend_workers=args.suspend_worker,
+                        apply_retention=args.apply_retention,
                     )
                 else:
                     report = hub_maintenance.stage_migration(
@@ -379,6 +396,16 @@ def main():
                 return
             if args.hub_command == "start":
                 runtime.start_hub(config)
+                return
+            if args.hub_command == "workers":
+                workers = HubWorkers(config)
+                if args.workers_command == "list":
+                    report = workers.list_workers()
+                elif args.workers_command == "suspend":
+                    report = workers.suspend(args.worker_id)
+                else:
+                    report = workers.resume(args.worker_id)
+                print(json.dumps(report, ensure_ascii=False, indent=2))
                 return
             nodes = runtime.open_hub_nodes(config)
             if args.hub_command in ("invite", "rotate"):

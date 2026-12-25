@@ -17,6 +17,8 @@ from babojubus.hub._hub_nodes import HubNodes
 from babojubus.storage._hub_storage import generate_hub_key
 from babojubus.core._retention_policy import DEFAULT_COMPLETED_RETENTION, DISABLED_COMPLETED_RETENTION
 from babojubus.storage._storage import open_hub
+from babojubus.storage._worker_access import set_suspended_in
+from babojubus.hub._hub_workers import HubWorkers
 from babojubus.notify._subscriptions import EventSubscriptions
 from babojubus.notify._webhook import PreparedEvent
 from babojubus.core.config import Config
@@ -27,6 +29,7 @@ from babojubus.notify.hub_delivery import HubDelivery
 from babojubus.queue.queue import HubQueue, Queue
 from babojubus.core._task_outcome import Result
 from babojubus.core.task_snapshot import Task
+from test_hub_nodes import _invoke_cli
 
 
 ORIGIN = "https://hub.example.test"
@@ -312,6 +315,176 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             HubNodes(revoked_store, origin=ORIGIN, clock=self.clock).authenticate(enrollment.credential)
         self.assertEqual((backup_dir / "hub.sqlite3").read_bytes(), backup_bytes)
+
+    async def test_restore_can_suspend_workers_that_an_older_snapshot_still_trusts(self):
+        config_path, database, store, _nodes, enrollment = self.make_hub("stale")
+        queue = HubQueue(store, 1800, enrollment.node_id, clock=self.clock)
+        worker = Queue(store, 1800, clock=self.clock)
+        claims = {}
+        for batch in ("done", "open"):
+            queue.enqueue(batch, "dot", [task(batch)], "none")
+            claims[batch], = worker.claim("dot", 1)
+        report = ("dot", claims["done"]["task_id"], claims["done"]["claim_token"], 1, completed("done"))
+        worker.submit(*report)
+        events = EventSubscriptions(store, clock=self.clock, callback=self.callback)
+        await events.subscribe("dot", url=URL, secret=SECRET)
+        backup_dir = self.root / "backup"
+        hub_maintenance.backup(config_path, backup_dir, stopped=True, clock=self.clock)
+        backup_bytes = (backup_dir / "hub.sqlite3").read_bytes()
+        stage = self.root / "stage"
+        stale = "Snapshot Worker grants may predate suspension or recovery."
+
+        def restore(target=stage, **options):
+            return hub_maintenance.stage_restore(config_path, backup_dir, target, clock=self.clock, **options)
+
+        # The warning does not depend on whether the snapshot itself records a suspension.
+        for options in ({}, {"suspend_workers": ["dot"]}):
+            checked = restore(check_only=True, **options)
+            self.assertIn(stale, checked["warning"])
+            self.assertEqual(
+                (checked["requested_suspend_workers"], checked["suspended_workers"]),
+                (options.get("suspend_workers", []), []),
+            )
+            self.assertFalse(stage.exists())
+        with self.assertRaises(BridgeError) as caught:
+            restore(suspend_workers=["not a worker"])
+        self.assertEqual(caught.exception.code, "MAINTENANCE_INVALID")
+
+        # A Worker that this configuration no longer names can still be fenced.
+        staged = restore(suspend_workers=["retired", "dot", "dot"])
+        self.assertEqual(
+            (staged["status"], staged["suspended_workers"], staged["snapshot_suspended_workers"]),
+            ("staged", ["dot", "retired"], []),
+        )
+        self.assertIn(stale, staged["warning"])
+        replayed = restore(suspend_workers=["dot", "retired"])
+        self.assertEqual(replayed, {**staged, "status": "replayed", "replayed": True})
+        with self.assertRaises(BridgeError):
+            restore(suspend_workers=["dot"])
+        self.assertEqual((backup_dir / "hub.sqlite3").read_bytes(), backup_bytes)
+
+        # A receipt from the earlier format does not cover the new inputs, so it needs a fresh stage.
+        older = self.root / "older"
+        with patch.object(hub_maintenance, "_RESTORE_RECEIPT_VERSION", 1):
+            restore(older)
+        with self.assertRaises(BridgeError):
+            restore(older)
+
+        restored = self.open_hub_store(stage / "hub.sqlite3")
+        restored_worker = Queue(restored, 1800, clock=self.clock)
+        restored_events = EventSubscriptions(restored, clock=self.clock, callback=self.callback)
+        with self.assertRaisesRegex(PublicBridgeError, "suspended"):
+            restored_worker.claim("dot", 1)
+        with restored.transaction() as db:
+            self.assertTrue(set_suspended_in(db, "dot", False, self.now))
+        for stale_call in (
+            lambda: restored_worker.submit(*report),
+            lambda: restored_worker.get_task("dot", claims["open"]["task_id"], claims["open"]["claim_token"]),
+        ):
+            with self.assertRaisesRegex(ValueError, "claim is invalid"):
+                stale_call()
+        notice = Notice("notice", "dot", "batch", "new", None, self.now)
+        self.assertIsNone(await restored_events.deliver(notice, send=lambda prepared: self.fail("sent")))
+        fresh, = restored_worker.claim("dot", 1)
+        self.assertEqual(fresh["task_id"], claims["open"]["task_id"])
+        answer = HubQueue(restored, 1800, enrollment.node_id, clock=self.clock).status("done")["tasks"][0]
+        self.assertEqual(answer["result"]["body"], completed("done").body)
+
+    def test_workers_command_changes_only_an_existing_current_hub(self):
+        config_path, database, store, _nodes, enrollment = self.make_hub("operated", retention=100)
+        queue = HubQueue(store, 1800, enrollment.node_id, clock=self.clock)
+        queue.enqueue("done", "dot", [task()], "none")
+        claim, = Queue(store, 1800, clock=self.clock).claim("dot", 1)
+        Queue(store, 1800, clock=self.clock).submit(
+            "dot", claim["task_id"], claim["claim_token"], 1, completed(),
+        )
+        self.now += 1000  # Opening the store normally would now expire the finished task.
+
+        def run(*args, config=config_path):
+            code, out, err = _invoke_cli(config, "--json-errors", "hub", "workers", *args)
+            if code:
+                self.assertEqual((code, out), (2, ""))
+                error = json.loads(err)["error"]
+                self.assertEqual(set(error), {"code", "retryable"})
+                return error["code"]
+            return json.loads(out)
+
+        def configure(name="operated.json", **changes):
+            document = json.loads(config_path.read_text())
+            for key, value in changes.items():
+                document["hub" if key == "key_file" else key] = (
+                    {**document["hub"], "key_file": value} if key == "key_file" else value
+                )
+            write_private(self.root / name, json.dumps(document))
+            return self.root / name
+
+        def entry(state, configured=True, **extra):
+            return {"worker_id": "dot", "configured": configured, "state": state, **extra}
+
+        other = {"worker_id": "other", "configured": True, "state": "active"}
+        before = database.read_bytes()
+        self.assertEqual(run("list"), [entry("active"), other])
+        for args, code in (
+            (("suspend", "absent"), "UNKNOWN_WORKER"), (("resume", "absent"), "UNKNOWN_WORKER"),
+            (("suspend", "DOT"), "UNKNOWN_WORKER"), (("suspend", "not valid"), "INVALID_INPUT"),
+            (("suspend",), "INVALID_ARGUMENTS"), ((), "INVALID_ARGUMENTS"),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(run(*args), code)
+        self.assertEqual(database.read_bytes(), before)
+
+        workers = HubWorkers(Config.load(config_path), clock=self.clock)
+        self.assertEqual(run("suspend", "dot"), entry("suspended", changed=True))
+        self.assertEqual(workers.suspend("dot"), entry("suspended", changed=False))
+        # Removing the Worker from the configuration neither hides nor lifts the hold.
+        removed = configure("removed.json", workers={"other": {}})
+        self.assertEqual(run("list", config=removed), [entry("suspended", configured=False), other])
+        self.assertEqual(run("suspend", "dot", config=removed), entry("suspended", configured=False, changed=False))
+        self.assertEqual(run("resume", "dot", config=removed), "WORKER_NOT_CONFIGURED")
+        self.assertEqual(run("resume", "dot"), entry("active", changed=True))
+        self.assertEqual(workers.resume("dot"), entry("active", changed=False))
+        with closing(sqlite3.connect(database)) as db:
+            self.assertEqual(db.execute("SELECT state FROM tasks").fetchall(), [("completed",)])
+
+        # Refusals never create, upgrade or change a database.
+        def variant(name, *statements):
+            path = self.root / name
+            path.write_bytes(database.read_bytes())
+            os.chmod(path, 0o600)
+            with closing(sqlite3.connect(path)) as db, db:
+                for statement in statements:
+                    db.execute(statement)
+            return path
+
+        drop = "DROP TABLE hub_worker_suspensions"
+        wrong_key = self.root / "wrong.key"
+        generate_hub_key(wrong_key)
+        open_key = self.root / "open.key"
+        open_key.write_bytes(self.key.read_bytes())
+        os.chmod(open_key, 0o644)
+        _standalone_config, standalone_database = standalone_config(self.root, "standalone")
+        self.standalone_store(standalone_database)
+        garbage = self.root / "garbage.sqlite3"
+        write_private(garbage, b"not a database, but long enough to be read as one" * 100)
+        for label, changes, code in (
+            ("missing", {"database": "missing.sqlite3"}, "HUB_DATABASE_MISSING"),
+            ("v3", {"database": variant("v3.sqlite3", drop, "PRAGMA user_version = 3").name},
+             "HUB_SCHEMA_UPGRADE_REQUIRED"),
+            ("v3-shape", {"database": variant("shape.sqlite3", drop).name}, "HUB_DATABASE_INVALID"),
+            ("future", {"database": variant("future.sqlite3", "PRAGMA user_version = 5").name},
+             "HUB_DATABASE_INVALID"),
+            ("standalone", {"database": standalone_database.name}, "HUB_DATABASE_INVALID"),
+            ("garbage", {"database": garbage.name}, "HUB_DATABASE_INVALID"),
+            ("wrong-key", {"key_file": wrong_key.name}, "HUB_DATABASE_INVALID"),
+            ("open-key", {"key_file": open_key.name}, "HUB_KEY_PERMISSIONS"),
+        ):
+            config = configure(f"{label}.json", **changes)
+            path = Path(Config.load(config).database)
+            before = path.read_bytes() if path.exists() else None
+            for args in (("list",), ("suspend", "dot"), ("resume", "dot")):
+                with self.subTest(label=label, args=args):
+                    self.assertEqual(run(*args, config=config), code)
+                    self.assertEqual(path.read_bytes() if path.exists() else None, before)
 
     async def test_migration_mixed_queue_cutover_remote_replay_and_subscription(self):
         # Destination Hub with two active nodes and existing overlapping/local work.

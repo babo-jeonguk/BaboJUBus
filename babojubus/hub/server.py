@@ -933,7 +933,7 @@ def worker_server(
         (
             "Finalize the reviewed revision and release capacity. Replay identical token, revision and result after uncertain "
             "acknowledgment; a different result conflicts. Fetch and incorporate changed instructions on revision mismatch; "
-            "stop on lost ownership."
+            "stop on lost ownership or suspended access."
         )
         worker = worker_identity()
         return await bridge_call(asyncio.to_thread, queue.submit, worker, task_id, claim_token, revision, result)

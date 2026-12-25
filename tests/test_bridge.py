@@ -173,7 +173,7 @@ WORKER_TOOLS = {
     "bridge_submit_result": (
         "Finalize the reviewed revision and release capacity. Replay identical token, revision and result after uncertain "
         "acknowledgment; a different result conflicts. Fetch and incorporate changed instructions on revision mismatch; "
-        "stop on lost ownership.",
+        "stop on lost ownership or suspended access.",
         ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False),
         {
             **CLAIM_PARAMETERS,
