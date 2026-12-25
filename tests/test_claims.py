@@ -15,6 +15,7 @@ from unittest.mock import Mock, patch
 from pydantic import ValidationError
 
 from babojubus.core._encoding import encoded
+from babojubus.core._hub_status import legacy_status
 from babojubus.core._incident_review import format_utc
 from babojubus.storage._storage import REVIEW_SCHEMA_STATEMENTS, STORAGE_APPLICATION_ID, _Store
 from babojubus.core.errors import BridgeRejection
@@ -118,7 +119,7 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
     def test_older_standalone_queue_upgrades_once_without_inventing_times(self):
         claims = [self.claim_one(batch) for batch in ("done", "open")]
         self.queue.submit("dot", claims[0]["task_id"], claims[0]["claim_token"], 1, COMPLETED)
-        expected = [self.queue.status(batch) for batch in ("done", "open")]
+        expected = [legacy_status(self.queue.status(batch)) for batch in ("done", "open")]
         fresh_schema = self.rows("SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY name")
         for label, application_id in (("tagged", None), ("untagged", 0)):
             with self.subTest(label=label):
@@ -145,7 +146,7 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(rows("SELECT started_at, restored_from FROM review_epoch"), [(5000, None)])
                 queue = Queue(store, 60, clock=lambda: 1000)
-                self.assertEqual([queue.status(batch) for batch in ("done", "open")], expected)
+                self.assertEqual([legacy_status(queue.status(batch)) for batch in ("done", "open")], expected)
 
     def test_refused_standalone_formats_are_left_unchanged(self):
         self.claim_one()
@@ -214,6 +215,7 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.queue.status("batch")["tasks"][0], {
             "task_id": task, "worker": "dot", "state": "queued", "revision": 1,
             "claimed_at": 1000, "lease_until": None, "progress": None, "result": None,
+            "review": None,
         })
 
     def test_legacy_stored_payload_is_rejected_strictly_without_mutation(self):
@@ -801,6 +803,7 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
                     "task_id": task, "worker": "dot", "state": result.outcome, "revision": 2,
                     "claimed_at": claim["lease_until"] - 60, "lease_until": None,
                     "progress": "Checking", "result": result.model_dump(),
+                    "review": {"flagged": False, "generation": 0, "epoch": status["review"]["epoch"]},
                 })
                 self.assertEqual(self.queue.claim("dot", 1, batch), [])
 
@@ -868,6 +871,7 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.queue.status("another")["tasks"], [{
             "task_id": other["task_id"], "worker": "other", "state": "queued", "revision": 1,
             "claimed_at": other["lease_until"] - 60, "lease_until": None, "progress": None, "result": None,
+            "review": None,
         }])
 
     async def test_concurrent_queues_share_cross_batch_cap(self):
@@ -906,6 +910,7 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(after["tasks"], [{
             "task_id": task_id, "worker": "other", "state": "queued", "revision": 2,
             "claimed_at": None, "lease_until": None, "progress": None, "result": None,
+            "review": None,
         }])
         self.assertEqual(self.queue.change(task_id, "move", "reassign", "other"), ids)
         self.assertEqual(self.queue.status("batch"), after)

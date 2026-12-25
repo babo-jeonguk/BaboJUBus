@@ -333,6 +333,22 @@ def main():
     status = commands.add_parser("status", help=status_help, description=status_help)
     status.add_argument("batch_id")
     status.add_argument("--wait", type=int, default=0, metavar="SECONDS", help="Wait up to this long for task results")
+    results = commands.add_parser("results", help="Find or set aside results that a suspect Worker submitted")
+    results_commands = results.add_subparsers(dest="results_command", required=True)
+    results_find = results_commands.add_parser(
+        "find", help="List your retained results that one Worker submitted in a closed UTC window",
+    )
+    _add_window_arguments(results_find)
+    results_flag = results_commands.add_parser("flag", help="Set one result aside without changing it")
+    results_clear = results_commands.add_parser("clear", help="Remove the mark; this verifies nothing")
+    for review in (results_flag, results_clear):
+        review.add_argument("task_id")
+        review.add_argument(
+            "--expected-generation", type=int, required=True, metavar="N", help="review.generation as last read",
+        )
+        review.add_argument("--expected-epoch", required=True, metavar="EPOCH", help="review.epoch as last read")
+    for private in (results, results_find, results_flag, results_clear):
+        private.fixed_error = "Invalid arguments."
     prepare = commands.add_parser("prepare", help="Prepare one or more local review tasks from selected committed Git files")
     prepare.add_argument("--output-workspace", action="store_true", help="Save private POSIX task files and print their paths as JSON")
     prepare.add_argument("--indexed", action="store_true", help="Force indexed artifact reads even when artifacts fit 512 KiB; larger prepared snapshots index automatically within the 2 MiB serialized task limit")
@@ -368,12 +384,12 @@ def main():
     submit.add_argument("--dry-run", action="store_true", help="Validate the approved manifest and task payloads without dispatching")
     args, unrecognized = parser.parse_known_args()
     if unrecognized:
-        if args.command == "hub" and args.hub_command == "audit":
+        if args.command == "results" or args.command == "hub" and args.hub_command == "audit":
             parser.fixed_error = "Unrecognized arguments."
         parser.error("unrecognized arguments: " + " ".join(unrecognized))
     try:
         if args.command in (
-            "doctor", "models", "prepare", "dispatch", "status", "manifest", "submit", "hub", "remote",
+            "doctor", "models", "prepare", "dispatch", "status", "results", "manifest", "submit", "hub", "remote",
         ) and hasattr(sys.stdout, "reconfigure"):
             sys.stdout.reconfigure(encoding="utf-8")
         if args.command == "hub":
@@ -650,6 +666,17 @@ def main():
                 asyncio.run(dispatcher.send_admitted(dispatch_batch, selected_worker, channel=args.channel)),
                 ensure_ascii=False, indent=2,
             ))
+        elif args.command == "results":
+            if args.results_command == "find":
+                report = dispatcher.find_results(
+                    args.worker, args.start, args.until, limit=args.limit, cursor=args.cursor,
+                )
+            else:
+                report = dispatcher.set_result_review(
+                    args.task_id, flagged=args.results_command == "flag",
+                    expected_generation=args.expected_generation, expected_epoch=args.expected_epoch,
+                )
+            print(json.dumps(report, ensure_ascii=False, indent=2))
         else:
             status = dispatcher.batch_status(args.batch_id, wait=args.wait)
             print(json.dumps(status, ensure_ascii=False, indent=2))

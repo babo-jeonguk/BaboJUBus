@@ -23,6 +23,7 @@ from ..core._encoding import (
     MAX_WORK_RESPONSE_BYTES,
     load_unique_json,
 )
+from ..core._incident_review import INCIDENT_ERRORS, REVIEW_UNAVAILABLE, incident_error
 from ..core._node_protocol import (
     CREDENTIAL_PATTERN,
     ENROLL_PATH,
@@ -73,7 +74,11 @@ _CLIENT_REJECTIONS = {
     "NO_ACTIVE_TASKS": "No active tasks in this batch for the specified worker.",
     "REQUEST_REJECTED": "Hub rejected the request.",
     "INVALID_TASK": "Hub rejected an invalid task payload.",
+    **{code: message for code, (_status, message) in INCIDENT_ERRORS.items()},
 }
+# These lookups change nothing, so a lost answer never leaves an uncertain write.
+_READ_ONLY_OPERATIONS = frozenset({"profiles", "find_results"})
+_REVIEW_OPERATIONS = frozenset({"find_results", "set_result_review"})
 _MAX_RESPONSE_BYTES = 16 * 1024
 _MAX_INVITATION_CHARS = 1024
 _REDIRECTED_READ_LIMIT = _MAX_INVITATION_CHARS + 2 + 1
@@ -1178,6 +1183,13 @@ def _safe_label(value: Any) -> str:
 def _guidance_for(operation: str, body: dict[str, Any]) -> str:
     if operation == "profiles":
         return "Could not read Hub profiles. Retry the profile lookup."
+    if operation == "find_results":
+        return "Could not read results from the Hub. Retry the same lookup."
+    if operation == "set_result_review":
+        return (
+            "Outcome is unknown for this result review. Read status at the same destination. "
+            "Retry only the same task, desired state, epoch and generation."
+        )
     if operation == "submit":
         return (
             f"Outcome is unknown for batch {_safe_label(body.get('batch_id'))}: the Hub may have accepted it. "
@@ -1202,9 +1214,11 @@ def unknown_work_outcome(operation: str, body: dict[str, Any]) -> RemoteOutcomeU
     return RemoteOutcomeUnknown(_guidance_for(operation, body))
 
 
-def _raise_work_rejection(code: Any) -> None:
+def _raise_work_rejection(operation: str, status: int, code: Any) -> None:
     if isinstance(code, str) and code in _CLIENT_REJECTIONS:
         raise PublicBridgeError(code, _CLIENT_REJECTIONS[code])
+    if operation in _REVIEW_OPERATIONS and status in (404, 405):
+        raise incident_error(REVIEW_UNAVAILABLE)
     raise PublicBridgeError("REMOTE_REJECTED", "Hub rejected the request.")
 
 
@@ -1261,6 +1275,8 @@ def work_call(
                 "Accept": "application/json",
                 "Cache-Control": "no-store",
             }
+            if operation == "status":
+                headers[_work_protocol.REVIEW_HEADER] = _work_protocol.REVIEW_VERSION
             try:
                 with client.stream("POST", url, content=payload, headers=headers) as response:
                     status = response.status_code
@@ -1285,6 +1301,14 @@ def work_call(
                             if operation == "profiles":
                                 raise PublicBridgeError("REMOTE_HUB_ERROR", "Invalid Hub profiles response.")
                             raise RemoteOutcomeUnknown(guidance)
+                        if operation == "status":
+                            # A Hub that announces review must send it, and only such a Hub may.
+                            announced = response.headers.get_list(_work_protocol.REVIEW_HEADER)
+                            expected = [_work_protocol.REVIEW_VERSION] if "review_support" in document else []
+                            if announced != expected:
+                                raise PublicBridgeError(
+                                    "REMOTE_HUB_ERROR", "Hub returned an invalid status response.",
+                                )
                         return document
                     if 400 <= status < 500 or (operation == "profiles" and status == 503):
                         if status in (401, 403):
@@ -1309,15 +1333,14 @@ def work_call(
                                     code, "Hub shared profiles are unavailable. Check the Hub catalog.",
                                 )
                             raise PublicBridgeError("REMOTE_UNAVAILABLE", guidance)
-                        _raise_work_rejection(code)
+                        _raise_work_rejection(operation, status, code)
                     raise RemoteOutcomeUnknown(guidance)
             except (BridgeError, PublicBridgeError):
                 raise
             except (httpx.HTTPError, OSError, UnicodeError, ValueError, TypeError):
                 raise RemoteOutcomeUnknown(guidance) from None
     except RemoteOutcomeUnknown:
-        if operation == "profiles":
-            # A read-only catalog lookup can never leave a pending write.
+        if operation in _READ_ONLY_OPERATIONS:
             raise PublicBridgeError("REMOTE_UNAVAILABLE", guidance) from None
         raise
     except PublicBridgeError:

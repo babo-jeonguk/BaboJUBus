@@ -24,6 +24,8 @@ from babojubus.dispatch.dispatcher import Dispatcher
 from babojubus.dispatch.remote import _persist_credential
 from babojubus.notify.doorbell import Doorbell
 from babojubus.prepare.manifest import MAX_TASK_BYTES
+from babojubus.core._incident_review import format_utc
+from babojubus.core._task_outcome import Result
 from babojubus.core.model_catalog import parse_model_catalog
 from babojubus.prepare.prepare import DIFF_ARTIFACT, prepare_task, save_workspace
 from babojubus.queue.queue import Queue
@@ -102,6 +104,57 @@ class CliScenarios(unittest.TestCase):
         path.write_text(json.dumps({"version": version, "profiles": profiles}), encoding="utf-8")
         path.chmod(0o600)
         return path
+
+    def test_results_commands_find_flag_and_clear_without_echoing_bad_input(self):
+        self.write_config(database=str(self.database), workers={"dot": {}})
+        submitted = int(time.time()) - 60
+        queue = Queue(_Store(str(self.database), clock=lambda: submitted), 1800, clock=lambda: submitted)
+        queue.enqueue("suspect", "dot", [Task(
+            task_version=2, project="Example", instruction="Review.", model="gpt-6.3-astra", effort="high",
+            allowed_paths=["a.txt"], artifacts={"a.txt": "x"},
+        )], "none")
+        claim, = queue.claim("dot", 1, "suspect")
+        answer = Result(outcome="unverified", body="Répondu: distinctive-answer-marker.")
+        queue.submit("dot", claim["task_id"], claim["claim_token"], 1, answer)
+        window = ("--worker", "dot", "--from", format_utc(submitted), "--until", format_utc(submitted + 1))
+
+        page = self.cli("results", "find", *window)
+        self.assertEqual([row["task_id"] for row in page["results"]], ["suspect:1"])
+        self.assertNotIn("distinctive-answer-marker", json.dumps(page))
+        original = self.cli("status", "suspect")
+        review = original["tasks"][0]["review"]
+        self.assertEqual((original["review_support"], review), ("available", page["results"][0]["review"]))
+
+        flag = ("--expected-generation", review["generation"], "--expected-epoch", review["epoch"])
+        flagged = {**review, "flagged": True, "generation": 1}
+        for _attempt in range(2):
+            self.assertEqual(
+                self.cli("results", "flag", "suspect:1", *flag), {"task_id": "suspect:1", "review": flagged},
+            )
+        self.assertEqual(
+            self.cli("status", "suspect"), {**original, "tasks": [{**original["tasks"][0], "review": flagged}]},
+        )
+        self.assertEqual(
+            self.cli("results", "clear", "suspect:1", *flag, exit_code=2)["error"]["code"], "REVIEW_CONFLICT",
+        )
+        cleared = self.cli(
+            "results", "clear", "suspect:1", "--expected-generation", 1, "--expected-epoch", review["epoch"],
+        )
+        self.assertEqual(cleared["review"], {**review, "generation": 2})
+
+        marker = "hostile-argument-marker"
+        for arguments in (
+            ("find", *window, marker), ("find", *window[:-1], marker), ("find", *window, "--limit", marker),
+            ("find", *window, "--cursor", marker), ("find", "--worker", marker + " ", *window[2:]),
+            ("flag", "suspect:1", "--expected-generation", marker, "--expected-epoch", review["epoch"]),
+            ("flag", "suspect:1", "--expected-generation", 2, "--expected-epoch", marker),
+            ("clear", marker, "--expected-generation", 2, "--expected-epoch", review["epoch"]),
+            ("clear", "suspect:1", *flag, "--" + marker), (marker,),
+        ):
+            with self.subTest(arguments=arguments):
+                message = self.cli("results", *arguments, exit_code=2, json_errors=False)
+                self.assertNotIn(marker, message)
+        self.assertEqual(self.cli("status", "suspect")["tasks"][0]["review"], cleared["review"])
 
     def test_diagnostics_are_local_and_redacted(self):
         with patch("babojubus.runtime._Store", side_effect=AssertionError), patch("socket.socket.connect", side_effect=AssertionError):

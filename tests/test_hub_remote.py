@@ -42,6 +42,8 @@ from babojubus.dispatch._destination import Remote
 from babojubus.hub.mcp_events import EventSubscriptions
 from babojubus.queue.queue import HubQueue, Queue
 from babojubus.core._batch_admission import admit_batch
+from babojubus.core._hub_status import status_without_review
+from babojubus.core._incident_review import INCIDENT_ERRORS, MAX_GENERATION, incident_error
 from babojubus.core._task_outcome import Result
 from babojubus.core.task_snapshot import Task
 from babojubus.notify.residual_reminder import RESIDUAL_REMINDER_IDLE_SECONDS
@@ -458,6 +460,7 @@ class WorkProtocolFixtureTests(unittest.TestCase):
     paths = {
         "/hub/v1/work/profiles", "/hub/v1/work/submit", "/hub/v1/work/status",
         "/hub/v1/work/ring", "/hub/v1/work/instruction", "/hub/v1/work/reassign",
+        "/hub/v1/work/find-results", "/hub/v1/work/set-result-review",
     }
     receipts = {
         "submit-notice": {"id": "submit-notice", "state": "pending", "detail": None},
@@ -475,9 +478,45 @@ class WorkProtocolFixtureTests(unittest.TestCase):
         "notifications": [],
     }
 
+    review = {"flagged": False, "generation": 2, "epoch": "a" * 32}
+    find_request = {
+        "worker": "dot", "from_utc": "2026-01-02T03:04:05Z", "until_utc": "2026-01-02T04:04:05Z",
+        "limit": 50, "cursor": None,
+    }
+    result_page = {
+        "worker": "dot", "from_utc": "2026-01-02T03:04:05Z", "until_utc": "2026-01-02T04:04:05Z",
+        "results": [{
+            "batch_id": "b", "task_id": "b:1", "worker": "dot", "state": "blocked",
+            "submitted_at": "2026-01-02T03:04:05Z", "review": review,
+        }],
+        "coverage": {"complete": False, "reasons": ["result_expired"], "completed_retention_seconds": 2592000},
+        "next_cursor": None,
+    }
+    review_request = {
+        "task_id": "b:1", "flagged": True, "expected_generation": 2, "expected_epoch": "a" * 32,
+    }
+    review_receipt = {"task_id": "b:1", "review": {"flagged": True, "generation": 3, "epoch": "a" * 32}}
+
+    @staticmethod
+    def modern_status(*tasks):
+        """Return review-aware status with one task per (state, review) pair."""
+        legacy = WorkProtocolFixtureTests.status_document["tasks"][0]
+        answer = Result(outcome="blocked", body="No answer.").model_dump(mode="json")
+        return {
+            "batch_id": "b", "notifications": [], "review_support": "available",
+            "tasks": [
+                {
+                    **legacy, "task_id": f"b:{index}", "state": state, "review": review,
+                    "result": answer if state == "blocked" else None,
+                }
+                for index, (state, review) in enumerate(tasks, 1)
+            ],
+        }
+
     class Queue:
         def __init__(self):
             self.calls = []
+            self.current = WorkProtocolFixtureTests.modern_status(("queued", None))
 
         def enqueue_admitted(self, batch, worker, channel, *, validate_worker=None):
             self.calls.append(("submit", batch, worker, channel, validate_worker))
@@ -493,7 +532,22 @@ class WorkProtocolFixtureTests(unittest.TestCase):
 
         def status(self, batch):
             self.calls.append(("status", batch))
-            return WorkProtocolFixtureTests.status_document
+            return self.current
+
+        def find_results(self, worker, start, until, *, limit, cursor):
+            self.calls.append(("find", worker, start, until, limit, cursor))
+            return self.answer(WorkProtocolFixtureTests.result_page)
+
+        def set_result_review(self, task_id, *, flagged, expected_generation, expected_epoch):
+            self.calls.append(("review", task_id, flagged, expected_generation, expected_epoch))
+            return self.answer(WorkProtocolFixtureTests.review_receipt)
+
+        rejection = None
+
+        def answer(self, value):
+            if self.rejection is not None:
+                raise self.rejection
+            return value
 
     class Nodes:
         origin = "https://hub.example.test"
@@ -532,7 +586,7 @@ class WorkProtocolFixtureTests(unittest.TestCase):
         return queue, routes, wake_calls, route_objects
 
     @staticmethod
-    def _request(path: str, body: bytes, *, content_length: int | None = None):
+    def _request(path: str, body: bytes, *, content_length: int | None = None, extra=()):
         from starlette.requests import Request
 
         delivered = False
@@ -547,6 +601,7 @@ class WorkProtocolFixtureTests(unittest.TestCase):
         headers = [
             (b"host", b"hub.example.test"),
             (b"authorization", b"Bearer node-token"),
+            *extra,
         ]
         if content_length is not None:
             headers.append((b"content-length", str(content_length).encode()))
@@ -560,7 +615,7 @@ class WorkProtocolFixtureTests(unittest.TestCase):
     def _json(response):
         return load_unique_json(response.body.decode("utf-8"), document="fixture response")
 
-    def test_handcrafted_raw_requests_round_trip_all_six_operations(self):
+    def test_handcrafted_raw_requests_round_trip_all_operations(self):
         queue, routes, wake_calls, route_objects = self._build()
         self.assertEqual(set(routes), self.paths)
         self.assertEqual({route.path for route in route_objects}, self.paths)
@@ -624,6 +679,16 @@ class WorkProtocolFixtureTests(unittest.TestCase):
                 {"destination": destination},
                 {"version": 2, "profiles": {}},
             ),
+            (
+                "/hub/v1/work/find-results",
+                {"destination": destination, **self.find_request},
+                self.result_page,
+            ),
+            (
+                "/hub/v1/work/set-result-review",
+                {"destination": destination, **self.review_request},
+                self.review_receipt,
+            ),
         )
 
         async def exercise():
@@ -657,8 +722,73 @@ class WorkProtocolFixtureTests(unittest.TestCase):
         )
         self.assertIsNotNone(queue.calls[3][5])
         self.assertEqual(queue.calls[4], ("status", "b"))
-        self.assertEqual(len(queue.calls), 5)
+        self.assertEqual(queue.calls[5], ("find", *self.find_request.values()))
+        self.assertEqual(queue.calls[6], ("review", *self.review_request.values()))
+        self.assertEqual(len(queue.calls), 7)
+        # Neither lookup nor mark sends a notice, so neither wakes delivery.
         self.assertEqual(len(wake_calls), 4)
+
+    def test_status_answers_older_nodes_exactly_and_hides_no_mark(self):
+        queue, routes, _, _ = self._build()
+        path = "/hub/v1/work/status"
+        body = json.dumps({"destination": self.destination, "batch_id": "b"}).encode()
+        name = b"bb-result-review"
+
+        def status(*values):
+            return asyncio.run(routes[path](self._request(path, body, extra=[(name, value) for value in values])))
+
+        flagged = {"flagged": True, "generation": 3, "epoch": "a" * 32}
+        queue.current = self.modern_status(("blocked", self.review), ("queued", None))
+        older = status()
+        self.assertEqual(older.status_code, 200)
+        self.assertNotIn("bb-result-review", older.headers)
+        self.assertEqual(self._json(older), {
+            "batch_id": "b", "notifications": [],
+            "tasks": [
+                {key: value for key, value in task.items() if key != "review"} for task in queue.current["tasks"]
+            ],
+        })
+        newer = status(b"1")
+        self.assertEqual(newer.headers.getlist("bb-result-review"), ["1"])
+        self.assertEqual(self._json(newer), queue.current)
+
+        queue.current = self.modern_status(("blocked", self.review), ("blocked", flagged))
+        refused = status()
+        self.assertEqual(refused.status_code, 409)
+        self.assertEqual(self._json(refused), {"error": {
+            "code": "REVIEW_CLIENT_REQUIRED", "message": "Use a review-capable Dispatcher to read this batch.",
+        }})
+        self.assertEqual(self._json(status(b"1")), queue.current)
+        for values in ((b"2",), (b"",), (b"1", b"1"), (b"1, 1",)):
+            with self.subTest(values=values):
+                response = status(*values)
+                self.assertEqual((response.status_code, self._json(response)["error"]["code"]), (400, "INVALID_REQUEST"))
+        queue.current = self.modern_status(("blocked", None))
+        for values in ((), (b"1",)):
+            self.assertEqual(status(*values).status_code, 500)
+
+    def test_result_routes_refuse_malformed_fields_and_name_fixed_errors(self):
+        queue, routes, _, _ = self._build()
+
+        def post(path, document):
+            body = json.dumps({"destination": self.destination, **document}).encode()
+            return asyncio.run(routes[path](self._request(path, body)))
+
+        find, review = "/hub/v1/work/find-results", "/hub/v1/work/set-result-review"
+        for path, document in (
+            (find, {**self.find_request, "owner": "node_two"}), (review, {**self.review_request, "owner": "node_two"}),
+            (find, {key: value for key, value in self.find_request.items() if key != "cursor"}),
+            (find, {**self.find_request, "worker": "not a worker"}), (find, {**self.find_request, "worker": 7}),
+        ):
+            with self.subTest(document=document):
+                self.assertEqual(post(path, document).status_code, 400)
+        self.assertEqual(queue.calls, [])
+        for code, (status, message) in INCIDENT_ERRORS.items():
+            with self.subTest(code=code):
+                queue.rejection = incident_error(code)
+                response = post(review, self.review_request)
+                self.assertEqual(response.status_code, status)
+                self.assertEqual(self._json(response), {"error": {"code": code, "message": message}})
 
     def test_rejects_missing_extra_and_duplicate_keys_before_queue(self):
         queue, routes, wake_calls, _ = self._build()
@@ -1472,10 +1602,12 @@ class _WorkFakeHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         return
 
-    def _respond(self, status, payload=None, *, content_type="application/json"):
+    def _respond(self, status, payload=None, *, content_type="application/json", extra=()):
         body = json.dumps(payload).encode() if payload is not None else b""
         try:
             self.send_response(status)
+            for name, value in extra:
+                self.send_header(name, value)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -1525,6 +1657,10 @@ class _WorkFakeHandler(BaseHTTPRequestHandler):
             self.send_header("Location", self.server.origin + "/hub/v1/work/submit")
             self.send_header("Content-Length", "0")
             self.end_headers()
+            return
+        if mode == "scripted":
+            status, payload, extra = self.server.reply
+            self._respond(status, payload, extra=extra)
             return
         if mode == "reject":
             self._respond(409, {"error": {
@@ -1608,6 +1744,8 @@ class _WorkFakeHandler(BaseHTTPRequestHandler):
                     "notifications": [],
                 },
                 "/hub/v1/work/profiles": {"version": 2, "profiles": {}},
+                "/hub/v1/work/find-results": WorkProtocolFixtureTests.result_page,
+                "/hub/v1/work/set-result-review": WorkProtocolFixtureTests.review_receipt,
             }[self.path])
             return
         if mode == "drop":
@@ -1807,7 +1945,7 @@ class RemoteWorkClientTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "REMOTE_REDIRECTED")
         self.assertEqual(len(self.server.requests), 2)
 
-    def test_handcrafted_v1_fixture_round_trips_all_six_operations(self):
+    def test_handcrafted_v1_fixture_round_trips_all_operations(self):
         dispatcher = RemoteDispatcher(self.config, self.config_path, self.destination)
         task = Task(
             task_version=2, project="Example", instruction="Review.", model="m", effort="high",
@@ -1870,9 +2008,24 @@ class RemoteWorkClientTests(unittest.TestCase):
                     "tasks": [{
                         "task_id": "b:1", "worker": "dot", "state": "queued", "revision": 1,
                         "claimed_at": None, "lease_until": None, "progress": None, "result": None,
+                        "review": None,
                     }],
-                    "notifications": [],
+                    "notifications": [], "review_support": "unavailable",
                 },
+            ),
+            (
+                "/hub/v1/work/find-results",
+                WorkProtocolFixtureTests.find_request,
+                lambda: dispatcher.find_results("dot", "2026-01-02T03:04:05Z", "2026-01-02T04:04:05Z"),
+                WorkProtocolFixtureTests.result_page,
+            ),
+            (
+                "/hub/v1/work/set-result-review",
+                WorkProtocolFixtureTests.review_request,
+                lambda: dispatcher.set_result_review(
+                    "b:1", flagged=True, expected_generation=2, expected_epoch="a" * 32,
+                ),
+                WorkProtocolFixtureTests.review_receipt,
             ),
             (
                 "/hub/v1/work/profiles",
@@ -1894,6 +2047,7 @@ class RemoteWorkClientTests(unittest.TestCase):
                 _, actual_path, headers, raw = self.server.requests[-1]
                 self.assertEqual(actual_path, path)
                 self.assertEqual(headers["Authorization"], f"Bearer {_credential('W')}")
+                self.assertEqual(headers.get("BB-Result-Review"), "1" if path.endswith("/status") else None)
                 expected_document = {"destination": destination, **body}
                 self.assertEqual(
                     load_unique_json(raw.decode("utf-8"), document="fixture request"),
@@ -1974,6 +2128,130 @@ class RemoteWorkClientTests(unittest.TestCase):
         self.assertNotIsInstance(caught.exception, remote.RemoteOutcomeUnknown)
         self.assertEqual(caught.exception.code, "REMOTE_HUB_ERROR")
         self.assertIn("invalid status response", str(caught.exception))
+
+    def _review_calls(self, dispatcher):
+        find, review = WorkProtocolFixtureTests.find_request, WorkProtocolFixtureTests.review_request
+        return (
+            ("find_results", lambda **changes: dispatcher.find_results(*(
+                {**find, **changes}[key] for key in ("worker", "from_utc", "until_utc")
+            ), limit=changes.get("limit", 50), cursor=changes.get("cursor"))),
+            ("set_result_review", lambda **changes: dispatcher.set_result_review(**{**review, **changes})),
+        )
+
+    def test_status_review_support_is_announced_and_never_guessed(self):
+        dispatcher = RemoteDispatcher(self.config, self.config_path, self.destination)
+        self.server.mode = "scripted"
+        header = ("BB-Result-Review", "1")
+        review = WorkProtocolFixtureTests.review
+        modern = WorkProtocolFixtureTests.modern_status(("blocked", review), ("queued", None))
+        self.server.reply = 200, modern, [header]
+        self.assertEqual(dispatcher.batch_status("b"), modern)
+        # A Hub without review leaves every mark unknown, even after waiting for the answer.
+        blocked = modern["tasks"][0]
+        legacy = {
+            "batch_id": "b", "notifications": [],
+            "tasks": [{key: value for key, value in blocked.items() if key != "review"}],
+        }
+        self.server.reply = 200, legacy, []
+        self.assertEqual(dispatcher.batch_status("b", wait=5), {
+            **legacy, "review_support": "unavailable", "tasks": [{**blocked, "review": None}],
+        })
+
+        def changed(**fields):
+            return {**modern, "tasks": [{**blocked, **fields}]}
+
+        other_epoch = {**review, "epoch": "b" * 32}
+        for label, document, extra in (
+            ("unannounced", modern, []), ("announced only", legacy, [header]), ("twice", modern, [header, header]),
+            ("version", modern, [("BB-Result-Review", "2")]),
+            ("unavailable", {**modern, "review_support": "unavailable"}, [header]),
+            ("mixed", {**modern, "tasks": legacy["tasks"]}, [header]), ("unknown mark", changed(review=None), [header]),
+            ("legacy with mark", {**legacy, "tasks": [blocked]}, []),
+            ("parity", changed(review={**review, "flagged": True}), [header]),
+            ("bool", changed(review={**review, "generation": False}), [header]),
+            ("extra", changed(review={**review, "by": "x"}), [header]),
+            ("open", changed(state="queued", result=None), [header]),
+            ("epochs", WorkProtocolFixtureTests.modern_status(("blocked", review), ("blocked", other_epoch)), [header]),
+        ):
+            with self.subTest(label=label):
+                self.server.reply = 200, document, extra
+                with self.assertRaises(PublicBridgeError) as caught:
+                    dispatcher.batch_status("b")
+                self.assertEqual(caught.exception.code, "REMOTE_HUB_ERROR")
+        self.server.reply = 409, {"error": {"code": "REVIEW_CLIENT_REQUIRED", "message": "peer-marker"}}, []
+        with self.assertRaisesRegex(PublicBridgeError, "^Use a review-capable Dispatcher to read this batch.$"):
+            dispatcher.batch_status("b")
+
+    def test_review_calls_check_input_locally_and_classify_refusals(self):
+        dispatcher = RemoteDispatcher(self.config, self.config_path, self.destination)
+        (_, find), (_, mark) = self._review_calls(dispatcher)
+        for call, changes in (
+            (find, {"worker": "not a worker"}), (find, {"from_utc": "2026-01-02 03:04:05"}),
+            (find, {"until_utc": "2026-01-02T03:04:05Z"}), (find, {"limit": True}), (find, {"cursor": ""}),
+            (mark, {"task_id": ""}), (mark, {"flagged": 1}), (mark, {"expected_generation": True}),
+            (mark, {"expected_epoch": "A" * 32}),
+        ):
+            with self.subTest(changes=changes), self.assertRaises(BridgeRejection):
+                call(**changes)
+        self.assertEqual(self.server.requests, [])
+
+        self.server.mode = "scripted"
+        for operation, call in self._review_calls(dispatcher):
+            for status, code, expected in (
+                (404, None, "REVIEW_UNAVAILABLE"), (405, "METHOD_NOT_ALLOWED", "REVIEW_UNAVAILABLE"),
+                (404, "UNKNOWN_RESULT", "UNKNOWN_RESULT"), (409, "REVIEW_CONFLICT", "REVIEW_CONFLICT"),
+                (410, "RESULT_EXPIRED", "RESULT_EXPIRED"), (400, None, "REMOTE_REJECTED"),
+                (401, "UNKNOWN_RESULT", "REMOTE_AUTH_REJECTED"), (403, None, "REMOTE_AUTH_REJECTED"),
+            ):
+                with self.subTest(operation=operation, status=status, code=code):
+                    self.server.requests.clear()
+                    self.server.reply = status, {"error": {"code": code, "message": "peer-marker"}}, []
+                    with self.assertRaises(PublicBridgeError) as caught:
+                        call()
+                    self.assertEqual(caught.exception.code, expected)
+                    self.assertNotIn("peer-marker", str(caught.exception))
+                    self.assertEqual([request[0] for request in self.server.requests], ["GET", "POST"])
+        # Other operations keep their generic refusal when a proxy hides a route.
+        self.server.reply = 404, None, []
+        with self.assertRaises(PublicBridgeError) as caught:
+            dispatcher.batch_status("b")
+        self.assertEqual(caught.exception.code, "REMOTE_REJECTED")
+
+    def test_only_a_lost_mark_is_an_unknown_outcome(self):
+        dispatcher = RemoteDispatcher(self.config, self.config_path, self.destination)
+        (_, find), (_, mark) = self._review_calls(dispatcher)
+        for mode in ("drop", "invalid_json", "array", "server_error"):
+            with self.subTest(mode=mode):
+                self.server.mode = mode
+                with self.assertRaises(PublicBridgeError) as caught:
+                    find()
+                self.assertNotIsInstance(caught.exception, remote.RemoteOutcomeUnknown)
+                self.assertEqual(caught.exception.code, "REMOTE_UNAVAILABLE")
+                self.server.requests.clear()
+                with self.assertRaises(remote.RemoteOutcomeUnknown) as caught:
+                    mark()
+                self.assertIn(
+                    "Read status at the same destination. "
+                    "Retry only the same task, desired state, epoch and generation.", str(caught.exception),
+                )
+                self.assertNotIn("response-secret-marker", str(caught.exception))
+                self.assertEqual([request[0] for request in self.server.requests], ["GET", "POST"])
+
+        self.server.mode = "scripted"
+        page = WorkProtocolFixtureTests.result_page
+        self.server.reply = 200, {**page, "worker": "other"}, []
+        with self.assertRaises(PublicBridgeError) as caught:
+            find()
+        self.assertEqual(caught.exception.code, "REMOTE_HUB_ERROR")
+        receipt = WorkProtocolFixtureTests.review_receipt
+        for document in (
+            {**receipt, "task_id": "b:2"}, {**receipt, "review": WorkProtocolFixtureTests.review},
+            {**receipt, "review": {**receipt["review"], "generation": 5}}, {**receipt, "changed": True},
+        ):
+            with self.subTest(document=document):
+                self.server.reply = 200, document, []
+                with self.assertRaises(remote.RemoteOutcomeUnknown):
+                    mark()
 
     def test_submit_acknowledgment_for_another_batch_is_unknown(self):
         document = {
@@ -2268,7 +2546,7 @@ class RemoteWorkClientTests(unittest.TestCase):
                     }
                     dispatcher = self._answering("status", document)
                     if valid:
-                        self.assertEqual(dispatcher.batch_status("b"), document)
+                        self.assertEqual(dispatcher.batch_status("b"), status_without_review(document))
                     else:
                         with self.assertRaises(PublicBridgeError) as caught:
                             dispatcher.batch_status("b")
@@ -2302,7 +2580,7 @@ class RemoteWorkClientTests(unittest.TestCase):
 
         multiline = status_document(progress="line one\nline two")
         dispatcher = self._answering("status", multiline)
-        self.assertEqual(dispatcher.batch_status("b"), multiline)
+        self.assertEqual(dispatcher.batch_status("b"), status_without_review(multiline))
 
         invalid = (
             status_document(progress="bad\ud800"),
@@ -2339,7 +2617,7 @@ class RemoteWorkClientTests(unittest.TestCase):
             "status", status_document("queued", None), status_document("claimed", None), finished,
         )
         with patch("babojubus.dispatch._remote_dispatcher.time.sleep") as sleep:
-            self.assertEqual(dispatcher.batch_status("b", wait=60), finished)
+            self.assertEqual(dispatcher.batch_status("b", wait=60), status_without_review(finished))
         self.assertEqual([call.args for call in sleep.call_args_list], [(2,), (2,)])
 
     def test_status_projection_enforces_hub_cardinality_limits(self):
@@ -2374,7 +2652,7 @@ class RemoteWorkClientTests(unittest.TestCase):
         for document in valid:
             with self.subTest(valid=True):
                 dispatcher = self._answering("status", document)
-                self.assertEqual(dispatcher.batch_status("b"), document)
+                self.assertEqual(dispatcher.batch_status("b"), status_without_review(document))
         invalid = (
             status_document([
                 notification(0, f"notice-{index}")
@@ -2424,7 +2702,7 @@ class RemoteWorkClientTests(unittest.TestCase):
 
         valid = status_document([notification("notice-1", None), notification("notice-2", "b:1")])
         dispatcher = self._answering("status", valid)
-        self.assertEqual(dispatcher.batch_status("b"), valid)
+        self.assertEqual(dispatcher.batch_status("b"), status_without_review(valid))
         invalid = (
             status_document([notification("notice-1", "b:1"), notification("notice-1", None)]),
             status_document([notification("notice-1", "b:2")]),
@@ -2459,12 +2737,12 @@ class RemoteWorkClientTests(unittest.TestCase):
             with self.subTest(valid=state):
                 document = status_document(state, results[state])
                 dispatcher = self._answering("status", document)
-                self.assertEqual(dispatcher.batch_status("b"), document)
+                self.assertEqual(dispatcher.batch_status("b"), status_without_review(document))
         for state in ("queued", "claimed", "expired"):
             with self.subTest(nonterminal_null=state):
                 document = status_document(state, None)
                 dispatcher = self._answering("status", document)
-                self.assertEqual(dispatcher.batch_status("b"), document)
+                self.assertEqual(dispatcher.batch_status("b"), status_without_review(document))
             with self.subTest(nonterminal_result=state):
                 document = status_document(state, results["completed"])
                 dispatcher = self._answering("status", document)
@@ -2538,6 +2816,10 @@ class RemoteWorkClientTests(unittest.TestCase):
         } for index in range(HUB_STATUS_NOTIFICATION_LIMIT)]
         batch_id = "b" * 80
         document = {"batch_id": batch_id, "tasks": tasks, "notifications": notifications}
+        review = {"flagged": True, "generation": MAX_GENERATION, "epoch": "f" * 32}
+        document = {
+            **document, "review_support": "available", "tasks": [{**task, "review": review} for task in tasks],
+        }
         dispatcher = self._answering("status", document)
         self.assertEqual(dispatcher.batch_status(batch_id), document)
         self.assertLess(

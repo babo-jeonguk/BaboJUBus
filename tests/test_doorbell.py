@@ -915,10 +915,11 @@ class DoorbellTests(unittest.IsolatedAsyncioTestCase):
         await self.doorbell.deliver(first)
         await self.doorbell.deliver(second)
         status = self.queue.status("projection")
-        self.assertEqual(set(status), {"batch_id", "tasks", "notifications"})
+        self.assertEqual(set(status), {"batch_id", "tasks", "notifications", "review_support"})
         self.assertEqual(status["tasks"], [{
             "task_id": "projection:1", "worker": "dot", "state": "queued", "revision": 1,
             "claimed_at": None, "lease_until": None, "progress": None, "result": None,
+            "review": None,
         }])
         notifications = status["notifications"]
         self.assertEqual([notice["id"] for notice in notifications], [first, second])

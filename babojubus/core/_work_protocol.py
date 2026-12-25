@@ -18,7 +18,13 @@ WORK_PATHS: Final[dict[str, str]] = {
     "ring": "/hub/v1/work/ring",
     "instruction": "/hub/v1/work/instruction",
     "reassign": "/hub/v1/work/reassign",
+    "find_results": "/hub/v1/work/find-results",
+    "set_result_review": "/hub/v1/work/set-result-review",
 }
+
+# Status alone negotiates: a node that sends this header gets review fields and the same header back.
+REVIEW_HEADER: Final = "BB-Result-Review"
+REVIEW_VERSION: Final = "1"
 
 WORK_BODY_KEYS: Final[dict[str, frozenset[str]]] = {
     "profiles": frozenset(),
@@ -27,6 +33,8 @@ WORK_BODY_KEYS: Final[dict[str, frozenset[str]]] = {
     "ring": frozenset({"batch_id", "worker", "request_id", "channel"}),
     "instruction": frozenset({"task_id", "request_id", "instruction"}),
     "reassign": frozenset({"task_id", "request_id", "worker"}),
+    "find_results": frozenset({"worker", "from_utc", "until_utc", "limit", "cursor"}),
+    "set_result_review": frozenset({"task_id", "flagged", "expected_generation", "expected_epoch"}),
 }
 
 _RECEIPT_KEYS = frozenset({"id", "state", "detail"})

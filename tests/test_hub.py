@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 from babojubus.maintenance._image_inspection import inspect_hub_database
 from babojubus import runtime
+from babojubus.core._hub_status import legacy_status
 from babojubus.core._incident_review import encode_cursor, format_utc
 from babojubus.core._retention_policy import DISABLED_COMPLETED_RETENTION
 from babojubus.notify._subscriptions import CallbackError
@@ -486,7 +487,7 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         notice = queue.enqueue("kept", "dot", [TASK], "none")
         claim, = self.worker_queue.claim("dot", 1)
         self.worker_queue.submit("dot", claim["task_id"], claim["claim_token"], 1, COMPLETED_A)
-        expected = queue.status("kept")
+        expected = legacy_status(queue.status("kept"))
 
         migrated = _Store(
             self.make_old_database("v3.sqlite"), mode="hub", key_source=self.key, clock=self.clock,
@@ -495,7 +496,7 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         principal = HubNodes(migrated, origin=origin, clock=self.clock).authenticate(enrolled.credential)
         self.assertEqual(principal.node_id, enrolled.node_id)
         reopened = HubQueue(migrated, 1800, enrolled.node_id, clock=self.clock)
-        self.assertEqual(reopened.status("kept"), expected)
+        self.assertEqual(legacy_status(reopened.status("kept")), expected)
         self.assertEqual(reopened.enqueue("kept", "dot", [TASK], "none"), notice)
         with closing(sqlite3.connect(migrated.database)) as db:
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], HUB_STORAGE_VERSION)
@@ -503,7 +504,7 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
     def test_every_older_hub_upgrade_treats_existing_answers_as_unobserved(self):
         claims = {batch: self.claimed(self.a_queue, batch) for batch in ("done", "open")}
         self.worker_queue.submit("dot", claims["done"]["task_id"], claims["done"]["claim_token"], 1, COMPLETED_A)
-        expected = [self.a_queue.status(batch) for batch in claims]
+        expected = [legacy_status(self.a_queue.status(batch)) for batch in claims]
         schema = "SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY name"
         with closing(sqlite3.connect(self.database)) as db:
             fresh_schema = db.execute(schema).fetchall()
@@ -533,7 +534,7 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
                     )
                     self.assertEqual(db.execute("SELECT lost_through FROM hub_incident_loss").fetchall(), [(None,)])
                 queue = HubQueue(store, 1800, "node-a", clock=self.clock)
-                self.assertEqual([queue.status(batch) for batch in claims], expected)
+                self.assertEqual([legacy_status(queue.status(batch)) for batch in claims], expected)
 
     def test_current_hub_with_inconsistent_review_metadata_is_refused(self):
         claim = self.claimed(self.a_queue, "done")

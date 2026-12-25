@@ -25,6 +25,7 @@ from babojubus.core.errors import BridgeError, BridgeRejection, PublicBridgeErro
 from babojubus.hub.mcp_events import EventSubscriptions
 from babojubus.queue.queue import Queue
 from babojubus.core._batch_admission import validate_batch_submission
+from babojubus.core._incident_review import format_utc
 from babojubus.core._task_outcome import Result
 from babojubus.core.task_snapshot import LEGACY_TASK_ERROR, Task
 from test_doorbell import INBOX, PASSWORD_ENV, SENDER, TASK, ScriptedSMTPFactory
@@ -670,12 +671,69 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
             "tasks": [{
                 "task_id": task_id, "worker": "dot", "state": "claimed", "revision": 1,
                 "claimed_at": self.now, "lease_until": claim["lease_until"], "progress": "In progress", "result": None,
+                "review": None,
             }],
             "notifications": [{
                 **submission["notification"], "worker": "dot", "kind": "new", "task": None,
                 "updated_at": self.now, "attempts": [],
             }],
+            "review_support": "available",
         })
+
+    async def test_review_tools_are_strict_and_name_only_fixed_errors(self):
+        await self.submit()
+        claim, = self.queue.claim("dot", 1, "batch")
+        self.queue.submit("dot", claim["task_id"], claim["claim_token"], 1, BLOCKED)
+        self.now += 60
+        window = {"worker": "dot", "from_utc": format_utc(self.now - 60), "until_utc": format_utc(self.now)}
+        marker = "sensitive-argument-marker"
+        async with Client(dispatcher_server(self.dispatcher), mode="legacy") as client:
+            tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+            self.assertTrue(tools["bridge_find_results"].annotations.read_only_hint)
+            self.assertFalse(tools["bridge_set_result_review"].annotations.read_only_hint)
+            self.assertTrue(tools["bridge_set_result_review"].annotations.idempotent_hint)
+            page = (await client.call_tool("bridge_find_results", window)).structured_content
+            self.assertEqual(page, self.dispatcher.find_results("dot", window["from_utc"], window["until_utc"]))
+            row, = page["results"]
+            self.assertNotIn(BLOCKED.body, repr(page))
+            request = {
+                "task_id": row["task_id"], "flagged": True,
+                "expected_generation": 0, "expected_epoch": row["review"]["epoch"],
+            }
+            for tool, arguments in (
+                ("bridge_find_results", {**window, "limit": "50"}),
+                ("bridge_find_results", {**window, "limit": True}),
+                ("bridge_find_results", {**window, "worker": [marker]}),
+                ("bridge_find_results", {**window, "cursor": {"value": marker}}),
+                ("bridge_find_results", {**window, "from_utc": marker}),
+                ("bridge_set_result_review", {**request, "flagged": "true"}),
+                ("bridge_set_result_review", {**request, "flagged": 1}),
+                ("bridge_set_result_review", {**request, "expected_generation": False}),
+                ("bridge_set_result_review", {**request, "expected_generation": marker}),
+                ("bridge_set_result_review", {**request, "expected_epoch": marker}),
+            ):
+                with self.subTest(tool=tool, arguments=arguments):
+                    refused = await client.call_tool(tool, arguments)
+                    self.assertTrue(refused.is_error)
+                    self.assertNotIn(marker, refused.content[0].text)
+            before = self.queue.status("batch")
+            receipt = (await client.call_tool("bridge_set_result_review", request)).structured_content
+            self.assertEqual(receipt["review"], {**row["review"], "flagged": True, "generation": 1})
+            replay = await client.call_tool("bridge_set_result_review", request)
+            self.assertEqual(replay.structured_content, receipt)
+            status = (await client.call_tool("bridge_batch_status", {"batch_id": "batch"})).structured_content
+            before["tasks"][0]["review"] = receipt["review"]
+            self.assertEqual(status, before)
+            conflict = await client.call_tool("bridge_set_result_review", {**request, "flagged": False})
+            unknown = await client.call_tool("bridge_set_result_review", {**request, "task_id": "batch:9"})
+            future = await client.call_tool("bridge_find_results", {**window, "until_utc": format_utc(self.now + 1)})
+        for refused, message in (
+            (conflict, "REVIEW_CONFLICT: Review state changed. Read status before retrying."),
+            (unknown, "UNKNOWN_RESULT: Unknown task."),
+            (future, "INVALID_INCIDENT_WINDOW: Use a past UTC window with an exclusive end."),
+        ):
+            self.assertTrue(refused.is_error)
+            self.assertTrue(refused.content[0].text.endswith(message), refused.content[0].text)
 
     async def test_bridge_call_exposes_only_public_rejections(self):
         from mcp.server.mcpserver.exceptions import ToolError

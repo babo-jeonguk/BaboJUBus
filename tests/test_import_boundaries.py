@@ -40,7 +40,7 @@ ALLOWED_IMPORTS = {
     "core._work_protocol": {"core._wire_rules"},
     "dispatch._destination": {"core._node_protocol", "core.errors"},
     "dispatch._dispatcher_contract": {
-        "core._batch_admission", "core._delivery", "core._hub_status", "core._task_outcome",
+        "core._batch_admission", "core._delivery", "core._hub_status", "core._incident_review", "core._task_outcome",
         "core.task_snapshot", "dispatch._destination",
     },
     "maintenance._maintenance_publication": {"maintenance._maintenance_errors"},

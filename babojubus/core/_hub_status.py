@@ -1,12 +1,13 @@
 """Batch status shape and the validator for a status received from the Hub."""
 
-from typing import Any, Final, TypedDict
+from typing import Any, Final, Literal, TypedDict
 
 from pydantic import TypeAdapter
 
 from ._batch_admission import MAX_BATCH_TASKS
 from ._delivery import NotificationStatus
 from ._encoding import bounded_utf8
+from ._incident_review import Review, validate_review
 from ._task_outcome import Instruction, RESULT_STATES, Result, TASK_STATES, TaskState
 from ._wire_rules import (
     DELIVERY_STATES,
@@ -29,12 +30,19 @@ class TaskStatus(TypedDict):
     lease_until: int | None
     progress: str | None
     result: dict[str, Any] | None
+    # None on a retained answer means its mark is unknown, never that it is clear.
+    review: Review | None
 
 
 class BatchStatus(TypedDict):
     batch_id: str
     tasks: list[TaskStatus]
     notifications: list[NotificationStatus]
+    review_support: Literal["available", "unavailable"]
+
+
+# A legacy document is the exact v1 shape without review fields; a modern one always carries them.
+StatusRepresentation = Literal["legacy", "modern"]
 
 
 _instruction_adapter = TypeAdapter(Instruction)
@@ -91,13 +99,25 @@ def _valid_notification_status(value: Any) -> bool:
     return True
 
 
-def _valid_task_status(value: Any) -> bool:
+def _valid_task_review(task: dict[str, Any]) -> bool:
+    if task["state"] not in RESULT_STATES:
+        return task["review"] is None
+    try:
+        validate_review(task["review"])
+    except ValueError:
+        return False
+    return True
+
+
+def _valid_task_status(value: Any, representation: StatusRepresentation) -> bool:
     if not isinstance(value, dict):
         return False
     expected = {
         "task_id", "worker", "state", "revision", "claimed_at",
         "lease_until", "progress", "result",
     }
+    if representation == "modern":
+        expected.add("review")
     if set(value) != expected:
         return False
     state = value["state"]
@@ -132,11 +152,33 @@ def _valid_task_status(value: Any) -> bool:
             return False
     elif result is not None:
         return False
-    return True
+    return representation == "legacy" or _valid_task_review(value)
 
 
-def validate_status(document: Any, batch_id: str) -> BatchStatus:
-    if not isinstance(document, dict) or set(document) != {"batch_id", "tasks", "notifications"}:
+def status_without_review(legacy: dict[str, Any]) -> BatchStatus:
+    """Present a status from a Hub that predates review as unknown, not as unflagged."""
+    return {
+        **legacy, "review_support": "unavailable",
+        "tasks": [{**task, "review": None} for task in legacy["tasks"]],
+    }
+
+
+def legacy_status(modern: BatchStatus) -> dict[str, Any]:
+    """Return the exact v1 document that a node without review support accepts."""
+    return {
+        "batch_id": modern["batch_id"], "notifications": modern["notifications"],
+        "tasks": [{key: value for key, value in task.items() if key != "review"} for task in modern["tasks"]],
+    }
+
+
+def validate_status(document: Any, batch_id: str, *, representation: StatusRepresentation) -> Any:
+    expected = {"batch_id", "tasks", "notifications"}
+    if representation == "modern":
+        expected.add("review_support")
+    if not isinstance(document, dict) or set(document) != expected:
+        raise ValueError("Invalid batch status.")
+    # Only a node says "unavailable", about a Hub that could not answer at all.
+    if representation == "modern" and document["review_support"] != "available":
         raise ValueError("Invalid batch status.")
     if document["batch_id"] != batch_id:
         raise ValueError("Invalid batch status.")
@@ -150,9 +192,11 @@ def validate_status(document: Any, batch_id: str) -> BatchStatus:
         raise ValueError("Invalid batch status.")
     task_ids: set[str] = set()
     for task in tasks:
-        if not _valid_task_status(task) or task["task_id"] in task_ids:
+        if not _valid_task_status(task, representation) or task["task_id"] in task_ids:
             raise ValueError("Invalid batch status.")
         task_ids.add(task["task_id"])
+    if len({task["review"]["epoch"] for task in tasks if task.get("review") is not None}) > 1:
+        raise ValueError("Invalid batch status.")
     notification_ids: set[str] = set()
     for notice in notifications:
         if (

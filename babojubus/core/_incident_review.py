@@ -22,6 +22,7 @@ MAX_GENERATION: Final = 2**53 - 1
 DEFAULT_PAGE_LIMIT: Final = 50
 MAX_PAGE_LIMIT: Final = 100
 _MAX_CURSOR = 2048
+_TASK_ID_LIMIT = 512
 
 INVALID_INCIDENT_WINDOW: Final = "INVALID_INCIDENT_WINDOW"
 INVALID_INCIDENT_PAGE: Final = "INVALID_INCIDENT_PAGE"
@@ -31,6 +32,8 @@ RESULT_NOT_READY: Final = "RESULT_NOT_READY"
 RESULT_EXPIRED: Final = "RESULT_EXPIRED"
 REVIEW_CONFLICT: Final = "REVIEW_CONFLICT"
 REVIEW_LIMIT: Final = "REVIEW_LIMIT"
+REVIEW_CLIENT_REQUIRED: Final = "REVIEW_CLIENT_REQUIRED"
+REVIEW_UNAVAILABLE: Final = "REVIEW_UNAVAILABLE"
 
 # HTTP status and constant message for every rejection this feature can make.
 INCIDENT_ERRORS: Final[dict[str, tuple[int, str]]] = {
@@ -43,6 +46,9 @@ INCIDENT_ERRORS: Final[dict[str, tuple[int, str]]] = {
     RESULT_EXPIRED: (410, "Task result has expired."),
     REVIEW_CONFLICT: (409, "Review state changed. Read status before retrying."),
     REVIEW_LIMIT: (409, "Review generation limit reached."),
+    REVIEW_CLIENT_REQUIRED: (409, "Use a review-capable Dispatcher to read this batch."),
+    # Raised by the node itself when its Hub does not know these routes.
+    REVIEW_UNAVAILABLE: (404, "Result review is unavailable at this Hub."),
 }
 
 RESULT_CURSOR: Final = 1
@@ -203,7 +209,7 @@ def validate_review_request(
     task_id: object, *, flagged: object, expected_generation: object, expected_epoch: object,
 ) -> None:
     if not (
-        valid_text(task_id) and type(flagged) is bool
+        valid_text(task_id, limit=_TASK_ID_LIMIT) and type(flagged) is bool
         and is_count(expected_generation) and is_epoch(expected_epoch)
     ):
         raise incident_error(INVALID_REVIEW_REQUEST)
@@ -263,7 +269,7 @@ def validate_result_page(document: Any, worker: str, start: str, until: str, lim
             not isinstance(row, dict)
             or set(row) != {"batch_id", "task_id", "worker", "state", "submitted_at", "review"}
             or not isinstance(row["batch_id"], str) or not IDENTIFIER.fullmatch(row["batch_id"])
-            or not valid_text(row["task_id"]) or row["worker"] != worker
+            or not valid_text(row["task_id"], limit=_TASK_ID_LIMIT) or row["worker"] != worker
             or not isinstance(row["state"], str) or row["state"] not in RESULT_STATES
         ):
             raise invalid

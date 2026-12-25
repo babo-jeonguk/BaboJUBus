@@ -191,14 +191,15 @@ class _Claims:
             ])
         return claims
 
-    def status(self, batch: str, *, expire_all: bool = True) -> list[TaskStatus]:
+    def status(self, batch: str, *, review_epoch: str, expire_all: bool = True) -> list[TaskStatus]:
         if expire_all:
             self._leases.expire()
         else:
             self._leases.expire(batch=batch)
         tasks = []
         for row in self._db.execute(
-            """SELECT id AS task_id, worker, state, revision, claimed_at, lease_until, progress, result
+            """SELECT id AS task_id, worker, state, revision, claimed_at, lease_until, progress, result,
+                      review_generation
                FROM tasks WHERE batch = ? ORDER BY rowid""",
             (batch,),
         ):
@@ -212,6 +213,7 @@ class _Claims:
                 task_id=row["task_id"], worker=row["worker"], state=row["state"], revision=row["revision"],
                 claimed_at=row["claimed_at"], lease_until=row["lease_until"], progress=progress,
                 result=result,
+                review=None if result is None else review_value(review_epoch, row["review_generation"]),
             ))
         return tasks
 
@@ -410,7 +412,7 @@ class _DispatcherCore:
             raise PublicBridgeError("UNKNOWN_BATCH", "Unknown batch.")
         records = self._store.accessor(db)
         tasks = _Claims(db, now, self.lease_seconds, records).status(
-            ref, expire_all=not self._store.is_hub,
+            ref, review_epoch=review_epoch_in(db).epoch, expire_all=not self._store.is_hub,
         )
         bounded = self._store.is_hub
         notifications = _notifications.project(
@@ -418,7 +420,9 @@ class _DispatcherCore:
             notification_limit=HUB_STATUS_NOTIFICATION_LIMIT if bounded else None,
             attempt_limit=HUB_STATUS_ATTEMPT_LIMIT if bounded else None,
         )
-        return BatchStatus(batch_id=batch, tasks=tasks, notifications=notifications)
+        return BatchStatus(
+            batch_id=batch, tasks=tasks, notifications=notifications, review_support="available",
+        )
 
 
     def _owned_tasks(self) -> tuple[str, str]:
