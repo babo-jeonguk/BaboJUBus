@@ -23,6 +23,7 @@ from ..storage._storage import (
     StoreMode,
     _Store,
 )
+from ..storage._worker_access import suspended_ids_in
 from ..core._task_outcome import RESULT_STATES, Result, TASK_STATES, TerminalOutcome
 from ..core._wire_rules import DELIVERY_STATES, NOTIFICATION_STATES
 from ..core.config import identifier
@@ -65,6 +66,29 @@ def _check_integrity_and_keys(db: sqlite3.Connection, *, label: str) -> None:
         raise ValueError(f"{label} database integrity check failed.")
     if list(db.execute("PRAGMA foreign_key_check")):
         raise ValueError(f"{label} database foreign key check failed.")
+
+
+# Suspension settles all of this in one commit, so none of it can accompany a suspended Worker.
+_SUSPENDED_WORKER_AUTHORITY = (
+    "SELECT worker FROM tasks WHERE state = 'claimed' OR claim_token IS NOT NULL",
+    "SELECT worker FROM event_subscriptions",
+    "SELECT worker FROM event_verifications",
+    "SELECT worker FROM notifications WHERE state IN ('pending', 'sending')",
+    """SELECT worker FROM notifications WHERE id IN (
+           SELECT notification FROM deliveries WHERE state = 'sending')""",
+)
+
+
+def _validate_suspended_workers(db: sqlite3.Connection) -> list[str]:
+    try:
+        suspended = {identifier(worker) for worker in suspended_ids_in(db)}
+    except (TypeError, ValueError):
+        raise ValueError("Hub Worker suspension record is invalid.") from None
+    if suspended and any(
+        row["worker"] in suspended for query in _SUSPENDED_WORKER_AUTHORITY for row in db.execute(query)
+    ):
+        raise ValueError("Hub Worker suspension record is inconsistent.")
+    return sorted(suspended)
 
 
 def _validate_hub_invariants(view: _Store, db: sqlite3.Connection) -> dict[str, Any]:
@@ -272,6 +296,7 @@ def _validate_hub_invariants(view: _Store, db: sqlite3.Connection) -> dict[str, 
     for row in db.execute("SELECT * FROM hub_node_invites"):
         if not isinstance(row["verifier"], str) or not row["verifier"]:
             raise ValueError("Hub node invitation record is invalid.")
+    suspended_workers = _validate_suspended_workers(db)
 
     now = int(view._clock())
     retention = view._completed_retention
@@ -347,6 +372,7 @@ def _validate_hub_invariants(view: _Store, db: sqlite3.Connection) -> dict[str, 
         "hub_node_credentials": int(db.execute("SELECT COUNT(*) FROM hub_node_credentials").fetchone()[0]),
         "hub_node_invites": int(db.execute("SELECT COUNT(*) FROM hub_node_invites").fetchone()[0]),
         "hub_tombstones": int(db.execute("SELECT COUNT(*) FROM hub_tombstones").fetchone()[0]),
+        "hub_worker_suspensions": len(suspended_workers),
     }
     return {
         "hub_id": view.store_id,
@@ -354,6 +380,7 @@ def _validate_hub_invariants(view: _Store, db: sqlite3.Connection) -> dict[str, 
         "storage_version": HUB_STORAGE_VERSION,
         "counts": counts,
         "nodes": nodes_inventory,
+        "suspended_workers": suspended_workers,
         "active_claims": active_claims,
         "uncertain_deliveries": uncertain,
         "pending_notifications": pending_notifications,

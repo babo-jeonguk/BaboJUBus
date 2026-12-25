@@ -66,6 +66,55 @@ For an operator-owned Hub that runs under the operator's own account only, not t
   - The guarded procedure above refuses both `/var/lib/bb-release/hold` and `/var/lib/bb-release/transition`.
   - Use the [release switch procedure](releases.md#operator-procedure) and keep the guard and drop-ins in place.
 
+## Worker access
+
+Suspend a Worker when its connected account, token, mailbox or webhook receiver may be compromised. A Worker signs in with OAuth or its own token, so revoking or rotating a node does not stop it. Set `$worker` to its exact configured ID.
+
+1. **Suspend first**
+   - On the hardened deployment use the guarded `hub_locked` function from [Node access](operations.md#node-access):
+
+     ```sh
+     hub_locked runuser -u bb-hub -- "$cli" --config "$config" hub workers suspend "$worker"
+     hub_locked runuser -u bb-hub -- "$cli" --config "$config" hub workers list
+     ```
+
+   - For an operator-owned Hub that runs under the operator's own account only:
+
+     ```sh
+     "$cli" --config "$config" hub workers suspend "$worker"
+     "$cli" --config "$config" hub workers list
+     ```
+
+   - No restart is needed. Suspend before removing the Worker from the configuration.
+   - `UNKNOWN_WORKER` means nothing was contained. Compare the ID with `hub workers list`. If the running service uses a different configuration, close Worker access and outbound delivery until they match.
+   - `HUB_SCHEMA_UPGRADE_REQUIRED` means the service still runs an earlier release. Stop the service to contain the Worker.
+2. **Verify the hold**
+   - Confirm `"state": "suspended"` in `hub workers list`.
+   - Existing claims, result retries, subscriptions and open notices are now invalid. Content that the Worker already received cannot be recalled. A send that had already started can still arrive. Its attempt shows `uncertain`, but its notice shows `accepted` if another attempt was acknowledged. Check the attempts of each notice, not only its state.
+   - Owners keep their tasks and accepted answers. Have them review answers from the affected period. They can reassign waiting work to another authorized Worker.
+3. **Recover the account while the hold stays in place**
+   - Confirm independently that the same intended person controls the account, the mail recipient and the webhook receiver, and that no unexpected OAuth subject or second Worker ID maps to it.
+   - **OAuth:** recover the provider account, remove unauthorized sessions, devices and grants, and replace compromised factors. The Hub verifies signed tokens locally, so signing out at the provider does not invalidate an unexpired access token. Wait for the verified maximum token lifetime plus clock skew, or map the Worker to a new verified subject and restart the Hub.
+   - **Token:** put a new high-entropy secret in that Worker's `token_env`, update only the authorized client and restart the Hub.
+   - Confirm that the old credential is rejected at sign-in, not only refused by the hold. Confirm that the new one signs in and is still refused work.
+   - Prepare a new webhook signing secret.
+   - If any of this cannot be confirmed, do not resume.
+4. **Resume with operator approval**
+   - Only after every check in step 3 has passed, resume the Worker and confirm `"state": "active"`. On the hardened deployment:
+
+     ```sh
+     hub_locked runuser -u bb-hub -- "$cli" --config "$config" hub workers resume "$worker"
+     ```
+
+   - For an operator-owned Hub:
+
+     ```sh
+     "$cli" --config "$config" hub workers resume "$worker"
+     ```
+
+   - The Worker claims unfinished work again and subscribes again with the new signing secret. Nothing is resent. Ask the owner for a new reminder if one is needed.
+5. **Record** the Worker ID, both times and the evidence privately. A later restore of an older backup needs this record. See [stale Hub backup restore](recovery.md#stale-hub-backup-restore).
+
 ## Credential expiry timer
 
 Install the Hub timer and guard from the verified release kit as described in [deploy](deploy.md#install-the-expiry-timer-and-guard). `bb-expiry@hub.timer` starts `bb-expiry-hub-guard.service`, which starts the `bb-expiry@hub.service` check. Read the guard's status from its unit and journal. Read the check's diagnostic exit `1`, `3`, `4` or `5` from `systemctl show -p ExecMainStatus bb-expiry@hub.service` and its journal; a failed `systemctl start` does not reproduce that number. Alert on both guard and child nonzero results. Guard exit `5` means a busy lock or marker refusal. Guard exit `4` means an unavailable or unsafe `/run/bb-window`. Never treat exit `5` as success.
@@ -125,7 +174,7 @@ On a managed (unattended) host, never upgrade in place or replace files from a c
 For a local or development Hub, follow this check sequence:
 
 1. Verify the configured database exists at the recorded absolute path. Capture node IDs, states and generations with `hub nodes`. [Back up the stopped Hub](recovery.md#back-up) and match its Hub ID and origin to operator records.
-2. Keep the prior environment. Install the reviewed revision separately and [check the backup](recovery.md#restore) with the new launcher. Stage a disposable copy, point a private test config at its database and compare `hub nodes` with the captured list. Keep production access and outbound delivery blocked during testing.
+2. Keep the prior environment. Install the reviewed revision separately. If it keeps the storage version, [check the backup](recovery.md#restore) and stage a disposable copy with the new launcher. If it changes the storage version, the new launcher refuses this backup: check and stage it with the prior release, then follow [backups from an earlier storage version](recovery.md#backups-from-an-earlier-storage-version). Point a private test config at the disposable database and compare `hub nodes` with the captured list. Keep production access and outbound delivery blocked during testing. Opening a database with a newer release can upgrade its storage version, and earlier releases then refuse it. Never open the original until every process of the earlier release has stopped.
 3. Resolve any discrepancies before switching launchers. With the original config, key and database path, run `doctor --json` and confirm the Worker in `oauth_workers`. [Start and verify the service](deploy.md#start-and-verify-the-service), then compare the production node list with the original. Run `hub credential-health` to verify expiries and certificate dates. Coordinate node, skill and Dot instruction updates. After the node upgrades, confirm its first successful exchange and finite lease before enabling the daily timers.
 
 ## Diagnostics

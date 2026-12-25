@@ -553,7 +553,7 @@ def _authenticate_node_records(accessor: RecordAccessor, db: Any) -> None:
                 raise HubStorageError("Protected Hub record could not be authenticated.")
 
 
-def _authenticate_records(store: Any, db: Any, *, version: int = 3) -> None:
+def _authenticate_records(store: Any, db: Any, *, version: int) -> None:
     accessor = RecordAccessor(store, db)
     for row in db.execute("SELECT * FROM tasks"):
         _authenticate_task(accessor, row)
@@ -574,7 +574,7 @@ def _authenticate_records(store: Any, db: Any, *, version: int = 3) -> None:
         _authenticate_node_records(accessor, db)
 
 
-def authenticate_records(store: Any, db: Any, *, version: int = 3) -> None:
+def authenticate_records(store: Any, db: Any, *, version: int) -> None:
     try:
         _authenticate_records(store, db, version=version)
     except HubStorageError:

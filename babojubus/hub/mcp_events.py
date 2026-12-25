@@ -234,6 +234,7 @@ class EventRequests:
 
     async def _dispatch(self, worker: str, method: EventMethod, params: dict[str, Any] | None) -> EventResult:
         if method == "events/list":
+            await asyncio.to_thread(self.events.require_catalog_access, worker)
             return {"events": [EVENT_DEFINITION]}
         params = params or {}
         if params.get("name") != EVENT or params.get("arguments", {}) != {}:

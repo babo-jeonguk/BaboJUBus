@@ -34,7 +34,19 @@ Use the matching configuration and recovered key. Pin the independently recorded
 "$cli" --config "$config" hub restore --from "$snapshot" --stage "$stage" --expected-hub-id "$hub_id" --expected-origin "$origin" --check-only
 ```
 
-Review claims, outstanding notices and retention due at first open. Reconcile later invitations, rotations, revocations and accepted changes against independent records. Apply known revocations with repeated `--revoke-node ID` and resolve stale invitations and credentials before reopening access. Use `--apply-retention` for approved staged expiry. For an older snapshot whose surviving node credentials, invitations or generations are stale, do not reopen directly: follow [stale Hub backup restore](recovery.md#stale-hub-backup-restore).
+Review claims, outstanding notices and retention due at first open. Reconcile later invitations, rotations, revocations and accepted changes against independent records. Apply known revocations with repeated `--revoke-node ID`. Suspend each Worker whose account or token was compromised or replaced after the snapshot with repeated `--suspend-worker ID`, even if it is active again today. Resolve stale invitations and credentials before reopening access. Use `--apply-retention` for approved staged expiry. For an older snapshot whose surviving node credentials, invitations or generations are stale, do not reopen directly: follow [stale Hub backup restore](recovery.md#stale-hub-backup-restore).
+
+### Backups from an earlier storage version
+
+Restore accepts only a backup with the current storage version. Before upgrading, take a backup with the release that wrote the database and verify it with that release. Keep that release available with the backup.
+
+To recover such a backup later, work on an isolated host with network access and senders blocked:
+
+1. Validate and stage the backup with the release that wrote it. Keep the original backup and its receipt unchanged.
+2. Copy the staged database. Point an isolated config at the copy and open it once with the current release, for example with `hub nodes`. This upgrades the copy and applies due retention.
+3. Take a new backup of the upgraded copy with the current release. Restore from that backup with the `--revoke-node` and `--suspend-worker` options you need.
+
+If the earlier release is unavailable, stop. Never change a version marker or edit a manifest.
 
 ## Stale Hub backup restore
 
@@ -58,18 +70,20 @@ until the last step passes.
    - Freeze approvals.
    - Obtain independently the expected Hub ID and origin `N`, owner-to-node bindings in force, device and SSH identity, withdrawals and supersessions.
    - An archived credential or absence from a deny list proves no authorization.
+   - Obtain the record of every Worker that was suspended, recovered or given new credentials after the backup. Without that record, keep the image offline.
 
 2. **Check, then stage a fresh copy**
 
    - Validate without staging first.
    - Stage into a fresh sibling path with a `--revoke-node` option for every **present** node not positively authorized.
+   - Add a `--suspend-worker` option for every Worker in that record, including one that was resumed since. The snapshot can still hold its old claims, result tokens, subscriptions and notices. An ID that is no longer configured is accepted.
    - Keep already-revoked nodes revoked. Absent or later-revoked IDs remain independently denied and are not created.
    - Rebuild SSH admission only from current records.
    - Missing identities enrolled after the backup, or post-backup work, need independent reconciliation, never reassignment.
 
    ```sh
    babojubus --config "$isolated_config" hub restore --from "$recovered_hub/snapshot" --stage "$stage" --expected-hub-id "$hub_id" --expected-origin "$origin" --check-only
-   babojubus --config "$isolated_config" hub restore --from "$recovered_hub/snapshot" --stage "$stage" --expected-hub-id "$hub_id" --expected-origin "$origin" --revoke-node NODE_ID
+   babojubus --config "$isolated_config" hub restore --from "$recovered_hub/snapshot" --stage "$stage" --expected-hub-id "$hub_id" --expected-origin "$origin" --revoke-node NODE_ID --suspend-worker WORKER_ID
    ```
 
 3. **Wait out all unused invitations**
@@ -117,6 +131,7 @@ until the last step passes.
    - Verify every current credential is freshly confirmed or revoked.
    - Verify all earlier invitations are expired, invalidated or consumed.
    - Verify withdrawn transport is still denied.
+   - Compare `hub workers list` on the staged copy with the record from step 1. Resume a Worker only after its [account recovery](operations.md#worker-access) is confirmed. It then needs new claims and subscriptions.
    - Reconcile claims, notices and work independently.
    - Reopen one sender and the Hub last, then normal routes.
    - Under these gates, restored stale bearers never work on a reopened route and revoked or superseded bindings are not resurrected.

@@ -48,9 +48,12 @@ from babojubus.notify.residual_reminder import RESIDUAL_REMINDER_IDLE_SECONDS
 
 from test_hub_nodes import (
     ROOT, WORKER_TOKEN, _LocalTlsHub, _certificates, _credential, _free_port,
-    _run_cli, _write_config, _write_private,
+    _invoke_cli, _run_cli, _write_config, _write_private,
 )
 from test_mcp_events import URL, ScriptedCallback, signing_secret
+
+
+OTHER_WORKER_TOKEN = "other-worker-token-marker-2b8d4f6a0c1e3b5d7f9a"
 
 
 def make_task(marker: str) -> Task:
@@ -816,7 +819,9 @@ class RemoteHubIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.hub_config_path = self.root / "hub.json"
         _write_config(self.hub_config_path, {
             "mode": "hub", "database": "hub.sqlite3",
-            "workers": {"dot": {"token_env": "HUB_TEST_DOT_TOKEN"}},
+            "workers": {
+                "dot": {"token_env": "HUB_TEST_DOT_TOKEN"}, "other": {"token_env": "HUB_TEST_OTHER_TOKEN"},
+            },
             "hub": {
                 "origin": self.origin, "key_file": "hub.key",
                 "listen": {
@@ -827,6 +832,7 @@ class RemoteHubIntegrationTests(unittest.IsolatedAsyncioTestCase):
         })
         self.env = os.environ.copy()
         self.env["HUB_TEST_DOT_TOKEN"] = WORKER_TOKEN
+        self.env["HUB_TEST_OTHER_TOKEN"] = OTHER_WORKER_TOKEN
         self.process = None
 
     def tearDown(self):
@@ -893,14 +899,14 @@ class RemoteHubIntegrationTests(unittest.IsolatedAsyncioTestCase):
         return json.loads(result.stdout)
 
     @asynccontextmanager
-    async def worker_client(self):
+    async def worker_client(self, token=WORKER_TOKEN):
         ssl_context = ssl.create_default_context(cafile=str(self.root / "ca.crt"))
 
         @asynccontextmanager
         async def transport():
             async with httpx2.AsyncClient(
                 base_url=self.origin, verify=ssl_context, trust_env=False, follow_redirects=False,
-                headers={"Authorization": f"Bearer {WORKER_TOKEN}"}, timeout=15,
+                headers={"Authorization": f"Bearer {token}"}, timeout=15,
             ) as http:
                 async with streamable_http_client(self.origin + "/mcp", http_client=http) as streams:
                     yield streams
@@ -1170,6 +1176,195 @@ class RemoteHubIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(restarted_a["tasks"][0]["revision"], 2)
         self.assertEqual(restarted_b["tasks"][0]["revision"], 2)
         self.assertEqual(_run_cli(config_b, "remote", "status").returncode, 0)
+
+    async def test_worker_suspend_cli_mcp_two_owners_restart_resume(self):
+        self._start_hub()
+        config_a, _ = self._remote_config("node-a")
+        config_b, _ = self._remote_config("node-b")
+        self._connect(config_a, self._invite("invite-a.txt"))
+        self._connect(config_b, self._invite("invite-b.txt"))
+        denied_text = "Worker access is suspended."
+
+        def in_process(config, *args):
+            code, out, err = _invoke_cli(config, *args)
+            self.assertEqual(code, 0, err)
+            return json.loads(out)
+
+        def operator(*args):
+            """Change the hold from a separate process, as an operator would."""
+            return _run_cli_data(self.hub_config_path, "hub", "workers", *args)
+
+        def listed():
+            return in_process(self.hub_config_path, "hub", "workers", "list")
+
+        def entry(worker, state, **extra):
+            return {"worker_id": worker, "configured": True, "state": state, **extra}
+
+        def tasks(config, batch):
+            return in_process(config, "status", batch)["tasks"]
+
+        async def call(client, tool, **arguments):
+            reply = await client.call_tool(tool, arguments)
+            self.assertFalse(reply.is_error, reply.content)
+            return reply.structured_content
+
+        async def claim_batch(worker, config, batch):
+            claim, = (await call(
+                worker, "bridge_claim_tasks", limit=1,
+                batch_id=tasks(config, batch)[0]["task_id"].rsplit(":", 1)[0],
+            ))["tasks"]
+            return {key: claim[key] for key in ("task_id", "claim_token")}
+
+        async def refused(worker, held, finished, message, *, tools=None):
+            """Repeat every operation that was valid for this Worker before the suspension."""
+            calls = {
+                "bridge_claim_tasks": {"limit": 1},
+                "bridge_get_task": held,
+                "bridge_read_artifact": {**held, "revision": 1, "path": "main.py", "offset": 0, "limit": 5},
+                "bridge_report_progress": {**held, "progress": "Late report."},
+                "bridge_submit_result": {
+                    **held, "revision": 1, "result": make_result("late").model_dump(mode="json"),
+                },
+            }
+            replay = {**finished, "revision": 1, "result": make_result("earlier").model_dump(mode="json")}
+            for tool, arguments in (*calls.items(), ("bridge_submit_result", replay)):
+                if tools is None or tool in tools:
+                    with self.subTest(tool=tool, message=message):
+                        reply = await worker.call_tool(tool, arguments)
+                        self.assertTrue(reply.is_error)
+                        self.assertIn(message, reply.content[0].text)
+
+        async def events(token, method, params):
+            async with httpx2.AsyncClient(
+                verify=ssl.create_default_context(cafile=str(self.root / "ca.crt")),
+                trust_env=False, follow_redirects=False, timeout=15,
+            ) as http:
+                return (await http.post(self.origin + "/mcp", headers={
+                    "Authorization": f"Bearer {token}", "Accept": "application/json",
+                }, json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params})).json()
+
+        # Owner A approves an indexed task for one Worker; owner B sends its own to the other over MCP.
+        task_a = make_task("A-mark").model_copy(update={"indexed": True})
+        work_a, path_a = make_work(self.root, "work-a", task_a)
+        manifest_a = _run_cli_data(
+            config_a, "manifest", "--work", str(work_a), "--cli", sys.executable, "--batch-id", "shared",
+            "--worker", "dot", "--channel", "none", "--task", str(path_a),
+        )
+        _run_cli_data(
+            config_a, "submit", "shared", "--worker", "dot", "--channel", "none", "--cli", sys.executable,
+            "--work", str(work_a), "--approved-sha256", manifest_a["sha256"],
+        )
+        async with Client(self._stdio_params(config_b), mode="legacy") as client_b:
+            await call(
+                client_b, "bridge_batch_send", batch_id="shared", worker="other", channel="none",
+                tasks=[make_task("B-mark").model_dump(mode="json")],
+            )
+        earlier = _run_cli(
+            config_a, "dispatch", "earlier", "--worker", "dot", "--channel", "none",
+            stdin=make_task("earlier").model_dump_json(),
+        )
+        self.assertEqual(earlier.returncode, 0, earlier.stderr)
+
+        async with self.worker_client() as dot, self.worker_client(OTHER_WORKER_TOKEN) as other:
+            finished = await claim_batch(dot, config_a, "earlier")
+            await call(
+                dot, "bridge_submit_result", **finished, revision=1,
+                result=make_result("earlier").model_dump(mode="json"),
+            )
+            held = await claim_batch(dot, config_a, "shared")
+            unaffected = await claim_batch(other, config_b, "shared")
+            chunk = await call(
+                dot, "bridge_read_artifact", **held, revision=1, path="main.py", offset=0, limit=5,
+            )
+            self.assertEqual(chunk["content"], "value")
+            await call(dot, "bridge_report_progress", **held, progress="Half done.")
+            before_a, before_b = tasks(config_a, "earlier"), tasks(config_b, "shared")
+
+            self.assertEqual(listed(), [entry("dot", "active"), entry("other", "active")])
+            self.assertEqual(operator("suspend", "dot"), entry("dot", "suspended", changed=True))
+            # Both connections were authenticated before the suspension and stay open.
+            await refused(dot, held, finished, denied_text)
+            delivery = {"name": "bridge.work_available", "delivery": {
+                "mode": "webhook", "url": URL, "secret": signing_secret(),
+            }}
+            for method, params in (
+                ("events/list", {}), ("events/subscribe", delivery), ("events/unsubscribe", delivery),
+            ):
+                self.assertEqual((await events(WORKER_TOKEN, method, params))["error"]["message"], denied_text)
+            self.assertIn("result", await events(OTHER_WORKER_TOKEN, "events/list", {}))
+            read = await call(other, "bridge_get_task", **unaffected)
+            self.assertIn("B-mark", read["instruction"])
+
+            # No Worker or node credential can see or lift the hold.
+            for client in (dot, other):
+                names = {tool.name for tool in (await client.list_tools()).tools}
+                self.assertFalse([name for name in names if "suspend" in name or "resume" in name])
+                self.assertTrue((await client.call_tool("bridge_resume_worker", {"worker_id": "dot"})).is_error)
+            credential = remote._read_credential(Config.load(config_a), config_a).credential
+            async with httpx2.AsyncClient(
+                verify=ssl.create_default_context(cafile=str(self.root / "ca.crt")),
+                trust_env=False, follow_redirects=False, timeout=15,
+            ) as http:
+                for token in (credential, WORKER_TOKEN, OTHER_WORKER_TOKEN):
+                    for path in ("/hub/v1/workers", "/hub/v1/workers/resume", "/hub/v1/work/resume"):
+                        attempt = await http.post(
+                            self.origin + path, headers={"Authorization": f"Bearer {token}"},
+                            json={"worker_id": "dot"},
+                        )
+                        self.assertIn(attempt.status_code, (401, 404))
+            suspended = [entry("dot", "suspended"), entry("other", "active")]
+            self.assertEqual(listed(), suspended)
+
+            # Each owner still sees exactly its own work, with the last report but no lease.
+            task, = tasks(config_a, "shared")
+            self.assertEqual(
+                (task["task_id"], task["worker"], task["state"], task["progress"], task["lease_until"]),
+                (held["task_id"], "dot", "queued", "Half done.", None),
+            )
+            self.assertEqual(tasks(config_a, "earlier"), before_a)
+            self.assertEqual(tasks(config_b, "shared"), before_b)
+            self.assertEqual(_run_cli_error(config_b, "status", "earlier")["error"]["code"], "UNKNOWN_BATCH")
+            later = _run_cli(
+                config_a, "dispatch", "later", "--worker", "dot", "--channel", "events",
+                stdin=make_task("later").model_dump_json(),
+            )
+            self.assertEqual(later.returncode, 0, later.stderr)
+            self.assertEqual(json.loads(later.stdout)["notification"]["state"], "disabled")
+
+        # The hold needs no running service and survives a restart with unchanged credentials.
+        self._stop_hub()
+        self.assertEqual(operator("suspend", "dot"), entry("dot", "suspended", changed=False))
+        self.assertEqual(listed(), suspended)
+        self._start_hub()
+        async with self.worker_client() as dot, self.worker_client(OTHER_WORKER_TOKEN) as other:
+            await refused(dot, held, finished, denied_text)
+            await call(other, "bridge_report_progress", **unaffected, progress="Still working.")
+
+            self.assertEqual(operator("resume", "dot"), entry("dot", "active", changed=True))
+            await refused(dot, held, finished, "claim is invalid", tools={
+                "bridge_get_task", "bridge_read_artifact", "bridge_report_progress", "bridge_submit_result",
+            })
+            fresh = await claim_batch(dot, config_a, "shared")
+            self.assertEqual(fresh["task_id"], held["task_id"])
+            self.assertNotEqual(fresh["claim_token"], held["claim_token"])
+            self.assertEqual((await call(dot, "bridge_get_task", **fresh))["revision"], 1)
+            chunk = await call(
+                dot, "bridge_read_artifact", **fresh, revision=1, path="main.py", offset=0, limit=100,
+            )
+            self.assertEqual(chunk["content"], task_a.artifacts["main.py"])
+            report = {**fresh, "revision": 1, "result": make_result("res-a").model_dump(mode="json")}
+            receipt = await call(dot, "bridge_submit_result", **report)
+            self.assertEqual(await call(dot, "bridge_submit_result", **report), receipt)
+            await call(
+                other, "bridge_submit_result", **unaffected, revision=1,
+                result=make_result("res-b").model_dump(mode="json"),
+            )
+
+        final_a, final_b = tasks(config_a, "shared"), tasks(config_b, "shared")
+        self.assertEqual([task["result"]["body"] for task in final_a], ["Findings: res-a."])
+        self.assertEqual([task["result"]["body"] for task in final_b], ["Findings: res-b."])
+        self.assertEqual(tasks(config_a, "earlier"), before_a)
+        self.assertEqual([task["state"] for task in tasks(config_a, "later")], ["queued"])
 
     async def test_cli_migrate_standalone_cutover_ownership_and_worker_completion(self):
         self._start_hub()

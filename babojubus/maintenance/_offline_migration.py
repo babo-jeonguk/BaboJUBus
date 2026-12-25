@@ -25,6 +25,7 @@ from ..core._encoding import encoded
 from ._image_inspection import open_sqlite_readonly
 from ._maintenance_errors import MaintenanceError, _fail
 from ..storage._storage import StoreMode, _Store
+from ..storage._worker_access import suspended_ids_in
 from ..notify._subscriptions import EVENT as SUBSCRIPTION_EVENT, VERIFY_CACHE_SECONDS
 from ..core._task_outcome import ACTIVE_TASK_STATES, Instruction, RESULT_STATES, Result
 from ..notify._webhook import _callback_url
@@ -97,6 +98,15 @@ def _read_source_rows(database: Path) -> dict[str, list[sqlite3.Row]]:
         connection.close()
 
 
+def _refuse_suspended_workers(connection: sqlite3.Connection, workers: set[str]) -> None:
+    """Importing a held Worker's work would bring back grants that suspension revoked."""
+    if workers & suspended_ids_in(connection):
+        raise _fail(
+            "MAINTENANCE_WORKER_SUSPENDED",
+            "Standalone work names a Worker that is suspended on the destination Hub.",
+        )
+
+
 class _PlanBuilder:
     def __init__(
         self, *, source_db: Path, target_db: Path, config: Config, key_path: Path,
@@ -127,6 +137,9 @@ class _PlanBuilder:
         delivery_rows = rows["deliveries"]
         subscription_rows = rows["event_subscriptions"]
         verification_rows = rows["event_verifications"]
+        workers = {
+            row["worker"] for row in (*task_rows, *notice_rows, *subscription_rows, *verification_rows)
+        }
         batches_by_id = {row["id"]: row for row in batch_rows}
         if len(batches_by_id) != len(batch_rows):
             raise _fail("MAINTENANCE_SOURCE_INVALID", "Standalone batches are not uniquely identified.")
@@ -151,6 +164,7 @@ class _PlanBuilder:
         # Target existing state and authenticated node records.
         target_conn = open_sqlite_readonly(self.target_db, immutable=True)
         try:
+            _refuse_suspended_workers(target_conn, workers)
             target_accessor = self.target_view.accessor(target_conn)
             target_batches = {row["id"] for row in target_conn.execute("SELECT id FROM batches")}
             target_pairs = {
@@ -608,6 +622,7 @@ class _PlanBuilder:
             "changes": change_plans,
             "notifications": notice_plans,
             "subscriptions": subscription_plans,
+            "workers": workers,
             "dropped_verifications": len(verification_rows),
         }
 
@@ -890,6 +905,7 @@ def _apply_migration_plan(
     batch_expectations: list[_BatchExpectation] = []
     try:
         connection.execute("BEGIN IMMEDIATE")
+        _refuse_suspended_workers(connection, plan["workers"])
         accessor = view.accessor(connection)
         # Batches, ownership mappings and tasks.
         for batch in plan["batches"]:

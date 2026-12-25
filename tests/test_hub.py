@@ -1,20 +1,28 @@
 import asyncio
 import os
+import shutil
 import sqlite3
 import tempfile
 import threading
 import unittest
-from contextlib import closing
+from contextlib import closing, nullcontext
 from pathlib import Path
 from unittest.mock import patch
 
-from babojubus.storage._storage import HUB_STORAGE_APPLICATION_ID, HUB_STORAGE_VERSION, STORAGE_APPLICATION_ID, _Store
+from babojubus.maintenance._image_inspection import inspect_hub_database
+from babojubus.storage._worker_access import set_suspended_in
+from babojubus.storage._storage import (
+    HUB_STORAGE_APPLICATION_ID, HUB_STORAGE_VERSION, HUB_WORKER_SUSPENSIONS_STATEMENT, STORAGE_APPLICATION_ID, _Store,
+)
 from babojubus.core.config import Config
 from babojubus.dispatch.dispatcher import Dispatcher
+from babojubus.notify._notifications import Delivery
 from babojubus.notify.doorbell import Doorbell
 from babojubus.core.errors import BridgeRejection, PublicBridgeError
+from babojubus.hub._hub_nodes import HubNodes
 from babojubus.hub.mcp_events import EventSubscriptions
 from babojubus.queue.queue import HubQueue, Queue
+from babojubus.core import _work_protocol
 from babojubus.core._batch_admission import admit_batch
 from babojubus.core._task_outcome import Result
 from babojubus.core.task_snapshot import Task
@@ -30,6 +38,10 @@ COMPLETED_A = Result(
 COMPLETED_B = Result(
     outcome="completed", body="Node B findings.", model=TASK.model, effort=TASK.effort, run_reference="run-b",
 )
+
+HELD_NOTICE = "Notification suppressed while Worker access was suspended."
+HELD_ATTEMPT = "Delivery may have started before Worker access was suspended."
+INDEXED = TASK.model_copy(update={"indexed": True})
 
 
 def changed_task(instruction: str) -> Task:
@@ -407,7 +419,9 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         store_id = self.store.store_id
         self.a_queue.enqueue("kept", "dot", [TASK], "none")
         with closing(sqlite3.connect(self.database)) as db, db:
-            for table in ("hub_node_credentials", "hub_node_invites", "hub_nodes"):
+            for table in (
+                "hub_node_credentials", "hub_node_invites", "hub_nodes", "hub_worker_suspensions",
+            ):
                 db.execute(f"DROP TABLE {table}")
             db.execute("PRAGMA user_version = 2")
         migrated = _Store(self.database, mode="hub", key_source=self.key, clock=self.clock)
@@ -420,6 +434,448 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], HUB_STORAGE_VERSION)
             self.assertEqual(db.execute("SELECT store_id FROM hub_format").fetchone()[0], store_id)
             self.assertEqual(db.execute("SELECT COUNT(*) FROM hub_nodes").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM hub_worker_suspensions").fetchone()[0], 0)
+
+    def make_v3_database(self, name: str) -> str:
+        """Copy the fixture Hub to the exact version 3 shape, which only lacks the newest table."""
+        path = str(self.root / name)
+        shutil.copy2(self.database, path)
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("DROP TABLE hub_worker_suspensions")
+            db.execute("PRAGMA user_version = 3")
+        return path
+
+    def test_hub_v3_upgrade_preserves_sealed_work_and_node_credentials(self):
+        origin = "https://hub.example.test"
+        nodes = HubNodes(self.store, origin=origin, clock=self.clock)
+        enrolled = nodes.redeem(nodes.issue_invite(ttl=3600).invitation)
+        queue = HubQueue(self.store, 1800, enrolled.node_id, clock=self.clock)
+        notice = queue.enqueue("kept", "dot", [TASK], "none")
+        claim, = self.worker_queue.claim("dot", 1)
+        self.worker_queue.submit("dot", claim["task_id"], claim["claim_token"], 1, COMPLETED_A)
+        expected = queue.status("kept")
+
+        migrated = _Store(
+            self.make_v3_database("v3.sqlite"), mode="hub", key_source=self.key, clock=self.clock,
+        )
+        self.assertEqual(migrated.store_id, self.store.store_id)
+        principal = HubNodes(migrated, origin=origin, clock=self.clock).authenticate(enrolled.credential)
+        self.assertEqual(principal.node_id, enrolled.node_id)
+        reopened = HubQueue(migrated, 1800, enrolled.node_id, clock=self.clock)
+        self.assertEqual(reopened.status("kept"), expected)
+        self.assertEqual(reopened.enqueue("kept", "dot", [TASK], "none"), notice)
+        with closing(sqlite3.connect(migrated.database)) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], HUB_STORAGE_VERSION)
+
+    def test_refused_hub_upgrade_leaves_the_older_database_unchanged(self):
+        self.a_queue.enqueue("kept", "dot", [TASK], "none")
+
+        def corrupt_payload(db):
+            db.execute("UPDATE tasks SET payload = substr(payload, 1, length(payload) - 3) || 'AAA'")
+
+        def relabel_current(db):
+            db.execute("CREATE TABLE hub_worker_suspensions (worker TEXT NOT NULL PRIMARY KEY)")
+
+        def drop_application_id(version):
+            def damage(db):
+                if version == 2:
+                    for table in ("hub_node_credentials", "hub_node_invites", "hub_nodes"):
+                        db.execute(f"DROP TABLE {table}")
+                elif version == 4:
+                    db.execute(HUB_WORKER_SUSPENSIONS_STATEMENT)
+                db.execute(f"PRAGMA user_version = {version}")
+                db.execute("PRAGMA application_id = 0")
+            return damage
+
+        cases = {
+            **{f"no-id-v{version}": (drop_application_id(version), self.key, None) for version in (2, 3, 4)},
+            "corrupt": (corrupt_payload, self.key, None),
+            "relabelled": (relabel_current, self.key, None),
+            "future": (lambda db: db.execute("PRAGMA user_version = 5"), self.key, None),
+            "wrong-key": (lambda db: None, bytes(32), None),
+            # The new table is created before this check fails, so nothing may be committed.
+            "wrong-ddl": (
+                lambda db: None, self.key,
+                "CREATE TABLE IF NOT EXISTS hub_worker_suspensions (worker TEXT PRIMARY KEY)",
+            ),
+        }
+        for label, (damage, key, statement) in cases.items():
+            with self.subTest(label=label):
+                path = self.make_v3_database(f"{label}.sqlite")
+                with closing(sqlite3.connect(path)) as db, db:
+                    damage(db)
+                before = Path(path).read_bytes()
+                replaced = (
+                    patch("babojubus.storage._storage.HUB_WORKER_SUSPENSIONS_STATEMENT", statement)
+                    if statement else nullcontext()
+                )
+                with replaced, self.assertRaises(ValueError):
+                    _Store(path, mode="hub", key_source=key, clock=self.clock)
+                self.assertEqual(Path(path).read_bytes(), before)
+
+    def set_suspended(self, worker: str, suspended: bool) -> bool:
+        """Change the hold as the operator does, from a store the service does not share."""
+        operator = _Store(self.database, mode="hub", key_source=self.key, clock=self.clock)
+        with operator.transaction() as db:
+            return set_suspended_in(db, worker, suspended, self.now)
+
+    def claimed(self, queue, batch: str, worker: str = "dot") -> dict:
+        queue.enqueue(batch, worker, [INDEXED], "none")
+        ref = queue.status(batch)["tasks"][0]["task_id"].rsplit(":", 1)[0]
+        claim, = self.worker_queue.claim(worker, 1, ref)
+        return claim
+
+    def worker_calls(self, worker: str, claim: dict, result: Result) -> dict:
+        task, token = claim["task_id"], claim["claim_token"]
+        queue = self.worker_queue
+        return {
+            "claim": lambda: queue.claim(worker, 1),
+            "get": lambda: queue.get_task(worker, task, token),
+            "read": lambda: queue.read_artifact(worker, task, token, 1, "main.py", 0, 100),
+            "progress": lambda: queue.progress(worker, task, token, "Late report."),
+            "submit": lambda: queue.submit(worker, task, token, 1, result),
+        }
+
+    def test_suspension_revokes_claims_and_keeps_the_owners_record(self):
+        results = {
+            "completed": COMPLETED_A,
+            "unverified": Result(outcome="unverified", body="Partly checked."),
+            "blocked": Result(outcome="blocked", body="No answer."),
+        }
+        finished = {}
+        for name, result in results.items():
+            finished[name] = self.claimed(self.a_queue, name)
+            self.worker_queue.submit(
+                "dot", finished[name]["task_id"], finished[name]["claim_token"], 1, result,
+            )
+        lapsed = self.claimed(self.a_queue, "lapsed")
+        self.now += 1000
+        active = self.claimed(self.a_queue, "active")
+        self.worker_queue.progress("dot", active["task_id"], active["claim_token"], "Half done.")
+        other = self.claimed(self.b_queue, "other", "other")
+        other_done = self.claimed(self.b_queue, "other-done", "other")
+        other_receipt = self.worker_queue.submit(
+            "other", other_done["task_id"], other_done["claim_token"], 1, COMPLETED_B,
+        )
+        self.now += 1000  # The first lease has now lapsed without anyone reaping it.
+        answers = {name: self.a_queue.status(name)["tasks"] for name in results}
+
+        self.assertTrue(self.set_suspended("dot", True))
+        self.assertFalse(self.set_suspended("dot", True))
+        before = self.state_snapshot()
+        for label, claim, result in (
+            ("active", active, COMPLETED_A), ("lapsed", lapsed, COMPLETED_A),
+            *((name, finished[name], result) for name, result in results.items()),
+        ):
+            for operation, call in self.worker_calls("dot", claim, result).items():
+                with self.subTest(claim=label, operation=operation):
+                    with self.assertRaises(PublicBridgeError) as denied:
+                        call()
+                    self.assertEqual(denied.exception.code, "WORKER_SUSPENDED")
+                    self.assertEqual(str(denied.exception), "Worker access is suspended.")
+        self.assertEqual(self.state_snapshot(), before)
+        inventory = inspect_hub_database(self.database, key_source=self.key, clock=self.clock)
+        self.assertEqual(inventory["suspended_workers"], ["dot"])
+
+        held = self.a_queue.status("active")["tasks"][0]
+        self.assertEqual(
+            (held["worker"], held["state"], held["revision"], held["progress"], held["lease_until"]),
+            ("dot", "queued", 1, "Half done.", None),
+        )
+        self.assertEqual(self.a_queue.status("lapsed")["tasks"][0]["state"], "queued")
+        self.assertEqual({name: self.a_queue.status(name)["tasks"] for name in results}, answers)
+        # The other Worker keeps its live claim and may still repeat its accepted result.
+        self.assertEqual(self.worker_calls("other", other, COMPLETED_B)["get"]()["revision"], 1)
+        self.assertEqual(
+            self.worker_calls("other", other_done, COMPLETED_B)["submit"](), other_receipt,
+        )
+
+        before = self.state_snapshot()
+        self.assertTrue(self.set_suspended("dot", False))
+        self.assertFalse(self.set_suspended("dot", False))
+        self.assertEqual(self.state_snapshot(), before)
+        for label, claim, result in (
+            ("active", active, COMPLETED_A), ("lapsed", lapsed, COMPLETED_A),
+            *((name, finished[name], result) for name, result in results.items()),
+        ):
+            for operation in ("get", "read", "progress", "submit"):
+                with self.subTest(stale=label, operation=operation):
+                    with self.assertRaisesRegex(BridgeRejection, "claim is invalid"):
+                        self.worker_calls("dot", claim, result)[operation]()
+        self.assertEqual(self.state_snapshot(), before)
+
+        fresh, = self.worker_queue.claim("dot", 1, active["batch_id"])
+        self.assertEqual(fresh["task_id"], active["task_id"])
+        self.assertNotEqual(fresh["claim_token"], active["claim_token"])
+        # The earlier report belongs to the revoked claim, not to this one.
+        self.assertIsNone(self.a_queue.status("active")["tasks"][0]["progress"])
+        self.worker_queue.submit("dot", fresh["task_id"], fresh["claim_token"], 1, COMPLETED_A)
+        self.assertEqual(self.a_queue.status("active")["tasks"][0]["result"]["body"], COMPLETED_A.body)
+
+    def test_admitted_read_may_finish_but_the_next_one_is_denied(self):
+        claim = self.claimed(self.a_queue, "reading")
+        with closing(sqlite3.connect(self.database)) as db:
+            db.execute("PRAGMA journal_mode = WAL")  # Lets the suspension commit during the read.
+        suspended = []
+
+        def suspend_after_admission():
+            if not suspended:
+                suspended.append(self.set_suspended("dot", True))
+            return self.now
+
+        reader = Queue(self.store, 1800, clock=suspend_after_admission)
+        call = ("dot", claim["task_id"], claim["claim_token"], 1, "main.py", 0, 100)
+        self.assertEqual(reader.read_artifact(*call)["content"], INDEXED.artifacts["main.py"])
+        self.assertEqual(suspended, [True])
+        with self.assertRaisesRegex(PublicBridgeError, "suspended"):
+            reader.read_artifact(*call)
+
+    def test_suspension_settles_every_open_notice_by_its_strongest_attempt(self):
+        accepted, failed = "MCP event acknowledged (HTTP 202).", "MCP event rejected (HTTP 503)."
+        off, unsure = HELD_NOTICE, HELD_ATTEMPT
+        # Each case is the stored notice, its attempts, and both as they must read afterwards.
+        cases = {
+            "pending": (("pending", None), [], ("disabled", off), []),
+            "claimed": (("sending", None), [], ("disabled", off), []),
+            "in-flight": (("sending", None), [("sending", None)], ("uncertain", unsure), [("uncertain", unsure)]),
+            "fan-out": (
+                ("sending", None), [("accepted", accepted), ("sending", None)],
+                ("accepted", accepted), [("accepted", accepted), ("uncertain", unsure)],
+            ),
+            "retrying": (("sending", None), [("failed", failed)], ("failed", failed), [("failed", failed)]),
+            "unacknowledged": (
+                ("sending", None), [("uncertain", "OSError"), ("failed", failed)],
+                ("uncertain", unsure), [("uncertain", "OSError"), ("failed", failed)],
+            ),
+            "settled": (("failed", failed), [("failed", failed)], ("failed", failed), [("failed", failed)]),
+        }
+        ids = {}
+        for name, (notice, attempts, _, _) in cases.items():
+            for worker in ("dot", "other"):
+                ids[name, worker] = notice_id = self.a_queue.enqueue(f"{name}-{worker}", worker, [TASK], "events")
+                with closing(sqlite3.connect(self.database)) as db, db:
+                    db.execute("UPDATE notifications SET state = ?, detail = ? WHERE id = ?", (*notice, notice_id))
+                    db.executemany(
+                        "INSERT INTO deliveries VALUES (?, ?, 'mcp-events', ?, ?, 1)",
+                        [(notice_id, number, *attempt) for number, attempt in enumerate(attempts, 1)],
+                    )
+        self.set_suspended("dot", True)
+        with closing(sqlite3.connect(self.database)) as db:
+            for (name, worker), notice_id in ids.items():
+                with self.subTest(name=name, worker=worker):
+                    notice, attempts, held_notice, held_attempts = cases[name]
+                    if worker == "dot":
+                        notice, attempts = held_notice, held_attempts
+                    self.assertEqual(
+                        db.execute("SELECT state, detail FROM notifications WHERE id = ?", (notice_id,)).fetchone(),
+                        notice,
+                    )
+                    self.assertEqual(db.execute(
+                        "SELECT state, detail FROM deliveries WHERE notification = ? ORDER BY sequence", (notice_id,),
+                    ).fetchall(), attempts)
+        inspect_hub_database(self.database, key_source=self.key, clock=self.clock)
+
+    async def test_held_worker_keeps_accepting_its_owners_work(self):
+        await self.subscribe("dot")
+        await self.subscribe("other")
+        for batch in ("active", "leaving"):
+            await self.a.batch_send(batch, "dot", [TASK], channel="none")
+        await self.a.batch_send("imported", "dot", [TASK], channel="events")
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("DELETE FROM deliveries")
+            db.execute("DELETE FROM notifications WHERE channel = 'events'")
+        task = {name: self.a_queue.status(name)["tasks"][0]["task_id"] for name in ("active", "leaving")}
+        arriving = self.claimed(self.a_queue, "arriving", "other")["task_id"]
+        foreign = self.claimed(self.b_queue, "foreign", "other")["task_id"]
+        self.set_suspended("dot", True)
+        self.callback.calls.clear()
+
+        operations = {
+            "new": lambda: self.a.batch_send("new", "dot", [TASK], channel="events"),
+            "imported": lambda: self.a.batch_send("imported", "dot", [TASK], channel="events"),
+            "ring": lambda: self.a.ring_doorbell("active", "dot", "ring", channel="events"),
+            "quiet-ring": lambda: self.a.ring_doorbell("active", "dot", "quiet-ring", channel="none"),
+            "edit": lambda: self.a.add_instruction(task["active"], "edit", "Look again."),
+            "leave": lambda: self.a.reassign_task(task["leaving"], "leave", "other"),
+            "arrive": lambda: self.a.reassign_task(arriving, "arrive", "dot"),
+        }
+        replies = {name: await operation() for name, operation in operations.items()}
+        accepted = "MCP event acknowledged (HTTP 202)."
+        receipts = {
+            name: [reply["notification"]] if "notification" in reply else reply.get("notifications", [reply])
+            for name, reply in replies.items()
+        }
+        self.assertEqual(
+            {name: [(r["state"], r["detail"]) for r in items] for name, items in receipts.items()},
+            {
+                **dict.fromkeys(("new", "imported", "ring", "quiet-ring", "edit"), [("disabled", HELD_NOTICE)]),
+                "leave": [("accepted", accepted)],
+                # The held Worker gets no notice, but the Worker that lost a live claim still does.
+                "arrive": [("disabled", HELD_NOTICE), ("accepted", accepted)],
+            },
+        )
+        self.assertEqual([call[3]["data"]["kind"] for call in self.callback.calls], ["new_assignment", "revoked"])
+        # Released clients validate replies with this decoder, which this change leaves alone.
+        kinds = {"new": "submit", "imported": "submit", "edit": "instruction", "leave": "reassign", "arrive": "reassign"}
+        for name, reply in replies.items():
+            self.assertEqual(
+                _work_protocol.decode_mutation_reply(kinds.get(name, "ring"), reply, batch_id=name), reply,
+            )
+
+        status = self.a_queue.status("active")["tasks"][0]
+        self.assertEqual((status["worker"], status["state"], status["revision"]), ("dot", "queued", 2))
+        self.assertEqual(self.a_queue.status("arriving")["tasks"][0]["worker"], "dot")
+
+        async def replay_everything():
+            before, calls = self.state_snapshot(), len(self.callback.calls)
+            for name, operation in operations.items():
+                with self.subTest(replay=name):
+                    self.assertEqual(await operation(), replies[name])
+            for refused in (
+                lambda: self.a.batch_send("new", "dot", [changed_task("Different.")], channel="events"),
+                lambda: self.a.ring_doorbell("active", "dot", "ring", channel="none"),
+                lambda: self.a.add_instruction(task["active"], "edit", "Something else."),
+                lambda: self.a.reassign_task(arriving, "arrive", "other"),
+            ):
+                with self.assertRaisesRegex(ValueError, "already used"):
+                    await refused()
+            for unknown in (
+                lambda: self.a.batch_send("missing", "absent", [TASK], channel="none"),
+                lambda: self.a.reassign_task(task["active"], "missing", "absent"),
+            ):
+                with self.assertRaisesRegex(ValueError, "Unknown worker"):
+                    await unknown()
+            for task_id in (foreign, "missing"):
+                with self.assertRaisesRegex(ValueError, "Expected an active task"):
+                    await self.a.reassign_task(task_id, "steal", "dot")
+            self.assertEqual(self.state_snapshot(), before)
+            self.assertEqual(len(self.callback.calls), calls)
+
+        await replay_everything()
+        self.set_suspended("dot", False)
+        await replay_everything()
+        # Only a new request made after recovery can notify the Worker.
+        await self.subscribe("dot")
+        ring = await self.a.ring_doorbell("active", "dot", "after-recovery", channel="events")
+        self.assertEqual(ring["state"], "accepted")
+
+    async def test_suspension_stops_delivery_at_every_pause_point(self):
+        """The first hook pauses one real delivery; the hold and any recovery happen inside it."""
+        self.enterContext(patch.dict(os.environ, {PASSWORD_ENV: "fixture"}))
+        self.config = Config(database=self.database, workers={
+            "dot": {"dot_email": INBOX, "owner_email": SENDER}, "other": {},
+        }, smtp={
+            "host": "smtp.example.com", "port": 465, "implicit_tls": True,
+            "password_env_by_sender": {"owner@example.com": PASSWORD_ENV},
+        })
+        never_sent = (("disabled", HELD_NOTICE), [], 0)
+        in_flight = (("uncertain", HELD_ATTEMPT), [("uncertain", HELD_ATTEMPT)], 1)
+        rejected = ("failed", "MCP event rejected (HTTP 503).")
+        cases = (
+            ("claimed", "events", never_sent), ("prepared", "events", never_sent),
+            ("started", "events", in_flight), ("backoff", "events", (rejected, [rejected], 1)),
+            ("prepared", "smtp", never_sent), ("started", "smtp", in_flight),
+        )
+        for point, channel, (final, attempts, sends) in cases:
+            for recovered in (False, True):
+                with self.subTest(point=point, channel=channel, recovered=recovered):
+                    self.set_suspended("dot", False)
+                    await self.subscribe("dot")
+                    paused = []
+
+                    def suspend(at):
+                        if at != point or paused:
+                            return
+                        paused.append(at)
+                        self.set_suspended("dot", True)
+                        if recovered:
+                            # A fresh subscription to the same URL must not revive the old notice.
+                            self.set_suspended("dot", False)
+                            fresh = EventSubscriptions(self.store, clock=self.clock, callback=ScriptedCallback())
+                            asyncio.run(fresh.subscribe("dot", url=URL, secret=signing_secret()))
+
+                    def respond(*_):
+                        suspend("started")
+                        return (503 if point == "backoff" else 202), b""
+
+                    async def back_off(_seconds):
+                        await asyncio.to_thread(suspend, "backoff")
+
+                    class Factory(ScriptedSMTPFactory):
+                        def send_message(self, *args, **kwargs):
+                            super().send_message(*args, **kwargs)
+                            suspend("started")
+
+                    active_ids, begin = EventSubscriptions._active_ids, Delivery._begin_attempt
+
+                    def before_first_attempt(*args):
+                        suspend("claimed")
+                        return active_ids(*args)
+
+                    def before_admission(*args):
+                        suspend("prepared")
+                        return begin(*args)
+
+                    callback, factory = ScriptedCallback(delivery=respond), Factory()
+                    dispatcher = self.open_dispatcher(self.a_queue, events=EventSubscriptions(
+                        self.store, clock=self.clock, callback=callback, sleeper=back_off,
+                    ), smtp_factory=factory)
+                    batch = f"{point}-{channel}-{recovered}"
+                    with (
+                        patch.object(EventSubscriptions, "_active_ids", before_first_attempt),
+                        patch.object(Delivery, "_begin_attempt", before_admission),
+                    ):
+                        sent = await dispatcher.batch_send(batch, "dot", [TASK], channel=channel)
+                    receipt = sent["notification"]
+                    self.assertEqual(paused, [point])
+                    self.assertEqual((receipt["state"], receipt["detail"]), final)
+                    notice, = self.a_queue.status(batch)["notifications"]
+                    self.assertEqual((notice["state"], notice["detail"]), final)
+                    self.assertEqual([(a["state"], a["detail"]) for a in notice["attempts"]], attempts)
+
+                    def sent_count():
+                        return len(callback.calls) + sum(op == "send_message" for op, *_ in factory.calls)
+
+                    self.assertEqual(sent_count(), sends)
+                    self.assertEqual(await dispatcher.doorbell.deliver(receipt["id"]), receipt)
+                    self.assertEqual(sent_count(), sends)
+                    if recovered:
+                        callback.delivery = None
+                        ring = await dispatcher.ring_doorbell(batch, "dot", f"ring-{batch}", channel=channel)
+                        self.assertEqual(ring["state"], "accepted")
+                        self.assertEqual(sent_count(), sends + 1)
+        # Another Worker's delivery is untouched by all of that.
+        self.set_suspended("dot", True)
+        await self.subscribe("other")
+        other = await self.b.batch_send("other", "other", [TASK], channel="events")
+        self.assertEqual(other["notification"]["state"], "accepted")
+
+    async def test_suspension_keeps_an_accepted_sibling_and_marks_the_other_uncertain(self):
+        slow = URL + "/slow"
+        await self.subscribe()
+        await self.events.subscribe("dot", url=slow, secret=signing_secret())
+        self.callback.calls.clear()
+        accepted = threading.Event()
+        finish = Delivery._finish_attempt
+
+        def finished(*args):
+            finish(*args)
+            accepted.set()
+
+        def respond(url, *_):
+            if url == slow:
+                self.assertTrue(accepted.wait(5))
+                self.set_suspended("dot", True)
+            return 202, b""
+
+        self.callback.delivery = respond
+        with patch.object(Delivery, "_finish_attempt", finished):
+            sent = await self.a.batch_send("fan-out", "dot", [TASK], channel="events")
+        self.assertEqual(sent["notification"]["state"], "accepted")
+        notice, = self.a_queue.status("fan-out")["notifications"]
+        self.assertEqual(notice["state"], "accepted")
+        self.assertCountEqual([a["state"] for a in notice["attempts"]], ["accepted", "uncertain"])
+        self.assertEqual(len(self.callback.calls), 2)
 
     async def test_generated_ref_collision_allocates_fresh_ref_and_notice_formatting(self):
         with patch("babojubus.queue._hub_replay._new_hub_ref", side_effect=["batch-collision", "batch-collision", "batch-fresh"]):

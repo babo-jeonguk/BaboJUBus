@@ -20,6 +20,7 @@ from babojubus.maintenance._offline_migration import (
     prepare_migration,
 )
 from babojubus.storage._storage import _Store, open_hub
+from babojubus.storage._worker_access import set_suspended_in
 from babojubus.notify._subscriptions import EventSubscriptions, VERIFY_CACHE_SECONDS
 from babojubus.core.config import Config
 from babojubus.core.errors import BridgeError, PublicBridgeError
@@ -581,6 +582,73 @@ class MigrationRegressionTests(unittest.IsolatedAsyncioTestCase):
                     ["event_verifications"],
                     0,
                 )
+
+    def test_migration_refuses_work_for_a_suspended_worker(self):
+        def suspend(database, worker):
+            with _Store(str(database), mode="hub", key_source=str(self.key), clock=self.clock).transaction() as db:
+                set_suspended_in(db, worker, True, self.now)
+
+        hub_cfg, hub_db, hub_store, _nodes, (node,) = self.make_hub("held-target")
+        source_cfg, source_db, _store, queue = self.make_source("held-source")
+        queue.enqueue("b", "dot", [task()], "none")
+        owners = self.write_json("held-owners.json", {"b": node.node_id})
+        stage = self.root / "held-stage"
+
+        def migrate(**options):
+            return hub_maintenance.stage_migration(
+                hub_cfg, source_cfg, owners, stage, stopped=True, clock=self.clock, **options,
+            )
+
+        # A hold on a Worker that the source never names does not block the import and survives it.
+        suspend(hub_db, "other")
+        self.assertEqual(migrate(check_only=True)["inventory"]["suspended_workers"], ["other"])
+        prepared_db = self.root / "held-copy.sqlite3"
+        hub_maintenance._backup_sqlite(hub_db, prepared_db)
+        prepared = prepare_migration(
+            source_db=source_db, staged_db=prepared_db, config=Config.load(hub_cfg), key_path=self.key,
+            hub_id=hub_store.store_id, owners={"b": node.node_id}, completed_at={},
+            policy="block", now=self.now, clock=self.clock,
+        )
+        suspend(prepared_db, "dot")
+        with self.assertRaises(BridgeError) as caught:
+            prepared.apply()
+        self.assertEqual(caught.exception.code, "MAINTENANCE_WORKER_SUSPENDED")
+        self.assertEqual(database_counts(prepared_db, ("tasks", "batches")), {"tasks": 0, "batches": 0})
+
+        # Any one kind of source record that names the held Worker is enough.
+        named = {
+            "tasks": (), "notifications": (),
+            "event_subscriptions": (
+                "INSERT INTO event_subscriptions(id, worker, url, secret, verified_at, expires_at) "
+                "VALUES ('sub', 'other', ?, ?, ?, ?)", (URL, SECRET_BYTES, self.now, self.now + 1000),
+            ),
+            "event_verifications": (
+                "INSERT INTO event_verifications(ticket, worker, subscription_id, created_at) "
+                "VALUES ('ticket', 'other', 'sub', ?)", (self.now - VERIFY_CACHE_SECONDS,),
+            ),
+        }
+        for table, insert in named.items():
+            with closing(sqlite3.connect(str(source_db))) as db, db:
+                if insert:
+                    db.execute(*insert)
+                else:
+                    db.execute(f"UPDATE {table} SET worker = 'other'")
+            before = file_state(source_db), file_state(hub_db)
+            for check_only in (True, False):
+                with self.subTest(table=table, check_only=check_only):
+                    with self.assertRaises(BridgeError) as caught:
+                        migrate(check_only=check_only)
+                    self.assertEqual(caught.exception.code, "MAINTENANCE_WORKER_SUSPENDED")
+                    self.assertFalse(stage.exists())
+                    self.assertEqual((file_state(source_db), file_state(hub_db)), before)
+            with closing(sqlite3.connect(str(source_db))) as db, db:
+                if insert:
+                    db.execute(f"DELETE FROM {table}")
+                else:
+                    db.execute(f"UPDATE {table} SET worker = 'dot'")
+
+        report = migrate()
+        self.assertEqual(report["inventory"]["suspended_workers"], ["other"])
 
     def test_prepared_migration_preview_copy_apply_and_verify_interface(self):
         hub_cfg, _hub_db, hub_store, _nodes, (node,) = self.make_hub("direct-target")

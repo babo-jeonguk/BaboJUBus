@@ -988,6 +988,16 @@ ops lock it refuses either Phase 1 marker (`owned`, `fence`), including unsafe o
 inaccessible marker locations, and refuses an open window. Keep the root-managed hold
 drop-ins and independent Phase 1 fences in place; never clear Phase 1 markers.
 
+Check the Hub storage version before approving a predecessor. Starting a release with
+storage version 4 upgrades the database, and a release with version 3 then refuses it.
+Its `compatibility_epoch` does not show this, because both use `lease-v1`. After that
+first start, `reject` and `rollback` work only with a release that also supports storage
+version 4 and enforces [Worker suspension](operations.md#worker-access). Rehearse the
+switch, `reject` and `rollback` with both releases on a copy of the current database. If
+no such predecessor exists, do not use the managed switch for this upgrade. Plan a fenced
+upgrade that can only move forward. Never lower the version marker, drop a table or
+restore an old database to make a predecessor start.
+
 ### Steps in operator order
 
 1. **Forward switch:** Write the forward approval from the active `FROM` to `TO`. Stage,

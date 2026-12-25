@@ -179,4 +179,5 @@ class PreparedEvent:
         )
 
 
-SendEvent = Callable[[PreparedEvent], Awaitable[EventOutcome]]
+# None means the notice was closed before this attempt, so nothing was sent.
+SendEvent = Callable[[PreparedEvent], Awaitable[EventOutcome | None]]

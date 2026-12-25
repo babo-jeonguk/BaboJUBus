@@ -32,6 +32,7 @@ The Hub terminates TLS directly or trusts an explicitly configured, isolated ing
 | Approve exact release bytes, target, sequence and compatibility epoch | An independent offline custodian, separate from repository writers, CI and host service identities. |
 | Verify, install and switch a release, or roll back to an explicitly approved compatible predecessor | A trusted host administrator using the root-owned verifier and switch procedure and receipt/high-water state. Repository writers and normal Dispatcher/Worker requests cannot authorize or replace these controls. |
 | Issue an invitation, rotate a node manually or revoke a node | Hub operator with the Hub key and local operator access. |
+| Suspend or resume a Worker | Hub operator with the Hub key and local operator access. No node, Worker or network route can do this. |
 | Approve restored or migrated Hub state and reopen access | Operator after independent identity, revocation, inventory and recovery checks; restoring a backup alone grants no authority. |
 | Allow routine node credential exchange | Hub records the lease and accepts one conditional replacement; the enrolled Dispatcher may exchange its own credential while unexpired, legacy or due. No operator action is needed. |
 | Submit or read work | An enrolled node with a current credential for its own owner; Worker OAuth or assigned Worker credentials separately gate claims and results. |
@@ -49,7 +50,7 @@ Treat a compromised host or root differently from a stolen constrained identity.
 | Tunnel key or node credential | Tunnel key alone: the permitted network path, including the TLS endpoint. A copied current node credential while reachable: impersonation of that node, its permitted operations and results, and racing or performing routine renewal until expiry, revocation or exchange; there is no cryptographic distinction between two holders of one bearer. Revoke the node and tunnel promptly and inspect its generation with the operator. | Shell, filesystem, arbitrary server-side destinations, other owners or Worker OAuth. Expired, revoked or superseded credentials are denied. |
 | Running Hub service or Hub OS | Service: submitted plaintext, database and live key, operational metadata, configured delivery secrets and live TLS material; it can modify queue or Hub-local operator state and fabricate results or snapshots. OS root additionally controls proxy, SSH server and runtime or export. | Unsubmitted Dispatcher files, forwarded agents, repository write or production deployment keys, or offline recovery keys. No end-to-end encryption claim; a Worker bearer is exposed to trusted TLS termination while used. |
 | Public proxy | Worker bearer and content, discovery traffic; it can deny or alter Worker traffic and, when on the Hub host, reach the loopback listener. | Node credentials merely from legitimate Worker traffic, the Hub store key under the proxy UID or independent recovery material. The proxy, root and approved local users are in the trusted private perimeter. |
-| Worker or connected account | Assigned snapshots and results, prior content already received and current Worker authority. | Node or SSH authority or the local repository by virtue of BaboJUBus; independent connectors keep their own permissions. |
+| Worker or connected account | Assigned snapshots and results, prior content already received and current Worker authority. [Suspending the Worker](reference.md#suspend-a-worker) ends that authority on the Hub. It cannot recall content already received. | Node or SSH authority or the local repository by virtue of BaboJUBus; independent connectors keep their own permissions. |
 | Source SFTP account | Designated source ciphertext, timestamps, sizes, hashes or sequence; it may copy all retained export objects in that jail. | Live database, key or config, plaintext, writes, shell, the other environment or mirror deletion. |
 | Mirror OS or archive copy | Mirror: both ciphertext streams, fetch keys and metadata; it can discard or replace local history and pretend to be current. One archive: that stream's ciphertext, size, timing and public integrity metadata; an old unwrapped Hub snapshot leaks structural metadata. | Recovery identities or plaintext from ciphertext alone, or the other environment's archive with the first identity. Independent offline media and receipts are needed against mirror destruction or malicious replacement. |
 | Repository write or build artifact | Planting unsafe future code, workflows or guides within platform settings. It does not authorize activation on a host: managed hosts verify an independently approved signed manifest, exact render maps and host-bound receipts through root-controlled verifier, hold and switch controls. Dependency and Action pins still need review. | Automatic runtime update, approval key custody, host login, deployment secrets, root trust repair or archive access, unless the independent custodian or an authorized root administrator is also compromised. |
@@ -70,7 +71,7 @@ Treat a compromised host or root differently from a stolen constrained identity.
 
 Standalone databases and sidecars contain plaintext, including task content and claim tokens. Protect them, private workspaces and backups with owner-only access. Keep SMTP secrets on the sending host and Worker credentials on the serving host.
 
-The Hub encrypts content such as snapshots, changes, progress, results and webhook secrets. It uses keyed lookups for sensitive identifiers. Operational metadata remains visible, including node, batch, task and Worker IDs, states, revisions, times, delivery channels, counts and record sizes.
+The Hub encrypts content such as snapshots, changes, progress, results and webhook secrets. It uses keyed lookups for sensitive identifiers. Operational metadata remains visible, including node, batch, task and Worker IDs, which Workers are suspended, states, revisions, times, delivery channels, counts and record sizes.
 
 Trust the running Hub and anyone with both the database and master key. Encryption at rest cannot protect process memory, plaintext exports or old standalone copies. Keep the key and its backup separate from database backups. Losing either the key or the database prevents recovery.
 
@@ -89,5 +90,13 @@ A profile selects requested settings. Instructions define the work within the ap
 3. An instruction changes the revision. Reassignment also revokes the current claim. A worker must review the latest revision before submitting.
 4. A terminal answer releases capacity and remains immutable. The bridge checks reported evidence for consistency. Only independent runtime records can confirm the actual execution.
 5. [Hub retention](reference.md#protected-hub-storage-and-retention) can expire terminal content. Replay protection survives expiry. Historical backups follow their own retention policy.
+
+### Worker suspension
+
+A Hub operator can [suspend a Worker](reference.md#suspend-a-worker). The hold takes effect when its database transaction commits. The same transaction revokes the Worker's claims and result replays, deletes its webhook subscriptions and pending verifications, and closes its open notices. Every later Worker operation checks for the hold in its own transaction, even on a connection that authenticated earlier.
+
+A read, webhook check or send that was admitted before the commit can still finish. Suspension does not secure the Worker's account, stop its independent connectors or show that earlier answers are trustworthy. The owner keeps the tasks, their last progress and every accepted answer.
+
+Resuming only lifts the hold. The Worker needs a new claim and a new subscription, and closed notices stay closed.
 
 See [task states](reference.md#task-states-and-notification-channels) and [retries](reference.md#retries) for recovery decisions.

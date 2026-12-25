@@ -188,7 +188,7 @@ The check opens no database and makes no network requests. Service health, HTTPS
 
 Use `mode: "hub"` and an owner-only key file. Only one Hub can serve a database. `hub status` reports `configured`, `reachable`, `ready` and `origin` without opening the database. Verify public HTTPS separately.
 
-Opening a compatible encrypted Hub v2 database with its original key authenticates it and upgrades the schema to v3 while preserving the Hub ID and data. The Hub rejects plaintext and unsupported databases unchanged. A stopped standalone v2 queue requires a separate [staged import](#migrate-a-stopped-standalone-queue).
+Opening a compatible encrypted Hub v2 or v3 database with its original key authenticates it and upgrades the schema to v4 while preserving the Hub ID and data. Earlier releases refuse a v4 database, so stop every process of the earlier release and [back up](#prepare-and-back-up) first. The Hub rejects plaintext and unsupported databases unchanged. A stopped standalone v2 queue requires a separate [staged import](#migrate-a-stopped-standalone-queue).
 
 - `hub init-key` creates a random 32-byte key at `hub.key_file` for a fresh database. Use a dedicated owner-only directory. The command creates a new `0600` file exclusively and reports only creation status. Existing databases require their original key.
 - `hub start` opens the protected Hub store, reuses the existing Worker MCP/OAuth and notification wiring, and serves the versioned node identity routes (`/hub/v1/nodes/enroll`, `/hub/v1/nodes/whoami`, `/hub/v1/nodes/renew`) beside `/mcp`. Direct TLS requires certificate and key; ingress mode requires explicit `trusted_upstream` and a loopback or Unix-socket upstream. Access logging is disabled and unexpected errors return fixed messages.
@@ -205,6 +205,51 @@ babojubus --config /absolute/private/remote.json remote connect < /absolute/priv
 If enrollment loses its response or the credential cannot be saved, inspect `hub nodes` and rotate or revoke. Never replay the invitation.
 
 For offline operations follow [hub backup](#prepare-and-back-up), [hub restore](#test-restore-and-reconciliation), [hub migrate-standalone](#migrate-a-stopped-standalone-queue) or [encrypted environment backups](../skills/setup-babojubus-hub/references/recovery.md#encrypted-environment-backups).
+
+### Suspend a Worker
+
+Suspend a Worker when its account or token may be compromised. Run these commands on the Hub host, with the Hub key. The Hub can be running or stopped, and no restart is needed.
+
+```sh
+babojubus --config /absolute/private/hub.json hub workers suspend WORKER_ID
+babojubus --config /absolute/private/hub.json hub workers list
+```
+
+`list` returns a JSON array ordered by Worker ID. It includes suspended Workers that are no longer in the configuration.
+
+```json
+[{"worker_id": "personal-dot", "configured": true, "state": "suspended"}]
+```
+
+`state` is `active` or `suspended`. `active` means only that the Worker is not suspended, not that it can sign in. `suspend` and `resume` return the same three fields plus `changed`. Repeating a command succeeds with `"changed": false`.
+
+| Error | Meaning |
+| --- | --- |
+| `UNKNOWN_WORKER` | The ID is neither configured nor suspended. Nothing changed and nobody was suspended. |
+| `WORKER_NOT_CONFIGURED` | A suspended Worker is missing from the configuration. Restore its entry before resuming it. |
+| `HUB_DATABASE_MISSING` | There is no Hub database at the configured path. |
+| `HUB_SCHEMA_UPGRADE_REQUIRED` | The database has an older format. Stop the Hub, then start it with the current release. |
+| `HUB_DATABASE_INVALID` | The database is damaged, unsupported, does not match the key or has another hard link. |
+
+Suspend a Worker before removing it from the configuration. Removing the entry alone does not stop a running Hub, and it does not lift a suspension.
+
+While a Worker is suspended:
+
+| Who | What they see |
+| --- | --- |
+| The Worker | Every task tool and event method fails with `Worker access is suspended.` This includes repeating a result that was already accepted. Connecting and listing tools still work. |
+| Task owners | Submissions, reminders, instructions and reassignments that name the Worker still succeed. Work stays `queued` with its last reported progress and no lease. New notices are `disabled` with `Notification suppressed while Worker access was suspended.` |
+| Other Workers | Nothing changes. |
+
+A delivery attempt that had already started becomes `uncertain`. Its notice becomes `accepted` if another of its attempts was acknowledged, otherwise `uncertain`. Check the attempts of each notice to find every send with an unknown outcome. Accepted answers stay available to their owner. An owner can reassign held work to another Worker. The Hub never does that on its own.
+
+Before resuming, complete the [account recovery steps](../skills/setup-babojubus-hub/references/operations.md#worker-access). Then lift the suspension:
+
+```sh
+babojubus --config /absolute/private/hub.json hub workers resume WORKER_ID
+```
+
+After `resume`, the Worker claims its unfinished work again with a new token and subscribes again for MCP Events. Old claim tokens, subscriptions and notices never come back, and the Hub does not announce waiting work. Send a reminder with a new request ID if the Worker needs one.
 
 ### `remote`
 
@@ -467,11 +512,12 @@ babojubus --config /absolute/private/hub.json hub restore --from /absolute/priva
   --stage /absolute/private/restored/snap-1 --expected-hub-id HUB_ID --expected-origin https://hub.example.com --check-only
 ```
 
-`--check-only` validates and inventories without creating the stage. Without it, restore writes a new private directory containing `hub.sqlite3` and a protected receipt (`maintenance.json`), refuses existing unknown or conflicting destinations, and leaves the snapshot, backup, live database and configuration unchanged. A missing or wrong key, tampered manifest or ciphertext, changed configuration binding, corrupt image, incompatible standalone or legacy database, sidecar alias or unexpected snapshot content fails closed without replacing existing data. An identical retry validates the receipt and existing generation without appending. Changed or unknown inputs fail closed.
+`--check-only` validates and inventories without creating the stage. Without it, restore writes a new private directory containing `hub.sqlite3` and a protected receipt (`maintenance.json`), refuses existing unknown or conflicting destinations, and leaves the snapshot, backup, live database and configuration unchanged. A missing or wrong key, tampered manifest or ciphertext, changed configuration binding, corrupt image, backup from an earlier storage version, incompatible standalone or legacy database, sidecar alias or unexpected snapshot content fails closed without replacing existing data. An identical retry validates the receipt and existing generation without appending. Changed or unknown inputs fail closed.
 
 A restored Hub preserves its Hub ID, node IDs/owners/generations/invitations, ownership mappings, task work, claim verifiers and terminal replay state, changes, tombstones, subscriptions and delivery attempts as of the snapshot. Validation never prunes the original snapshot or backup. Reading a stopped Hub database can leave empty `-wal` and `-shm` files owned by the Hub user. Before reopening access, reconcile state using independent records; restoring an older snapshot follows [stale Hub backup restore](../skills/setup-babojubus-hub/references/recovery.md#stale-hub-backup-restore).
 
 - Apply credential revocations or rotations that happened after the snapshot before activating. `--revoke-node NODE_ID` applies a known revocation to the staged copy only. Review `hub nodes` and other audit records for later changes.
+- Suspend every Worker whose account or token was compromised or replaced after the snapshot, even if it is active again today. The snapshot can still hold its old claims, result tokens and subscriptions. Repeat `--suspend-worker WORKER_ID` for each one. It changes only the staged copy and also accepts an ID that is no longer configured. The report lists `suspended_workers` for the staged copy, `snapshot_suspended_workers` for the backup and `requested_suspend_workers` for this command.
 - Reconcile work accepted, instructions/reassignments, deliveries, invites and other side effects that happened after the snapshot. Staging starts no service or sender. Until reconciliation is complete, keep writers and senders stopped.
 - Review `retention_due_tasks` and notification delivery states. `--apply-retention` applies normal completion expiry to the staged copy only. Otherwise the first normal Hub open under its retention clock applies expiry. A restored backup cannot contain later writes and cannot resolve those differences.
 
@@ -490,7 +536,7 @@ babojubus --config /absolute/private/hub.json hub migrate-standalone \
   --stage /absolute/private/migrated/legacy-1 --stopped --missing-timestamp-policy block
 ```
 
-Use an existing Hub and distinct input and output paths without aliases or hardlinks. Migration stages a clone and leaves both originals unchanged. Resolve conflicting IDs, ownership or request keys before retrying. Drain live claims first. Expired claims return to the queue without a token or progress.
+Use an existing Hub and distinct input and output paths without aliases or hardlinks. Migration stages a clone and leaves both originals unchanged. Resolve conflicting IDs, ownership or request keys before retrying. Drain live claims first. Expired claims return to the queue without a token or progress. If the source names a Worker that is [suspended](#suspend-a-worker) on the Hub, migration stops with `MAINTENANCE_WORKER_SUSPENDED` and creates no stage. Do not resume the Worker only to get past this check.
 
 Check the private receipt for new Hub references and any remapped notification IDs. Migration verifies the original submission and preserves assignments, revisions, changes, retained content and delivery history. The Hub protects imported content and replaces supported terminal claim tokens with keyed verifiers.
 
@@ -551,7 +597,9 @@ Expired tasks show `expired` without a result. Unfinished tasks remain available
 | `bridge_get_task` | Read a live claim's v2 task: approved instruction, ordered updates, requested `model`/`effort`, optional informational `profile_id`, `allowed_paths`, `committed_paths`, supplied artifacts, `revision`, and lease expiry without renewing the lease. For indexed tasks, returns `indexed: true`, `artifact_index` entries with `path` and UTF-8 `bytes`, and `artifacts: {}` instead of raw content. Missing artifacts are not permission to fetch them; connected GitHub reads are limited to `committed_paths` at the same repository and pinned commit SHAs. |
 | `bridge_read_artifact` | For a live indexed claim at the reviewed `revision`, read an exact supplied `path`. `offset` and `limit` are UTF-8 byte counts; `limit` is 1–16384 bytes (16 KiB maximum) and offsets align to UTF-8 character boundaries. Without renewing the lease, returns `path`, `offset`, `next_offset` (the next byte offset, or unchanged at `eof`), `eof`, and `content`. The parent alone uses its `claim_token`; never share it with a subagent. |
 | `bridge_report_progress` | Replace progress text and renew the live claim lease by `lease_seconds`. Compare the returned `revision` against the reviewed revision. |
-| `bridge_submit_result` | Submit `completed`, `unverified`, or `blocked` for the reviewed `revision` (`body` up to 100,000 chars). Report run start, answer, sources used, conflicts or limits, and evidence verification separately in `body`. Identical `(claim_token, revision, result)` replays are idempotent. |
+| `bridge_submit_result` | Submit `completed`, `unverified`, or `blocked` for the reviewed `revision` (`body` up to 100,000 chars). Report run start, answer, sources used, conflicts or limits, and evidence verification separately in `body`. Identical `(claim_token, revision, result)` replays are idempotent until the Worker is suspended. |
+
+On a Hub, all of these tools fail while the Worker is [suspended](#suspend-a-worker).
 
 ## Task states and notification channels
 
@@ -578,6 +626,8 @@ A complete match requires the requested `model` and `effort` and a `run_referenc
 | `events` | Use active MCP Events subscriptions only. | `No active MCP Events subscription.` |
 | `none` | Suppress this notice and queue the tasks. | `Notification suppressed by channel=none.` |
 
+On a Hub, a notice for a [suspended Worker](#suspend-a-worker) is `disabled` on every channel.
+
 SMTP is configured for a worker when global `smtp`, `dot_email`, and `owner_email` are present. A missing sender mapping or a missing or empty password records one failed `smtp` attempt, with zero SMTP connections and no MCP Events failover.
 
 `bridge_add_instruction` and `bridge_reassign_task` use `auto` for each recipient, independent of the original batch channel. A reassignment can route the new assignment and a live former claimant's revocation through different transports.
@@ -595,6 +645,7 @@ The Hub can send one extra notice per batch and Worker. It neither resubmits nor
 - The initial notice was accepted. Reuse the accepting transport even if `auto` would now choose another.
 - The Worker has a terminal result and work still queued in that batch. Expired claims count as queued. No claim for that Worker in the batch is live and the Worker has fewer than six live claims overall.
 - At least five minutes have passed since the latest completion, claim, notification update, change or delivery attempt.
+- The Worker is not [suspended](#suspend-a-worker).
 - There is no earlier reminder, suppressed channel (`none`), or pending, sending or uncertain notice or attempt for this batch and Worker.
 
 The Hub rechecks before sending, including after restart. Disabling the setting or losing eligibility cancels pending reminders. A canceled or failed reminder still uses the allowance. Explicit reminders remain available and suppress later automatic reminders. Check status before requesting one.
@@ -607,7 +658,7 @@ If submission may have succeeded, check status on the original queue first. Neve
 - **Raw CLI or MCP submission** — direct `dispatch` and raw `bridge_batch_send` require no approval digest. Replay only on the same queue and interface with the original batch ID, worker, channel and identical ordered payloads. Preserve any supplied destination.
 - **Accepted work** — delivery is separate. The Hub drains pending notices, including after restart. It does not automatically resend sending, uncertain or failed attempts. Reconcile delivery before a fresh reminder. Never resubmit for a failed notice.
 - Retry a reminder or change with the same `request_id` and arguments. Instructions and reassignments share an ID namespace. If a pending recipient was removed, restore its configuration before replaying.
-- A repeated claim can reserve additional work. A repeated identical result with the same token and revision returns its receipt even after lease expiry. A different terminal result conflicts.
+- A repeated claim can reserve additional work. A repeated identical result with the same token and revision returns its receipt even after lease expiry. A different terminal result conflicts. Suspending the Worker invalidates its old tokens, so repeating a result then fails too.
 
 ## Running in the background
 

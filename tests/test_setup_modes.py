@@ -410,7 +410,10 @@ class SetupModes(unittest.TestCase):
                                             for name in ("snapshot", "stage", "saved_config")}}
 
         def run(guide, operation):
-            line, = [line for line in guide.splitlines() if line.startswith('"$cli"') and operation in line]
+            line, = [
+                line.strip() for line in guide.splitlines()
+                if line.strip().startswith('"$cli"') and operation in line
+            ]
             args = [values.get(arg, arg) for arg in shlex.split(line)]
             out = StringIO()
             with patch.object(sys, "argv", [args[0], "--json-errors", *args[1:]]), redirect_stdout(out):
@@ -457,3 +460,36 @@ class SetupModes(unittest.TestCase):
         for path in (test_config, production):
             values["$config"] = str(path)
             self.assertEqual(run(operations, "hub nodes"), before)
+
+    @unittest.skipUnless(sys.platform == "linux", "Offline publication requires renameat2")
+    def test_worker_containment_and_restore_with_later_suspension(self):
+        bundle, deploy, recovery, values, run = self.hub_fixture()
+        operations = (bundle / "references/operations.md").read_text(encoding="utf-8")
+        run(deploy, "hub init-key")
+        run(deploy, "hub nodes")
+        listed, = run(operations, "hub workers list")
+        self.assertEqual(listed["state"], "active")
+        worker = values["$worker"] = listed["worker_id"]
+        held = {**listed, "state": "suspended"}
+        backup = run(recovery, "hub backup")
+        self.assertEqual(run(operations, "hub workers suspend"), {**held, "changed": True})
+        self.assertEqual(run(operations, "hub workers list"), [held])
+
+        # The backup is older than the suspension, so the restore has to apply it again.
+        tokens = _guide_command(recovery, [
+            "babojubus", "--config", "$isolated_config", "hub", "restore",
+            "--from", "$recovered_hub/snapshot", "--stage", "$stage",
+            "--expected-hub-id", "$hub_id", "--expected-origin", "$origin",
+            "--revoke-node", "NODE_ID", "--suspend-worker", "WORKER_ID",
+        ])
+        at = tokens.index("--revoke-node")  # This Hub has no enrolled node to revoke.
+        code, out, err = _run_guide_command(tokens[:at] + tokens[at + 2:], {
+            **values, "$isolated_config": values["$config"], "$recovered_hub/snapshot": values["$snapshot"],
+            "$hub_id": backup["hub_id"], "$origin": backup["origin"], "WORKER_ID": worker,
+        })
+        self.assertEqual(code, 0, err)
+        report = json.loads(out)
+        self.assertEqual(
+            (report["snapshot_suspended_workers"], report["suspended_workers"]), ([], [worker]),
+        )
+        self.assertEqual(run(operations, "hub workers resume"), {**listed, "changed": True})

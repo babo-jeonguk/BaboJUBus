@@ -18,6 +18,8 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import httpx
+import jwt
+from cryptography.hazmat.primitives.asymmetric import rsa
 
 from mcp.server.auth.provider import AccessToken
 from mcp.server.mcpserver import MCPServer
@@ -28,8 +30,9 @@ from babojubus.hub import mcp_events
 from babojubus.hub._identity import authenticated_worker
 from babojubus.notify import _subscriptions
 from babojubus.storage._storage import STORAGE_APPLICATION_ID, _Store
+from babojubus.storage._worker_access import set_suspended_in
 from babojubus.core.config import Config
-from babojubus.core.errors import BridgeRejection
+from babojubus.core.errors import BridgeRejection, PublicBridgeError
 from babojubus.hub.mcp_events import (
     EVENT, EVENT_DEFINITION, CallbackError, EventRequests, EventSubscriptions, EventsMCPServer, PreparedEvent,
     PublicHTTPSConnection, Subscription, event_time, post_callback,
@@ -396,6 +399,184 @@ class EventSubscriptionsTests(unittest.IsolatedAsyncioTestCase):
                     release.set()
                     self.callback.verification = None
                     await asyncio.gather(*pending, return_exceptions=True)
+
+    def open_hub_events(self, name="hub.sqlite"):
+        self.store = self.hub_store(name)
+        self.events = self.open_events(self.store)
+
+    def hub_store(self, name="hub.sqlite"):
+        path = Path(self.store.database).with_name(name)
+        return _Store(str(path), mode="hub", key_source=bytes(range(32)), clock=lambda: self.now)
+
+    def set_suspended(self, suspended, worker="dot"):
+        """Change the hold from a connection the service does not share, as the operator does."""
+        with self.hub_store(Path(self.store.database).name).transaction() as db:
+            self.assertTrue(set_suspended_in(db, worker, suspended, self.now))
+
+    def grant_owners(self):
+        with closing(sqlite3.connect(self.store.database)) as db:
+            return [
+                [row[0] for row in db.execute(f"SELECT worker FROM {table} ORDER BY worker")]
+                for table in ("event_subscriptions", "event_verifications")
+            ]
+
+    async def test_suspension_removes_subscriptions_that_no_cached_check_can_restore(self):
+        self.open_hub_events()
+        await self.subscribe()
+        await self.subscribe(NEW_KEY)  # The old key stays valid for a while after a rotation.
+        await self.events.subscribe("other", url=URL, secret=signing_secret())
+        await self.subscribe(url=URL + "/lapsed", ttl_ms=1000)
+        self.now += 1
+        self.set_suspended(True)
+        self.assertEqual(self.grant_owners(), [["other"], []])
+        self.callback.calls.clear()
+
+        async def unsubscribe():
+            self.events.unsubscribe("dot", url=URL)
+
+        async def list_events():
+            self.events.require_catalog_access("dot")
+
+        for label, call in (
+            ("cached", lambda: self.subscribe(NEW_KEY)), ("new", lambda: self.subscribe(url=URL + "/new")),
+            ("unsubscribe", unsubscribe), ("list", list_events),
+        ):
+            with self.subTest(call=label):
+                with self.assertRaises(PublicBridgeError) as denied:
+                    await call()
+                self.assertEqual(denied.exception.code, "WORKER_SUSPENDED")
+        self.assertEqual(self.callback.calls, [])
+        self.assertIsNone(await self.deliver())
+        self.events.require_catalog_access("other")
+        self.assertEqual((await self.deliver(worker="other")).state, "accepted")
+
+        self.set_suspended(False)
+        self.assertIsNone(await self.deliver())
+        fresh_key = b"f" * 32
+        fresh = await self.subscribe(fresh_key)
+        await self.assert_delivery_keys(fresh.id, (fresh_key,))
+
+    async def test_suspension_fences_every_pending_verification(self):
+        loop = asyncio.get_running_loop()
+        fresh_key = b"f" * 32
+        for recovered in (False, True):
+            with self.subTest(recovered=recovered):
+                self.open_hub_events(f"hub-{recovered}.sqlite")
+                independent = self.open_events(self.hub_store(Path(self.store.database).name))
+                started = {key: asyncio.Event() for key in (KEY, NEW_KEY)}
+                release = threading.Event()
+
+                def verify(url, sub, event, payload, keys, read_challenge):
+                    loop.call_soon_threadsafe(started[keys[0]].set)
+                    if not release.wait(3):
+                        raise AssertionError("Verification was not released")
+                    return 200, json.dumps({"challenge": payload["challenge"]}).encode()
+
+                self.callback.verification = verify
+                pending = [
+                    asyncio.create_task(events.subscribe("dot", url=URL, secret=signing_secret(key)))
+                    for events, key in ((self.events, KEY), (independent, NEW_KEY))
+                ]
+                try:
+                    await asyncio.wait_for(asyncio.gather(*(event.wait() for event in started.values())), 2)
+                    self.set_suspended(True)
+                    self.assertEqual(self.grant_owners(), [[], []])
+                    self.callback.verification = None
+                    if recovered:
+                        self.set_suspended(False)
+                        fresh = await self.subscribe(fresh_key)
+                    release.set()
+                    for verification in pending:
+                        with self.assertRaisesRegex(BridgeRejection, "superseded" if recovered else "suspended"):
+                            await verification
+                    if recovered:
+                        await self.assert_delivery_keys(fresh.id, (fresh_key,))
+                    else:
+                        self.assertEqual(self.grant_owners(), [[], []])
+                finally:
+                    release.set()
+                    self.callback.verification = None
+                    await asyncio.gather(*pending, return_exceptions=True)
+
+    async def test_suspension_before_the_challenge_sends_nothing(self):
+        for recovered in (False, True):
+            with self.subTest(recovered=recovered):
+                self.open_hub_events(f"hub-{recovered}.sqlite")
+                begin = self.events._begin_verification
+
+                def begin_then_suspend(*args):
+                    self.assertIsNone(begin(*args))
+                    self.set_suspended(True)
+                    if recovered:
+                        self.set_suspended(False)
+
+                with patch.object(self.events, "_begin_verification", begin_then_suspend):
+                    with self.assertRaisesRegex(BridgeRejection, "superseded" if recovered else "suspended"):
+                        await self.subscribe()
+                self.assertEqual(self.callback.calls, [])
+                self.assertEqual(self.grant_owners(), [[], []])
+
+    async def test_held_worker_is_denied_however_it_authenticated(self):
+        self.open_hub_events()
+        resource = "https://review.example.com/mcp"
+        oauth = {
+            "issuer": "https://login.example.com", "jwks_url": "https://login.example.com/jwks",
+            "resource_url": resource,
+        }
+        private = await asyncio.to_thread(rsa.generate_private_key, public_exponent=65537, key_size=2048)
+        public = jwt.PyJWK.from_json(jwt.algorithms.RSAAlgorithm.to_jwk(private.public_key()))
+
+        def signed(subject):
+            return jwt.encode({
+                "iss": oauth["issuer"], "aud": resource, "sub": subject, "exp": 4102444800,
+                "scope": "bridge:worker",
+            }, private, algorithm="RS256")
+
+        other_token = "other-worker-token-for-events-123456"
+        identities = (
+            ("bearer", Config(database=self.store.database, workers={
+                "dot": {"token_env": "EVENT_TEST_TOKEN"}, "other": {"token_env": "EVENT_OTHER_TOKEN"},
+            }), "http://localhost:8731", (TOKEN, other_token, "unknown-worker-token-1234567890123")),
+            ("oauth", Config(database=self.store.database, workers={
+                "dot": {"oauth_subject": "subject-dot"}, "other": {"oauth_subject": "subject-other"},
+            }, oauth=oauth), "https://review.example.com",
+             (signed("subject-dot"), signed("subject-other"), signed("subject-unknown"))),
+        )
+        self.set_suspended(True)
+        self.enterContext(patch.dict(os.environ, {"EVENT_TEST_TOKEN": TOKEN, "EVENT_OTHER_TOKEN": other_token}))
+        self.enterContext(patch.object(jwt.PyJWKClient, "get_signing_key_from_jwt", return_value=public))
+        for label, config, base_url, (held, other, unknown) in identities:
+            app = worker_server(
+                Queue(self.store, 1800), config, 8731, events=self.events, oauth=label == "oauth",
+            ).streamable_http_app()
+            async with app.router.lifespan_context(app), httpx.AsyncClient(
+                transport=httpx.ASGITransport(app), base_url=base_url,
+            ) as http:
+                async def request(token, method, params):
+                    return await http.post("/mcp", headers={
+                        "Authorization": f"Bearer {token}", "Accept": "application/json",
+                    }, json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+
+                claim = ("tools/call", {"name": "bridge_claim_tasks", "arguments": {}})
+                with self.subTest(identity=label):
+                    denied = (await request(held, *claim)).json()["result"]
+                    self.assertTrue(denied["isError"])
+                    self.assertIn("Worker access is suspended.", denied["content"][0]["text"])
+                    self.assertEqual((await request(held, "events/list", {})).json()["error"], {
+                        "code": -32602, "message": "Worker access is suspended.",
+                    })
+                    # Static connection metadata stays available.
+                    self.assertIn("tools", (await request(held, "tools/list", {})).json()["result"])
+                    self.assertIn("capabilities", (await request(held, "initialize", {
+                        "protocolVersion": "2025-11-25", "capabilities": {},
+                        "clientInfo": {"name": "test", "version": "1"},
+                    })).json()["result"])
+                    allowed = (await request(other, *claim)).json()["result"]
+                    self.assertEqual(allowed["structuredContent"], {"tasks": []})
+                    self.assertEqual(
+                        (await request(other, "events/list", {})).json()["result"], {"events": [EVENT_DEFINITION]},
+                    )
+                    self.assertEqual((await request(unknown, *claim)).status_code, 401)
 
     async def test_subscription_quota_admission_rotation_and_expiry(self):
         urls = [f"{URL}/{index}" for index in range(9)]
