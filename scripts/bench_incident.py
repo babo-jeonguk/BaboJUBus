@@ -108,8 +108,7 @@ class BenchHub:
         """Fill the access history before timing starts. An older revision has none to fill."""
         if state == "empty":
             return 0
-        now = int(time.time())
-        at = now - 31 * 86400 if state == "due" else now - 60
+        at = int(time.time()) - 60
         db = sqlite3.connect(self.database)
         try:
             if not db.execute("SELECT 1 FROM sqlite_schema WHERE name = 'hub_incident_events'").fetchone():
@@ -212,15 +211,36 @@ def compare(directory: Path) -> dict:
 
     Positive percentages are slowdowns. The interval resamples whole pairs, never single calls.
     """
+    runs = {
+        path.name.removesuffix(".json"): json.loads(path.read_text(encoding="utf-8"))
+        for kind in ("ab", "aa") for side in ("before", "after")
+        for path in sorted(directory.glob(f"{kind}-*-{side}.json"))
+    }
+    failed = [name for name, run in runs.items() if run["workload_failed"]]
+    if failed:
+        raise SystemExit(f"The comparison is inconclusive. The workload failed in: {', '.join(failed)}.")
+
+    def one(what: str, values: list) -> object:
+        if any(value != values[0] for value in values):
+            raise SystemExit(f"Compared runs must share one {what}.")
+        return values[0] if values else None
+
+    one("benchmark and duration", [(run["benchmark"], run["seconds"]) for run in runs.values()])
+    one("set of metrics", [set(run["metrics"]) for run in runs.values()])
+    one("set of Python, SQLite and MCP versions", [
+        [run["environment"][name] for name in ("python", "sqlite", "mcp")] for run in runs.values()
+    ])
+    changed = {name for name in runs if name.startswith("ab-") and name.endswith("-after")}
+    older = one("earlier revision", [run["environment"]["revision"] for name, run in runs.items() if name not in changed])
+    newer = one("later revision", [runs[name]["environment"]["revision"] for name in changed])
+    if None in (older, newer) or older == newer:
+        raise SystemExit("The ab pairs must compare two known revisions.")
+
     def load(kind: str) -> list[tuple[dict, dict]]:
-        pairs = []
-        for before in sorted(directory.glob(f"{kind}-*-before.json")):
-            after = before.with_name(before.name.replace("-before", "-after"))
-            pair = tuple(json.loads(path.read_text(encoding="utf-8")) for path in (before, after))
-            if any(run["disqualified"] for run in pair):
-                raise SystemExit(f"{before.name} or its partner is disqualified; repeat the pair.")
-            pairs.append(pair)
-        return pairs
+        names = {name.rpartition("-")[0] for name in runs if name.startswith(f"{kind}-")}
+        if any(f"{name}-{side}" not in runs for name in names for side in ("before", "after")):
+            raise SystemExit("Every pair needs both of its files.")
+        return [(runs[f"{name}-before"], runs[f"{name}-after"]) for name in sorted(names)]
 
     pairs, control = load("ab"), load("aa")
     if min(len(pairs), len(control)) < 10:

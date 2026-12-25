@@ -15,6 +15,7 @@ from mcp import Client, StdioServerParameters
 # Shares of the time budget: serial CLI, one stdio session, two owners' sessions together.
 CLI_SHARE, STDIO_SHARE = 0.6, 0.2
 MANIFESTS = 40
+STALL_SECONDS = 60
 
 _MANIFESTS = """
 import json, os, sys
@@ -160,7 +161,8 @@ async def drive_stdio(hub: BenchHub, configs: list[Path], seconds: float, durati
                 calls += 1
             return calls / (time.monotonic() - started)
 
-    return sum(await asyncio.gather(*(session(config) for config in configs)))
+    async with asyncio.timeout(seconds + STALL_SECONDS):
+        return sum(await asyncio.gather(*(session(config) for config in configs)))
 
 
 def main() -> None:
@@ -188,18 +190,25 @@ def main() -> None:
             for (_config, owner), worker in zip(nodes, ("worker-w", "worker-x"))
         ], lines=200)
         configs = [config for config, _owner in nodes]
-        calls, spent = drive_cli(hub, configs[0], args.seconds * CLI_SHARE, durations)
-        throughput = {"cli": calls / spent}
+        throughput: dict[str, float] = {}
         share = args.seconds * STDIO_SHARE
-        throughput["stdio_status"] = asyncio.run(drive_stdio(hub, configs[:1], share, durations, "stdio_status"))
-        throughput["two_owner_status"] = asyncio.run(drive_stdio(hub, configs, share, durations, "two_owner_status"))
+        try:
+            calls, spent = drive_cli(hub, configs[0], args.seconds * CLI_SHARE, durations)
+            throughput["cli"] = calls / spent
+            throughput["stdio_status"] = asyncio.run(drive_stdio(hub, configs[:1], share, durations, "stdio_status"))
+            throughput["two_owner_status"] = asyncio.run(
+                drive_stdio(hub, configs, share, durations, "two_owner_status"),
+            )
+            workload_failed = not durations["cli_submit"] or len(durations["cli_submit"]) >= MANIFESTS
+        except Exception:
+            # The run is still saved, so a revision that fails calls cannot lose its worst runs.
+            workload_failed = True
         environment = hub.environment()
-    disqualified = not durations["cli_submit"] or len(durations["cli_submit"]) >= MANIFESTS
     report({
         "benchmark": "dispatch", "seconds": args.seconds, "environment": environment,
-        "disqualified": disqualified, "metrics": summarize(durations, throughput), "durations_ns": durations,
+        "workload_failed": workload_failed, "metrics": summarize(durations, throughput), "durations_ns": durations,
     }, args.out)
-    raise SystemExit(disqualified)
+    raise SystemExit(workload_failed)
 
 
 if __name__ == "__main__":

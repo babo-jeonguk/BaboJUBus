@@ -42,7 +42,6 @@ async def drive(client: Client, start: float, stop: float, run: dict) -> None:
         begun = time.perf_counter_ns()
         reply = await client.call_tool(tool, arguments)
         if reply.is_error:
-            run["failures"] += 1
             raise RuntimeError("A benchmark call failed.")
         spent[name].append(time.perf_counter_ns() - begun)
         return reply.structured_content
@@ -75,8 +74,12 @@ async def measure(hub: BenchHub, workers: int, seconds: int) -> dict:
     stop = start + seconds
 
     async def one(worker: str) -> None:
-        async with worker_client(hub, hub.tokens[worker]) as client:
-            await drive(client, start, stop, run)
+        try:
+            async with worker_client(hub, hub.tokens[worker]) as client:
+                await drive(client, start, stop, run)
+        except Exception:
+            # The run is still saved, so a revision that fails calls cannot lose its worst runs.
+            run["failures"] += 1
 
     try:
         async with asyncio.timeout(WARMUP_SECONDS + seconds + DRAIN_SECONDS):
@@ -93,8 +96,8 @@ def main() -> None:
     parser.add_argument("--workers", type=int, choices=(1, 2), default=1)
     parser.add_argument("--seconds", type=int, default=35)
     parser.add_argument(
-        "--audit", choices=("empty", "full", "due"), default="empty",
-        help="Access history before timing: none, at its row limit, or all past its age limit",
+        "--audit", choices=("empty", "full"), default="empty",
+        help="Access history before timing: none, or at its row limit",
     )
     parser.add_argument("--out", type=Path, metavar="FILE", help="Save raw durations and metrics as JSON")
     args = parser.parse_args()
@@ -109,13 +112,13 @@ def main() -> None:
         run = asyncio.run(measure(hub, args.workers, args.seconds))
         environment = hub.environment()
     durations = run.pop("durations")
-    disqualified = run["timed_out"] or run["empty_claims"] > 0 or run["failures"] > 0 or not run["cycles"]
+    workload_failed = run["timed_out"] or run["empty_claims"] > 0 or run["failures"] > 0 or not run["cycles"]
     report({
         "benchmark": f"worker-{args.workers}-{args.audit}", "seconds": args.seconds, "audit_rows": primed,
-        "environment": environment, **run, "disqualified": disqualified,
+        "environment": environment, **run, "workload_failed": workload_failed,
         "metrics": summarize(durations, {"cycles": run["cycles"] / args.seconds}), "durations_ns": durations,
     }, args.out)
-    raise SystemExit(disqualified)
+    raise SystemExit(workload_failed)
 
 
 if __name__ == "__main__":
