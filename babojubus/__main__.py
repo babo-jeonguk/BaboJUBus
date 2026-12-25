@@ -141,6 +141,15 @@ class Parser(argparse.ArgumentParser):
     # New commands set this, so a mistyped private value is not repeated on the terminal or in a log.
     fixed_error: str | None = None
 
+    def parse_args(self, args=None, namespace=None):
+        parsed, unrecognized = self.parse_known_args(args, namespace)
+        if unrecognized:
+            # argparse reports these through the main parser, whichever command they followed.
+            if parsed.command == "results" or parsed.command == "hub" and parsed.hub_command == "audit":
+                self.fixed_error = "Unrecognized arguments."
+            self.error("unrecognized arguments: " + " ".join(unrecognized))
+        return parsed
+
     def error(self, message):
         message = self.fixed_error or message
         if "--json-errors" in sys.argv[1:]:
@@ -382,11 +391,7 @@ def main():
     submit.add_argument("--work", type=Path, required=True)
     submit.add_argument("--approved-sha256", required=True)
     submit.add_argument("--dry-run", action="store_true", help="Validate the approved manifest and task payloads without dispatching")
-    args, unrecognized = parser.parse_known_args()
-    if unrecognized:
-        if args.command == "results" or args.command == "hub" and args.hub_command == "audit":
-            parser.fixed_error = "Unrecognized arguments."
-        parser.error("unrecognized arguments: " + " ".join(unrecognized))
+    args = parser.parse_args()
     try:
         if args.command in (
             "doctor", "models", "prepare", "dispatch", "status", "results", "manifest", "submit", "hub", "remote",
