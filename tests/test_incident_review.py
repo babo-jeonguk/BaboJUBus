@@ -78,6 +78,69 @@ class IncidentReviewContractTests(unittest.TestCase):
             with self.subTest(bad=bad[:40]):
                 self.assert_rejected("INVALID_INCIDENT_PAGE", review.decode_cursor, bad, 1, EPOCH, "dot", 10, 20)
 
+    def test_answers_from_a_hub_must_match_the_request_exactly(self):
+        start, until = review.format_utc(100), review.format_utc(200)
+
+        def row(at, task, generation=0, **changes):
+            return {
+                "batch_id": "b", "task_id": task, "worker": "dot", "state": "blocked",
+                "submitted_at": review.format_utc(at), "review": review.review_value(EPOCH, generation), **changes,
+            }
+
+        rows = [row(100, "b:2"), row(150, "a:1", 3), row(150, "b:1")]
+        cursor = review.encode_cursor(1, EPOCH, "dot", 100, 200, 150, "b:1")
+        good = {
+            "worker": "dot", "from_utc": start, "until_utc": until, "results": rows, "next_cursor": cursor,
+            "coverage": {"complete": False, "reasons": ["before_tracking", "result_expired"],
+                         "completed_retention_seconds": 100},
+        }
+        covered = {"complete": True, "reasons": [], "completed_retention_seconds": None}
+
+        def validate(document):
+            return review.validate_result_page(document, "dot", start, until, 3)
+
+        for document in (good, {**good, "next_cursor": None}, {**good, "coverage": covered},
+                         {**good, "results": [], "next_cursor": None}):
+            self.assertEqual(validate(document), document)
+        late = review.encode_cursor(1, EPOCH, "dot", 100, 200, 151, "b:1")
+        for name, change in {
+            "extra": {"owner": "x"}, "worker": {"worker": "other"}, "echo": {"until_utc": start},
+            "count": {"results": [*rows, row(160, "b:3")], "next_cursor": None}, "order": {"results": rows[::-1]},
+            "repeat": {"results": [rows[0], rows[0]], "next_cursor": None}, "short": {"results": rows[:2]},
+            "cursor": {"next_cursor": late}, "cursor-type": {"next_cursor": 5}, "empty": {"results": []},
+            "complete": {"coverage": {**covered, "complete": 1}},
+            "agreement": {"coverage": {**covered, "reasons": ["result_expired"]}},
+            "reason": {"coverage": {**covered, "complete": False, "reasons": ["other"]}},
+            "reason-type": {"coverage": {**covered, "complete": False, "reasons": [["result_expired"]]}},
+            "reason-order": {"coverage": {**good["coverage"], "reasons": ["result_expired", "before_tracking"]}},
+            "retention": {"coverage": {**covered, "completed_retention_seconds": 0}},
+            **{f"row-{index}": {"results": [changed], "next_cursor": None} for index, changed in enumerate((
+                row(99, "b:1"), row(200, "b:1"), row(150, ""), row(150, "b:1", worker="other"),
+                row(150, "b:1", state="expired"), row(150, "b:1", state=["blocked"]), row(150, "b:1", batch_id="b c"),
+                row(150, "b:1", result=None), row(150, "b:1", submitted_at=150), row(150, "b:1", review=None),
+                row(150, "b:1", review={"flagged": True, "generation": 0, "epoch": EPOCH}),
+                row(150, "b:1", review={"flagged": 0, "generation": 0, "epoch": EPOCH}),
+                row(150, "b:1", review={"flagged": True, "generation": True, "epoch": EPOCH}),
+            ))},
+            "epochs": {"results": [rows[0], row(150, "b:1", review=review.review_value("f" * 32, 0))],
+                       "next_cursor": None},
+        }.items():
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                validate({**good, **change})
+        with self.assertRaises(ValueError):
+            validate([])
+
+        receipt = {"task_id": "b:1", "review": review.review_value(EPOCH, 3)}
+        for expected in (2, 3):
+            self.assertEqual(review.validate_review_receipt(receipt, "b:1", True, expected, EPOCH), receipt)
+        for document, args in (
+            (receipt, ("b:2", True, 3, EPOCH)), (receipt, ("b:1", False, 3, EPOCH)),
+            (receipt, ("b:1", True, 1, EPOCH)), (receipt, ("b:1", True, 3, "f" * 32)),
+            ({**receipt, "changed": True}, ("b:1", True, 3, EPOCH)), (None, ("b:1", True, 3, EPOCH)),
+        ):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                review.validate_review_receipt(document, *args)
+
 
 if __name__ == "__main__":
     unittest.main()

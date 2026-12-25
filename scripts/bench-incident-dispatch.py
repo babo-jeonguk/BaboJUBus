@@ -39,6 +39,74 @@ _TASK = {
     "artifacts": {"main.txt": "synthetic benchmark content\n" * 200},
 }
 
+# Four owners and two Workers share the rows. The queried owner has no expired answer, so the coverage
+# check has to look at the whole window. No row holds an answer, so opening one would fail.
+_PROBE = """
+import json, sqlite3, sys, time
+from babojubus.core._incident_review import encode_cursor, format_utc
+from babojubus.queue.queue import HubQueue
+from babojubus.storage._storage import open_hub
+spec = json.loads(sys.stdin.read())
+rows, start = spec["rows"], 1_000_000
+clock = lambda: start + 10 * rows
+open_hub(spec["database"], key_source=spec["key"], clock=lambda: start, completed_retention=None)
+db = sqlite3.connect(spec["database"])
+batches = [(f"batch-{n:032x}", f"local-{n}", f"owner-{n % 4}") for n in range(rows)]
+db.executemany("INSERT INTO batches VALUES (?, 'synthetic', 0)", [(ref,) for ref, _local, _owner in batches])
+db.executemany("INSERT INTO dispatcher_batches(ref, local_id, owner) VALUES (?, ?, ?)", batches)
+db.executemany(
+    "INSERT INTO tasks(id, batch, worker, state, terminal_at) VALUES (?, ?, ?, ?, ?)",
+    [(f"{ref}:1", ref, "worker-" + "wx"[n // 4 % 2], "expired" if n % 10 == 9 else "completed", start + n)
+     for n, (ref, _local, _owner) in enumerate(batches)],
+)
+db.commit()
+epoch = db.execute("SELECT epoch FROM review_epoch").fetchone()[0]
+db.close()
+# A plain image view skips the full check that opening a Hub makes of every sealed record.
+from babojubus.storage._storage import StoreMode, _Store
+store = _Store.for_existing_image(spec["database"], mode=StoreMode.HUB, key_source=spec["key"],
+                                  completed_retention=None, clock=clock)
+statements = []
+connect = store._connect
+def traced():
+    connection = connect()
+    connection.set_trace_callback(statements.append)
+    return connection
+store._connect = traced
+queue = HubQueue(store, 1800, "owner-0", clock=clock)
+lo, hi = start, start + rows
+deep = rows - rows % 40 - 40
+cursor = encode_cursor(1, epoch, "worker-w", lo, hi, start + deep, f"batch-{deep:032x}:1")
+probes = {
+    "first_page": ("worker-w", lo, hi, None), "deep_cursor": ("worker-w", lo, hi, cursor),
+    "no_hits": ("worker-w", hi, hi + 1, None), "unknown_worker": ("worker-z", lo, hi, None),
+}
+found, plans = {}, []
+for name, (worker, begin, end, token) in probes.items():
+    durations = []
+    for _ in range(20):
+        statements.clear()
+        begun = time.perf_counter_ns()
+        page = queue.find_results(worker, format_utc(begin), format_utc(end), cursor=token)
+        durations.append(time.perf_counter_ns() - begun)
+    found[name] = {"results": len(page["results"]), "reasons": page["coverage"]["reasons"], "durations_ns": durations}
+    plans += [sql for sql in statements if "FROM tasks" in sql]
+db = sqlite3.connect(spec["database"])
+steps = sorted({row[3] for sql in plans for row in db.execute("EXPLAIN QUERY PLAN " + sql)})
+print(json.dumps({"probes": found, "plan": steps, "reads_answers": any("t.result" in sql or "t.payload" in sql for sql in plans)}))
+"""
+
+
+def probe_find(impl: Path, rows: int) -> dict:
+    """Describe the candidate's new lookup over many mixed-owner rows. There is no older operation to compare."""
+    with BenchHub(impl) as hub:
+        probe = json.loads(hub.run("-c", _PROBE, stdin=json.dumps({
+            "database": str(hub.root / "probe.sqlite3"), "key": str(hub.root / "hub.key"), "rows": rows,
+        })))
+        durations = {name: found.pop("durations_ns") for name, found in probe["probes"].items()}
+        return {"benchmark": "probe-find", "rows": rows, "environment": hub.environment(), **probe,
+                "metrics": summarize(durations, {}), "durations_ns": durations}
+
 
 def timed(durations: list[int], call):
     begun = time.perf_counter_ns()
@@ -100,7 +168,14 @@ def main() -> None:
     parser.add_argument("--impl", type=Path, required=True, metavar="ROOT", help="Checkout to measure")
     parser.add_argument("--seconds", type=int, default=35)
     parser.add_argument("--out", type=Path, metavar="FILE", help="Save raw durations and metrics as JSON")
+    parser.add_argument(
+        "--probe-find", action="store_true", help="Instead, inspect the new result lookup over 100,000 synthetic rows",
+    )
     args = parser.parse_args()
+    if args.probe_find:
+        probe = probe_find(args.impl, 100_000)
+        report(probe, args.out)
+        raise SystemExit(probe["reads_answers"] or any(step.startswith("SCAN t") for step in probe["plan"]))
     durations: dict[str, list[int]] = {
         name: [] for name in ("cli_first", "cli_submit", "cli_status", "stdio_first", "stdio_status", "two_owner_status")
     }

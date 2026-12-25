@@ -24,6 +24,7 @@ from ..core._incident_review import (
     encode_cursor,
     format_utc,
     incident_error,
+    is_epoch,
     validate_page_args,
 )
 
@@ -34,7 +35,6 @@ _AUDIT_PRUNE_LIMIT: Final = 256
 # A restored copy keeps this fence until its first authoritative service start.
 RESTORE_PENDING: Final = -1
 
-_EPOCH = re.compile(r"[0-9a-f]{32}")
 _SUBSCRIPTION_SUBJECT = re.compile(r"sub_[0-9a-f]{64}")
 
 
@@ -180,7 +180,7 @@ def validate_review_image_in(db: sqlite3.Connection, *, hub: bool) -> None:
     """Check what the current schema alone cannot express about review metadata."""
     invalid = ValueError("Review history record is invalid.")
     epochs = db.execute("SELECT epoch FROM review_epoch").fetchall()
-    if len(epochs) != 1 or not isinstance(epochs[0]["epoch"], str) or not _EPOCH.fullmatch(epochs[0]["epoch"]):
+    if len(epochs) != 1 or not is_epoch(epochs[0]["epoch"]):
         raise invalid
     # A Hub keeps the retention time of an unobserved submission; a standalone queue never had one.
     observed = "(unknown_by IS NULL OR typeof(unknown_by) = 'integer' AND unknown_by >= 0)" if hub else (

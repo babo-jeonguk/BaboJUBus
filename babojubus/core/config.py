@@ -18,10 +18,10 @@ from ._node_protocol import (
     CREDENTIAL_LIFETIME_MIN_DAYS,
 )
 from ._retention_policy import DEFAULT_COMPLETED_RETENTION, valid_completed_retention
+from ._wire_rules import IDENTIFIER
 from .errors import BridgeError, BridgeRejection, PublicBridgeError
 
 
-IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}")
 CONFIG_OVERRIDE_HINT = "Pass --config PATH or set BABOJUBUS_CONFIG."
 MAX_CONFIG_BYTES = 1024 * 1024
 

@@ -6,11 +6,13 @@ transport remain in their own modules.
 
 from __future__ import annotations
 
+import re
 from typing import Any, Final
 
 from ._encoding import bounded_utf8
 
 
+IDENTIFIER: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}")
 _ID_LIMIT = 256
 _DETAIL_LIMIT = 1024
 

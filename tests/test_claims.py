@@ -15,6 +15,7 @@ from unittest.mock import Mock, patch
 from pydantic import ValidationError
 
 from babojubus.core._encoding import encoded
+from babojubus.core._incident_review import format_utc
 from babojubus.storage._storage import REVIEW_SCHEMA_STATEMENTS, STORAGE_APPLICATION_ID, _Store
 from babojubus.core.errors import BridgeRejection
 from babojubus.prepare.prepare_inputs import TaskSpec
@@ -49,7 +50,7 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.database = str(self.root / "queue.sqlite")
         self.now = 1000
-        self.queue = Queue(_Store(self.database), 60, clock=self.clock)
+        self.queue = Queue(_Store(self.database, clock=self.clock), 60, clock=self.clock)
 
     def clock(self):
         return self.now
@@ -87,6 +88,32 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
             self.rows("SELECT state, terminal_at, unknown_by, review_generation FROM tasks"),
             [("blocked", 1010, None, 0)],
         )
+
+    def test_standalone_owner_finds_and_sets_aside_answers_across_reopen(self):
+        claims = {}
+        for at, batch in ((1100, "one"), (1101, "two")):
+            self.now = at
+            claims[batch] = self.claim_one(batch)
+            self.queue.submit("dot", claims[batch]["task_id"], claims[batch]["claim_token"], 1, BLOCKED)
+        self.now = 10**9
+        window = "dot", format_utc(1100), format_utc(1101)
+        page = self.queue.find_results(*window)
+        row, = page["results"]
+        self.assertEqual((row["batch_id"], row["task_id"], row["state"]), ("one", "one:1", "blocked"))
+        # A standalone queue never expires answers and keeps no access history.
+        self.assertEqual(page["coverage"], {"complete": True, "reasons": [], "completed_retention_seconds": None})
+        self.assertEqual(self.rows("SELECT name FROM sqlite_schema WHERE name LIKE 'hub_%'"), [])
+        epoch = row["review"]["epoch"]
+        self.queue.set_result_review("one:1", flagged=True, expected_generation=0, expected_epoch=epoch)
+        self.queue = Queue(_Store(self.database), 60, clock=self.clock)
+        self.assertEqual(
+            self.queue.find_results(*window)["results"],
+            [{**row, "review": {"flagged": True, "generation": 1, "epoch": epoch}}],
+        )
+        first = self.queue.find_results("dot", format_utc(1100), format_utc(1200), limit=1)
+        second = self.queue.find_results("dot", format_utc(1100), format_utc(1200), limit=1, cursor=first["next_cursor"])
+        self.assertEqual([item["batch_id"] for item in second["results"]], ["two"])
+        self.assertIsNone(second["next_cursor"])
 
     def test_older_standalone_queue_upgrades_once_without_inventing_times(self):
         claims = [self.claim_one(batch) for batch in ("done", "open")]
