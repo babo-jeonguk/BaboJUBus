@@ -141,9 +141,11 @@ class IncidentReviewContractTests(unittest.TestCase):
             return review.encode_cursor(1, epoch, "dot", 100, 200, ts, task)
 
         empty = {**good, "results": [], "next_cursor": None}
-        for document, requested in ((good, after(100, "b:1")), (good, after(100, "a:9")), (empty, cursor)):
+        for document, requested in ((good, after(100, "a:9")), (empty, cursor)):
             self.assertEqual(validate(document, requested), document)
-        for requested in (cursor, after(100, "b:2"), after(100, "b:3"), after(100, "b:1", "f" * 32), "%%%"):
+        for requested in (
+            cursor, after(100, "b:1"), after(100, "b:2"), after(100, "b:3"), after(100, "a:9", "f" * 32), "%%%",
+        ):
             with self.subTest(requested=requested), self.assertRaises(ValueError):
                 validate(good, requested)
 

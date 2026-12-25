@@ -283,6 +283,8 @@ def validate_result_page(
             epoch = review["epoch"]
             if cursor is not None:
                 last = decode_cursor(cursor, RESULT_CURSOR, epoch, worker, lo, hi)
+                # A submission time never changes, so the anchor cannot come back at a later one.
+                seen.add(last[1])
         if (
             not lo <= position[0] < hi or last is not None and position <= last
             or review["epoch"] != epoch or row["task_id"] in seen
