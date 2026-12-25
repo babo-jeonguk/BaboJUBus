@@ -25,6 +25,7 @@ from babojubus.notify._subscriptions import EventSubscriptions, VERIFY_CACHE_SEC
 from babojubus.core.config import Config
 from babojubus.core.errors import BridgeError, PublicBridgeError
 from babojubus.queue.queue import HubQueue, Queue
+from old_formats import rewrite_as
 from test_hub_maintenance import (
     MARK,
     NOW,
@@ -182,6 +183,8 @@ class MigrationRegressionTests(unittest.IsolatedAsyncioTestCase):
             "owners.json",
             {"shared": node_a.node_id, "gone": node_a.node_id, "kept": node_a.node_id},
         )
+        # Only an older queue lacks submission times, so only it needs the timestamp policies.
+        rewrite_as(source_db, "standalone", 2)
         source_before = file_state(source_db)
         hub_before = file_state(hub_db)
         stage = self.root / "migration-stage"
@@ -487,10 +490,11 @@ class MigrationRegressionTests(unittest.IsolatedAsyncioTestCase):
 
         for delta, expired in ((-100, True), (-99, False)):
             with self.subTest(completion_delta=delta):
-                hub_cfg, _hub_db, _hub_store, source_cfg, _source_db, queue, owners, node = ready(
+                hub_cfg, _hub_db, _hub_store, source_cfg, source_db, queue, owners, node = ready(
                     f"completion-{abs(delta)}", retention=100,
                 )
                 finish_task(queue)
+                rewrite_as(source_db, "standalone", 2)
                 completed_at = self.write_json(
                     f"completed-{abs(delta)}.json", {"b:1": self.now + delta},
                 )
@@ -514,10 +518,11 @@ class MigrationRegressionTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(task_row["result"]["body"], "Findings " + MARK + ".")
 
         # Disabled retention leaves provided timestamps alone but keeps missing-policy behavior.
-        hub_cfg, _hub_db, _hub_store, source_cfg, _source_db, queue, owners, node = ready(
+        hub_cfg, _hub_db, _hub_store, source_cfg, source_db, queue, owners, node = ready(
             "retention-off", retention=DISABLED_COMPLETED_RETENTION,
         )
         finish_task(queue)
+        rewrite_as(source_db, "standalone", 2)
         completed_at = self.write_json("completed-old.json", {"b:1": 1})
         stage = self.root / "retention-off-stage"
         report = hub_maintenance.stage_migration(
@@ -531,10 +536,11 @@ class MigrationRegressionTests(unittest.IsolatedAsyncioTestCase):
             "completed",
         )
 
-        hub_cfg, _hub_db, _hub_store, source_cfg, _source_db, queue, owners, node = ready(
+        hub_cfg, _hub_db, _hub_store, source_cfg, source_db, queue, owners, node = ready(
             "retention-off-missing", retention=DISABLED_COMPLETED_RETENTION,
         )
         finish_task(queue)
+        rewrite_as(source_db, "standalone", 2)
         blocked_stage = self.root / "retention-off-blocked"
         with self.assertRaises(BridgeError) as caught:
             hub_maintenance.stage_migration(
@@ -582,6 +588,64 @@ class MigrationRegressionTests(unittest.IsolatedAsyncioTestCase):
                     ["event_verifications"],
                     0,
                 )
+
+    def test_migration_keeps_recorded_submission_times_and_never_invents_them(self):
+        def make(label, *, version=3, unknown_by=None, flagged=False, retention=DEFAULT_COMPLETED_RETENTION):
+            hub_cfg, hub_db, _store, _nodes, (node,) = self.make_hub(f"hub-{label}", retention=retention)
+            source_cfg, source_db, _source, queue = self.make_source(f"src-{label}")
+            queue.enqueue("b", "dot", [task()], "none")
+            claim, = queue.claim("dot", 1)
+            queue.submit("dot", claim["task_id"], claim["claim_token"], 1, completed())
+            with closing(sqlite3.connect(source_db)) as db, db:
+                if unknown_by is not None:
+                    db.execute("UPDATE tasks SET terminal_at = NULL, unknown_by = ?", (unknown_by,))
+                db.execute("UPDATE tasks SET review_generation = ?", (3 if flagged else 0,))
+            if version == 2:
+                rewrite_as(source_db, "standalone", 2)
+            owners = self.write_json(f"owners-{label}.json", {"b": node.node_id})
+            stage = self.root / f"stage-{label}"
+
+            def migrate(*, completed_at=None, **options):
+                before = source_db.read_bytes(), hub_db.read_bytes()
+                if completed_at is not None:
+                    completed_at = self.write_json(f"times-{label}.json", {"b:1": completed_at})
+                try:
+                    hub_maintenance.stage_migration(
+                        hub_cfg, source_cfg, owners, stage, completed_at=completed_at, stopped=True,
+                        clock=self.clock, **options,
+                    )
+                except BridgeError as error:
+                    self.assertFalse(stage.exists())
+                    return error.code
+                finally:
+                    self.assertEqual((source_db.read_bytes(), hub_db.read_bytes()), before)
+                with closing(sqlite3.connect(stage / "hub.sqlite3")) as db:
+                    self.assertEqual(db.execute("SELECT COUNT(*) FROM hub_incident_events").fetchone()[0], 0)
+                    self.assertEqual(db.execute("SELECT lost_through FROM hub_incident_loss").fetchone()[0], self.now)
+                    return db.execute(
+                        "SELECT state, terminal_at, unknown_by, review_generation, result IS NULL FROM tasks",
+                    ).fetchone()
+            return migrate
+
+        conflict, missing = "MAINTENANCE_CONFLICT", "MAINTENANCE_MISSING_TIMESTAMP"
+        observed = make("observed", flagged=True)
+        disputed = make("disputed", retention=DISABLED_COMPLETED_RETENTION)
+        overdue = make("overdue", flagged=True, retention=100)
+        ahead = make("ahead")
+        unknown = make("unknown", unknown_by=NOW - 7, flagged=True)
+        lapsed = make("lapsed", unknown_by=NOW - 7, flagged=True)
+        older, dropped = make("older", version=2), make("dropped", version=2)
+        self.now = NOW - 1
+        self.assertEqual(ahead(), "MAINTENANCE_SOURCE_INVALID")
+        self.now = NOW + 200
+        self.assertEqual(disputed(completed_at=NOW - 1), conflict)
+        self.assertEqual(observed(completed_at=NOW), ("completed", NOW, None, 3, 0))
+        self.assertEqual(overdue(), ("expired", NOW, None, 0, 1))
+        self.assertEqual(unknown(), missing)
+        self.assertEqual(unknown(completed_at=NOW), ("completed", NOW, NOW - 7, 3, 0))
+        self.assertEqual(lapsed(missing_timestamp_policy="expire"), ("expired", self.now, NOW - 7, 0, 1))
+        self.assertEqual(older(completed_at=NOW), ("completed", NOW, self.now, 0, 0))
+        self.assertEqual(dropped(missing_timestamp_policy="expire"), ("expired", self.now, self.now, 0, 1))
 
     def test_migration_refuses_work_for_a_suspended_worker(self):
         def suspend(database, worker):

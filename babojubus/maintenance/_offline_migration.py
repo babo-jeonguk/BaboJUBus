@@ -24,7 +24,9 @@ from ..core._delivery import CHANNELS, NOTICE_KINDS, TRANSPORTS, is_stored_detai
 from ..core._encoding import encoded
 from ._image_inspection import open_sqlite_readonly
 from ._maintenance_errors import MaintenanceError, _fail
-from ..storage._storage import StoreMode, _Store
+from ..storage._incident_audit import record_history_loss_in
+from ..storage._storage import STORAGE_VERSION, StoreMode, _Store
+from ..storage._hub_storage import RESULT_STATES_SQL
 from ..storage._worker_access import suspended_ids_in
 from ..notify._subscriptions import EVENT as SUBSCRIPTION_EVENT, VERIFY_CACHE_SECONDS
 from ..core._task_outcome import ACTIVE_TASK_STATES, Instruction, RESULT_STATES, Result
@@ -82,12 +84,18 @@ def _source_notification_event_plan(
     raise _fail("MAINTENANCE_UNSUPPORTED", "A standalone notification kind is unsupported.")
 
 
-def _read_source_rows(database: Path) -> dict[str, list[sqlite3.Row]]:
+def _read_source_rows(database: Path, now: int) -> dict[str, list[sqlite3.Row]]:
     connection = open_sqlite_readonly(database, immutable=False)
     try:
+        tasks = "SELECT * FROM tasks ORDER BY rowid"
+        if connection.execute("PRAGMA user_version").fetchone()[0] != STORAGE_VERSION:
+            # An older queue never recorded a submission time, so this import is the only honest bound.
+            tasks = f"""SELECT *, NULL AS terminal_at, 0 AS review_generation,
+                               CASE WHEN state IN ({RESULT_STATES_SQL}) THEN {int(now)} END AS unknown_by
+                        FROM tasks ORDER BY rowid"""
         return {
             "batches": list(connection.execute("SELECT * FROM batches ORDER BY rowid")),
-            "tasks": list(connection.execute("SELECT * FROM tasks ORDER BY rowid")),
+            "tasks": list(connection.execute(tasks)),
             "changes": list(connection.execute("SELECT * FROM changes ORDER BY rowid")),
             "notifications": list(connection.execute("SELECT * FROM notifications ORDER BY rowid")),
             "deliveries": list(connection.execute("SELECT * FROM deliveries ORDER BY rowid")),
@@ -129,7 +137,7 @@ class _PlanBuilder:
         )
 
     def build(self) -> dict[str, Any]:
-        rows = _read_source_rows(self.source_db)
+        rows = _read_source_rows(self.source_db, self.now)
         batch_rows = rows["batches"]
         task_rows = rows["tasks"]
         change_rows = rows["changes"]
@@ -678,8 +686,10 @@ class _PlanBuilder:
             "claimed_at": claimed_at,
             "lease_until": lease_until,
             "revision": revision,
-            "terminal_at": None,
+            "terminal_at": row["terminal_at"],
             "expired_at": None,
+            "unknown_by": row["unknown_by"],
+            "review_generation": row["review_generation"],
         }
         if state == "claimed":
             if (
@@ -718,14 +728,25 @@ class _PlanBuilder:
                 task_plan["claim_verifier"] = self.target_view.accessor(None).protect_claim(
                     new_task_id, worker, claim_token,
                 )
-            # Terminal completion timestamp is applied after the map is validated.
-            task_plan["terminal_at"] = None
         return task_plan
 
     def _apply_timestamp_policy(self, task_plan: dict[str, Any]) -> None:
         if task_plan["original_state"] not in RESULT_STATES:
             return
         provided = self.completed_at.get(task_plan["old_task_id"])
+        observed = task_plan["terminal_at"]
+        if observed is not None:
+            if provided is not None and provided != observed:
+                raise _fail(
+                    "MAINTENANCE_CONFLICT",
+                    "Completion timestamp map conflicts with a submission time the standalone queue recorded.",
+                )
+            if observed > self.now:
+                raise _fail(
+                    "MAINTENANCE_SOURCE_INVALID",
+                    "A recorded submission time is in the future; synchronize the clocks and retry.",
+                )
+            provided = observed
         if provided is None:
             if self.policy == "block":
                 raise _fail(
@@ -743,6 +764,7 @@ class _PlanBuilder:
                 "lease_until": None,
                 "terminal_at": self.now,
                 "expired_at": self.now,
+                "review_generation": 0,
             })
             return
         retention = self.config.completed_retention
@@ -757,6 +779,7 @@ class _PlanBuilder:
                 "lease_until": None,
                 "terminal_at": provided,
                 "expired_at": self.now,
+                "review_generation": 0,
             })
             return
         task_plan["terminal_at"] = provided
@@ -767,7 +790,17 @@ class _BatchExpectation:
     owner: str
     old_id: str
     new_ref: str
-    task_ids: tuple[str, ...]
+    tasks: tuple["_TaskExpectation", ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _TaskExpectation:
+    new_id: str
+    state: str
+    worker: str
+    terminal_at: int | None
+    unknown_by: int | None
+    review_generation: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -815,13 +848,19 @@ class AppliedMigration:
                 ).fetchone()
                 if row is None or row["ref"] != batch.new_ref:
                     raise _fail("MAINTENANCE_IMPORT_FAILED", "Migrated ownership mapping did not verify.")
-                for task_id in batch.task_ids:
+                for task in batch.tasks:
                     task_row = connection.execute(
-                        "SELECT batch, state, payload, result FROM tasks WHERE id = ?",
-                        (task_id,),
+                        """SELECT batch, state, worker, payload, result, terminal_at, unknown_by, review_generation
+                           FROM tasks WHERE id = ?""",
+                        (task.new_id,),
                     ).fetchone()
                     if task_row is None or task_row["batch"] != batch.new_ref:
                         raise _fail("MAINTENANCE_IMPORT_FAILED", "Migrated task mapping did not verify.")
+                    if any(
+                        task_row[field] != getattr(task, field)
+                        for field in ("state", "worker", "terminal_at", "unknown_by", "review_generation")
+                    ):
+                        raise _fail("MAINTENANCE_IMPORT_FAILED", "Migrated task review record did not verify.")
                     if task_row["state"] == "expired":
                         if task_row["payload"] is not None or task_row["result"] is not None:
                             raise _fail("MAINTENANCE_IMPORT_FAILED", "Migrated expired task did not verify.")
@@ -922,7 +961,7 @@ def _apply_migration_plan(
             )
             mapping["batches"][old_id] = {"owner": owner, "ref": ref}
             inserted["batches"] += 1
-            batch_task_ids = []
+            batch_tasks = []
             for task in batch["tasks"]:
                 task_id = task["new_task_id"]
                 state = task["state"]
@@ -934,22 +973,27 @@ def _apply_migration_plan(
                 result = None if task["result"] is None else accessor.seal_task_result(task_id, task["result"])
                 connection.execute(
                     """INSERT INTO tasks(id, batch, worker, payload, state, revision, claim_token,
-                           claimed_at, lease_until, progress, result, terminal_at, expired_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                           claimed_at, lease_until, progress, result, terminal_at, expired_at,
+                           unknown_by, review_generation)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         task_id, ref, task["worker"], payload, state, task["revision"],
                         task["claim_verifier"], task["claimed_at"],
                         None if state != "claimed" else task["lease_until"],
                         progress, result, task["terminal_at"], task["expired_at"],
+                        task["unknown_by"], task["review_generation"],
                     ),
                 )
                 mapping["tasks"][task["old_task_id"]] = task_id
-                batch_task_ids.append(task_id)
+                batch_tasks.append(_TaskExpectation(
+                    task_id, state, task["worker"], task["terminal_at"], task["unknown_by"],
+                    task["review_generation"],
+                ))
                 inserted["tasks"] += 1
                 if state == "expired":
                     inserted["expired_tasks"] += 1
             batch_expectations.append(_BatchExpectation(
-                owner=owner, old_id=old_id, new_ref=ref, task_ids=tuple(batch_task_ids),
+                owner=owner, old_id=old_id, new_ref=ref, tasks=tuple(batch_tasks),
             ))
         # Changes (skip content for expired tasks; tombstone their request IDs instead).
         for change in plan["changes"]:
@@ -1036,6 +1080,9 @@ def _apply_migration_plan(
             )
             mapping["subscriptions"][subscription["old_id"]] = sub_id
             inserted["subscriptions"] += 1
+        # Grants made before this import were never recorded on this Hub.
+        if plan["tasks"] or plan["subscriptions"]:
+            record_history_loss_in(connection, now)
         connection.commit()
     except BaseException as error:
         try:

@@ -15,9 +15,11 @@ from urllib.parse import quote
 from ..core._delivery import CHANNELS, NOTICE_KINDS, TRANSPORTS, is_stored_detail
 from ..storage._hub_storage import FORMAT_VERSION, HubStorageError, RESULT_STATES_SQL
 from ..core._retention_policy import DEFAULT_COMPLETED_RETENTION
+from ..storage._incident_audit import audit_due_count_in, validate_review_image_in
 from ..storage._storage import (
     HUB_STORAGE_APPLICATION_ID,
     HUB_STORAGE_VERSION,
+    STANDALONE_V2_STORAGE_VERSION,
     STORAGE_APPLICATION_ID,
     STORAGE_VERSION,
     StoreMode,
@@ -89,6 +91,13 @@ def _validate_suspended_workers(db: sqlite3.Connection) -> list[str]:
     ):
         raise ValueError("Hub Worker suspension record is inconsistent.")
     return sorted(suspended)
+
+
+def _review_counts(db: sqlite3.Connection) -> dict[str, int]:
+    flagged, unknown = db.execute(
+        "SELECT COALESCE(SUM(review_generation % 2), 0), COUNT(unknown_by) FROM tasks",
+    ).fetchone()
+    return {"review_flagged": flagged, "submission_time_unknown": unknown}
 
 
 def _validate_hub_invariants(view: _Store, db: sqlite3.Connection) -> dict[str, Any]:
@@ -297,6 +306,11 @@ def _validate_hub_invariants(view: _Store, db: sqlite3.Connection) -> dict[str, 
         if not isinstance(row["verifier"], str) or not row["verifier"]:
             raise ValueError("Hub node invitation record is invalid.")
     suspended_workers = _validate_suspended_workers(db)
+    try:
+        for row in db.execute("SELECT DISTINCT worker FROM hub_incident_events"):
+            identifier(row["worker"])
+    except (TypeError, ValueError):
+        raise ValueError("Review history record is invalid.") from None
 
     now = int(view._clock())
     retention = view._completed_retention
@@ -373,6 +387,9 @@ def _validate_hub_invariants(view: _Store, db: sqlite3.Connection) -> dict[str, 
         "hub_node_invites": int(db.execute("SELECT COUNT(*) FROM hub_node_invites").fetchone()[0]),
         "hub_tombstones": int(db.execute("SELECT COUNT(*) FROM hub_tombstones").fetchone()[0]),
         "hub_worker_suspensions": len(suspended_workers),
+        **_review_counts(db),
+        "incident_events": int(db.execute("SELECT COUNT(*) FROM hub_incident_events").fetchone()[0]),
+        "incident_age_due": audit_due_count_in(db, now),
     }
     return {
         "hub_id": view.store_id,
@@ -430,7 +447,7 @@ def inspect_hub_database(
 def inspect_standalone_database(
     database: str | os.PathLike[str], *, immutable: bool = False, clock: Any = time.time,
 ) -> dict[str, Any]:
-    """Validate a standalone v2 SQLite image read-only and return redacted counts."""
+    """Validate a standalone SQLite image read-only and return redacted counts."""
     path = os.fspath(database)
     db = open_sqlite_readonly(path, immutable=immutable)
     try:
@@ -441,12 +458,17 @@ def inspect_standalone_database(
             raise ValueError("Incompatible queue database: a Hub database cannot be migrated as standalone.")
         if application_id not in (0, STORAGE_APPLICATION_ID):
             raise ValueError("Incompatible queue database application ID.")
-        if version != STORAGE_VERSION:
+        if version not in (STANDALONE_V2_STORAGE_VERSION, STORAGE_VERSION):
             raise ValueError(
-                "Unsupported standalone queue database version; migration requires standalone v2.",
+                "Unsupported standalone queue database version; migration requires storage version 2 or 3.",
             )
+        reviewed = version == STORAGE_VERSION
+        if reviewed and application_id == 0:
+            raise ValueError("Incompatible queue database application ID.")
         view = _Store.for_existing_image(path, mode=StoreMode.STANDALONE, clock=clock)
-        view.verify_standalone_schema(db)
+        view.verify_standalone_schema(db, version=version)
+        if reviewed:
+            validate_review_image_in(db, hub=False)
         # Report order is part of the output; keep it explicit instead of iterating a set.
         task_states = ("queued", "claimed", *get_args(TerminalOutcome), "expired")
         counts_rows = {
@@ -470,6 +492,8 @@ def inspect_standalone_database(
         counts_rows["tasks_by_state"] = tasks_by_state
         counts_rows["notifications_by_state"] = notifications_by_state
         counts_rows["deliveries_by_state"] = deliveries_by_state
+        if reviewed:
+            counts_rows.update(_review_counts(db))
         now = int(view._clock())
         active_claims = [
             {
@@ -498,7 +522,7 @@ def inspect_standalone_database(
                     "attempt_states": attempt_states,
                 })
         return {
-            "storage_version": STORAGE_VERSION,
+            "storage_version": version,
             "counts": counts_rows,
             "active_claims": active_claims,
             "uncertain_deliveries": uncertain,

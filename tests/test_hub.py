@@ -12,7 +12,7 @@ from unittest.mock import patch
 from babojubus.maintenance._image_inspection import inspect_hub_database
 from babojubus.storage._worker_access import set_suspended_in
 from babojubus.storage._storage import (
-    HUB_STORAGE_APPLICATION_ID, HUB_STORAGE_VERSION, HUB_WORKER_SUSPENSIONS_STATEMENT, STORAGE_APPLICATION_ID, _Store,
+    HUB_STORAGE_APPLICATION_ID, HUB_STORAGE_VERSION, STORAGE_APPLICATION_ID, _Store,
 )
 from babojubus.core.config import Config
 from babojubus.dispatch.dispatcher import Dispatcher
@@ -27,6 +27,7 @@ from babojubus.core._batch_admission import admit_batch
 from babojubus.core._task_outcome import Result
 from babojubus.core.task_snapshot import Task
 from babojubus.hub.server import worker_server
+from old_formats import rewrite_as
 from test_bridge import OTHER, TOKEN, sdk_http_client
 from test_doorbell import INBOX, PASSWORD_ENV, SENDER, TASK, ScriptedSMTPFactory
 from test_mcp_events import URL, ScriptedCallback, echo_challenge, signing_secret, simulated_receiver
@@ -449,12 +450,7 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
     def test_hub_v2_schema_evolves_to_current_version_and_preserves_hub_id(self):
         store_id = self.store.store_id
         self.a_queue.enqueue("kept", "dot", [TASK], "none")
-        with closing(sqlite3.connect(self.database)) as db, db:
-            for table in (
-                "hub_node_credentials", "hub_node_invites", "hub_nodes", "hub_worker_suspensions",
-            ):
-                db.execute(f"DROP TABLE {table}")
-            db.execute("PRAGMA user_version = 2")
+        rewrite_as(self.database, "hub", 2)
         migrated = _Store(self.database, mode="hub", key_source=self.key, clock=self.clock)
         self.assertEqual(migrated.store_id, store_id)
         self.assertEqual(
@@ -467,14 +463,11 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(db.execute("SELECT COUNT(*) FROM hub_nodes").fetchone()[0], 0)
             self.assertEqual(db.execute("SELECT COUNT(*) FROM hub_worker_suspensions").fetchone()[0], 0)
 
-    def make_v3_database(self, name: str) -> str:
-        """Copy the fixture Hub to the exact version 3 shape, which only lacks the newest table."""
-        path = str(self.root / name)
+    def make_old_database(self, name: str, version: int = 3) -> str:
+        """Copy the fixture Hub as an earlier release would have written it."""
+        path = self.root / name
         shutil.copy2(self.database, path)
-        with closing(sqlite3.connect(path)) as db, db:
-            db.execute("DROP TABLE hub_worker_suspensions")
-            db.execute("PRAGMA user_version = 3")
-        return path
+        return str(rewrite_as(path, "hub", version))
 
     def test_hub_v3_upgrade_preserves_sealed_work_and_node_credentials(self):
         origin = "https://hub.example.test"
@@ -487,7 +480,7 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         expected = queue.status("kept")
 
         migrated = _Store(
-            self.make_v3_database("v3.sqlite"), mode="hub", key_source=self.key, clock=self.clock,
+            self.make_old_database("v3.sqlite"), mode="hub", key_source=self.key, clock=self.clock,
         )
         self.assertEqual(migrated.store_id, self.store.store_id)
         principal = HubNodes(migrated, origin=origin, clock=self.clock).authenticate(enrolled.credential)
@@ -498,6 +491,70 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         with closing(sqlite3.connect(migrated.database)) as db:
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], HUB_STORAGE_VERSION)
 
+    def test_every_older_hub_upgrade_treats_existing_answers_as_unobserved(self):
+        claims = {batch: self.claimed(self.a_queue, batch) for batch in ("done", "open")}
+        self.worker_queue.submit("dot", claims["done"]["task_id"], claims["done"]["claim_token"], 1, COMPLETED_A)
+        expected = [self.a_queue.status(batch) for batch in claims]
+        schema = "SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY name"
+        with closing(sqlite3.connect(self.database)) as db:
+            fresh_schema = db.execute(schema).fetchall()
+            sealed = db.execute("SELECT id, payload, result, claim_token FROM tasks ORDER BY id").fetchall()
+        for version in (2, 3, 4):
+            with self.subTest(version=version):
+                path = self.make_old_database(f"v{version}.sqlite", version)
+                store = _Store(path, mode="hub", key_source=self.key, clock=lambda: 10_500)
+                first = Path(path).read_bytes()
+                _Store(path, mode="hub", key_source=self.key, clock=lambda: 10_900)
+                self.assertEqual(Path(path).read_bytes(), first)
+                with closing(sqlite3.connect(path)) as db:
+                    self.assertEqual(db.execute(schema).fetchall(), fresh_schema)
+                    self.assertEqual(
+                        db.execute("SELECT id, payload, result, claim_token FROM tasks ORDER BY id").fetchall(),
+                        sealed,
+                    )
+                    # Retention keeps the old time, which a past import may have supplied.
+                    self.assertEqual(
+                        db.execute(
+                            "SELECT state, terminal_at, unknown_by, review_generation FROM tasks ORDER BY state",
+                        ).fetchall(),
+                        [("claimed", None, None, 0), ("completed", 10_000, 10_500, 0)],
+                    )
+                    self.assertEqual(
+                        db.execute("SELECT started_at, restored_from FROM review_epoch").fetchall(), [(10_500, None)],
+                    )
+                    self.assertEqual(db.execute("SELECT lost_through FROM hub_incident_loss").fetchall(), [(None,)])
+                queue = HubQueue(store, 1800, "node-a", clock=self.clock)
+                self.assertEqual([queue.status(batch) for batch in claims], expected)
+
+    def test_current_hub_with_inconsistent_review_metadata_is_refused(self):
+        claim = self.claimed(self.a_queue, "done")
+        self.worker_queue.submit("dot", claim["task_id"], claim["claim_token"], 1, COMPLETED_A)
+        self.a_queue.enqueue("open", "dot", [TASK], "none")
+        event = "INSERT INTO hub_incident_events(at, kind, worker, subject, expires_at) VALUES "
+        for damage in (
+            "DELETE FROM review_epoch",
+            "UPDATE review_epoch SET epoch = 'Z' || substr(epoch, 2)",
+            "DELETE FROM hub_incident_loss",
+            "UPDATE tasks SET review_generation = 1 WHERE state = 'queued'",
+            "UPDATE tasks SET unknown_by = 5 WHERE state = 'queued'",
+            "UPDATE tasks SET terminal_at = 'soon' WHERE state = 'completed'",
+            "UPDATE tasks SET unknown_by = -1 WHERE state = 'completed'",
+            event + "(1, 'claim_granted', 'dot', 'batch-missing:1', NULL)",
+            event + "(1, 'subscription_removed', 'dot', 'sub-local', NULL)",
+            "UPDATE sqlite_sequence SET seq = 0",
+            "ALTER TABLE hub_incident_events ADD COLUMN note TEXT",
+        ):
+            with self.subTest(damage=damage):
+                path = str(self.root / "damaged.sqlite")
+                shutil.copy2(self.database, path)
+                with closing(sqlite3.connect(path)) as db, db:
+                    db.execute(event + "(1, 'worker_suspended', 'dot', NULL, NULL)")
+                    db.execute(damage)
+                before = Path(path).read_bytes()
+                with self.assertRaises(ValueError):
+                    _Store(path, mode="hub", key_source=self.key, clock=self.clock)
+                self.assertEqual(Path(path).read_bytes(), before)
+
     def test_refused_hub_upgrade_leaves_the_older_database_unchanged(self):
         self.a_queue.enqueue("kept", "dot", [TASK], "none")
 
@@ -507,24 +564,16 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         def relabel_current(db):
             db.execute("CREATE TABLE hub_worker_suspensions (worker TEXT NOT NULL PRIMARY KEY)")
 
-        def drop_application_id(version):
-            def damage(db):
-                if version == 2:
-                    for table in ("hub_node_credentials", "hub_node_invites", "hub_nodes"):
-                        db.execute(f"DROP TABLE {table}")
-                elif version == 4:
-                    db.execute(HUB_WORKER_SUSPENSIONS_STATEMENT)
-                db.execute(f"PRAGMA user_version = {version}")
-                db.execute("PRAGMA application_id = 0")
-            return damage
+        def drop_application_id(db):
+            db.execute("PRAGMA application_id = 0")
 
         cases = {
-            **{f"no-id-v{version}": (drop_application_id(version), self.key, None) for version in (2, 3, 4)},
+            **{f"no-id-v{version}": (drop_application_id, self.key, None) for version in (2, 3, 4)},
             "corrupt": (corrupt_payload, self.key, None),
             "relabelled": (relabel_current, self.key, None),
-            "future": (lambda db: db.execute("PRAGMA user_version = 5"), self.key, None),
+            "future": (lambda db: db.execute(f"PRAGMA user_version = {HUB_STORAGE_VERSION + 1}"), self.key, None),
             "wrong-key": (lambda db: None, bytes(32), None),
-            # The new table is created before this check fails, so nothing may be committed.
+            # New tables and columns exist before this check fails, so nothing may be committed.
             "wrong-ddl": (
                 lambda db: None, self.key,
                 "CREATE TABLE IF NOT EXISTS hub_worker_suspensions (worker TEXT PRIMARY KEY)",
@@ -532,7 +581,8 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         }
         for label, (damage, key, statement) in cases.items():
             with self.subTest(label=label):
-                path = self.make_v3_database(f"{label}.sqlite")
+                version = int(label[-1]) if label.startswith("no-id-v") else 3
+                path = self.make_old_database(f"{label}.sqlite", version)
                 with closing(sqlite3.connect(path)) as db, db:
                     damage(db)
                 before = Path(path).read_bytes()

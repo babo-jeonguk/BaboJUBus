@@ -213,7 +213,7 @@ def main():
         help="Apply normal completion retention expiry to the staged copy only",
     )
     hub_migrate = hub_commands.add_parser(
-        "migrate-standalone", help="Stage stopped standalone v2 work into a clone of an authenticated Hub",
+        "migrate-standalone", help="Stage stopped standalone work into a clone of an authenticated Hub",
     )
     hub_migrate.add_argument("--source-config", type=Path, required=True, metavar="OLD")
     hub_migrate.add_argument("--owners", required=True, metavar="MAP", help="JSON file mapping every legacy batch to an active node ID")

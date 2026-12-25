@@ -22,6 +22,7 @@ from .dispatch._dispatch_target import bind_dispatch_target, require_standalone
 from .dispatch._dispatcher_contract import DispatcherOperations
 from .hub._hub_nodes import HubNodes
 from .hub._hub_operator import require_hub_operator
+from .storage._incident_audit import resume_review_lineage_in
 from .storage._storage import _Store, open_hub
 from .notify._subscriptions import EventSubscriptions
 from .core.config import Config
@@ -166,6 +167,8 @@ def start_hub(config: Config, *, clock=time.time) -> None:
     require_hub_operator(config)
     with hub_instance.own(config) as lease:
         parts = hub_parts(config, clock=clock)
+        with parts.store.transaction() as db:
+            resume_review_lineage_in(db, int(clock()))
         app = build_hub_app(config, parts=parts, clock=clock)
         kwargs: dict[str, Any] = {
             "access_log": False, "log_level": "warning",

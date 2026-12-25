@@ -6,6 +6,7 @@ import stat
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,7 @@ from ._hub_storage import (
     prune_completed_in as _prune_completed_in,
     validate_retention,
 )
+from ._incident_audit import start_review_epoch_in, validate_review_image_in
 from ..core._retention_policy import DEFAULT_COMPLETED_RETENTION
 from ..core.errors import BridgeError
 
@@ -33,9 +35,10 @@ class StoreMode(str, Enum):
     HUB = "hub"
 
 
-STORAGE_VERSION = 2
-# "BJB2" application sentinel written to fresh v2 databases. SQLite's default zero
-# (untagged) is accepted for fresh initialization and exact-schema v2 compatibility;
+STANDALONE_V2_STORAGE_VERSION = 2
+STORAGE_VERSION = 3
+# "BJB2" application sentinel written to standalone databases. SQLite's default zero
+# (untagged) is accepted for fresh initialization and for upgrading an exact v2 schema;
 # any other foreign application_id is refused before writes.
 STORAGE_APPLICATION_ID = 0x424A4232
 # "BJBH" application sentinel for the explicit Hub format. Hub keeps the v2
@@ -43,10 +46,11 @@ STORAGE_APPLICATION_ID = 0x424A4232
 # never opened implicitly by standalone code or vice versa.
 HUB_V2_STORAGE_VERSION = 2
 HUB_V3_STORAGE_VERSION = 3
-HUB_STORAGE_VERSION = 4
+HUB_V4_STORAGE_VERSION = 4
+HUB_STORAGE_VERSION = 5
 HUB_STORAGE_APPLICATION_ID = 0x424A4248
 
-SCHEMA_STATEMENTS = (
+V2_SCHEMA_STATEMENTS = (
     """CREATE TABLE IF NOT EXISTS batches (
     id TEXT PRIMARY KEY, submission_hash TEXT NOT NULL, created_at INTEGER NOT NULL
 )""",
@@ -84,7 +88,6 @@ SCHEMA_STATEMENTS = (
     "CREATE INDEX IF NOT EXISTS event_verifications_owner ON event_verifications(worker, subscription_id)",
     "CREATE INDEX IF NOT EXISTS event_verifications_age ON event_verifications(created_at)",
 )
-SCHEMA = ";\n".join(SCHEMA_STATEMENTS) + ";\n"
 
 HUB_V2_SCHEMA_STATEMENTS = (
     """CREATE TABLE IF NOT EXISTS batches (
@@ -156,16 +159,58 @@ HUB_V3_SCHEMA_STATEMENTS = HUB_V2_SCHEMA_STATEMENTS + HUB_NODE_SCHEMA_STATEMENTS
 HUB_WORKER_SUSPENSIONS_STATEMENT = """CREATE TABLE IF NOT EXISTS hub_worker_suspensions (
     worker TEXT NOT NULL PRIMARY KEY
 )"""
-HUB_SCHEMA_STATEMENTS = HUB_V3_SCHEMA_STATEMENTS + (HUB_WORKER_SUSPENSIONS_STATEMENT,)
-HUB_SCHEMA = ";\n".join(HUB_SCHEMA_STATEMENTS) + ";\n"
-HUB_DISPATCHER_BATCHES_STATEMENT = HUB_V2_SCHEMA_STATEMENTS[-3]
-EXPECTED_TABLES = frozenset((
+HUB_V4_SCHEMA_STATEMENTS = HUB_V3_SCHEMA_STATEMENTS + (HUB_WORKER_SUSPENSIONS_STATEMENT,)
+# Review metadata. Fresh and upgraded databases both alter the same older tasks table.
+TASK_REVIEW_COLUMNS = (
+    "unknown_by INTEGER",
+    """review_generation INTEGER NOT NULL DEFAULT 0
+      CHECK(typeof(review_generation)='integer' AND review_generation BETWEEN 0 AND 9007199254740991)""",
+)
+TASK_ADDED_COLUMNS = ("terminal_at INTEGER", *TASK_REVIEW_COLUMNS)
+REVIEW_SCHEMA_STATEMENTS = (
+    "CREATE INDEX IF NOT EXISTS incident_result_time ON tasks(worker,terminal_at,id)",
+    "CREATE INDEX IF NOT EXISTS incident_unknown ON tasks(worker,unknown_by)",
+    """CREATE TABLE IF NOT EXISTS review_epoch (
+      singleton TEXT NOT NULL PRIMARY KEY CHECK(singleton='1'),
+      epoch TEXT NOT NULL CHECK(length(epoch)=32),
+      started_at INTEGER NOT NULL CHECK(typeof(started_at)='integer' AND started_at>=0),
+      restored_from INTEGER CHECK(restored_from IS NULL OR
+        (typeof(restored_from)='integer' AND restored_from>=-1))
+    )""",
+)
+HUB_REVIEW_SCHEMA_STATEMENTS = REVIEW_SCHEMA_STATEMENTS + (
+    """CREATE TABLE IF NOT EXISTS hub_incident_events (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT,
+      at INTEGER NOT NULL CHECK(typeof(at)='integer' AND at>=0),
+      kind TEXT NOT NULL CHECK(kind IN ('claim_granted','subscription_added',
+        'subscription_renewed','subscription_rotated','subscription_removed',
+        'worker_suspended','worker_resumed')),
+      worker TEXT NOT NULL,
+      subject TEXT,
+      expires_at INTEGER,
+      CHECK ((kind IN ('worker_suspended','worker_resumed') AND subject IS NULL)
+          OR (kind NOT IN ('worker_suspended','worker_resumed') AND subject IS NOT NULL)),
+      CHECK ((kind IN ('subscription_added','subscription_renewed','subscription_rotated')
+                AND typeof(expires_at)='integer' AND expires_at>at)
+          OR (kind NOT IN ('subscription_added','subscription_renewed','subscription_rotated')
+                AND expires_at IS NULL))
+    )""",
+    "CREATE INDEX IF NOT EXISTS incident_event_time ON hub_incident_events(at,seq)",
+    """CREATE TABLE IF NOT EXISTS hub_incident_loss (
+      singleton TEXT NOT NULL PRIMARY KEY CHECK(singleton='1'),
+      lost_through INTEGER CHECK(lost_through IS NULL OR
+        (typeof(lost_through)='integer' AND lost_through>=0))
+    )""",
+)
+# INTEGER PRIMARY KEY names the rowid, so SQLite creates no index for it.
+ROWID_KEY_TABLES = frozenset({"hub_incident_events"})
+V2_EXPECTED_TABLES = frozenset((
     "batches", "tasks", "changes", "notifications", "deliveries",
     "event_subscriptions", "event_verifications",
 ))
 
 # Exact metadata reported by PRAGMA table_info: (name, type, notnull, default, pk).
-EXPECTED_COLUMNS = {
+V2_EXPECTED_COLUMNS = {
     "batches": (
         ("id", "TEXT", 0, None, 1),
         ("submission_hash", "TEXT", 1, None, 0),
@@ -230,7 +275,7 @@ EXPECTED_COLUMNS = {
     ),
 }
 HUB_V2_EXPECTED_COLUMNS = {
-    **EXPECTED_COLUMNS,
+    **V2_EXPECTED_COLUMNS,
     "tasks": (
         ("id", "TEXT", 0, None, 1),
         ("batch", "TEXT", 1, None, 0),
@@ -273,7 +318,7 @@ HUB_V2_EXPECTED_COLUMNS = {
         ("expired_at", "INTEGER", 1, None, 0),
     ),
 }
-HUB_V2_EXPECTED_TABLES = EXPECTED_TABLES | {
+HUB_V2_EXPECTED_TABLES = V2_EXPECTED_TABLES | {
     "dispatcher_batches", "hub_format", "hub_tombstones",
 }
 HUB_V3_EXPECTED_COLUMNS = {
@@ -296,20 +341,20 @@ HUB_V3_EXPECTED_COLUMNS = {
 HUB_V3_EXPECTED_TABLES = HUB_V2_EXPECTED_TABLES | {
     "hub_nodes", "hub_node_credentials", "hub_node_invites",
 }
-HUB_EXPECTED_COLUMNS = {
+HUB_V4_EXPECTED_COLUMNS = {
     **HUB_V3_EXPECTED_COLUMNS,
     "hub_worker_suspensions": (("worker", "TEXT", 1, None, 1),),
 }
-HUB_EXPECTED_TABLES = HUB_V3_EXPECTED_TABLES | {"hub_worker_suspensions"}
+HUB_V4_EXPECTED_TABLES = HUB_V3_EXPECTED_TABLES | {"hub_worker_suspensions"}
 
 # Non-primary unique constraint/index signatures.
-EXPECTED_UNIQUE = {
+V2_EXPECTED_UNIQUE = {
     "notifications": frozenset({("event", "worker")}),
 }
-for _table in EXPECTED_TABLES:
-    EXPECTED_UNIQUE.setdefault(_table, frozenset())
+for _table in V2_EXPECTED_TABLES:
+    V2_EXPECTED_UNIQUE.setdefault(_table, frozenset())
 HUB_V2_EXPECTED_UNIQUE = {
-    **{table: EXPECTED_UNIQUE.get(table, frozenset()) for table in HUB_V2_EXPECTED_TABLES},
+    **{table: V2_EXPECTED_UNIQUE.get(table, frozenset()) for table in HUB_V2_EXPECTED_TABLES},
     "dispatcher_batches": frozenset({("ref",)}),
 }
 HUB_V3_EXPECTED_UNIQUE = {
@@ -318,24 +363,24 @@ HUB_V3_EXPECTED_UNIQUE = {
     "hub_node_credentials": frozenset({("verifier",)}),
     "hub_node_invites": frozenset(),
 }
-HUB_EXPECTED_UNIQUE = {**HUB_V3_EXPECTED_UNIQUE, "hub_worker_suspensions": frozenset()}
+HUB_V4_EXPECTED_UNIQUE = {**HUB_V3_EXPECTED_UNIQUE, "hub_worker_suspensions": frozenset()}
 
 # Explicit named indexes: name -> (table, ordered columns).
-EXPECTED_INDEXES = {
+V2_EXPECTED_INDEXES = {
     "worker_queue": ("tasks", ("worker", "state", "batch")),
     "event_subscriptions_worker": ("event_subscriptions", ("worker", "expires_at")),
     "event_verifications_owner": ("event_verifications", ("worker", "subscription_id")),
     "event_verifications_age": ("event_verifications", ("created_at",)),
 }
 HUB_V2_EXPECTED_INDEXES = {
-    **EXPECTED_INDEXES,
+    **V2_EXPECTED_INDEXES,
     "tasks_terminal": ("tasks", ("state", "terminal_at")),
 }
 HUB_V3_EXPECTED_INDEXES = HUB_V2_EXPECTED_INDEXES
-HUB_EXPECTED_INDEXES = HUB_V3_EXPECTED_INDEXES
+HUB_V4_EXPECTED_INDEXES = HUB_V3_EXPECTED_INDEXES
 
 # Foreign keys: table -> frozenset((from, table, to, on_update, on_delete, match)).
-EXPECTED_FOREIGN_KEYS = {
+V2_EXPECTED_FOREIGN_KEYS = {
     "batches": frozenset(),
     "changes": frozenset({("task", "tasks", "id", "NO ACTION", "NO ACTION", "NONE")}),
     "deliveries": frozenset({("notification", "notifications", "id", "NO ACTION", "NO ACTION", "NONE")}),
@@ -348,7 +393,7 @@ EXPECTED_FOREIGN_KEYS = {
     "tasks": frozenset({("batch", "batches", "id", "NO ACTION", "NO ACTION", "NONE")}),
 }
 HUB_V2_EXPECTED_FOREIGN_KEYS = {
-    **EXPECTED_FOREIGN_KEYS,
+    **V2_EXPECTED_FOREIGN_KEYS,
     "dispatcher_batches": frozenset({("ref", "batches", "id", "NO ACTION", "NO ACTION", "NONE")}),
     "hub_format": frozenset(),
     "hub_tombstones": frozenset(),
@@ -361,14 +406,14 @@ HUB_V3_EXPECTED_FOREIGN_KEYS = {
     }),
     "hub_node_invites": frozenset(),
 }
-HUB_EXPECTED_FOREIGN_KEYS = {**HUB_V3_EXPECTED_FOREIGN_KEYS, "hub_worker_suspensions": frozenset()}
+HUB_V4_EXPECTED_FOREIGN_KEYS = {**HUB_V3_EXPECTED_FOREIGN_KEYS, "hub_worker_suspensions": frozenset()}
 
 
 def _normalize_sql(sql: str) -> str:
     return " ".join(sql.split())
 
 
-def _expected_schema_sql(statements=SCHEMA_STATEMENTS) -> dict[tuple[str, str], str]:
+def _expected_schema_sql(statements: tuple[str, ...]) -> dict[tuple[str, str], str]:
     expected: dict[tuple[str, str], str] = {}
     for statement in statements:
         tokens = statement.split()
@@ -379,10 +424,103 @@ def _expected_schema_sql(statements=SCHEMA_STATEMENTS) -> dict[tuple[str, str], 
     return expected
 
 
-EXPECTED_SCHEMA_SQL = _expected_schema_sql()
-HUB_V2_EXPECTED_SCHEMA_SQL = _expected_schema_sql(HUB_V2_SCHEMA_STATEMENTS)
-HUB_V3_EXPECTED_SCHEMA_SQL = _expected_schema_sql(HUB_V3_SCHEMA_STATEMENTS)
-HUB_EXPECTED_SCHEMA_SQL = _expected_schema_sql(HUB_SCHEMA_STATEMENTS)
+def _with_added_columns(expected: dict[tuple[str, str], str], added: tuple[str, ...]) -> dict[tuple[str, str], str]:
+    """Splice columns into the tasks table the way SQLite's ALTER TABLE rewrites its stored text."""
+    tasks = expected["table", "tasks"]
+    return {**expected, ("table", "tasks"): _normalize_sql(f"{tasks[:-1]}, {', '.join(added)})")}
+
+
+@dataclass(frozen=True)
+class _Schema:
+    """Exact objects, column metadata, constraints and stored SQL of one database format."""
+
+    label: str
+    tables: frozenset[str]
+    columns: dict[str, tuple]
+    unique: dict[str, frozenset]
+    indexes: dict[str, tuple[str, tuple[str, ...]]]
+    foreign_keys: dict[str, frozenset]
+    sql: dict[tuple[str, str], str]
+
+    def reviewed(
+        self, added_columns: tuple[str, ...], statements: tuple[str, ...], tables: dict[str, tuple],
+        indexes: dict[str, tuple[str, tuple[str, ...]]],
+    ) -> "_Schema":
+        """Extend an older format with review metadata; none of its tables add constraints or references."""
+        metadata = {
+            "terminal_at INTEGER": ("terminal_at", "INTEGER", 0, None, 0),
+            TASK_REVIEW_COLUMNS[0]: ("unknown_by", "INTEGER", 0, None, 0),
+            TASK_REVIEW_COLUMNS[1]: ("review_generation", "INTEGER", 1, "0", 0),
+        }
+        return _Schema(
+            label=self.label,
+            tables=self.tables | set(tables),
+            columns={
+                **self.columns, **tables,
+                "tasks": (*self.columns["tasks"], *(metadata[column] for column in added_columns)),
+            },
+            unique={**self.unique, **dict.fromkeys(tables, frozenset())},
+            indexes={**self.indexes, **indexes},
+            foreign_keys={**self.foreign_keys, **dict.fromkeys(tables, frozenset())},
+            sql={**_with_added_columns(self.sql, added_columns), **_expected_schema_sql(statements)},
+        )
+
+
+_REVIEW_TABLES = {
+    "review_epoch": (
+        ("singleton", "TEXT", 1, None, 1),
+        ("epoch", "TEXT", 1, None, 0),
+        ("started_at", "INTEGER", 1, None, 0),
+        ("restored_from", "INTEGER", 0, None, 0),
+    ),
+}
+_HUB_REVIEW_TABLES = {
+    **_REVIEW_TABLES,
+    "hub_incident_events": (
+        ("seq", "INTEGER", 0, None, 1),
+        ("at", "INTEGER", 1, None, 0),
+        ("kind", "TEXT", 1, None, 0),
+        ("worker", "TEXT", 1, None, 0),
+        ("subject", "TEXT", 0, None, 0),
+        ("expires_at", "INTEGER", 0, None, 0),
+    ),
+    "hub_incident_loss": (
+        ("singleton", "TEXT", 1, None, 1),
+        ("lost_through", "INTEGER", 0, None, 0),
+    ),
+}
+_REVIEW_INDEXES = {
+    "incident_result_time": ("tasks", ("worker", "terminal_at", "id")),
+    "incident_unknown": ("tasks", ("worker", "unknown_by")),
+}
+_HUB_REVIEW_INDEXES = {**_REVIEW_INDEXES, "incident_event_time": ("hub_incident_events", ("at", "seq"))}
+
+_V2_SCHEMA = _Schema(
+    "v2 queue", V2_EXPECTED_TABLES, V2_EXPECTED_COLUMNS, V2_EXPECTED_UNIQUE, V2_EXPECTED_INDEXES,
+    V2_EXPECTED_FOREIGN_KEYS, _expected_schema_sql(V2_SCHEMA_STATEMENTS),
+)
+_HUB_V4_SCHEMA = _Schema(
+    "Hub queue", HUB_V4_EXPECTED_TABLES, HUB_V4_EXPECTED_COLUMNS, HUB_V4_EXPECTED_UNIQUE,
+    HUB_V4_EXPECTED_INDEXES, HUB_V4_EXPECTED_FOREIGN_KEYS, _expected_schema_sql(HUB_V4_SCHEMA_STATEMENTS),
+)
+_SCHEMAS = {
+    (StoreMode.STANDALONE, STANDALONE_V2_STORAGE_VERSION): _V2_SCHEMA,
+    (StoreMode.STANDALONE, STORAGE_VERSION): _V2_SCHEMA.reviewed(
+        TASK_ADDED_COLUMNS, REVIEW_SCHEMA_STATEMENTS, _REVIEW_TABLES, _REVIEW_INDEXES,
+    ),
+    (StoreMode.HUB, HUB_V2_STORAGE_VERSION): _Schema(
+        "Hub queue", HUB_V2_EXPECTED_TABLES, HUB_V2_EXPECTED_COLUMNS, HUB_V2_EXPECTED_UNIQUE,
+        HUB_V2_EXPECTED_INDEXES, HUB_V2_EXPECTED_FOREIGN_KEYS, _expected_schema_sql(HUB_V2_SCHEMA_STATEMENTS),
+    ),
+    (StoreMode.HUB, HUB_V3_STORAGE_VERSION): _Schema(
+        "Hub queue", HUB_V3_EXPECTED_TABLES, HUB_V3_EXPECTED_COLUMNS, HUB_V3_EXPECTED_UNIQUE,
+        HUB_V3_EXPECTED_INDEXES, HUB_V3_EXPECTED_FOREIGN_KEYS, _expected_schema_sql(HUB_V3_SCHEMA_STATEMENTS),
+    ),
+    (StoreMode.HUB, HUB_V4_STORAGE_VERSION): _HUB_V4_SCHEMA,
+    (StoreMode.HUB, HUB_STORAGE_VERSION): _HUB_V4_SCHEMA.reviewed(
+        TASK_REVIEW_COLUMNS, HUB_REVIEW_SCHEMA_STATEMENTS, _HUB_REVIEW_TABLES, _HUB_REVIEW_INDEXES,
+    ),
+}
 
 
 def _normalize_default(value):
@@ -398,6 +536,25 @@ def _is_internal_schema_name(name: str) -> bool:
     return name.startswith("sqlite_")
 
 
+def _upgrade_review_schema_in(db: sqlite3.Connection, *, hub: bool, now: int, legacy: bool) -> None:
+    """Add review metadata to an older set of tables in the caller's transaction.
+
+    Older terminal records carry no trustworthy submission time, including the times an operator may
+    have supplied when importing them. Their bound is this second, which is late but never wrong.
+    """
+    for column in TASK_REVIEW_COLUMNS if hub else TASK_ADDED_COLUMNS:
+        db.execute(f"ALTER TABLE tasks ADD COLUMN {column}")
+    for statement in HUB_REVIEW_SCHEMA_STATEMENTS if hub else REVIEW_SCHEMA_STATEMENTS:
+        db.execute(statement)
+    start_review_epoch_in(db, now)
+    if hub:
+        db.execute("INSERT INTO hub_incident_loss(singleton, lost_through) VALUES ('1', NULL)")
+    if legacy:
+        db.execute(
+            """UPDATE tasks SET unknown_by = ?
+               WHERE state IN ('completed', 'blocked', 'unverified', 'expired')""",
+            (now,),
+        )
 
 
 class _Store:
@@ -545,27 +702,17 @@ class _Store:
             for row in db.execute("SELECT type, name, tbl_name FROM sqlite_schema ORDER BY type, name")
         ]
 
-    def _validate_schema(
-        self,
-        db: sqlite3.Connection,
-        objects: list[tuple[str, str, str]],
-        *,
-        label: str,
-        expected_tables: frozenset[str],
-        expected_columns: dict[str, tuple],
-        expected_unique: dict[str, frozenset],
-        expected_indexes: dict[str, tuple[str, tuple[str, ...]]],
-        expected_foreign_keys: dict[str, frozenset],
-        expected_schema_sql: dict[tuple[str, str], str],
-    ) -> None:
+    def _validate_schema(self, db: sqlite3.Connection, *, version: int) -> None:
+        schema = _SCHEMAS[self._mode, version]
+        label = schema.label
         expected_objects = {
-            ("table", table, table) for table in expected_tables
+            ("table", table, table) for table in schema.tables
         } | {
-            ("index", name, table) for name, (table, _columns) in expected_indexes.items()
+            ("index", name, table) for name, (table, _columns) in schema.indexes.items()
         }
         actual_objects = {
             (kind, name, table)
-            for kind, name, table in objects
+            for kind, name, table in self._schema_objects(db)
             if not _is_internal_schema_name(name)
         }
         if actual_objects != expected_objects:
@@ -573,7 +720,7 @@ class _Store:
                 f"Unrecognized {label} database schema; refusing to use the existing database. "
                 f"Start {label} on a fresh database path.",
             )
-        for table in sorted(expected_tables):
+        for table in sorted(schema.tables):
             table_rows = list(db.execute(f'PRAGMA table_xinfo("{table}")'))
             if any(int(row["hidden"]) != 0 for row in table_rows):
                 raise ValueError(
@@ -590,7 +737,7 @@ class _Store:
                 )
                 for row in table_rows
             )
-            if columns != expected_columns[table]:
+            if columns != schema.columns[table]:
                 raise ValueError(
                     f"Unrecognized {label} database schema for table {table}; refusing to use the existing database. "
                     f"Start {label} on a fresh database path.",
@@ -619,8 +766,8 @@ class _Store:
                             "uniqueness index collation or ordering is not canonical. "
                             f"Start {label} on a fresh database path.",
                         )
-            expected_unique_for_table = list(expected_unique[table])
-            if pk_columns:
+            expected_unique_for_table = list(schema.unique[table])
+            if pk_columns and table not in ROWID_KEY_TABLES:
                 expected_unique_for_table.append(pk_columns)
             if sorted(unique_constraints) != sorted(expected_unique_for_table):
                 raise ValueError(
@@ -635,13 +782,13 @@ class _Store:
                 )
                 for row in db.execute(f'PRAGMA foreign_key_list("{table}")')
             }
-            if foreign_keys != expected_foreign_keys[table]:
+            if foreign_keys != schema.foreign_keys[table]:
                 raise ValueError(
                     f"Unrecognized {label} database schema for table {table}; "
                     "required foreign keys or actions are missing or changed. "
                     f"Start {label} on a fresh database path.",
                 )
-        for name, (table, expected_index_columns) in expected_indexes.items():
+        for name, (table, expected_index_columns) in schema.indexes.items():
             rows = list(db.execute(f'PRAGMA index_list("{table}")'))
             match = next((row for row in rows if row["name"] == name), None)
             if match is None or match["unique"] != 0 or match["origin"] != "c" or match["partial"] != 0:
@@ -671,7 +818,7 @@ class _Store:
             (row["type"], row["name"]): row["sql"]
             for row in db.execute("SELECT type, name, sql FROM sqlite_schema WHERE sql IS NOT NULL")
         }
-        for key, expected_sql in expected_schema_sql.items():
+        for key, expected_sql in schema.sql.items():
             actual_sql = schema_rows.get(key)
             if actual_sql is None or _normalize_sql(actual_sql) != expected_sql:
                 raise ValueError(
@@ -679,57 +826,9 @@ class _Store:
                     f"Start {label} on a fresh database path.",
                 )
 
-    def _validate_v2_schema(self, db: sqlite3.Connection, objects: list[tuple[str, str, str]]) -> None:
-        self._validate_schema(
-            db, objects,
-            label="v2 queue",
-            expected_tables=EXPECTED_TABLES,
-            expected_columns=EXPECTED_COLUMNS,
-            expected_unique=EXPECTED_UNIQUE,
-            expected_indexes=EXPECTED_INDEXES,
-            expected_foreign_keys=EXPECTED_FOREIGN_KEYS,
-            expected_schema_sql=EXPECTED_SCHEMA_SQL,
-        )
-
-    def _validate_hub_schema(self, db: sqlite3.Connection, objects: list[tuple[str, str, str]]) -> None:
-        self._validate_schema(
-            db, objects,
-            label="Hub queue",
-            expected_tables=HUB_EXPECTED_TABLES,
-            expected_columns=HUB_EXPECTED_COLUMNS,
-            expected_unique=HUB_EXPECTED_UNIQUE,
-            expected_indexes=HUB_EXPECTED_INDEXES,
-            expected_foreign_keys=HUB_EXPECTED_FOREIGN_KEYS,
-            expected_schema_sql=HUB_EXPECTED_SCHEMA_SQL,
-        )
-
-    def _validate_hub_v2_schema(self, db: sqlite3.Connection, objects: list[tuple[str, str, str]]) -> None:
-        self._validate_schema(
-            db, objects,
-            label="Hub queue",
-            expected_tables=HUB_V2_EXPECTED_TABLES,
-            expected_columns=HUB_V2_EXPECTED_COLUMNS,
-            expected_unique=HUB_V2_EXPECTED_UNIQUE,
-            expected_indexes=HUB_V2_EXPECTED_INDEXES,
-            expected_foreign_keys=HUB_V2_EXPECTED_FOREIGN_KEYS,
-            expected_schema_sql=HUB_V2_EXPECTED_SCHEMA_SQL,
-        )
-
-    def _validate_hub_v3_schema(self, db: sqlite3.Connection, objects: list[tuple[str, str, str]]) -> None:
-        self._validate_schema(
-            db, objects,
-            label="Hub queue",
-            expected_tables=HUB_V3_EXPECTED_TABLES,
-            expected_columns=HUB_V3_EXPECTED_COLUMNS,
-            expected_unique=HUB_V3_EXPECTED_UNIQUE,
-            expected_indexes=HUB_V3_EXPECTED_INDEXES,
-            expected_foreign_keys=HUB_V3_EXPECTED_FOREIGN_KEYS,
-            expected_schema_sql=HUB_V3_EXPECTED_SCHEMA_SQL,
-        )
-
     def verify_hub_image(self, db: sqlite3.Connection, *, expected_store_id: str | None) -> None:
         """Check the schema, format MAC, identity and every sealed record on an open connection."""
-        self._validate_hub_schema(db, self._schema_objects(db))
+        self._validate_schema(db, version=HUB_STORAGE_VERSION)
         store_id = self._authenticate_hub_format(db)
         if expected_store_id is not None:
             if not isinstance(expected_store_id, str) or not store_id or not hmac.compare_digest(
@@ -737,9 +836,10 @@ class _Store:
             ):
                 raise HubStorageError("Hub identity does not match the expected Hub ID.")
         authenticate_records(self, db, version=HUB_STORAGE_VERSION)
+        validate_review_image_in(db, hub=True)
 
-    def verify_standalone_schema(self, db: sqlite3.Connection) -> None:
-        self._validate_v2_schema(db, self._schema_objects(db))
+    def verify_standalone_schema(self, db: sqlite3.Connection, *, version: int) -> None:
+        self._validate_schema(db, version=version)
 
     def _authenticate_hub_format(self, db: sqlite3.Connection) -> str:
         rows = list(db.execute(
@@ -762,8 +862,9 @@ class _Store:
         application_id = db.execute("PRAGMA application_id").fetchone()[0]
         objects = self._schema_objects(db)
         if version == 0 and application_id == 0 and not objects:
-            for statement in HUB_SCHEMA_STATEMENTS:
+            for statement in HUB_V4_SCHEMA_STATEMENTS:
                 db.execute(statement)
+            _upgrade_review_schema_in(db, hub=True, now=int(self._clock()), legacy=False)
             store_id = secrets.token_hex(16)
             mac = format_mac(self._hub_keys, store_id, FORMAT_VERSION)
             db.execute(
@@ -789,7 +890,7 @@ class _Store:
             raise foreign
         table_names = {table for kind, _name, table in objects if kind == "table"}
         if (
-            table_names >= (EXPECTED_TABLES | {"dispatcher_batches"})
+            table_names >= (V2_EXPECTED_TABLES | {"dispatcher_batches"})
             and "hub_format" not in table_names
             and not any(table == "hub_tombstones" for table in table_names)
         ):
@@ -805,18 +906,18 @@ class _Store:
         # Zero belongs only to the empty database initialized above.
         if application_id != HUB_STORAGE_APPLICATION_ID:
             raise foreign
-        if version in (HUB_V2_STORAGE_VERSION, HUB_V3_STORAGE_VERSION):
-            if version == HUB_V2_STORAGE_VERSION:
-                self._validate_hub_v2_schema(db, objects)
-                added = (*HUB_NODE_SCHEMA_STATEMENTS, HUB_WORKER_SUSPENSIONS_STATEMENT)
-            else:
-                self._validate_hub_v3_schema(db, objects)
-                added = (HUB_WORKER_SUSPENSIONS_STATEMENT,)
+        if version in (HUB_V2_STORAGE_VERSION, HUB_V3_STORAGE_VERSION, HUB_V4_STORAGE_VERSION):
+            self._validate_schema(db, version=version)
             self._authenticate_hub_format(db)
             authenticate_records(self, db, version=version)
-            for statement in added:
-                db.execute(statement)
-            self._validate_hub_schema(db, self._schema_objects(db))
+            if version == HUB_V2_STORAGE_VERSION:
+                for statement in HUB_NODE_SCHEMA_STATEMENTS:
+                    db.execute(statement)
+            if version != HUB_V4_STORAGE_VERSION:
+                db.execute(HUB_WORKER_SUSPENSIONS_STATEMENT)
+            _upgrade_review_schema_in(db, hub=True, now=int(self._clock()), legacy=True)
+            self._validate_schema(db, version=HUB_STORAGE_VERSION)
+            validate_review_image_in(db, hub=True)
             db.execute(f"PRAGMA user_version = {HUB_STORAGE_VERSION}")
             db.commit()
             return
@@ -824,9 +925,10 @@ class _Store:
             raise ValueError(
                 f"Unsupported queue database version {version}; v2 requires a fresh database path.",
             )
-        self._validate_hub_schema(db, objects)
+        self._validate_schema(db, version=HUB_STORAGE_VERSION)
         self._authenticate_hub_format(db)
         authenticate_records(self, db, version=HUB_STORAGE_VERSION)
+        validate_review_image_in(db, hub=True)
         db.rollback()
 
     def _initialize(self, db: sqlite3.Connection) -> None:
@@ -852,14 +954,29 @@ class _Store:
                 )
             objects = self._schema_objects(db)
             if version == 0 and not objects:
-                for statement in SCHEMA_STATEMENTS:
+                for statement in V2_SCHEMA_STATEMENTS:
                     db.execute(statement)
+                _upgrade_review_schema_in(db, hub=False, now=int(self._clock()), legacy=False)
+                db.execute(f"PRAGMA user_version = {STORAGE_VERSION}")
+                db.execute(f"PRAGMA application_id = {STORAGE_APPLICATION_ID}")
+                db.commit()
+                return
+            if version == STANDALONE_V2_STORAGE_VERSION:
+                self._validate_schema(db, version=version)
+                _upgrade_review_schema_in(db, hub=False, now=int(self._clock()), legacy=True)
+                self._validate_schema(db, version=STORAGE_VERSION)
+                validate_review_image_in(db, hub=False)
                 db.execute(f"PRAGMA user_version = {STORAGE_VERSION}")
                 db.execute(f"PRAGMA application_id = {STORAGE_APPLICATION_ID}")
                 db.commit()
                 return
             if version == STORAGE_VERSION:
-                self._validate_v2_schema(db, objects)
+                if application_id != STORAGE_APPLICATION_ID:
+                    raise ValueError(
+                        f"Foreign queue database application ID {application_id}; refusing to use the existing "
+                        "database. Start v2 on a fresh BaboJUBus database path.",
+                    )
+                self._validate_schema(db, version=version)
                 db.rollback()
                 return
             if version == 0 or version == 1:
@@ -948,14 +1065,14 @@ def existing_hub_transaction(
             version = db.execute("PRAGMA user_version").fetchone()[0]
             if application_id != HUB_STORAGE_APPLICATION_ID:
                 raise ValueError("Expected a Hub database.")
-            if version in (HUB_V2_STORAGE_VERSION, HUB_V3_STORAGE_VERSION):
+            if version in (HUB_V2_STORAGE_VERSION, HUB_V3_STORAGE_VERSION, HUB_V4_STORAGE_VERSION):
                 raise BridgeError(
                     "HUB_SCHEMA_UPGRADE_REQUIRED",
                     "Hub database uses an older format. Upgrade the stopped Hub service first.",
                 )
             if version != HUB_STORAGE_VERSION:
                 raise ValueError("Unsupported Hub database version.")
-            view._validate_hub_schema(db, view._schema_objects(db))
+            view._validate_schema(db, version=HUB_STORAGE_VERSION)
             view._authenticate_hub_format(db)
         except (BridgeError, sqlite3.OperationalError):
             raise

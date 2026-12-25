@@ -256,17 +256,10 @@ class _Claims:
                 "Report completed if verified, or omit unverifiable fields."
             )
         stored_result = self._records.seal_task_result(task_id, body)
-        if self._records.is_hub:
-            self._db.execute(
-                """UPDATE tasks SET state = ?, result = ?, lease_until = NULL,
-                          terminal_at = COALESCE(terminal_at, ?) WHERE id = ?""",
-                (result.outcome, stored_result, self._now, task_id),
-            )
-        else:
-            self._db.execute(
-                "UPDATE tasks SET state = ?, result = ?, lease_until = NULL WHERE id = ?",
-                (result.outcome, stored_result, task_id),
-            )
+        self._db.execute(
+            "UPDATE tasks SET state = ?, result = ?, lease_until = NULL, terminal_at = ? WHERE id = ?",
+            (result.outcome, stored_result, self._now, task_id),
+        )
         return {"task_id": task_id, "state": result.outcome}
 
     def _owned(
