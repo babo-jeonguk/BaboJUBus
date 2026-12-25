@@ -6,6 +6,7 @@ import socket
 import ssl
 import time
 from collections.abc import Awaitable, Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, suppress
 from dataclasses import dataclass, field
 from typing import Any, Protocol
@@ -17,6 +18,33 @@ from ..core.errors import BridgeRejection
 
 
 CALLBACK_TIMEOUT = 5
+MAX_CHALLENGE_BYTES = 4096
+MAX_RESPONSE_BYTES = 65_536  # status line, headers, framing and body of one connection
+
+# Listed here because the ipaddress classification flags change between Python releases.
+_GLOBAL_IPV6 = ipaddress.ip_network("2000::/3")
+_BLOCKED_NETWORKS = tuple(map(ipaddress.ip_network, (
+    "0.0.0.0/8",
+    "10.0.0.0/8",
+    "100.64.0.0/10",  # shared address space, including Alibaba Cloud metadata
+    "127.0.0.0/8",
+    "168.63.129.16/32",  # Azure platform endpoint on a public address
+    "169.254.0.0/16",  # link-local, including cloud metadata
+    "172.16.0.0/12",
+    "192.0.0.0/24",
+    "192.0.2.0/24",
+    "192.88.99.0/24",
+    "192.168.0.0/16",
+    "198.18.0.0/15",
+    "198.51.100.0/24",
+    "203.0.113.0/24",
+    "224.0.0.0/4",
+    "240.0.0.0/4",
+    "2001::/23",  # IETF special purpose, including Teredo
+    "2001:db8::/32",
+    "2002::/16",  # 6to4 embeds an IPv4 destination
+    "3fff::/20",
+)))
 
 
 class Callback(Protocol):
@@ -57,8 +85,31 @@ def _remaining(deadline: float) -> float:
     return remaining
 
 
+# These threads run only getaddrinfo, which cannot be interrupted.
+_lookups = ThreadPoolExecutor(8, thread_name_prefix="webhook-dns")
+
+
+def _resolve(host: str, port: int, deadline: float):
+    _remaining(deadline)
+    lookup = _lookups.submit(socket.getaddrinfo, host, port, type=socket.SOCK_STREAM)
+    try:
+        return lookup.result(_remaining(deadline))
+    finally:
+        # A queued lookup never starts, and nobody reads the answer of a running one.
+        lookup.cancel()
+        _remaining(deadline)
+
+
+def _allowed_address(value: str) -> bool:
+    ip = ipaddress.ip_address(value)
+    if ip.version == 6 and ip not in _GLOBAL_IPV6:
+        return False
+    return not any(ip in network for network in _BLOCKED_NETWORKS)
+
+
 class _DeadlineSocket(ssl.SSLSocket):
     _deadline: float
+    _received = 0
 
     def do_handshake(self, block=False):
         self.settimeout(_remaining(self._deadline))
@@ -73,10 +124,13 @@ class _DeadlineSocket(ssl.SSLSocket):
         return written
 
     # SSLSocket.recv and recv_into (including socket.makefile) call read.
-    def read(self, len=1024, buffer=None):
+    def read(self, size=1024, buffer=None):
         self.settimeout(_remaining(self._deadline))
-        data = super().read(len, buffer)
+        data = super().read(size, buffer)
         _remaining(self._deadline)
+        self._received += len(data) if buffer is None else data
+        if self._received > MAX_RESPONSE_BYTES:
+            raise http.client.HTTPException("Webhook response is too large.")
         return data
 
 
@@ -87,17 +141,9 @@ class PublicHTTPSConnection(http.client.HTTPSConnection):
         self._context.sslsocket_class = _DeadlineSocket
 
     def connect(self):
-        _remaining(self._deadline)
-        try:
-            addresses = socket.getaddrinfo(self.host, self.port, type=socket.SOCK_STREAM)
-        except OSError:
-            _remaining(self._deadline)
-            raise
-        _remaining(self._deadline)
-        for _, _, _, _, address in addresses:
-            ip = ipaddress.ip_address(address[0])
-            if not ip.is_global or ip.is_multicast or ip.is_reserved:
-                raise BridgeRejection("Webhook address must resolve only to public IP addresses.")
+        addresses = _resolve(self.host, self.port, self._deadline)
+        if not all(_allowed_address(address[0]) for *_, address in addresses):
+            raise BridgeRejection("Webhook address must resolve only to public IP addresses.")
         last_error = OSError("No webhook addresses found.")
         for family, socktype, proto, _, address in addresses:
             _remaining(self._deadline)
@@ -148,8 +194,10 @@ def post_callback(
         connection.request("POST", path, body, headers)
         with closing(connection.getresponse()) as response:
             _remaining(connection._deadline)
-            challenge = response.read(4096) if read_challenge else b""
+            challenge = response.read(MAX_CHALLENGE_BYTES + 1) if read_challenge else b""
             _remaining(connection._deadline)
+            if len(challenge) > MAX_CHALLENGE_BYTES:
+                raise http.client.HTTPException("Webhook challenge response is too large.")
             return response.status, challenge
 
 

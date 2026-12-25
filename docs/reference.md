@@ -634,7 +634,25 @@ SMTP is configured for a worker when global `smtp`, `dot_email`, and `owner_emai
 
 Notices move from `pending` to `sending`, then `accepted`, `failed`, `uncertain` or `disabled`. Acceptance confirms a transport receipt only. A failed notice leaves the task queued. SMTP makes one attempt. Check `smtp` or `mcp-events` in attempts to identify the actual channel.
 
-MCP Events supports eight active subscriptions per worker, renewal at capacity, a 24-hour maximum lifetime and a five-minute key overlap during rotation. Unsubscribe cancels pending verification too. Use public HTTPS callbacks without credentials or fragments. Verify Standard Webhooks HMAC-SHA256 signatures and the `X-MCP-Subscription-Id` header. Expect up to three attempts per subscription on retryable failures. Across attempts, acceptance takes precedence over uncertainty, then failure.
+MCP Events supports eight active subscriptions per worker, renewal at capacity, a 24-hour maximum lifetime and a five-minute key overlap during rotation. Unsubscribe cancels pending verification too. Use public HTTPS callbacks without credentials or fragments and see [webhook destinations](#webhook-destinations) for the limits. Verify Standard Webhooks HMAC-SHA256 signatures and the `X-MCP-Subscription-Id` header. Expect up to three attempts per subscription on retryable failures. Across attempts, acceptance takes precedence over uncertainty, then failure.
+
+### Webhook destinations
+
+Every subscription check, delivery and retry resolves the callback host again and connects only to an address checked for that attempt. One disallowed address rejects the whole destination before any connection. TLS verifies the original host, and redirects are never followed. This rule does not apply to connections between a node and its Hub.
+
+| Limit | Value |
+| --- | --- |
+| IPv4 | Public addresses only. Private, shared, loopback, link-local, multicast, documentation and other reserved ranges are refused, as are `192.0.0.0/24`, `192.88.99.0/24` and the Azure platform address `168.63.129.16`. |
+| IPv6 | `2000::/3` only, without `2001::/23`, `2001:db8::/32`, `2002::/16` and `3fff::/20`. IPv4-mapped and NAT64 addresses are refused. |
+| Time | Five seconds for DNS, connecting, TLS and the response together. |
+| Challenge response | 4096 bytes. |
+| Response data read | 64 KiB per connection, including headers. The body of a delivery response is not needed and is not read to the end. |
+
+A blocked destination fails a subscription check with `challenge_failed` and leaves existing subscriptions as they were. During delivery the attempt is `failed` with `MCP event destination failed validation.` and is not retried. The task stays on its queue.
+
+Earlier versions accepted some of these addresses, depending on the Python release. They include the Azure platform address and parts of `192.0.0.0/24`, `192.88.99.0/24`, `2001::/23` and `3fff::/20`. If a callback host resolves to one, publish only allowed addresses for it, or subscribe with another URL and unsubscribe the old one. A challenge response over 4096 bytes used to be cut off and is now refused. Return only the challenge JSON.
+
+Custom ports, IP literals and single-label host names remain accepted. The [MCP Events guide](https://developers.openai.com/plugins/build/mcp-events) requires HTTPS, address checks, TLS verification and no redirects, but guarantees no port or host name format, and it is unknown which formats existing callbacks use. Before narrowing the format, record a provider guarantee and evidence that supported deployments comply, and give affected users a migration plan.
 
 ### Residual work reminders
 

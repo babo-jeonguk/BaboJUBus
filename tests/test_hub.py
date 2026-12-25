@@ -29,7 +29,7 @@ from babojubus.core.task_snapshot import Task
 from babojubus.hub.server import worker_server
 from test_bridge import OTHER, TOKEN, sdk_http_client
 from test_doorbell import INBOX, PASSWORD_ENV, SENDER, TASK, ScriptedSMTPFactory
-from test_mcp_events import URL, ScriptedCallback, signing_secret
+from test_mcp_events import URL, ScriptedCallback, echo_challenge, signing_secret, simulated_receiver
 
 
 COMPLETED_A = Result(
@@ -297,6 +297,37 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
             self.worker_queue.submit("other", task, replacement["claim_token"], 2, COMPLETED_A)
         self.assertEqual(self.a.batch_status("owned")["tasks"][0]["state"], "claimed")
         self.assertEqual(self.a.batch_status("owned")["tasks"][0]["revision"], 3)
+
+    async def test_destination_blocked_on_retry_leaves_the_task_on_its_queue(self):
+        async def back_off(_seconds):
+            pass
+
+        # Only DNS and the TLS stream are simulated.
+        events = EventSubscriptions(self.store, clock=self.clock, sleeper=back_off)
+        dispatcher = self.open_dispatcher(self.a_queue, events=events)
+        unavailable = b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n"
+        with self.assertLogs("babojubus") as logs, simulated_receiver(
+            (["8.8.8.8"], echo_challenge), (["1.1.1.1"], unavailable), (["1.1.1.1", "168.63.129.16"], None),
+        ) as receiver:
+            await events.subscribe("dot", url=URL, secret=signing_secret())
+            sent = await dispatcher.batch_send("blocked", "dot", [TASK], channel="events")
+        self.assertEqual([address for address, _ in receiver.destinations], ["8.8.8.8", "1.1.1.1"])
+        self.assertEqual(receiver.lookup.call_count, 3)
+
+        status = self.a_queue.status("blocked")
+        notice, = status["notifications"]
+        self.assertEqual((sent["notification"]["state"], notice["state"]), ("failed", "failed"))
+        self.assertEqual([(a["state"], a["detail"]) for a in notice["attempts"]], [
+            ("failed", "MCP event rejected (HTTP 503)."), ("failed", "MCP event destination failed validation."),
+        ])
+        for private in ("receiver.example.com", "168.63.129.16", signing_secret()):
+            self.assertNotIn(private, f"{sent} {status} {logs.output}")
+        task, = status["tasks"]
+        self.assertEqual((task["worker"], task["state"]), ("dot", "queued"))
+        with self.assertRaisesRegex(ValueError, "Unknown batch"):
+            self.b.batch_status("blocked")
+        claim, = self.worker_queue.claim("dot", 2)
+        self.assertEqual(claim["task_id"], task["task_id"])
 
     async def test_scoped_status_expiry_capacity_and_stale_revision(self):
         for owner_dispatcher, name in ((self.a, "a-one"), (self.a, "a-two"), (self.b, "b-one")):

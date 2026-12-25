@@ -12,7 +12,8 @@ import ssl
 import tempfile
 import threading
 import unittest
-from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -75,6 +76,72 @@ def params(key=KEY, *, url=URL, **extra):
     if key is not None:
         delivery["secret"] = signing_secret(key)
     return {"name": EVENT, "delivery": delivery, **extra}
+
+
+def dns_answer(ip):
+    if ":" in ip:
+        return socket.AF_INET6, socket.SOCK_STREAM, 6, "", (ip, 443, 0, 0)
+    return socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 443)
+
+
+@contextmanager
+def simulated_receiver(*attempts):
+    """Script one DNS answer and one TLS reply per attempt; a reply of None allows no connection."""
+    calls = SimpleNamespace(destinations=[], hostnames=[], requests=[])
+    replies = [reply for _, reply in attempts if reply is not None]
+    pairs = [socket.socketpair() for _ in replies]
+
+    class Client(socket.socket):
+        def connect(self, address):
+            calls.destinations.append(address)
+
+    clients = [Client(fileno=client.detach()) for client, _ in pairs]
+    unused = iter(clients)
+
+    def create(*_):
+        sock = next(unused, None)
+        if sock is None:
+            raise AssertionError("Unexpected webhook connection")
+        return sock
+
+    def wrap(context, sock, server_side, hostname, **_):
+        reply = replies[len(calls.requests)]
+        request, pending = bytearray(), None
+        calls.hostnames.append(hostname)
+        calls.requests.append(request)
+
+        def write(data):
+            request.extend(data)
+            return len(data)
+
+        def read(size, buffer):
+            nonlocal pending
+            if pending is None:
+                pending = bytearray(reply(request) if callable(reply) else reply)
+            chunk = pending[:size]
+            del pending[:len(chunk)]
+            buffer[:len(chunk)] = chunk
+            return len(chunk)
+
+        return Mock(do_handshake=lambda: None, write=write, read=read)
+
+    try:
+        with (
+            patch("babojubus.notify._webhook.socket.getaddrinfo", side_effect=[
+                [dns_answer(ip) for ip in ips] for ips, _ in attempts
+            ]) as calls.lookup,
+            patch("babojubus.notify._webhook.socket.socket", side_effect=create),
+            patch.object(ssl.SSLContext, "_wrap_socket", new=wrap),
+        ):
+            yield calls
+    finally:
+        for sock in (*clients, *(peer for _, peer in pairs)):
+            sock.close()
+
+
+def echo_challenge(request):
+    body = json.dumps({"challenge": json.loads(request.partition(b"\r\n\r\n")[2])["challenge"]}).encode()
+    return b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%b" % (len(body), body)
 
 
 async def during_reserved_write(database, operation, *, writes):
@@ -875,7 +942,7 @@ class EventSubscriptionsTests(unittest.IsolatedAsyncioTestCase):
                 now = 10.0
                 stages = []
                 writes = bytearray()
-                reply = bytearray(b"HTTP/1.1 200 OK\r\nContent-Length: 4100\r\n\r\n" + b"x" * 4100)
+                reply = bytearray(b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\n\r\n" + b"x" * 4096)
                 destinations = []
                 wrapped = []
 
@@ -970,67 +1037,104 @@ class EventSubscriptionsTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(b"X-MCP-Subscription-Id: sub_1", head)
 
     def test_callback_ipv6_literal_default_port(self):
-        ipv6 = (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2606:4700::1111", 443, 0, 0))
-        writes = bytearray()
-        reply = bytearray(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
-        destinations = []
-
-        class Candidate(socket.socket):
-            def connect(self, address):
-                destinations.append(address)
-
-        def wrap(sock, server_side, hostname, *, owner, session):
-            self.assertEqual(hostname, "2606:4700::1111")
-            self.assertFalse(server_side)
-
-            def write(data):
-                writes.extend(data)
-                return len(data)
-
-            def read(size, buffer):
-                chunk = reply[:size]
-                del reply[:len(chunk)]
-                buffer[:len(chunk)] = chunk
-                return len(chunk)
-
-            return Mock(do_handshake=lambda: None, write=write, read=read)
-
-        client, peer = socket.socketpair()
-        with (
-            closing(peer),
-            closing(Candidate(fileno=client.detach())) as sock,
-            patch("babojubus.notify._webhook.socket.getaddrinfo", return_value=[ipv6]) as dns,
-            patch("babojubus.notify._webhook.socket.socket", return_value=sock),
-            patch.object(ssl.SSLContext, "_wrap_socket", new=lambda ctx, *args, **kw: wrap(*args, **kw)),
-        ):
-            status, body = post_callback(
-                "https://[2606:4700::1111]/callback", "sub_1", "evt_1",
-                {"eventId": "evt_1"}, (KEY,), clock=lambda: 12345.0,
+        with simulated_receiver((["2606:4700::1111"], b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")) as receiver:
+            result = post_callback(
+                "https://[2606:4700::1111]/callback", "sub_1", "evt_1", {"eventId": "evt_1"}, (KEY,),
             )
-        self.assertEqual((status, body), (200, b""))
-        dns.assert_called_once_with("2606:4700::1111", 443, type=socket.SOCK_STREAM)
-        self.assertEqual(destinations, [ipv6[4]])
-        self.assertIn(b"Host: [2606:4700::1111]\r\n", writes)
+        self.assertEqual(result, (200, b""))
+        receiver.lookup.assert_called_once_with("2606:4700::1111", 443, type=socket.SOCK_STREAM)
+        self.assertEqual(receiver.destinations, [("2606:4700::1111", 443, 0, 0)])
+        self.assertEqual(receiver.hostnames, ["2606:4700::1111"])
+        self.assertIn(b"Host: [2606:4700::1111]\r\n", receiver.requests[0])
+
+    def test_callback_refuses_oversized_responses(self):
+        # A chunked challenge without a declared length, then headers within the parser's own line and count limits.
+        for reply, read_challenge in (
+            (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1001\r\n" + b"x" * 4097 + b"\r\n0\r\n\r\n", True),
+            (b"HTTP/1.1 200 OK\r\n" + (b"X-Padding: " + b"x" * 33_000 + b"\r\n") * 2 + b"\r\n", False),
+        ):
+            with (
+                self.subTest(read_challenge=read_challenge), simulated_receiver((["8.8.8.8"], reply)),
+                self.assertRaisesRegex(http.client.HTTPException, "too large"),
+            ):
+                post_callback(URL, "sub", "event", {}, (KEY,), read_challenge=read_challenge)
 
     def test_callback_validates_all_addresses_and_charges_dns(self):
-        public = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", 443))
-        for ip in ("127.0.0.1", "224.0.0.1", "240.0.0.1"):
-            private = (*public[:4], (ip, 443))
+        # Loading the system certificates dominates the table and TLS is never reached.
+        self.enterContext(patch.object(ssl.SSLContext, "load_default_certs"))
+        public = dns_answer("8.8.8.8")
+        for ip in (
+            "0.0.0.1", "10.0.0.1", "100.100.100.200", "127.0.0.1", "168.63.129.16", "169.254.169.254", "172.16.0.1",
+            "192.0.0.9", "192.0.2.1", "192.88.99.1", "192.168.0.1", "198.18.0.1", "198.51.100.1", "203.0.113.1",
+            "224.0.0.1", "240.0.0.1", "::1", "::ffff:8.8.8.8", "::ffff:127.0.0.1", "64:ff9b::808:808",
+            "fd00:ec2::254", "fe80::1", "ff02::1", "2001::1", "2001:1::1", "2001:db8::1", "2002:808:808::1", "3fff::1",
+        ):
+            for answers in ([public, dns_answer(ip)], [dns_answer(ip), public]):
+                with (
+                    self.subTest(blocked=ip),
+                    patch("babojubus.notify._webhook.socket.getaddrinfo", return_value=answers),
+                    patch("babojubus.notify._webhook.socket.socket") as create_socket,
+                ):
+                    with self.assertRaisesRegex(ValueError, "public IP"):
+                        post_callback(URL, "sub", "event", {}, (KEY,))
+                    create_socket.assert_not_called()
+        # The system resolver parses these literals without a network query.
+        for host in ("127.0.0.1", "168.63.129.16", "[::ffff:127.0.0.1]", "[fd00:ec2::254]", "[3fff::1]"):
+            with self.subTest(literal=host), patch("babojubus.notify._webhook.socket.socket") as create_socket:
+                with self.assertRaisesRegex(ValueError, "public IP"):
+                    post_callback(f"https://{host}/callback", "sub", "event", {}, (KEY,))
+                create_socket.assert_not_called()
+        for ip in ("168.63.129.17", "192.0.1.1", "2001:200::1", "2606:4700::1111", "3fff:1000::1"):
             with (
-                patch("babojubus.notify._webhook.socket.getaddrinfo", return_value=[public, private]),
-                patch("babojubus.notify._webhook.socket.socket") as create_socket,
-                self.assertRaisesRegex(ValueError, "public IP"),
+                self.subTest(allowed=ip),
+                patch("babojubus.notify._webhook.socket.getaddrinfo", return_value=[dns_answer(ip)]),
+                patch("babojubus.notify._webhook.socket.socket", side_effect=OSError("reached the socket")),
+                self.assertRaisesRegex(OSError, "reached the socket"),
             ):
                 post_callback(URL, "sub", "event", {}, (KEY,))
-            create_socket.assert_not_called()
+        now = 10
+
+        def slow_lookup(*_, **__):
+            nonlocal now
+            now = 15.1
+            return [public]
+
         with (
-            patch("babojubus.notify._webhook.socket.getaddrinfo", return_value=[public]),
+            patch("babojubus.notify._webhook.socket.getaddrinfo", side_effect=slow_lookup),
             patch("babojubus.notify._webhook.socket.socket") as create_socket,
             patch("babojubus.notify._webhook.time") as clock,
         ):
-            clock.monotonic.side_effect = [10, 10.1, 15.1]
+            clock.monotonic.side_effect = lambda: now
             with self.assertRaises(TimeoutError):
                 post_callback(URL, "sub", "event", {}, (KEY,))
+            create_socket.assert_not_called()
+
+    def test_stuck_lookup_releases_the_caller_and_never_sends(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        answered = []
+
+        def resolve(*args, **kwargs):
+            release.wait(5)
+            answered.append(args)
+            return [dns_answer("8.8.8.8")]
+
+        with (
+            ThreadPoolExecutor(1) as lookups,
+            patch("babojubus.notify._webhook._lookups", lookups),
+            patch("babojubus.notify._webhook.CALLBACK_TIMEOUT", 0.2),
+            patch.object(ssl.SSLContext, "load_default_certs"),
+            patch("babojubus.notify._webhook.socket.getaddrinfo", side_effect=resolve) as dns,
+            patch("babojubus.notify._webhook.socket.socket") as create_socket,
+        ):
+            # The second attempt waits for the only thread and also gives up.
+            for _ in range(2):
+                with self.assertRaises(TimeoutError):
+                    post_callback(URL, "sub", "event", {}, (KEY,))
+            self.assertEqual(answered, [])
+            release.set()
+            lookups.shutdown()
+            dns.assert_called_once()
             create_socket.assert_not_called()
 
     async def test_event_retry_matrix(self):
@@ -1261,7 +1365,7 @@ class EventSubscriptionsTests(unittest.IsolatedAsyncioTestCase):
         ):
             response.read.side_effect = challenge
             subscription = await events.subscribe("dot", url=URL, secret=signing_secret())
-            response.read.assert_called_once_with(4096)
+            response.read.assert_called_once_with(4097)
             response.read.reset_mock()
             response.status = 503
 
@@ -1287,6 +1391,32 @@ class EventSubscriptionsTests(unittest.IsolatedAsyncioTestCase):
                 signed = f"{headers['webhook-id']}.{headers['webhook-timestamp']}.".encode() + body
                 signature = base64.b64encode(hmac.new(KEY, signed, hashlib.sha256).digest()).decode()
                 self.assertEqual(headers["webhook-signature"], "v1," + signature)
+
+    async def test_default_callback_reaches_each_family_and_follows_no_redirect(self):
+        self.events = EventSubscriptions(self.store, clock=lambda: self.now)
+        redirect = b"HTTP/1.1 302 Found\r\nLocation: https://receiver.example.com/next\r\nContent-Length: 0\r\n\r\n"
+        for ip in ("8.8.8.8", "2606:4700::1111"):
+            with self.subTest(ip=ip), simulated_receiver(
+                ([ip], echo_challenge), ([ip], b"HTTP/1.1 204 No Content\r\n\r\n"), ([ip], redirect),
+            ) as receiver:
+                await self.subscribe()
+                self.assertEqual(await self.deliver(), Outcome("accepted", "MCP event acknowledged (HTTP 204)."))
+                self.assertEqual(await self.deliver(), Outcome("failed", "MCP event rejected (HTTP 302)."))
+                self.assertEqual(receiver.destinations, [dns_answer(ip)[4]] * 3)
+                self.assertEqual(receiver.hostnames, ["receiver.example.com"] * 3)
+                self.events.unsubscribe("dot", url=URL)
+
+    async def test_blocked_verification_activates_nothing(self):
+        original = await self.subscribe()
+        events = EventSubscriptions(self.store, clock=lambda: self.now)
+        blocked = ["8.8.8.8", "168.63.129.16"]
+        with simulated_receiver((blocked, None), (blocked, None)):
+            for url in (URL, URL + "/new"):
+                with self.assertRaises(CallbackError) as error:
+                    await events.subscribe("dot", url=url, secret=signing_secret(NEW_KEY))
+                self.assertEqual(error.exception.reason, "challenge_failed")
+        # One delivery with the first key: neither the rotation nor the new URL took effect.
+        await self.assert_delivery_keys(original.id, (KEY,))
 
     async def test_event_capability_advertisement_buffers_complete_json_response(self):
         async def run(inner, method="initialize", *, body=b"", cap=1024 * 1024, chunk_cap=256):

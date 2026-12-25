@@ -63,7 +63,7 @@ Treat a compromised host or root differently from a stolen constrained identity.
 | Prepare | Files and instructions stay local. Resolving a shared profile can contact the Hub. |
 | Approve | The operator inspects the exact files, settings and destination. A [manifest](reference.md#approval-versions) binds the approved bytes. |
 | Submit | The queue receives the snapshot even if notifications are disabled. |
-| Notify | Mail or event recipients see routing metadata including batch and sometimes task IDs. Choose nonsensitive IDs. |
+| Notify | Mail or event recipients see routing metadata including batch and sometimes task IDs. Choose nonsensitive IDs. Event webhooks go only to [allowed public addresses](reference.md#webhook-destinations). |
 | Claim | The authenticated assignee retrieves materials with a live claim token. Reassignment shares the materials and updates again. Prior access cannot be recalled. |
 | Report | The submitting operator can read progress, answers and execution evidence. Protect logs and exports as carefully as the inputs. |
 
