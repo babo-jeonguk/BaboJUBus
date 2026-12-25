@@ -410,7 +410,10 @@ class SetupModes(unittest.TestCase):
                                             for name in ("snapshot", "stage", "saved_config")}}
 
         def run(guide, operation):
-            line, = [line for line in guide.splitlines() if line.startswith('"$cli"') and operation in line]
+            line, = [
+                line.strip() for line in guide.splitlines()
+                if line.strip().startswith('"$cli"') and operation in line
+            ]
             args = [values.get(arg, arg) for arg in shlex.split(line)]
             out = StringIO()
             with patch.object(sys, "argv", [args[0], "--json-errors", *args[1:]]), redirect_stdout(out):

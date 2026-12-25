@@ -211,9 +211,8 @@ For offline operations follow [hub backup](#prepare-and-back-up), [hub restore](
 Suspend a Worker when its account or token may be compromised. Run these commands on the Hub host, with the Hub key. The Hub can be running or stopped, and no restart is needed.
 
 ```sh
-babojubus --config /absolute/private/hub.json hub workers list
 babojubus --config /absolute/private/hub.json hub workers suspend WORKER_ID
-babojubus --config /absolute/private/hub.json hub workers resume WORKER_ID
+babojubus --config /absolute/private/hub.json hub workers list
 ```
 
 `list` returns a JSON array ordered by Worker ID. It includes suspended Workers that are no longer in the configuration.
@@ -230,7 +229,7 @@ babojubus --config /absolute/private/hub.json hub workers resume WORKER_ID
 | `WORKER_NOT_CONFIGURED` | A suspended Worker is missing from the configuration. Restore its entry before resuming it. |
 | `HUB_DATABASE_MISSING` | There is no Hub database at the configured path. |
 | `HUB_SCHEMA_UPGRADE_REQUIRED` | The database has an older format. Stop the Hub, then start it with the current release. |
-| `HUB_DATABASE_INVALID` | The database is damaged, unsupported or does not match the key. |
+| `HUB_DATABASE_INVALID` | The database is damaged, unsupported, does not match the key or has another hard link. |
 
 Suspend a Worker before removing it from the configuration. Removing the entry alone does not stop a running Hub, and it does not lift a suspension.
 
@@ -242,9 +241,15 @@ While a Worker is suspended:
 | Task owners | Submissions, reminders, instructions and reassignments that name the Worker still succeed. Work stays `queued` with its last reported progress and no lease. New notices are `disabled` with `Notification suppressed while Worker access was suspended.` |
 | Other Workers | Nothing changes. |
 
-A notice whose send had already started becomes `uncertain`. Accepted answers stay available to their owner. An owner can reassign held work to another Worker. The Hub never does that on its own.
+A delivery attempt that had already started becomes `uncertain`. Its notice becomes `accepted` if another of its attempts was acknowledged, otherwise `uncertain`. Check the attempts of each notice to find every send with an unknown outcome. Accepted answers stay available to their owner. An owner can reassign held work to another Worker. The Hub never does that on its own.
 
-After `resume`, the Worker claims its unfinished work again with a new token and subscribes again for MCP Events. Old claim tokens, subscriptions and notices never come back, and the Hub does not announce waiting work. Send a reminder with a new request ID if the Worker needs one. Before resuming, complete the [account recovery steps](../skills/setup-babojubus-hub/references/operations.md#worker-access).
+Before resuming, complete the [account recovery steps](../skills/setup-babojubus-hub/references/operations.md#worker-access). Then lift the suspension:
+
+```sh
+babojubus --config /absolute/private/hub.json hub workers resume WORKER_ID
+```
+
+After `resume`, the Worker claims its unfinished work again with a new token and subscribes again for MCP Events. Old claim tokens, subscriptions and notices never come back, and the Hub does not announce waiting work. Send a reminder with a new request ID if the Worker needs one.
 
 ### `remote`
 
