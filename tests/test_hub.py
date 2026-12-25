@@ -11,7 +11,9 @@ from unittest.mock import patch
 
 from babojubus.maintenance._image_inspection import inspect_hub_database
 from babojubus.storage._worker_access import set_suspended_in
-from babojubus.storage._storage import HUB_STORAGE_APPLICATION_ID, HUB_STORAGE_VERSION, STORAGE_APPLICATION_ID, _Store
+from babojubus.storage._storage import (
+    HUB_STORAGE_APPLICATION_ID, HUB_STORAGE_VERSION, HUB_WORKER_SUSPENSIONS_STATEMENT, STORAGE_APPLICATION_ID, _Store,
+)
 from babojubus.core.config import Config
 from babojubus.dispatch.dispatcher import Dispatcher
 from babojubus.notify._notifications import Delivery
@@ -474,7 +476,19 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         def relabel_current(db):
             db.execute("CREATE TABLE hub_worker_suspensions (worker TEXT NOT NULL PRIMARY KEY)")
 
+        def drop_application_id(version):
+            def damage(db):
+                if version == 2:
+                    for table in ("hub_node_credentials", "hub_node_invites", "hub_nodes"):
+                        db.execute(f"DROP TABLE {table}")
+                elif version == 4:
+                    db.execute(HUB_WORKER_SUSPENSIONS_STATEMENT)
+                db.execute(f"PRAGMA user_version = {version}")
+                db.execute("PRAGMA application_id = 0")
+            return damage
+
         cases = {
+            **{f"no-id-v{version}": (drop_application_id(version), self.key, None) for version in (2, 3, 4)},
             "corrupt": (corrupt_payload, self.key, None),
             "relabelled": (relabel_current, self.key, None),
             "future": (lambda db: db.execute("PRAGMA user_version = 5"), self.key, None),

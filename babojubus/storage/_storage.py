@@ -781,11 +781,12 @@ class _Store:
                 "a standalone queue database cannot be opened as Hub. "
                 "Start Hub on a fresh database path.",
             )
+        foreign = ValueError(
+            f"Foreign queue database application ID {application_id}; refusing to use the existing database. "
+            "Start Hub on a fresh BaboJUBus database path.",
+        )
         if application_id not in (0, HUB_STORAGE_APPLICATION_ID):
-            raise ValueError(
-                f"Foreign queue database application ID {application_id}; refusing to use the existing database. "
-                "Start Hub on a fresh BaboJUBus database path.",
-            )
+            raise foreign
         table_names = {table for kind, _name, table in objects if kind == "table"}
         if (
             table_names >= (EXPECTED_TABLES | {"dispatcher_batches"})
@@ -801,6 +802,9 @@ class _Store:
                 "Legacy queue database format is not supported by v2. Archive the old store and start v2 "
                 "on a fresh database path with fresh batch IDs.",
             )
+        # Zero belongs only to the empty database initialized above.
+        if application_id != HUB_STORAGE_APPLICATION_ID:
+            raise foreign
         if version in (HUB_V2_STORAGE_VERSION, HUB_V3_STORAGE_VERSION):
             if version == HUB_V2_STORAGE_VERSION:
                 self._validate_hub_v2_schema(db, objects)
@@ -912,7 +916,8 @@ def _require_existing_files(path: str) -> None:
             continue
         except OSError:
             raise invalid from None
-        if not stat.S_ISREG(info.st_mode) or (suffix and info.st_nlink != 1):
+        # SQLite finds the journals by path, so an alias of a live database would miss its WAL.
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise invalid
 
 

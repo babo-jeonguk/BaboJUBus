@@ -456,6 +456,8 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
                     db.execute(statement)
             return path
 
+        # SQLite names a WAL after the path it opened, so an alias would miss the service's changes.
+        os.link(variant("linked.sqlite3"), self.root / "alias.sqlite3")
         drop = "DROP TABLE hub_worker_suspensions"
         wrong_key = self.root / "wrong.key"
         generate_hub_key(wrong_key)
@@ -475,6 +477,7 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
              "HUB_DATABASE_INVALID"),
             ("standalone", {"database": standalone_database.name}, "HUB_DATABASE_INVALID"),
             ("garbage", {"database": garbage.name}, "HUB_DATABASE_INVALID"),
+            ("alias", {"database": "alias.sqlite3"}, "HUB_DATABASE_INVALID"),
             ("wrong-key", {"key_file": wrong_key.name}, "HUB_DATABASE_INVALID"),
             ("open-key", {"key_file": open_key.name}, "HUB_KEY_PERMISSIONS"),
         ):
