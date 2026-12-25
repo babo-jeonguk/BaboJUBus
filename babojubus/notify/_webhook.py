@@ -6,6 +6,7 @@ import socket
 import ssl
 import time
 from collections.abc import Awaitable, Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, suppress
 from dataclasses import dataclass, field
 from typing import Any, Protocol
@@ -82,6 +83,21 @@ def _remaining(deadline: float) -> float:
     return remaining
 
 
+# These threads run only getaddrinfo, which cannot be interrupted.
+_lookups = ThreadPoolExecutor(8, thread_name_prefix="webhook-dns")
+
+
+def _resolve(host: str, port: int, deadline: float):
+    timeout = _remaining(deadline)
+    lookup = _lookups.submit(socket.getaddrinfo, host, port, type=socket.SOCK_STREAM)
+    try:
+        return lookup.result(timeout)
+    finally:
+        # A queued lookup never starts, and nobody reads the answer of a running one.
+        lookup.cancel()
+        _remaining(deadline)
+
+
 def _allowed_address(value: str) -> bool:
     ip = ipaddress.ip_address(value)
     if ip.version == 6 and ip not in _GLOBAL_IPV6:
@@ -119,13 +135,7 @@ class PublicHTTPSConnection(http.client.HTTPSConnection):
         self._context.sslsocket_class = _DeadlineSocket
 
     def connect(self):
-        _remaining(self._deadline)
-        try:
-            addresses = socket.getaddrinfo(self.host, self.port, type=socket.SOCK_STREAM)
-        except OSError:
-            _remaining(self._deadline)
-            raise
-        _remaining(self._deadline)
+        addresses = _resolve(self.host, self.port, self._deadline)
         if not all(_allowed_address(address[0]) for *_, address in addresses):
             raise BridgeRejection("Webhook address must resolve only to public IP addresses.")
         last_error = OSError("No webhook addresses found.")

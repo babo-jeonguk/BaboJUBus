@@ -12,6 +12,7 @@ import ssl
 import tempfile
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
@@ -1059,6 +1060,35 @@ class EventSubscriptionsTests(unittest.IsolatedAsyncioTestCase):
             clock.monotonic.side_effect = [10, 10.1, 15.1]
             with self.assertRaises(TimeoutError):
                 post_callback(URL, "sub", "event", {}, (KEY,))
+            create_socket.assert_not_called()
+
+    def test_stuck_lookup_releases_the_caller_and_never_sends(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        answered = []
+
+        def resolve(*args, **kwargs):
+            release.wait(5)
+            answered.append(args)
+            return [dns_answer("8.8.8.8")]
+
+        with (
+            ThreadPoolExecutor(1) as lookups,
+            patch("babojubus.notify._webhook._lookups", lookups),
+            patch("babojubus.notify._webhook.CALLBACK_TIMEOUT", 0.2),
+            patch.object(ssl.SSLContext, "load_default_certs"),
+            patch("babojubus.notify._webhook.socket.getaddrinfo", side_effect=resolve) as dns,
+            patch("babojubus.notify._webhook.socket.socket") as create_socket,
+        ):
+            # The second attempt waits for the only thread and also gives up.
+            for _ in range(2):
+                with self.assertRaises(TimeoutError):
+                    post_callback(URL, "sub", "event", {}, (KEY,))
+            self.assertEqual(answered, [])
+            release.set()
+            lookups.shutdown()
+            self.assertEqual(len(answered), 1)
+            dns.assert_called_once()
             create_socket.assert_not_called()
 
     async def test_event_retry_matrix(self):
