@@ -736,7 +736,7 @@ def dispatcher_server(
     ) -> ResultPage:
         (
             "List this Dispatcher's retained results that one Worker submitted in a closed UTC window, without their bodies. "
-            "Read coverage first: complete=false means some results may be missing, and no result proves that work was safe. "
+            "Read coverage first: complete=false means some results may be missing, and an empty page does not prove that the work was safe. "
             "Follow next_cursor with the same window until it is null."
         )
         return await bridge_call(
