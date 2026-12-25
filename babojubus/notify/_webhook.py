@@ -90,10 +90,10 @@ _lookups = ThreadPoolExecutor(8, thread_name_prefix="webhook-dns")
 
 
 def _resolve(host: str, port: int, deadline: float):
-    timeout = _remaining(deadline)
+    _remaining(deadline)
     lookup = _lookups.submit(socket.getaddrinfo, host, port, type=socket.SOCK_STREAM)
     try:
-        return lookup.result(timeout)
+        return lookup.result(_remaining(deadline))
     finally:
         # A queued lookup never starts, and nobody reads the answer of a running one.
         lookup.cancel()

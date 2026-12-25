@@ -646,7 +646,7 @@ Every subscription check, delivery and retry resolves the callback host again an
 | IPv6 | `2000::/3` only, without `2001::/23`, `2001:db8::/32`, `2002::/16` and `3fff::/20`. IPv4-mapped and NAT64 addresses are refused. |
 | Time | Five seconds for DNS, connecting, TLS and the response together. |
 | Challenge response | 4096 bytes. |
-| Whole response | 64 KiB including headers. |
+| Response data read | 64 KiB per connection, including headers. The body of a delivery response is not needed and is not read to the end. |
 
 A blocked destination fails a subscription check with `challenge_failed` and leaves existing subscriptions as they were. During delivery the attempt is `failed` with `MCP event destination failed validation.` and is not retried. The task stays on its queue.
 
