@@ -17,6 +17,7 @@ from typing import Any, Literal, cast
 from ..core._delivery import Notice, Outcome
 from ..core._encoding import encoded
 from ..storage._storage import _Store
+from ..storage._worker_access import require_worker_in
 from ..core.errors import BridgeRejection
 from ._webhook import Callback, Clock, PreparedEvent, SendEvent, _callback_url, post_callback
 
@@ -26,6 +27,7 @@ TTL_SECONDS = 86400
 ROTATION_SECONDS = 300
 VERIFY_CACHE_SECONDS = 3600
 MAX_ACTIVE_SUBSCRIPTIONS_PER_WORKER = 8
+_SUPERSEDED_ERROR = "Subscription verification was superseded. Subscribe again."
 _QUOTA_ERROR = "Active webhook subscription limit reached for this worker."
 _OUTCOME_RANK = {"failed": 0, "uncertain": 1, "accepted": 2}
 logger = logging.getLogger("babojubus._subscriptions")  # operators filter on this name
@@ -87,6 +89,15 @@ class EventSubscriptions:
         self._clock = clock
         self._sleeper = sleeper
 
+    def require_catalog_access(self, worker: str) -> None:
+        """Admit a Hub Worker to the event catalog; a standalone queue has nothing to check."""
+        if self._store.is_hub:
+            with self._store.transaction(read_only=True) as db:
+                self._require_worker(db, worker)
+
+    def _require_worker(self, db: sqlite3.Connection, worker: str) -> None:
+        require_worker_in(db, worker, hub=self._store.is_hub)
+
     async def subscribe(
         self, worker: str, *, url: object, secret: object, ttl_ms: object = None,
     ) -> Subscription:
@@ -104,6 +115,7 @@ class EventSubscriptions:
         _callback_url(url)
         subscription_id = self._store.subscription_id(worker, EVENT, cast(str, url))
         with self._store.transaction() as db:
+            self._require_worker(db, worker)
             self._store.prune_completed_in(db, int(self._clock()), limit=20)
             db.execute(
                 "DELETE FROM event_verifications WHERE worker = ? AND subscription_id = ?",
@@ -112,11 +124,13 @@ class EventSubscriptions:
             db.execute("DELETE FROM event_subscriptions WHERE id = ? AND worker = ?", (subscription_id, worker))
         logger.info("Removed MCP event subscription for worker %s", worker)
 
-    async def _verify(self, url: str, subscription_id: str, secret: bytes) -> None:
+    def _verify(self, worker: str, url: str, subscription_id: str, secret: bytes, ticket: str) -> None:
+        # Runs in one executor thread, so no wait separates the last check from the challenge.
+        self._require_ticket(worker, subscription_id, ticket)
         challenge = secrets.token_urlsafe(24)
         try:
-            status, body = await asyncio.to_thread(
-                self._callback, url, subscription_id, "verify_" + secrets.token_hex(16),
+            status, body = self._callback(
+                url, subscription_id, "verify_" + secrets.token_hex(16),
                 {"type": "verification", "challenge": challenge}, (secret,), read_challenge=True,
             )
             response = json.loads(body) if 200 <= status < 300 else None
@@ -128,6 +142,16 @@ class EventSubscriptions:
         except (ValueError, OSError, http.client.HTTPException):
             raise CallbackError("challenge_failed") from None
 
+    def _require_ticket(self, worker: str, subscription_id: str, ticket: str) -> None:
+        with self._store.transaction(read_only=True) as db:
+            self._require_worker(db, worker)
+            ticket_key = self._store.accessor(db).protect_verification_ticket(worker, subscription_id, ticket)
+            if db.execute(
+                "SELECT 1 FROM event_verifications WHERE ticket = ? AND worker = ? AND subscription_id = ?",
+                (ticket_key, worker, subscription_id),
+            ).fetchone() is None:
+                raise BridgeRejection(_SUPERSEDED_ERROR)
+
     async def _subscribe(self, worker: str, subscription_id: str, url: str, secret: bytes, ttl: int) -> int:
         ticket = secrets.token_urlsafe(24)
         begin = asyncio.create_task(asyncio.to_thread(
@@ -137,7 +161,7 @@ class EventSubscriptions:
             cached_until = await asyncio.shield(begin)
             if cached_until is not None:
                 return cached_until
-            await self._verify(url, subscription_id, secret)
+            await asyncio.to_thread(self._verify, worker, url, subscription_id, secret, ticket)
         except BaseException:
             # A cancelled await can leave the begin transaction running in its thread.
             with suppress(Exception, asyncio.CancelledError):
@@ -157,6 +181,7 @@ class EventSubscriptions:
         self, worker: str, subscription_id: str, secret: bytes, ttl: int, ticket: str,
     ) -> int | None:
         with self._store.transaction() as db:
+            self._require_worker(db, worker)
             now = int(self._clock())
             self._store.prune_completed_in(db, now, limit=20)
             records = self._store.accessor(db)
@@ -199,6 +224,7 @@ class EventSubscriptions:
         self, worker: str, subscription_id: str, url: str, secret: bytes, ttl: int, ticket: str,
     ) -> int:
         with self._store.transaction() as db:
+            self._require_worker(db, worker)
             now = int(self._clock())
             self._store.prune_completed_in(db, now, limit=20)
             records = self._store.accessor(db)
@@ -208,7 +234,7 @@ class EventSubscriptions:
                 (ticket_key, worker, subscription_id),
             ).rowcount
             if consumed != 1:
-                raise BridgeRejection("Subscription verification was superseded. Subscribe again.")
+                raise BridgeRejection(_SUPERSEDED_ERROR)
             expires_at = now + ttl
             db.execute("DELETE FROM event_subscriptions WHERE expires_at <= ?", (now,))
             admitted = _has_capacity(db, worker, subscription_id, now)
