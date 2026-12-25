@@ -21,6 +21,7 @@ from test_hub_maintenance import (
     MARK,
     NOW,
     ORIGIN,
+    SECRET,
     ChallengeCallback,
     completed,
     hub_config,
@@ -326,6 +327,46 @@ class MaintenanceStateTests(unittest.IsolatedAsyncioTestCase):
             )
         with self.assertRaisesRegex(ValueError, "Hub task record is invalid"):
             inspect_hub_database(str(released), key_source=self.key, clock=self.clock)
+
+    async def test_image_rejects_authority_left_with_a_suspended_worker(self):
+        database = self.root / "suspended.sqlite3"
+        store = self.open_hub_store(database)
+        queue = HubQueue(store, 1800, "node-a", clock=self.clock)
+        worker = Queue(store, 1800, clock=self.clock)
+        notice = queue.enqueue("held", "dot", [task()], "none")
+        done, = worker.claim("dot", 1)
+        worker.submit("dot", done["task_id"], done["claim_token"], done["revision"], completed())
+        events = EventSubscriptions(store, clock=self.clock, callback=self.callback)
+        await events.subscribe("other", url="https://receiver.example.test/other", secret=SECRET)
+        with closing(sqlite3.connect(str(database))) as db, db:
+            db.execute("INSERT INTO hub_worker_suspensions VALUES ('dot'), ('unregistered')")
+            db.execute("UPDATE tasks SET claim_token = NULL")
+            db.execute(
+                "UPDATE notifications SET state = 'disabled', detail = 'Notification suppressed by channel=none.'",
+            )
+
+        inventory = inspect_hub_database(str(database), key_source=self.key, clock=self.clock)
+        self.assertEqual(inventory["suspended_workers"], ["dot", "unregistered"])
+        self.assertEqual(inventory["counts"]["hub_worker_suspensions"], 2)
+
+        attempt = f"INSERT INTO deliveries VALUES ('{notice}', 1, 'smtp', 'sending', NULL, 1)"
+        cases = {
+            "terminal verifier": "UPDATE tasks SET claim_token = 'hmac1_old'",
+            "subscription": "UPDATE event_subscriptions SET worker = 'dot'",
+            "verification": "INSERT INTO event_verifications VALUES ('ticket', 'dot', 'sub', 1)",
+            "pending notice": "UPDATE notifications SET state = 'pending', detail = NULL",
+            "sending notice": "UPDATE notifications SET state = 'sending', detail = NULL",
+            "sending attempt": attempt,
+            "malformed ID": "INSERT INTO hub_worker_suspensions VALUES ('not an ID')",
+        }
+        for label, statement in cases.items():
+            with self.subTest(label=label):
+                broken = self.root / "suspended-broken.sqlite3"
+                shutil.copy2(database, broken)
+                with closing(sqlite3.connect(str(broken))) as db, db:
+                    db.execute(statement)
+                with self.assertRaisesRegex(ValueError, "Hub Worker suspension record"):
+                    inspect_hub_database(str(broken), key_source=self.key, clock=self.clock)
 
 
 if __name__ == "__main__":

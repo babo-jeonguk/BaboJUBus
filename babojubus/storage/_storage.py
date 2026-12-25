@@ -39,7 +39,8 @@ STORAGE_APPLICATION_ID = 0x424A4232
 # relational shape plus dedicated protection, retention and ownership tables, and is
 # never opened implicitly by standalone code or vice versa.
 HUB_V2_STORAGE_VERSION = 2
-HUB_STORAGE_VERSION = 3
+HUB_V3_STORAGE_VERSION = 3
+HUB_STORAGE_VERSION = 4
 HUB_STORAGE_APPLICATION_ID = 0x424A4248
 
 SCHEMA_STATEMENTS = (
@@ -82,7 +83,7 @@ SCHEMA_STATEMENTS = (
 )
 SCHEMA = ";\n".join(SCHEMA_STATEMENTS) + ";\n"
 
-HUB_SCHEMA_STATEMENTS = (
+HUB_V2_SCHEMA_STATEMENTS = (
     """CREATE TABLE IF NOT EXISTS batches (
     id TEXT PRIMARY KEY, submission_hash TEXT NOT NULL, created_at INTEGER NOT NULL
 )""",
@@ -135,7 +136,6 @@ HUB_SCHEMA_STATEMENTS = (
     PRIMARY KEY(kind, lookup)
 )""",
 )
-HUB_V2_SCHEMA_STATEMENTS = HUB_SCHEMA_STATEMENTS
 HUB_NODE_SCHEMA_STATEMENTS = (
     """CREATE TABLE IF NOT EXISTS hub_nodes (
     id TEXT PRIMARY KEY, record TEXT NOT NULL
@@ -148,7 +148,12 @@ HUB_NODE_SCHEMA_STATEMENTS = (
     verifier TEXT PRIMARY KEY, record TEXT NOT NULL
 )""",
 )
-HUB_SCHEMA_STATEMENTS = HUB_V2_SCHEMA_STATEMENTS + HUB_NODE_SCHEMA_STATEMENTS
+HUB_V3_SCHEMA_STATEMENTS = HUB_V2_SCHEMA_STATEMENTS + HUB_NODE_SCHEMA_STATEMENTS
+# Sparse set of denied Worker IDs. A missing row means only "not suspended".
+HUB_WORKER_SUSPENSIONS_STATEMENT = """CREATE TABLE IF NOT EXISTS hub_worker_suspensions (
+    worker TEXT NOT NULL PRIMARY KEY
+)"""
+HUB_SCHEMA_STATEMENTS = HUB_V3_SCHEMA_STATEMENTS + (HUB_WORKER_SUSPENSIONS_STATEMENT,)
 HUB_SCHEMA = ";\n".join(HUB_SCHEMA_STATEMENTS) + ";\n"
 HUB_DISPATCHER_BATCHES_STATEMENT = HUB_V2_SCHEMA_STATEMENTS[-3]
 EXPECTED_TABLES = frozenset((
@@ -268,7 +273,7 @@ HUB_V2_EXPECTED_COLUMNS = {
 HUB_V2_EXPECTED_TABLES = EXPECTED_TABLES | {
     "dispatcher_batches", "hub_format", "hub_tombstones",
 }
-HUB_EXPECTED_COLUMNS = {
+HUB_V3_EXPECTED_COLUMNS = {
     **HUB_V2_EXPECTED_COLUMNS,
     "hub_nodes": (
         ("id", "TEXT", 0, None, 1),
@@ -285,9 +290,14 @@ HUB_EXPECTED_COLUMNS = {
         ("record", "TEXT", 1, None, 0),
     ),
 }
-HUB_EXPECTED_TABLES = HUB_V2_EXPECTED_TABLES | {
+HUB_V3_EXPECTED_TABLES = HUB_V2_EXPECTED_TABLES | {
     "hub_nodes", "hub_node_credentials", "hub_node_invites",
 }
+HUB_EXPECTED_COLUMNS = {
+    **HUB_V3_EXPECTED_COLUMNS,
+    "hub_worker_suspensions": (("worker", "TEXT", 1, None, 1),),
+}
+HUB_EXPECTED_TABLES = HUB_V3_EXPECTED_TABLES | {"hub_worker_suspensions"}
 
 # Non-primary unique constraint/index signatures.
 EXPECTED_UNIQUE = {
@@ -299,12 +309,13 @@ HUB_V2_EXPECTED_UNIQUE = {
     **{table: EXPECTED_UNIQUE.get(table, frozenset()) for table in HUB_V2_EXPECTED_TABLES},
     "dispatcher_batches": frozenset({("ref",)}),
 }
-HUB_EXPECTED_UNIQUE = {
+HUB_V3_EXPECTED_UNIQUE = {
     **HUB_V2_EXPECTED_UNIQUE,
     "hub_nodes": frozenset(),
     "hub_node_credentials": frozenset({("verifier",)}),
     "hub_node_invites": frozenset(),
 }
+HUB_EXPECTED_UNIQUE = {**HUB_V3_EXPECTED_UNIQUE, "hub_worker_suspensions": frozenset()}
 
 # Explicit named indexes: name -> (table, ordered columns).
 EXPECTED_INDEXES = {
@@ -317,7 +328,8 @@ HUB_V2_EXPECTED_INDEXES = {
     **EXPECTED_INDEXES,
     "tasks_terminal": ("tasks", ("state", "terminal_at")),
 }
-HUB_EXPECTED_INDEXES = HUB_V2_EXPECTED_INDEXES
+HUB_V3_EXPECTED_INDEXES = HUB_V2_EXPECTED_INDEXES
+HUB_EXPECTED_INDEXES = HUB_V3_EXPECTED_INDEXES
 
 # Foreign keys: table -> frozenset((from, table, to, on_update, on_delete, match)).
 EXPECTED_FOREIGN_KEYS = {
@@ -338,7 +350,7 @@ HUB_V2_EXPECTED_FOREIGN_KEYS = {
     "hub_format": frozenset(),
     "hub_tombstones": frozenset(),
 }
-HUB_EXPECTED_FOREIGN_KEYS = {
+HUB_V3_EXPECTED_FOREIGN_KEYS = {
     **HUB_V2_EXPECTED_FOREIGN_KEYS,
     "hub_nodes": frozenset(),
     "hub_node_credentials": frozenset({
@@ -346,6 +358,7 @@ HUB_EXPECTED_FOREIGN_KEYS = {
     }),
     "hub_node_invites": frozenset(),
 }
+HUB_EXPECTED_FOREIGN_KEYS = {**HUB_V3_EXPECTED_FOREIGN_KEYS, "hub_worker_suspensions": frozenset()}
 
 
 def _normalize_sql(sql: str) -> str:
@@ -365,6 +378,7 @@ def _expected_schema_sql(statements=SCHEMA_STATEMENTS) -> dict[tuple[str, str], 
 
 EXPECTED_SCHEMA_SQL = _expected_schema_sql()
 HUB_V2_EXPECTED_SCHEMA_SQL = _expected_schema_sql(HUB_V2_SCHEMA_STATEMENTS)
+HUB_V3_EXPECTED_SCHEMA_SQL = _expected_schema_sql(HUB_V3_SCHEMA_STATEMENTS)
 HUB_EXPECTED_SCHEMA_SQL = _expected_schema_sql(HUB_SCHEMA_STATEMENTS)
 
 
@@ -698,6 +712,18 @@ class _Store:
             expected_schema_sql=HUB_V2_EXPECTED_SCHEMA_SQL,
         )
 
+    def _validate_hub_v3_schema(self, db: sqlite3.Connection, objects: list[tuple[str, str, str]]) -> None:
+        self._validate_schema(
+            db, objects,
+            label="Hub queue",
+            expected_tables=HUB_V3_EXPECTED_TABLES,
+            expected_columns=HUB_V3_EXPECTED_COLUMNS,
+            expected_unique=HUB_V3_EXPECTED_UNIQUE,
+            expected_indexes=HUB_V3_EXPECTED_INDEXES,
+            expected_foreign_keys=HUB_V3_EXPECTED_FOREIGN_KEYS,
+            expected_schema_sql=HUB_V3_EXPECTED_SCHEMA_SQL,
+        )
+
     def verify_hub_image(self, db: sqlite3.Connection, *, expected_store_id: str | None) -> None:
         """Check the schema, format MAC, identity and every sealed record on an open connection."""
         self._validate_hub_schema(db, self._schema_objects(db))
@@ -707,7 +733,7 @@ class _Store:
                 store_id, expected_store_id,
             ):
                 raise HubStorageError("Hub identity does not match the expected Hub ID.")
-        authenticate_records(self, db, version=3)
+        authenticate_records(self, db, version=HUB_STORAGE_VERSION)
 
     def verify_standalone_schema(self, db: sqlite3.Connection) -> None:
         self._validate_v2_schema(db, self._schema_objects(db))
@@ -772,12 +798,18 @@ class _Store:
                 "Legacy queue database format is not supported by v2. Archive the old store and start v2 "
                 "on a fresh database path with fresh batch IDs.",
             )
-        if version == HUB_V2_STORAGE_VERSION:
-            self._validate_hub_v2_schema(db, objects)
+        if version in (HUB_V2_STORAGE_VERSION, HUB_V3_STORAGE_VERSION):
+            if version == HUB_V2_STORAGE_VERSION:
+                self._validate_hub_v2_schema(db, objects)
+                added = (*HUB_NODE_SCHEMA_STATEMENTS, HUB_WORKER_SUSPENSIONS_STATEMENT)
+            else:
+                self._validate_hub_v3_schema(db, objects)
+                added = (HUB_WORKER_SUSPENSIONS_STATEMENT,)
             self._authenticate_hub_format(db)
-            authenticate_records(self, db, version=2)
-            for statement in HUB_NODE_SCHEMA_STATEMENTS:
+            authenticate_records(self, db, version=version)
+            for statement in added:
                 db.execute(statement)
+            self._validate_hub_schema(db, self._schema_objects(db))
             db.execute(f"PRAGMA user_version = {HUB_STORAGE_VERSION}")
             db.commit()
             return
@@ -787,7 +819,7 @@ class _Store:
             )
         self._validate_hub_schema(db, objects)
         self._authenticate_hub_format(db)
-        authenticate_records(self, db, version=3)
+        authenticate_records(self, db, version=HUB_STORAGE_VERSION)
         db.rollback()
 
     def _initialize(self, db: sqlite3.Connection) -> None:

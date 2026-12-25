@@ -1,10 +1,11 @@
 import asyncio
 import os
+import shutil
 import sqlite3
 import tempfile
 import threading
 import unittest
-from contextlib import closing
+from contextlib import closing, nullcontext
 from pathlib import Path
 from unittest.mock import patch
 
@@ -13,6 +14,7 @@ from babojubus.core.config import Config
 from babojubus.dispatch.dispatcher import Dispatcher
 from babojubus.notify.doorbell import Doorbell
 from babojubus.core.errors import BridgeRejection, PublicBridgeError
+from babojubus.hub._hub_nodes import HubNodes
 from babojubus.hub.mcp_events import EventSubscriptions
 from babojubus.queue.queue import HubQueue, Queue
 from babojubus.core._batch_admission import admit_batch
@@ -407,7 +409,9 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         store_id = self.store.store_id
         self.a_queue.enqueue("kept", "dot", [TASK], "none")
         with closing(sqlite3.connect(self.database)) as db, db:
-            for table in ("hub_node_credentials", "hub_node_invites", "hub_nodes"):
+            for table in (
+                "hub_node_credentials", "hub_node_invites", "hub_nodes", "hub_worker_suspensions",
+            ):
                 db.execute(f"DROP TABLE {table}")
             db.execute("PRAGMA user_version = 2")
         migrated = _Store(self.database, mode="hub", key_source=self.key, clock=self.clock)
@@ -420,6 +424,72 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], HUB_STORAGE_VERSION)
             self.assertEqual(db.execute("SELECT store_id FROM hub_format").fetchone()[0], store_id)
             self.assertEqual(db.execute("SELECT COUNT(*) FROM hub_nodes").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM hub_worker_suspensions").fetchone()[0], 0)
+
+    def make_v3_database(self, name: str) -> str:
+        """Copy the fixture Hub to the exact version 3 shape, which only lacks the newest table."""
+        path = str(self.root / name)
+        shutil.copy2(self.database, path)
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("DROP TABLE hub_worker_suspensions")
+            db.execute("PRAGMA user_version = 3")
+        return path
+
+    def test_hub_v3_upgrade_preserves_sealed_work_and_node_credentials(self):
+        origin = "https://hub.example.test"
+        nodes = HubNodes(self.store, origin=origin, clock=self.clock)
+        enrolled = nodes.redeem(nodes.issue_invite(ttl=3600).invitation)
+        queue = HubQueue(self.store, 1800, enrolled.node_id, clock=self.clock)
+        notice = queue.enqueue("kept", "dot", [TASK], "none")
+        claim, = self.worker_queue.claim("dot", 1)
+        self.worker_queue.submit("dot", claim["task_id"], claim["claim_token"], 1, COMPLETED_A)
+        expected = queue.status("kept")
+
+        migrated = _Store(
+            self.make_v3_database("v3.sqlite"), mode="hub", key_source=self.key, clock=self.clock,
+        )
+        self.assertEqual(migrated.store_id, self.store.store_id)
+        principal = HubNodes(migrated, origin=origin, clock=self.clock).authenticate(enrolled.credential)
+        self.assertEqual(principal.node_id, enrolled.node_id)
+        reopened = HubQueue(migrated, 1800, enrolled.node_id, clock=self.clock)
+        self.assertEqual(reopened.status("kept"), expected)
+        self.assertEqual(reopened.enqueue("kept", "dot", [TASK], "none"), notice)
+        with closing(sqlite3.connect(migrated.database)) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], HUB_STORAGE_VERSION)
+
+    def test_refused_hub_upgrade_leaves_the_older_database_unchanged(self):
+        self.a_queue.enqueue("kept", "dot", [TASK], "none")
+
+        def corrupt_payload(db):
+            db.execute("UPDATE tasks SET payload = substr(payload, 1, length(payload) - 3) || 'AAA'")
+
+        def relabel_current(db):
+            db.execute("CREATE TABLE hub_worker_suspensions (worker TEXT NOT NULL PRIMARY KEY)")
+
+        cases = {
+            "corrupt": (corrupt_payload, self.key, None),
+            "relabelled": (relabel_current, self.key, None),
+            "future": (lambda db: db.execute("PRAGMA user_version = 5"), self.key, None),
+            "wrong-key": (lambda db: None, bytes(32), None),
+            # The new table is created before this check fails, so nothing may be committed.
+            "wrong-ddl": (
+                lambda db: None, self.key,
+                "CREATE TABLE IF NOT EXISTS hub_worker_suspensions (worker TEXT PRIMARY KEY)",
+            ),
+        }
+        for label, (damage, key, statement) in cases.items():
+            with self.subTest(label=label):
+                path = self.make_v3_database(f"{label}.sqlite")
+                with closing(sqlite3.connect(path)) as db, db:
+                    damage(db)
+                before = Path(path).read_bytes()
+                replaced = (
+                    patch("babojubus.storage._storage.HUB_WORKER_SUSPENSIONS_STATEMENT", statement)
+                    if statement else nullcontext()
+                )
+                with replaced, self.assertRaises(ValueError):
+                    _Store(path, mode="hub", key_source=key, clock=self.clock)
+                self.assertEqual(Path(path).read_bytes(), before)
 
     async def test_generated_ref_collision_allocates_fresh_ref_and_notice_formatting(self):
         with patch("babojubus.queue._hub_replay._new_hub_ref", side_effect=["batch-collision", "batch-collision", "batch-fresh"]):

@@ -831,6 +831,7 @@ def _inventory_summary(inventory: dict[str, Any]) -> dict[str, Any]:
         "retention_due_tasks": inventory.get("retention_due_tasks", 0),
         "retention_due_task_ids": inventory.get("retention_due_task_ids", []),
         "nodes": inventory.get("nodes", []),
+        "suspended_workers": inventory.get("suspended_workers", []),
     }
 
 
