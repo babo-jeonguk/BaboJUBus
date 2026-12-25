@@ -16,6 +16,8 @@ from typing import Any, Literal, cast
 
 from ..core._delivery import Notice, Outcome
 from ..core._encoding import encoded
+from ..core._incident_review import AuditKind
+from ..storage._incident_audit import AuditInput, append_events_in
 from ..storage._storage import _Store
 from ..storage._worker_access import require_worker_in
 from ..core.errors import BridgeRejection
@@ -95,6 +97,14 @@ class EventSubscriptions:
             with self._store.transaction(read_only=True) as db:
                 self._require_worker(db, worker)
 
+    def _record(
+        self, db: sqlite3.Connection, now: int, kind: AuditKind, worker: str, subscription_id: str,
+        expires_at: int | None = None,
+    ) -> None:
+        """Keep a Hub operator's trail of who could receive notices, in the transaction that changed it."""
+        if self._store.is_hub:
+            append_events_in(db, now, [AuditInput(kind, worker, subscription_id, expires_at)])
+
     def _require_worker(self, db: sqlite3.Connection, worker: str) -> None:
         require_worker_in(db, worker, hub=self._store.is_hub)
 
@@ -116,11 +126,17 @@ class EventSubscriptions:
         subscription_id = self._store.subscription_id(worker, EVENT, cast(str, url))
         with self._store.transaction() as db:
             self._require_worker(db, worker)
-            self._store.prune_completed_in(db, int(self._clock()), limit=20)
+            now = int(self._clock())
+            self._store.prune_completed_in(db, now, limit=20)
             db.execute(
                 "DELETE FROM event_verifications WHERE worker = ? AND subscription_id = ?",
                 (worker, subscription_id),
             )
+            if db.execute(
+                "DELETE FROM event_subscriptions WHERE id = ? AND worker = ? AND expires_at > ?",
+                (subscription_id, worker, now),
+            ).rowcount == 1:
+                self._record(db, now, "subscription_removed", worker, subscription_id)
             db.execute("DELETE FROM event_subscriptions WHERE id = ? AND worker = ?", (subscription_id, worker))
         logger.info("Removed MCP event subscription for worker %s", worker)
 
@@ -186,7 +202,7 @@ class EventSubscriptions:
             self._store.prune_completed_in(db, now, limit=20)
             records = self._store.accessor(db)
             row = db.execute(
-                """SELECT secret, verified_at FROM event_subscriptions
+                """SELECT secret, verified_at, expires_at FROM event_subscriptions
                    WHERE id = ? AND worker = ? AND expires_at > ?""",
                 (subscription_id, worker, now),
             ).fetchone()
@@ -200,6 +216,8 @@ class EventSubscriptions:
                         (now + ttl, subscription_id, worker),
                     )
                     db.execute("DELETE FROM event_subscriptions WHERE expires_at <= ?", (now,))
+                    if row["expires_at"] != now + ttl:
+                        self._record(db, now, "subscription_renewed", worker, subscription_id, now + ttl)
                     return now + ttl
             db.execute("DELETE FROM event_verifications WHERE created_at <= ?", (now - VERIFY_CACHE_SECONDS,))
             if not _has_capacity(db, worker, subscription_id, now):
@@ -240,7 +258,7 @@ class EventSubscriptions:
             admitted = _has_capacity(db, worker, subscription_id, now)
             if admitted:
                 existing = db.execute(
-                    "SELECT secret FROM event_subscriptions WHERE id = ? AND worker = ?",
+                    "SELECT secret, verified_at, expires_at FROM event_subscriptions WHERE id = ? AND worker = ?",
                     (subscription_id, worker),
                 ).fetchone()
                 if existing is None:
@@ -254,6 +272,7 @@ class EventSubscriptions:
                             now, expires_at,
                         ),
                     )
+                    self._record(db, now, "subscription_added", worker, subscription_id, expires_at)
                 else:
                     existing_secret = records.open_subscription_secret(
                         subscription_id, "secret", existing["secret"],
@@ -264,6 +283,8 @@ class EventSubscriptions:
                                SET verified_at = ?, expires_at = ? WHERE id = ? AND worker = ?""",
                             (now, expires_at, subscription_id, worker),
                         )
+                        if (existing["verified_at"], existing["expires_at"]) != (now, expires_at):
+                            self._record(db, now, "subscription_renewed", worker, subscription_id, expires_at)
                     else:
                         previous = records.seal_subscription_secret(
                             subscription_id, "previous_secret", existing_secret,
@@ -280,6 +301,7 @@ class EventSubscriptions:
                                 current, subscription_id, worker,
                             ),
                         )
+                        self._record(db, now, "subscription_rotated", worker, subscription_id, expires_at)
         if not admitted:
             raise BridgeRejection(_QUOTA_ERROR)
         return expires_at

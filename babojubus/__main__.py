@@ -24,6 +24,7 @@ from .core._delivery import Channel
 from .dispatch._dispatch_target import cli_expected_destination, resolve_submission_worker
 from .dispatch._dispatcher_contract import DispatcherOperations
 from .core._encoding import MAX_TASK_BYTES
+from .core._incident_review import DEFAULT_PAGE_LIMIT
 from .core.config import Config, resolve_config_path
 from .doctor import diagnose, render_text
 from .core.errors import BridgeError
@@ -137,10 +138,26 @@ def _print_diagnostic(
 
 
 class Parser(argparse.ArgumentParser):
+    # New commands set this, so a mistyped private value is not repeated on the terminal or in a log.
+    fixed_error: str | None = None
+
     def error(self, message):
+        message = self.fixed_error or message
         if "--json-errors" in sys.argv[1:]:
             self.exit(2, error_json("INVALID_ARGUMENTS") + "\n")
         super().error(message)
+
+
+def _add_window_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--worker", required=True, metavar="ID", help="Exact Worker ID, including one since removed")
+    parser.add_argument(
+        "--from", dest="start", required=True, metavar="UTC", help="First second, as YYYY-MM-DDTHH:MM:SSZ",
+    )
+    parser.add_argument("--until", required=True, metavar="UTC", help="Exclusive end, no later than now")
+    parser.add_argument(
+        "--limit", type=int, default=DEFAULT_PAGE_LIMIT, metavar="N", help="Rows per page, 1 to 100 (default 50)",
+    )
+    parser.add_argument("--cursor", metavar="TOKEN", help="next_cursor from the previous page of the same window")
 
 
 def main():
@@ -251,6 +268,11 @@ def main():
         "resume", help="Allow a suspended Worker again after its credentials are secured",
     )
     workers_resume.add_argument("worker_id", metavar="WORKER_ID")
+    hub_audit = hub_commands.add_parser(
+        "audit", help="Read one Worker's recorded grants, subscriptions and suspensions in a closed window",
+    )
+    hub_audit.fixed_error = "Invalid arguments."
+    _add_window_arguments(hub_audit)
     hub_health = hub_commands.add_parser(
         "credential-health", help="Check node expiry and public certificates locally as the Hub operator",
     )
@@ -344,7 +366,11 @@ def main():
     submit.add_argument("--work", type=Path, required=True)
     submit.add_argument("--approved-sha256", required=True)
     submit.add_argument("--dry-run", action="store_true", help="Validate the approved manifest and task payloads without dispatching")
-    args = parser.parse_args()
+    args, unrecognized = parser.parse_known_args()
+    if unrecognized:
+        if args.command == "hub" and args.hub_command == "audit":
+            parser.fixed_error = "Unrecognized arguments."
+        parser.error("unrecognized arguments: " + " ".join(unrecognized))
     try:
         if args.command in (
             "doctor", "models", "prepare", "dispatch", "status", "manifest", "submit", "hub", "remote",
@@ -405,6 +431,12 @@ def main():
                     report = workers.suspend(args.worker_id)
                 else:
                     report = workers.resume(args.worker_id)
+                print(json.dumps(report, ensure_ascii=False, indent=2))
+                return
+            if args.hub_command == "audit":
+                report = HubWorkers(config).audit(
+                    args.worker, args.start, args.until, limit=args.limit, cursor=args.cursor,
+                )
                 print(json.dumps(report, ensure_ascii=False, indent=2))
                 return
             nodes = runtime.open_hub_nodes(config)

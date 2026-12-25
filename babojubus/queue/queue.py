@@ -18,6 +18,7 @@ from ..core._hub_status import (
     TaskStatus,
 )
 from ..core._retention_policy import DEFAULT_COMPLETED_RETENTION
+from ..storage._incident_audit import AuditInput, append_events_in
 from ..storage._storage import _Store
 from ..storage._worker_access import require_worker_in
 from ..core._task_outcome import Result, TERMINAL_STATES, TerminalOutcome
@@ -152,6 +153,10 @@ class _Claims:
             if task.profile_id is not None:
                 claim["profile_id"] = task.profile_id
             claims.append(claim)
+        if self._records.is_hub:
+            append_events_in(self._db, self._now, [
+                AuditInput("claim_granted", worker, claim["task_id"]) for claim in claims
+            ])
         return claims
 
     def status(self, batch: str, *, expire_all: bool = True) -> list[TaskStatus]:

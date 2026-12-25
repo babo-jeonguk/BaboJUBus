@@ -10,6 +10,12 @@ from pathlib import Path
 from unittest.mock import patch
 
 from babojubus.maintenance._image_inspection import inspect_hub_database
+from babojubus import runtime
+from babojubus.core._incident_review import format_utc
+from babojubus.notify._subscriptions import CallbackError
+from babojubus.storage._incident_audit import (
+    AUDIT_AGE_SECONDS, AuditInput, append_events_in, mark_restored_in, prune_audit_age_in, read_audit_in,
+)
 from babojubus.storage._worker_access import set_suspended_in
 from babojubus.storage._storage import (
     HUB_STORAGE_APPLICATION_ID, HUB_STORAGE_VERSION, STORAGE_APPLICATION_ID, _Store,
@@ -616,6 +622,253 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
             "progress": lambda: queue.progress(worker, task, token, "Late report."),
             "submit": lambda: queue.submit(worker, task, token, 1, result),
         }
+
+    def access_history(self, *, since: int = 0) -> list[tuple]:
+        """Read committed rows from a separate connection."""
+        with closing(sqlite3.connect(self.database)) as db:
+            return db.execute(
+                "SELECT at, kind, worker, subject, expires_at FROM hub_incident_events WHERE seq > ? ORDER BY seq",
+                (since,),
+            ).fetchall()
+
+    def test_access_history_records_grants_and_nothing_a_worker_does_with_them(self):
+        first = self.claimed(self.a_queue, "shared")
+        task, token = first["task_id"], first["claim_token"]
+        for _ in range(3):
+            self.worker_queue.get_task("dot", task, token)
+            self.worker_queue.read_artifact("dot", task, token, 1, "main.py", 0, 1)
+            self.worker_queue.progress("dot", task, token, "Reading.")
+            self.worker_queue.claim("dot", 1)
+            self.a_queue.status("shared")
+        with self.assertRaises(ValueError):
+            self.worker_queue.get_task("other", task, token)
+        granted = (10_000, "claim_granted", "dot", task, None)
+        self.assertEqual(self.access_history(), [granted])
+
+        # A lapsed lease is granted again, and a reassigned task belongs to its new Worker.
+        self.now += 1801
+        regained, = self.worker_queue.claim("dot", 1)
+        self.a_queue.change(task, "move", "reassign", "other")
+        moved, = self.worker_queue.claim("other", 1)
+        with self.assertRaises(ValueError):
+            self.worker_queue.submit("dot", task, regained["claim_token"], 1, COMPLETED_A)
+        self.worker_queue.submit("other", task, moved["claim_token"], 2, COMPLETED_A)
+        for batch in ("one", "two"):
+            self.b_queue.enqueue(batch, "dot", [TASK], "none")
+        pair = self.worker_queue.claim("dot", 2)
+        self.assertEqual(self.access_history(), [
+            granted, (11_801, "claim_granted", "dot", task, None), (11_801, "claim_granted", "other", task, None),
+            *((11_801, "claim_granted", "dot", claim["task_id"], None) for claim in pair),
+        ])
+
+    async def test_access_history_records_each_committed_subscription_change(self):
+        async def subscribe(key=b"k" * 32, ttl_ms=None):
+            return await self.events.subscribe("dot", url=URL, secret=signing_secret(key), ttl_ms=ttl_ms)
+
+        seen = 0
+
+        def new_events():
+            nonlocal seen
+            rows = self.access_history(since=seen)
+            seen += len(rows)
+            return [(at, kind, expires) for at, kind, worker, subject, expires in rows
+                    if (worker, subject) == ("dot", subscription.id)]
+
+        subscription = await subscribe()
+        self.assertEqual(new_events(), [(10_000, "subscription_added", 96_400)])
+        await subscribe()
+        self.assertEqual(new_events(), [])
+        await subscribe(ttl_ms=60_000)
+        self.assertEqual(new_events(), [(10_000, "subscription_renewed", 10_060)])
+        self.now += 5
+        await subscribe(b"n" * 32)
+        self.assertEqual(new_events(), [(10_005, "subscription_rotated", 96_405)])
+        self.now += 3601
+        await subscribe(b"n" * 32)
+        self.assertEqual(new_events(), [(13_606, "subscription_renewed", 100_006)])
+
+        # A refused check keeps the earlier grant and records no new one.
+        self.now += 3601
+        self.callback.verification = lambda *_: (500, b"")
+        with self.assertRaises(CallbackError):
+            await subscribe(b"n" * 32)
+        self.callback.verification = None
+        self.assertEqual(new_events(), [])
+        for _ in range(2):
+            self.events.unsubscribe("dot", url=URL)
+        self.assertEqual(new_events(), [(17_207, "subscription_removed", None)])
+
+        # Lapsing is visible in the last recorded expiry, so removing the leftover row adds nothing.
+        await subscribe(ttl_ms=10_000)
+        self.now += 10
+        self.events.unsubscribe("dot", url=URL)
+        self.assertEqual(new_events(), [(17_207, "subscription_added", 17_217)])
+        await subscribe()
+        self.set_suspended("dot", True)
+        self.set_suspended("dot", True)
+        with self.assertRaises(PublicBridgeError):
+            await subscribe()
+        self.set_suspended("dot", False)
+        self.set_suspended("dot", False)
+        await subscribe()
+        self.assertEqual([(row[1], row[3]) for row in self.access_history(since=seen)], [
+            ("subscription_added", subscription.id), ("worker_suspended", None),
+            ("worker_resumed", None), ("subscription_added", subscription.id),
+        ])
+
+    async def test_grant_and_its_history_commit_together_or_not_at_all(self):
+        self.a_queue.enqueue("open", "dot", [TASK], "none")
+        await self.subscribe()
+
+        def committed():
+            with closing(sqlite3.connect(self.database)) as db:
+                access = [
+                    db.execute(f"SELECT * FROM {table}").fetchall()
+                    for table in ("event_subscriptions", "hub_worker_suspensions")
+                ]
+            return self.state_snapshot(), self.access_history(), access
+
+        before = committed()
+
+        def record_then_fail(db, now, rows):
+            append_events_in(db, now, rows)
+            raise sqlite3.OperationalError("simulated")
+
+        async def rotate():
+            await self.events.subscribe("dot", url=URL, secret=signing_secret(b"n" * 32))
+
+        operations = {
+            "babojubus.queue.queue": lambda: self.worker_queue.claim("dot", 1),
+            "babojubus.storage._worker_access": lambda: self.set_suspended("dot", True),
+            "babojubus.notify._subscriptions": lambda: self.events.unsubscribe("dot", url=URL),
+        }
+        for module, operation in operations.items():
+            with self.subTest(module=module), patch(f"{module}.append_events_in", record_then_fail):
+                with self.assertRaises(sqlite3.OperationalError):
+                    operation()
+                self.assertEqual(committed(), before)
+        with patch("babojubus.notify._subscriptions.append_events_in", record_then_fail):
+            with self.assertRaises(sqlite3.OperationalError):
+                await rotate()
+        self.assertEqual(committed(), before)
+
+    def read_audit(self, start, until, *, worker="dot", limit=100, cursor=None, now=None):
+        with self.store.transaction(read_only=True) as db:
+            return read_audit_in(db, worker, (start, until), limit, cursor, self.now if now is None else now)
+
+    def test_access_history_keeps_a_hard_row_bound_and_admits_what_it_dropped(self):
+        def append(count, at, worker="dot"):
+            with self.store.transaction() as db:
+                append_events_in(db, at, [AuditInput("worker_resumed", worker)] * count)
+
+        self.now = 20_000
+        append(9_999, 10_005)
+        append(1, 10_001)
+        self.assertTrue(self.read_audit(10_001, 10_002)["coverage"]["complete"])
+        # The oldest rows go by position. A clock that ran backwards cannot protect them.
+        append(3, 10_000, "other")
+        self.assertEqual(len(self.access_history()), 10_000)
+        report = self.read_audit(10_001, 10_006)
+        self.assertEqual(report["coverage"]["reasons"], ["row_loss"])
+        self.assertTrue(self.read_audit(10_006, 10_007)["coverage"]["complete"])
+
+        writers = [_Store(self.database, mode="hub", key_source=self.key, clock=self.clock) for _ in range(2)]
+        barrier = threading.Barrier(2)
+
+        def write(store):
+            barrier.wait(timeout=5)
+            for _ in range(20):
+                with store.transaction() as db:
+                    append_events_in(db, 10_010, [AuditInput("worker_resumed", "dot")] * 3)
+
+        threads = [threading.Thread(target=write, args=(store,)) for store in writers]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        rows = self.access_history()
+        self.assertEqual((len(rows), sum(row[0] == 10_010 for row in rows)), (10_000, 120))
+
+    def test_access_history_age_limit_hides_at_once_and_erases_on_the_next_sweep(self):
+        for at in range(10_000, 10_600):
+            with self.store.transaction() as db:
+                append_events_in(db, at, [AuditInput("worker_resumed", "dot"), AuditInput("worker_resumed", "other")])
+        # Rows sharing one second page in the order they were written, without repeats.
+        self.now = 10_600
+        collected, cursor = [], None
+        while True:
+            page = self.read_audit(10_100, 10_110, limit=3, cursor=cursor)
+            collected += page["events"]
+            cursor = page["next_cursor"]
+            if cursor is None:
+                break
+        self.assertEqual([event["at"] for event in collected], [format_utc(at) for at in range(10_100, 10_110)])
+        self.assertEqual({event["worker"] for event in collected}, {"dot"})
+        before = self.access_history()
+        second = self.read_audit(10_100, 10_110, limit=3)["next_cursor"]
+
+        self.now = 10_104 + AUDIT_AGE_SECONDS
+        late = self.read_audit(10_100, 10_110)
+        self.assertEqual([event["at"] for event in late["events"]], [format_utc(at) for at in range(10_105, 10_110)])
+        self.assertEqual(late["coverage"]["reasons"], ["age_limit"])
+        self.assertEqual(self.access_history(), before)
+        self.assertEqual(self.read_audit(10_105, 10_110)["coverage"]["reasons"], [])
+        with self.store.transaction() as db:
+            self.assertEqual([prune_audit_age_in(db, self.now) for _ in range(2)], [210, 0])
+        self.assertEqual([row[0] for row in self.access_history()[:2]], [10_105, 10_105])
+        # The rows a cursor names can disappear. It then only skips what the reader already saw.
+        self.assertEqual(self.read_audit(10_100, 10_110, cursor=second)["events"], late["events"])
+        # A clock set back does not turn erased history into complete history.
+        self.assertEqual(self.read_audit(10_104, 10_110, now=11_000)["coverage"]["reasons"], ["row_loss"])
+
+        for start, until, now, expected in (
+            (9_999, 10_001, 11_000, ["before_tracking", "row_loss"]),
+            (10_200, 11_001, 11_000, None),
+        ):
+            with self.subTest(start=start):
+                if expected is None:
+                    with self.assertRaises(PublicBridgeError) as caught:
+                        self.read_audit(start, until, now=now)
+                    self.assertEqual(caught.exception.code, "INVALID_INCIDENT_WINDOW")
+                else:
+                    self.assertEqual(self.read_audit(start, until, now=now)["coverage"]["reasons"], expected)
+        with self.store.transaction() as db:
+            mark_restored_in(db)
+        self.assertEqual(self.read_audit(10_300, 10_301)["coverage"]["reasons"], ["restored_history"])
+        with self.assertRaises(PublicBridgeError):
+            self.read_audit(10_100, 10_110, cursor=second)
+
+    async def test_running_hub_erases_aged_history_and_waits_for_its_last_write(self):
+        with self.store.transaction() as db:
+            append_events_in(db, 10_000, [AuditInput("worker_resumed", "dot")] * 600)
+        self.now = 10_000 + AUDIT_AGE_SECONDS
+        started, release = threading.Event(), threading.Event()
+        real_prune = runtime._prune_aged_audit
+
+        def slow_prune(store, now):
+            started.set()
+            release.wait(timeout=10)
+            return real_prune(store, now)
+
+        with patch.object(runtime, "_AUDIT_SWEEP_INTERVAL", 0.01):
+            async with runtime._audit_retention(self.store, self.clock):
+                self.assertEqual(self.access_history(), [])
+                with self.store.transaction() as db:
+                    append_events_in(db, 10_000, [AuditInput("worker_resumed", "dot")] * 2)
+                with patch.object(runtime, "_prune_aged_audit", slow_prune):
+                    self.assertTrue(await asyncio.to_thread(started.wait, 10))
+                    asyncio.get_running_loop().call_later(0.05, release.set)
+            # Leaving the block had to wait for the write already under way.
+        self.assertEqual(self.access_history(), [])
+
+        # A failure is logged without its details and the service still starts.
+        with patch.object(runtime, "_prune_aged_audit", side_effect=sqlite3.OperationalError("private path")), \
+                self.assertLogs("babojubus.runtime", "WARNING") as logs:
+            async with runtime._audit_retention(self.store, self.clock):
+                pass
+        self.assertEqual(logs.output, [
+            "WARNING:babojubus.runtime:Access history cleanup failed; it will be retried.",
+        ])
 
     def test_suspension_revokes_claims_and_keeps_the_owners_record(self):
         results = {

@@ -11,8 +11,10 @@ from collections.abc import Callable
 from contextlib import AbstractContextManager
 from typing import Any
 
+from ..core._incident_review import DEFAULT_PAGE_LIMIT, AuditPage, parse_window
 from ..core.config import Config, identifier
 from ..core.errors import BridgeError
+from ..storage._incident_audit import read_audit_in
 from ..storage._storage import existing_hub_transaction
 from ..storage._worker_access import is_suspended_in, set_suspended_in, suspended_ids_in
 
@@ -38,6 +40,15 @@ class HubWorkers:
         with self._transaction(read_only=True) as db:
             suspended = suspended_ids_in(db)
         return [self._entry(worker, worker in suspended) for worker in sorted({*self._config.workers, *suspended})]
+
+    def audit(
+        self, worker: str, start: str, until: str, *, limit: int = DEFAULT_PAGE_LIMIT, cursor: str | None = None,
+    ) -> AuditPage:
+        """Read one Worker's recorded grants and access changes, whether or not it is still configured."""
+        identifier(worker)
+        window = parse_window(start, until)
+        with self._transaction(read_only=True) as db:
+            return read_audit_in(db, worker, window, limit, cursor, int(self._clock()))
 
     def suspend(self, worker: str) -> dict[str, Any]:
         return self._set_suspended(worker, True)

@@ -9,8 +9,23 @@ from __future__ import annotations
 import re
 import secrets
 import sqlite3
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Final
+
+from ..core._incident_review import (
+    AUDIT_CURSOR,
+    INVALID_INCIDENT_WINDOW,
+    AuditEvent,
+    AuditKind,
+    AuditPage,
+    AuditReason,
+    decode_cursor,
+    encode_cursor,
+    format_utc,
+    incident_error,
+    validate_page_args,
+)
 
 
 AUDIT_AGE_SECONDS: Final = 2_592_000
@@ -36,6 +51,16 @@ class ReviewEpoch:
         return self.restored_from is not None and (
             self.restored_from == RESTORE_PENDING or start < self.restored_from
         )
+
+
+@dataclass(frozen=True, slots=True)
+class AuditInput:
+    """One committed change of access. The recording component supplies the time, never a Worker."""
+
+    kind: AuditKind
+    worker: str
+    subject: str | None = None
+    expires_at: int | None = None
 
 
 def start_review_epoch_in(db: sqlite3.Connection, now: int) -> None:
@@ -67,6 +92,70 @@ def resume_review_lineage_in(db: sqlite3.Connection, now: int) -> None:
 def record_history_loss_in(db: sqlite3.Connection, through: int) -> None:
     """Admit that access up to this second is missing. The boundary never moves back."""
     db.execute("UPDATE hub_incident_loss SET lost_through = MAX(COALESCE(lost_through, 0), ?)", (through,))
+
+
+def append_events_in(db: sqlite3.Connection, now: int, rows: Sequence[AuditInput]) -> None:
+    """Record access changes in the transaction that makes them, and keep only the newest rows.
+
+    Sequence positions bound the count without counting: a gap can only shorten the history.
+    """
+    if not rows:
+        return
+    for row in rows:
+        db.execute(
+            "INSERT INTO hub_incident_events(at, kind, worker, subject, expires_at) VALUES (?, ?, ?, ?, ?)",
+            (now, row.kind, row.worker, row.subject, row.expires_at),
+        )
+    retired = db.execute("SELECT last_insert_rowid()").fetchone()[0] - AUDIT_MAX_ROWS
+    if retired <= 0:
+        return
+    lost = db.execute("SELECT MAX(at) FROM hub_incident_events WHERE seq <= ?", (retired,)).fetchone()[0]
+    if lost is not None:
+        record_history_loss_in(db, lost)
+        db.execute("DELETE FROM hub_incident_events WHERE seq <= ?", (retired,))
+
+
+def read_audit_in(
+    db: sqlite3.Connection, worker: str, window: tuple[int, int], limit: int, cursor: str | None, now: int,
+) -> AuditPage:
+    """Read one page of a Worker's access changes and say how much of the window it can cover."""
+    start, until = window
+    if until > now:
+        raise incident_error(INVALID_INCIDENT_WINDOW)
+    validate_page_args(limit, cursor)
+    history = review_epoch_in(db)
+    after = (-1, -1) if cursor is None else decode_cursor(cursor, AUDIT_CURSOR, history.epoch, worker, start, until)
+    cutoff = now - AUDIT_AGE_SECONDS
+    rows = db.execute(
+        """SELECT seq, at, kind, worker, subject, expires_at FROM hub_incident_events
+           WHERE worker = ? AND at >= ? AND at < ? AND at > ? AND (at, seq) > (?, ?)
+           ORDER BY at, seq LIMIT ?""",
+        (worker, start, until, cutoff, *after, limit + 1),
+    ).fetchall()
+    lost_through = db.execute("SELECT lost_through FROM hub_incident_loss").fetchone()[0]
+    limits: tuple[tuple[AuditReason, bool], ...] = (
+        ("before_tracking", start < history.started_at),
+        ("restored_history", history.restored_after(start)),
+        ("age_limit", start <= cutoff),
+        ("row_loss", lost_through is not None and start <= lost_through),
+    )
+    reasons = [reason for reason, applies in limits if applies]
+    page = rows[:limit]
+    events: list[AuditEvent] = [{
+        "sequence": row["seq"], "at": format_utc(row["at"]), "kind": row["kind"], "worker": row["worker"],
+        "subject": row["subject"],
+        "expires_at": None if row["expires_at"] is None else format_utc(row["expires_at"]),
+    } for row in page]
+    return {
+        "worker": worker, "from_utc": format_utc(start), "until_utc": format_utc(until), "events": events,
+        "coverage": {
+            "complete": not reasons, "reasons": reasons,
+            "age_seconds": AUDIT_AGE_SECONDS, "max_rows": AUDIT_MAX_ROWS,
+        },
+        "next_cursor": None if len(rows) <= limit else encode_cursor(
+            AUDIT_CURSOR, history.epoch, worker, start, until, page[-1]["at"], page[-1]["seq"],
+        ),
+    }
 
 
 def audit_due_count_in(db: sqlite3.Connection, now: int) -> int:
