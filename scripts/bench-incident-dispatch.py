@@ -191,15 +191,17 @@ def main() -> None:
         ], lines=200)
         configs = [config for config, _owner in nodes]
         throughput: dict[str, float] = {}
-        share = args.seconds * STDIO_SHARE
+        budget, share = args.seconds * CLI_SHARE, args.seconds * STDIO_SHARE
         try:
-            calls, spent = drive_cli(hub, configs[0], args.seconds * CLI_SHARE, durations)
+            calls, spent = drive_cli(hub, configs[0], budget, durations)
             throughput["cli"] = calls / spent
             throughput["stdio_status"] = asyncio.run(drive_stdio(hub, configs[:1], share, durations, "stdio_status"))
             throughput["two_owner_status"] = asyncio.run(
                 drive_stdio(hub, configs, share, durations, "two_owner_status"),
             )
-            workload_failed = not durations["cli_submit"] or len(durations["cli_submit"]) >= MANIFESTS
+            submitted = len(durations["cli_submit"])
+            # Using the last manifest is fine, unless time was left that it should have filled.
+            workload_failed = not submitted or submitted >= MANIFESTS and spent < budget
         except Exception:
             # The run is still saved, so a revision that fails calls cannot lose its worst runs.
             workload_failed = True

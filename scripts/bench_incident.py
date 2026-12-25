@@ -29,6 +29,8 @@ from test_hub_nodes import _certificates, _free_port, _write_config, _write_priv
 
 WORKERS = {"worker-w": "BENCH_TOKEN_W", "worker-x": "BENCH_TOKEN_X"}
 AUDIT_ROWS = 10_000
+# What every compared run has to record. Load differs between runs and is only informative.
+_ENVIRONMENT = ("revision", "python", "sqlite", "mcp", "machine", "cpus")
 
 # Runs in the measured checkout, so both revisions seed through their own storage code.
 _SEED = """
@@ -225,16 +227,20 @@ def compare(directory: Path) -> dict:
             raise SystemExit(f"Compared runs must share one {what}.")
         return values[0] if values else None
 
+    for name, run in runs.items():
+        missing = [field for field in _ENVIRONMENT if not run["environment"].get(field)]
+        if missing:
+            raise SystemExit(f"{name}.json does not record its {', '.join(missing)}.")
     one("benchmark and duration", [(run["benchmark"], run["seconds"]) for run in runs.values()])
     one("set of metrics", [set(run["metrics"]) for run in runs.values()])
-    one("set of Python, SQLite and MCP versions", [
-        [run["environment"][name] for name in ("python", "sqlite", "mcp")] for run in runs.values()
+    one("machine architecture, CPU count and set of Python, SQLite and MCP versions", [
+        [run["environment"][field] for field in _ENVIRONMENT if field != "revision"] for run in runs.values()
     ])
     changed = {name for name in runs if name.startswith("ab-") and name.endswith("-after")}
     older = one("earlier revision", [run["environment"]["revision"] for name, run in runs.items() if name not in changed])
     newer = one("later revision", [runs[name]["environment"]["revision"] for name in changed])
-    if None in (older, newer) or older == newer:
-        raise SystemExit("The ab pairs must compare two known revisions.")
+    if older == newer:
+        raise SystemExit("The ab pairs must compare two revisions.")
 
     def load(kind: str) -> list[tuple[dict, dict]]:
         names = {name.rpartition("-")[0] for name in runs if name.startswith(f"{kind}-")}
