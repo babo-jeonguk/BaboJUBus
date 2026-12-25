@@ -101,8 +101,8 @@ class IncidentReviewContractTests(unittest.TestCase):
         }
         covered = {"complete": True, "reasons": [], "completed_retention_seconds": None}
 
-        def validate(document):
-            return review.validate_result_page(document, "dot", start, until, 3)
+        def validate(document, cursor=None):
+            return review.validate_result_page(document, "dot", start, until, 3, cursor)
 
         for document in (good, {**good, "next_cursor": None}, {**good, "coverage": covered},
                          {**good, "results": [], "next_cursor": None}):
@@ -111,7 +111,8 @@ class IncidentReviewContractTests(unittest.TestCase):
         for name, change in {
             "extra": {"owner": "x"}, "worker": {"worker": "other"}, "echo": {"until_utc": start},
             "count": {"results": [*rows, row(160, "b:3")], "next_cursor": None}, "order": {"results": rows[::-1]},
-            "repeat": {"results": [rows[0], rows[0]], "next_cursor": None}, "short": {"results": rows[:2]},
+            "repeat": {"results": [rows[0], rows[0]], "next_cursor": None},
+            "repeat-later": {"results": [rows[0], row(150, "b:2")], "next_cursor": None}, "short": {"results": rows[:2]},
             "cursor": {"next_cursor": late}, "cursor-type": {"next_cursor": 5}, "empty": {"results": []},
             "complete": {"coverage": {**covered, "complete": 1}},
             "agreement": {"coverage": {**covered, "reasons": ["result_expired"]}},
@@ -134,6 +135,17 @@ class IncidentReviewContractTests(unittest.TestCase):
                 validate({**good, **change})
         with self.assertRaises(ValueError):
             validate([])
+
+        # A continuation answers only with rows after the one its cursor names, in the same history.
+        def after(ts, task, epoch=EPOCH):
+            return review.encode_cursor(1, epoch, "dot", 100, 200, ts, task)
+
+        empty = {**good, "results": [], "next_cursor": None}
+        for document, requested in ((good, after(100, "b:1")), (good, after(100, "a:9")), (empty, cursor)):
+            self.assertEqual(validate(document, requested), document)
+        for requested in (cursor, after(100, "b:2"), after(100, "b:3"), after(100, "b:1", "f" * 32), "%%%"):
+            with self.subTest(requested=requested), self.assertRaises(ValueError):
+                validate(good, requested)
 
         receipt = {"task_id": "b:1", "review": review.review_value(EPOCH, 3)}
         for expected in (2, 3):

@@ -44,7 +44,9 @@ from babojubus.hub.mcp_events import EventSubscriptions
 from babojubus.queue.queue import HubQueue, Queue
 from babojubus.core._batch_admission import admit_batch
 from babojubus.core._hub_status import status_without_review
-from babojubus.core._incident_review import INCIDENT_ERRORS, MAX_GENERATION, incident_error
+from babojubus.core._incident_review import (
+    INCIDENT_ERRORS, MAX_GENERATION, encode_cursor, incident_error, parse_window,
+)
 from babojubus.core._task_outcome import Result
 from babojubus.core.task_snapshot import Task
 from babojubus.notify.residual_reminder import RESIDUAL_REMINDER_IDLE_SECONDS
@@ -2430,10 +2432,20 @@ class RemoteWorkClientTests(unittest.TestCase):
 
         self.server.mode = "scripted"
         page = WorkProtocolFixtureTests.result_page
-        self.server.reply = 200, {**page, "worker": "other"}, []
-        with self.assertRaises(PublicBridgeError) as caught:
-            find()
-        self.assertEqual(caught.exception.code, "REMOTE_HUB_ERROR")
+        row, = page["results"]
+        lo, hi = parse_window(page["from_utc"], page["until_utc"])
+        requested = encode_cursor(1, row["review"]["epoch"], "dot", lo, hi, lo, "b:1")
+        repeated = {**page, "results": [row, {**row, "submitted_at": "2026-01-02T03:04:06Z"}]}
+        for document, cursor in (({**page, "worker": "other"}, None), (repeated, None), (page, requested)):
+            with self.subTest(document=document, cursor=cursor):
+                self.server.reply = 200, document, []
+                with self.assertRaises(PublicBridgeError) as caught:
+                    find(cursor=cursor)
+                self.assertEqual(caught.exception.code, "REMOTE_HUB_ERROR")
+        # A Hub may keep answers for longer than the largest review generation.
+        lasting = {**page, "coverage": {**page["coverage"], "completed_retention_seconds": 2**53}}
+        self.server.reply = 200, lasting, []
+        self.assertEqual(find(), lasting)
         receipt = WorkProtocolFixtureTests.review_receipt
         for document in (
             {**receipt, "task_id": "b:2"}, {**receipt, "review": WorkProtocolFixtureTests.review},

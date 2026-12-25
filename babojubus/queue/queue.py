@@ -424,7 +424,6 @@ class _DispatcherCore:
             batch_id=batch, tasks=tasks, notifications=notifications, review_support="available",
         )
 
-
     def _owned_tasks(self) -> tuple[str, str]:
         """Return the only tasks this Dispatcher may see and the column with its own batch ID."""
         if self._store.is_hub:

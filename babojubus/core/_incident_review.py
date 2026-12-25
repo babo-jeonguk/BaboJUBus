@@ -13,6 +13,7 @@ import re
 from datetime import datetime, timedelta
 from typing import Any, Final, Literal, TypedDict, get_args
 
+from ._retention_policy import valid_completed_retention
 from ._task_outcome import RESULT_STATES, TerminalOutcome
 from ._wire_rules import IDENTIFIER, valid_text
 from .errors import PublicBridgeError
@@ -242,16 +243,18 @@ def validate_review_receipt(
 def _validate_coverage(coverage: Any) -> None:
     if not isinstance(coverage, dict) or set(coverage) != {"complete", "reasons", "completed_retention_seconds"}:
         raise ValueError("Invalid result page.")
-    reasons, retention = coverage["reasons"], coverage["completed_retention_seconds"]
+    reasons = coverage["reasons"]
     if (
         not isinstance(reasons, list) or reasons != [reason for reason in get_args(ResultReason) if reason in reasons]
         or coverage["complete"] is not (not reasons)
-        or retention is not None and (not is_count(retention) or retention == 0)
+        or not valid_completed_retention(coverage["completed_retention_seconds"])
     ):
         raise ValueError("Invalid result page.")
 
 
-def validate_result_page(document: Any, worker: str, start: str, until: str, limit: int) -> ResultPage:
+def validate_result_page(
+    document: Any, worker: str, start: str, until: str, limit: int, cursor: str | None,
+) -> ResultPage:
     """Check a page that crossed the network against the request it has to answer."""
     invalid = ValueError("Invalid result page.")
     if (
@@ -264,6 +267,7 @@ def validate_result_page(document: Any, worker: str, start: str, until: str, lim
     lo, hi = parse_window(start, until)
     _validate_coverage(document["coverage"])
     epoch, last = None, None
+    seen: set[str] = set()
     for row in document["results"]:
         if (
             not isinstance(row, dict)
@@ -275,13 +279,21 @@ def validate_result_page(document: Any, worker: str, start: str, until: str, lim
             raise invalid
         position = _parse_utc(row["submitted_at"]), row["task_id"]
         review = validate_review(row["review"])
-        if not lo <= position[0] < hi or last is not None and position <= last or epoch not in (None, review["epoch"]):
+        if epoch is None:
+            epoch = review["epoch"]
+            if cursor is not None:
+                last = decode_cursor(cursor, RESULT_CURSOR, epoch, worker, lo, hi)
+        if (
+            not lo <= position[0] < hi or last is not None and position <= last
+            or review["epoch"] != epoch or row["task_id"] in seen
+        ):
             raise invalid
-        epoch, last = review["epoch"], position
-    cursor = document["next_cursor"]
-    if cursor is not None and (
-        not isinstance(cursor, str) or len(document["results"]) != limit
-        or decode_cursor(cursor, RESULT_CURSOR, epoch, worker, lo, hi) != last
+        seen.add(row["task_id"])
+        last = position
+    following = document["next_cursor"]
+    if following is not None and (
+        not isinstance(following, str) or len(document["results"]) != limit
+        or decode_cursor(following, RESULT_CURSOR, epoch, worker, lo, hi) != last
     ):
         raise invalid
     return document

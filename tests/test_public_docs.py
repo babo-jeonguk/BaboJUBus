@@ -133,5 +133,5 @@ class PublicDocsTests(unittest.TestCase):
             if isinstance(value, dict):
                 pages |= {name: value for name in ("results", "events") if name in value}
         page, audit = pages["results"], pages["events"]
-        validate_result_page(page, page["worker"], page["from_utc"], page["until_utc"], 50)
+        validate_result_page(page, page["worker"], page["from_utc"], page["until_utc"], 50, None)
         self.assertEqual(TypeAdapter(AuditPage).validate_python(audit, strict=True), audit)

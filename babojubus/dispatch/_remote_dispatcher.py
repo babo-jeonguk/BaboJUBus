@@ -174,7 +174,7 @@ class RemoteDispatcher:
             "worker": worker, "from_utc": start, "until_utc": until, "limit": limit, "cursor": cursor,
         })
         try:
-            return validate_result_page(document, worker, start, until, limit)
+            return validate_result_page(document, worker, start, until, limit, cursor)
         except (ValueError, TypeError):
             raise PublicBridgeError("REMOTE_HUB_ERROR", "Hub returned an invalid result page.") from None
 
