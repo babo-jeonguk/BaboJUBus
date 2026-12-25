@@ -58,7 +58,7 @@ class ResidualReminderScanner:
         with self._store.transaction() as db:
             now = int(self._clock())
             self._store.prune_completed_in(db, now, limit=20, priority=batch)
-            channel = _eligible_channel(db, now, batch, worker)
+            channel = _eligible_channel(self._store, db, now, batch, worker)
             if channel is None:
                 return None
             event = reminder_event(self._store, batch, worker)
@@ -68,7 +68,7 @@ class ResidualReminderScanner:
             ).fetchone() is not None:
                 return None
             return _notifications.reserve(
-                db, now=now, event=event, batch=batch, worker=worker,
+                db, store=self._store, now=now, event=event, batch=batch, worker=worker,
                 kind="manual", channel=channel,
             )
 

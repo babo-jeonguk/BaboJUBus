@@ -84,10 +84,7 @@ class Doorbell:
         with self._store.transaction(read_only=True) as db:
             receipt = _notifications.receipt(db, notification_id)
             if receipt is None:
-                return {
-                    "id": notification_id, "state": "disabled",
-                    "detail": "Notification suppressed because the work expired.",
-                }
+                return _notifications.expired_receipt(notification_id)
             return receipt
 
     async def drain_pending(self, limit: int = 20) -> list[DeliveryReceipt]:
@@ -121,7 +118,7 @@ class Doorbell:
         if channel in ("auto", "smtp") and mail.config and mail.sender and mail.recipient:
             outcome = await attempt("smtp", lambda: self._smtp_outcome(mail, notice))
         elif channel in ("auto", "events"):
-            async def post_one(prepared: PreparedEvent) -> EventOutcome:
+            async def post_one(prepared: PreparedEvent) -> EventOutcome | None:
                 return await attempt("mcp-events", prepared.post)
 
             outcome = await self._events.deliver(notice, send=post_one)

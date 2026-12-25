@@ -14,11 +14,13 @@ from babojubus.storage._worker_access import set_suspended_in
 from babojubus.storage._storage import HUB_STORAGE_APPLICATION_ID, HUB_STORAGE_VERSION, STORAGE_APPLICATION_ID, _Store
 from babojubus.core.config import Config
 from babojubus.dispatch.dispatcher import Dispatcher
+from babojubus.notify._notifications import Delivery
 from babojubus.notify.doorbell import Doorbell
 from babojubus.core.errors import BridgeRejection, PublicBridgeError
 from babojubus.hub._hub_nodes import HubNodes
 from babojubus.hub.mcp_events import EventSubscriptions
 from babojubus.queue.queue import HubQueue, Queue
+from babojubus.core import _work_protocol
 from babojubus.core._batch_admission import admit_batch
 from babojubus.core._task_outcome import Result
 from babojubus.core.task_snapshot import Task
@@ -35,6 +37,8 @@ COMPLETED_B = Result(
     outcome="completed", body="Node B findings.", model=TASK.model, effort=TASK.effort, run_reference="run-b",
 )
 
+HELD_NOTICE = "Notification suppressed while Worker access was suspended."
+HELD_ATTEMPT = "Delivery may have started before Worker access was suspended."
 INDEXED = TASK.model_copy(update={"indexed": True})
 
 
@@ -614,8 +618,7 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
 
     def test_suspension_settles_every_open_notice_by_its_strongest_attempt(self):
         accepted, failed = "MCP event acknowledged (HTTP 202).", "MCP event rejected (HTTP 503)."
-        off = "Notification suppressed while Worker access was suspended."
-        unsure = "Delivery may have started before Worker access was suspended."
+        off, unsure = HELD_NOTICE, HELD_ATTEMPT
         # Each case is the stored notice, its attempts, and both as they must read afterwards.
         cases = {
             "pending": (("pending", None), [], ("disabled", off), []),
@@ -657,6 +660,208 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
                         "SELECT state, detail FROM deliveries WHERE notification = ? ORDER BY sequence", (notice_id,),
                     ).fetchall(), attempts)
         inspect_hub_database(self.database, key_source=self.key, clock=self.clock)
+
+    async def test_held_worker_keeps_accepting_its_owners_work(self):
+        await self.subscribe("dot")
+        await self.subscribe("other")
+        for batch in ("active", "leaving"):
+            await self.a.batch_send(batch, "dot", [TASK], channel="none")
+        await self.a.batch_send("imported", "dot", [TASK], channel="events")
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("DELETE FROM deliveries")
+            db.execute("DELETE FROM notifications WHERE channel = 'events'")
+        task = {name: self.a_queue.status(name)["tasks"][0]["task_id"] for name in ("active", "leaving")}
+        arriving = self.claimed(self.a_queue, "arriving", "other")["task_id"]
+        foreign = self.claimed(self.b_queue, "foreign", "other")["task_id"]
+        self.set_suspended("dot", True)
+        self.callback.calls.clear()
+
+        operations = {
+            "new": lambda: self.a.batch_send("new", "dot", [TASK], channel="events"),
+            "imported": lambda: self.a.batch_send("imported", "dot", [TASK], channel="events"),
+            "ring": lambda: self.a.ring_doorbell("active", "dot", "ring", channel="events"),
+            "quiet-ring": lambda: self.a.ring_doorbell("active", "dot", "quiet-ring", channel="none"),
+            "edit": lambda: self.a.add_instruction(task["active"], "edit", "Look again."),
+            "leave": lambda: self.a.reassign_task(task["leaving"], "leave", "other"),
+            "arrive": lambda: self.a.reassign_task(arriving, "arrive", "dot"),
+        }
+        replies = {name: await operation() for name, operation in operations.items()}
+        accepted = "MCP event acknowledged (HTTP 202)."
+        receipts = {
+            name: [reply["notification"]] if "notification" in reply else reply.get("notifications", [reply])
+            for name, reply in replies.items()
+        }
+        self.assertEqual(
+            {name: [(r["state"], r["detail"]) for r in items] for name, items in receipts.items()},
+            {
+                **dict.fromkeys(("new", "imported", "ring", "quiet-ring", "edit"), [("disabled", HELD_NOTICE)]),
+                "leave": [("accepted", accepted)],
+                # The held Worker gets no notice, but the Worker that lost a live claim still does.
+                "arrive": [("disabled", HELD_NOTICE), ("accepted", accepted)],
+            },
+        )
+        self.assertEqual([call[3]["data"]["kind"] for call in self.callback.calls], ["new_assignment", "revoked"])
+        # Released clients validate replies with this decoder, which this change leaves alone.
+        kinds = {"new": "submit", "imported": "submit", "edit": "instruction", "leave": "reassign", "arrive": "reassign"}
+        for name, reply in replies.items():
+            self.assertEqual(
+                _work_protocol.decode_mutation_reply(kinds.get(name, "ring"), reply, batch_id=name), reply,
+            )
+
+        status = self.a_queue.status("active")["tasks"][0]
+        self.assertEqual((status["worker"], status["state"], status["revision"]), ("dot", "queued", 2))
+        self.assertEqual(self.a_queue.status("arriving")["tasks"][0]["worker"], "dot")
+
+        async def replay_everything():
+            before, calls = self.state_snapshot(), len(self.callback.calls)
+            for name, operation in operations.items():
+                with self.subTest(replay=name):
+                    self.assertEqual(await operation(), replies[name])
+            for refused in (
+                lambda: self.a.batch_send("new", "dot", [changed_task("Different.")], channel="events"),
+                lambda: self.a.ring_doorbell("active", "dot", "ring", channel="none"),
+                lambda: self.a.add_instruction(task["active"], "edit", "Something else."),
+                lambda: self.a.reassign_task(arriving, "arrive", "other"),
+            ):
+                with self.assertRaisesRegex(ValueError, "already used"):
+                    await refused()
+            for unknown in (
+                lambda: self.a.batch_send("missing", "absent", [TASK], channel="none"),
+                lambda: self.a.reassign_task(task["active"], "missing", "absent"),
+            ):
+                with self.assertRaisesRegex(ValueError, "Unknown worker"):
+                    await unknown()
+            for task_id in (foreign, "missing"):
+                with self.assertRaisesRegex(ValueError, "Expected an active task"):
+                    await self.a.reassign_task(task_id, "steal", "dot")
+            self.assertEqual(self.state_snapshot(), before)
+            self.assertEqual(len(self.callback.calls), calls)
+
+        await replay_everything()
+        self.set_suspended("dot", False)
+        await replay_everything()
+        # Only a new request made after recovery can notify the Worker.
+        await self.subscribe("dot")
+        ring = await self.a.ring_doorbell("active", "dot", "after-recovery", channel="events")
+        self.assertEqual(ring["state"], "accepted")
+
+    async def test_suspension_stops_delivery_at_every_pause_point(self):
+        """The first hook pauses one real delivery; the hold and any recovery happen inside it."""
+        self.enterContext(patch.dict(os.environ, {PASSWORD_ENV: "fixture"}))
+        self.config = Config(database=self.database, workers={
+            "dot": {"dot_email": INBOX, "owner_email": SENDER}, "other": {},
+        }, smtp={
+            "host": "smtp.example.com", "port": 465, "implicit_tls": True,
+            "password_env_by_sender": {"owner@example.com": PASSWORD_ENV},
+        })
+        never_sent = (("disabled", HELD_NOTICE), [], 0)
+        in_flight = (("uncertain", HELD_ATTEMPT), [("uncertain", HELD_ATTEMPT)], 1)
+        rejected = ("failed", "MCP event rejected (HTTP 503).")
+        cases = (
+            ("claimed", "events", never_sent), ("prepared", "events", never_sent),
+            ("started", "events", in_flight), ("backoff", "events", (rejected, [rejected], 1)),
+            ("prepared", "smtp", never_sent), ("started", "smtp", in_flight),
+        )
+        for point, channel, (final, attempts, sends) in cases:
+            for recovered in (False, True):
+                with self.subTest(point=point, channel=channel, recovered=recovered):
+                    self.set_suspended("dot", False)
+                    await self.subscribe("dot")
+                    paused = []
+
+                    def suspend(at):
+                        if at != point or paused:
+                            return
+                        paused.append(at)
+                        self.set_suspended("dot", True)
+                        if recovered:
+                            # A fresh subscription to the same URL must not revive the old notice.
+                            self.set_suspended("dot", False)
+                            fresh = EventSubscriptions(self.store, clock=self.clock, callback=ScriptedCallback())
+                            asyncio.run(fresh.subscribe("dot", url=URL, secret=signing_secret()))
+
+                    def respond(*_):
+                        suspend("started")
+                        return (503 if point == "backoff" else 202), b""
+
+                    async def back_off(_seconds):
+                        await asyncio.to_thread(suspend, "backoff")
+
+                    class Factory(ScriptedSMTPFactory):
+                        def send_message(self, *args, **kwargs):
+                            super().send_message(*args, **kwargs)
+                            suspend("started")
+
+                    active_ids, begin = EventSubscriptions._active_ids, Delivery._begin_attempt
+
+                    def before_first_attempt(*args):
+                        suspend("claimed")
+                        return active_ids(*args)
+
+                    def before_admission(*args):
+                        suspend("prepared")
+                        return begin(*args)
+
+                    callback, factory = ScriptedCallback(delivery=respond), Factory()
+                    dispatcher = self.open_dispatcher(self.a_queue, events=EventSubscriptions(
+                        self.store, clock=self.clock, callback=callback, sleeper=back_off,
+                    ), smtp_factory=factory)
+                    batch = f"{point}-{channel}-{recovered}"
+                    with (
+                        patch.object(EventSubscriptions, "_active_ids", before_first_attempt),
+                        patch.object(Delivery, "_begin_attempt", before_admission),
+                    ):
+                        sent = await dispatcher.batch_send(batch, "dot", [TASK], channel=channel)
+                    receipt = sent["notification"]
+                    self.assertEqual(paused, [point])
+                    self.assertEqual((receipt["state"], receipt["detail"]), final)
+                    notice, = self.a_queue.status(batch)["notifications"]
+                    self.assertEqual((notice["state"], notice["detail"]), final)
+                    self.assertEqual([(a["state"], a["detail"]) for a in notice["attempts"]], attempts)
+
+                    def sent_count():
+                        return len(callback.calls) + sum(op == "send_message" for op, *_ in factory.calls)
+
+                    self.assertEqual(sent_count(), sends)
+                    self.assertEqual(await dispatcher.doorbell.deliver(receipt["id"]), receipt)
+                    self.assertEqual(sent_count(), sends)
+                    if recovered:
+                        callback.delivery = None
+                        ring = await dispatcher.ring_doorbell(batch, "dot", f"ring-{batch}", channel=channel)
+                        self.assertEqual(ring["state"], "accepted")
+                        self.assertEqual(sent_count(), sends + 1)
+        # Another Worker's delivery is untouched by all of that.
+        self.set_suspended("dot", True)
+        await self.subscribe("other")
+        other = await self.b.batch_send("other", "other", [TASK], channel="events")
+        self.assertEqual(other["notification"]["state"], "accepted")
+
+    async def test_suspension_keeps_an_accepted_sibling_and_marks_the_other_uncertain(self):
+        slow = URL + "/slow"
+        await self.subscribe()
+        await self.events.subscribe("dot", url=slow, secret=signing_secret())
+        self.callback.calls.clear()
+        accepted = threading.Event()
+        finish = Delivery._finish_attempt
+
+        def finished(*args):
+            finish(*args)
+            accepted.set()
+
+        def respond(url, *_):
+            if url == slow:
+                self.assertTrue(accepted.wait(5))
+                self.set_suspended("dot", True)
+            return 202, b""
+
+        self.callback.delivery = respond
+        with patch.object(Delivery, "_finish_attempt", finished):
+            sent = await self.a.batch_send("fan-out", "dot", [TASK], channel="events")
+        self.assertEqual(sent["notification"]["state"], "accepted")
+        notice, = self.a_queue.status("fan-out")["notifications"]
+        self.assertEqual(notice["state"], "accepted")
+        self.assertCountEqual([a["state"] for a in notice["attempts"]], ["accepted", "uncertain"])
+        self.assertEqual(len(self.callback.calls), 2)
 
     async def test_generated_ref_collision_allocates_fresh_ref_and_notice_formatting(self):
         with patch("babojubus.queue._hub_replay._new_hub_ref", side_effect=["batch-collision", "batch-collision", "batch-fresh"]):

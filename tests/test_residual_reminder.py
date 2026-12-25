@@ -14,6 +14,7 @@ from pydantic import ValidationError
 from babojubus import runtime
 from babojubus.notify._notifications import DrainCursor, next_drain_ids
 from babojubus.storage._storage import _Store
+from babojubus.storage._worker_access import set_suspended_in
 from babojubus.notify._subscriptions import EventSubscriptions
 from babojubus.core.config import Config
 from babojubus.notify.doorbell import Doorbell
@@ -598,6 +599,43 @@ class ResidualReminderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(manual["attempts"], [])
         self.assertEqual(self.callback.deliveries, 3)
         self.assertEqual(self.delivery_count(canceled_manual["id"]), 0)
+
+    async def test_suspension_closes_a_pending_reminder_and_reserves_no_other(self):
+        def set_suspended(suspended):
+            with self.store.transaction() as db:
+                set_suspended_in(db, "dot", suspended, self.now)
+
+        pending, _ = await self.reserve_pending_auto("pending")
+        await self.prepare_eligible("fresh")
+        await self.events.subscribe("other", url=EVENT_URL, secret=EVENT_SECRET)
+        await self.accepted_batch("unaffected", worker="other")
+        self.complete_one(self.batch_ref("unaffected"), worker="other")
+        self.now += RESIDUAL_REMINDER_IDLE_SECONDS
+        self.callback.calls.clear()
+
+        def reminders(batch):
+            return [notice["state"] for notice in self.notifications(batch) if notice["kind"] == "manual"]
+
+        set_suspended(True)
+        async with self.recovery_passes() as wait_for_passes:
+            await wait_for_passes()
+        reminded, = await self.scanner.scan_once()
+        self.assertEqual(reminded["state"], "accepted")
+        self.assertEqual(
+            [reminders(batch) for batch in ("pending", "fresh", "unaffected")], [["disabled"], [], ["accepted"]],
+        )
+        self.assertEqual(self.callback.deliveries, 1)
+
+        # Recovery never reopens the spent reminder. The held batch simply becomes eligible again.
+        set_suspended(False)
+        self._subscribed = False
+        await self.subscribe()
+        await self.scanner.scan_once()
+        self.assertEqual(await self.scanner.scan_once(), [])
+        self.assertEqual(self.notice_row(pending)["state"], "disabled")
+        self.assertEqual(self.delivery_count(pending), 0)
+        self.assertEqual([reminders(batch) for batch in ("pending", "fresh")], [["disabled"], ["accepted"]])
+        self.assertEqual(self.callback.deliveries, 1)
 
     async def test_disabled_config_cancels_pending_automatic_reminder_on_restart(self):
         await self.prepare_eligible("restart-disabled")

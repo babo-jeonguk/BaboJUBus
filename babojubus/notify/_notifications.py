@@ -8,6 +8,7 @@ from typing import Literal, Protocol, TypeVar
 
 from ..storage._claim_leases import MAX_ACTIVE_CLAIMS, ClaimLeases
 from ..core._delivery import (
+    SUSPENDED_NOTICE_DETAIL,
     AttemptStatus,
     DeliveryReceipt,
     Notice,
@@ -19,6 +20,7 @@ from ..core._delivery import (
     safe_transport,
 )
 from ..storage._storage import _Store
+from ..storage._worker_access import is_suspended_in
 from ..core._task_outcome import TERMINAL_STATES
 from ..core.config import Worker
 from ..core.errors import PublicBridgeError
@@ -37,7 +39,9 @@ DRAIN_MAX_SENDS = 20
 
 
 class Attempt(Protocol):
-    async def __call__(self, transport: Transport, send_one: Callable[[], _OutcomeT]) -> _OutcomeT: ...
+    """Send once if the notice is still open; None means it was closed and nothing was sent."""
+
+    async def __call__(self, transport: Transport, send_one: Callable[[], _OutcomeT]) -> _OutcomeT | None: ...
 
 
 def _receipt(row: sqlite3.Row) -> DeliveryReceipt:
@@ -50,6 +54,13 @@ def receipt(db: sqlite3.Connection, notification_id: str) -> DeliveryReceipt | N
         "SELECT id, state, detail FROM notifications WHERE id = ?", (notification_id,),
     ).fetchone()
     return None if row is None else _receipt(row)
+
+
+def expired_receipt(notification_id: str) -> DeliveryReceipt:
+    return {
+        "id": notification_id, "state": "disabled",
+        "detail": "Notification suppressed because the work expired.",
+    }
 
 
 def pending_ids(db: sqlite3.Connection, limit: int) -> list[str]:
@@ -102,9 +113,11 @@ def _initial_channel(db: sqlite3.Connection, batch: str, worker: str) -> str | N
 
 
 def eligible_channel(
-    db: sqlite3.Connection, now: int, batch: str, worker: str, *,
+    store: _Store, db: sqlite3.Connection, now: int, batch: str, worker: str, *,
     exclude_notification_id: str | None = None,
 ) -> str | None:
+    if is_suspended_in(db, worker, hub=store.is_hub):
+        return None
     channel = _initial_channel(db, batch, worker)
     if channel is None:
         return None
@@ -170,27 +183,27 @@ def eligible_channel(
 @dataclass(frozen=True)
 class _LanePolicy:
     automatic: bool
-    guard: Callable[[sqlite3.Connection, int, sqlite3.Row], bool] | None
+    guard: Callable[[_Store, sqlite3.Connection, int, sqlite3.Row], bool] | None
 
     def matches(self, store: _Store, row: sqlite3.Row) -> bool:
         return is_automatic_reminder(store, row) == self.automatic
 
-    def permits(self, db: sqlite3.Connection, now: int, row: sqlite3.Row) -> bool:
+    def permits(self, store: _Store, db: sqlite3.Connection, now: int, row: sqlite3.Row) -> bool:
         if not self.automatic:
             return True
         if self.guard is None:
             return False
-        return self.guard(db, now, row)
+        return self.guard(store, db, now, row)
 
 
 def _automatic_guard(
     *, enabled: bool,
-) -> Callable[[sqlite3.Connection, int, sqlite3.Row], bool]:
-    def guard(db: sqlite3.Connection, now: int, row: sqlite3.Row) -> bool:
+) -> Callable[[_Store, sqlite3.Connection, int, sqlite3.Row], bool]:
+    def guard(store: _Store, db: sqlite3.Connection, now: int, row: sqlite3.Row) -> bool:
         if not enabled:
             return False
         channel = eligible_channel(
-            db, int(now), row["batch"], row["worker"],
+            store, db, int(now), row["batch"], row["worker"],
             exclude_notification_id=row["id"],
         )
         return channel is not None and channel == row["channel"]
@@ -278,13 +291,17 @@ def ids_for_event(db: sqlite3.Connection, event: str) -> list[str]:
 
 
 def reserve(
-    db: sqlite3.Connection, *, now: int, event: str, batch: str, worker: str,
+    db: sqlite3.Connection, *, store: _Store, now: int, event: str, batch: str, worker: str,
     kind: str, channel: str, task: str | None = None,
 ) -> str:
+    """Reserve one notice per event and Worker, already closed if the Worker is suspended."""
+    state, detail = "pending", None
+    if is_suspended_in(db, worker, hub=store.is_hub):
+        state, detail = "disabled", SUSPENDED_NOTICE_DETAIL
     db.execute(
-        """INSERT INTO notifications(id, event, batch, worker, kind, channel, task, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(event, worker) DO NOTHING""",
-        (str(uuid.uuid4()), event, batch, worker, kind, channel, task, now),
+        """INSERT INTO notifications(id, event, batch, worker, kind, channel, task, state, detail, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(event, worker) DO NOTHING""",
+        (str(uuid.uuid4()), event, batch, worker, kind, channel, task, state, detail, now),
     )
     return db.execute(
         "SELECT id FROM notifications WHERE event = ? AND worker = ?", (event, worker),
@@ -373,11 +390,17 @@ class Delivery:
             return claimed
         notice, channel, worker = claimed
 
-        async def attempt(transport: Transport, send_one: Callable[[], _OutcomeT]) -> _OutcomeT:
-            sequence = await asyncio.to_thread(self._begin_attempt, notification_id, transport)
-            outcome = await asyncio.to_thread(send_one)
-            await asyncio.to_thread(self._finish_attempt, notification_id, sequence, outcome)
-            return outcome
+        async def attempt(transport: Transport, send_one: Callable[[], _OutcomeT]) -> _OutcomeT | None:
+            def send_if_admitted() -> tuple[int, _OutcomeT] | None:
+                # One executor job, so no other wait separates the committed admission from its send.
+                sequence = self._begin_attempt(notification_id, transport)
+                return None if sequence is None else (sequence, send_one())
+
+            sent = await asyncio.to_thread(send_if_admitted)
+            if sent is None:
+                return None
+            await asyncio.to_thread(self._finish_attempt, notification_id, *sent)
+            return sent[1]
 
         # A failed write or interrupted send leaves the notice in sending for replay.
         state, detail = await send_channels(notice, channel, worker, attempt)
@@ -395,19 +418,21 @@ class Delivery:
                 self._store.prune_completed_in(db, now, limit=20, priority=row["batch"])
                 row = db.execute("SELECT * FROM notifications WHERE id = ?", (notification_id,)).fetchone()
                 if row is None:
-                    return {
-                        "id": notification_id, "state": "disabled",
-                        "detail": "Notification suppressed because the work expired.",
-                    }
+                    return expired_receipt(notification_id)
             if not lane.matches(self._store, row):
                 return None
             if row["state"] != "pending":
                 return _receipt(row)
-            if not lane.permits(db, now, row):
+            refusal = None
+            if is_suspended_in(db, row["worker"], hub=self._store.is_hub):
+                refusal = SUSPENDED_NOTICE_DETAIL
+            elif not lane.permits(self._store, db, now, row):
+                refusal = _RESIDUAL_REMINDER_CANCELED_DETAIL
+            if refusal is not None:
                 update = db.execute(
                     """UPDATE notifications SET state = 'disabled', detail = ?, updated_at = ?
                        WHERE id = ? AND state = 'pending'""",
-                    (_RESIDUAL_REMINDER_CANCELED_DETAIL, now, notification_id),
+                    (refusal, now, notification_id),
                 )
                 if update.rowcount != 1:
                     raise RuntimeError("Expected a pending notification.")
@@ -442,14 +467,21 @@ class Delivery:
                 raise RuntimeError("Expected a pending notification.")
             return notice, row["channel"], worker
 
-    def _begin_attempt(self, notification_id: str, transport: Transport) -> int:
+    def _begin_attempt(self, notification_id: str, transport: Transport) -> int | None:
+        """Record one attempt as the permission to send it, or None once the notice is closed."""
         with self._store.transaction() as db:
             now = int(self._clock())
             self._store.prune_completed_in(db, now, limit=20)
-            if not db.execute(
-                "SELECT 1 FROM notifications WHERE id = ? AND state = 'sending'", (notification_id,),
-            ).fetchone():
+            row = db.execute(
+                "SELECT state, worker FROM notifications WHERE id = ?", (notification_id,),
+            ).fetchone()
+            if row is not None and row["state"] == "pending":
                 raise RuntimeError("Expected a sending notification.")
+            if (
+                row is None or row["state"] != "sending"
+                or is_suspended_in(db, row["worker"], hub=self._store.is_hub)
+            ):
+                return None
             sequence = db.execute(
                 "SELECT COALESCE(MAX(sequence), 0) + 1 FROM deliveries WHERE notification = ?", (notification_id,),
             ).fetchone()[0]
@@ -471,7 +503,14 @@ class Delivery:
                    WHERE notification = ? AND sequence = ? AND state = 'sending'""",
                 (state, detail, now, notification_id, sequence),
             )
-            if update.rowcount != 1:
+            # Suspension may have settled this attempt, and expiry may have removed its notice. A late
+            # answer changes neither.
+            if update.rowcount != 1 and db.execute(
+                """SELECT 1 FROM notifications WHERE id = ? AND NOT EXISTS (
+                       SELECT 1 FROM deliveries WHERE notification = notifications.id AND sequence = ?
+                   )""",
+                (notification_id, sequence),
+            ).fetchone():
                 raise RuntimeError("Expected a sending delivery attempt.")
 
     def _finalize(self, notification_id: str, state: str, detail: str) -> DeliveryReceipt:
@@ -480,13 +519,16 @@ class Delivery:
             self._store.prune_completed_in(db, now, limit=20)
             state = safe_state(state, delivery=False)
             detail = safe_detail(state, detail)
-            update = db.execute(
+            # A notice that was closed during the send keeps that earlier decision.
+            db.execute(
                 "UPDATE notifications SET state = ?, detail = ?, updated_at = ? WHERE id = ? AND state = 'sending'",
                 (state, detail, now, notification_id),
             )
-            if update.rowcount != 1:
-                raise RuntimeError("Expected a sending notification.")
             row = db.execute("SELECT id, state, detail FROM notifications WHERE id = ?", (notification_id,)).fetchone()
+            if row is None:
+                return expired_receipt(notification_id)
+            if row["state"] == "pending":
+                raise RuntimeError("Expected a sending notification.")
             receipt = _receipt(row)
             # Now that the receipt is finalized, remove this settled notice if
             # its task or whole batch has already expired, within the same transaction.

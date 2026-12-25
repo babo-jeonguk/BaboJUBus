@@ -326,6 +326,8 @@ class EventSubscriptions:
             if prepared is None:
                 break
             outcome = await send(prepared)
+            if outcome is None:
+                break
             # The latest attempt wins ties within a subscription.
             best = _best_outcome((outcome, best))
             if not outcome.retryable or index == 2:

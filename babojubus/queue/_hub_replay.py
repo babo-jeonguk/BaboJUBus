@@ -128,7 +128,7 @@ class DispatcherReplay:
                      for index, payload in enumerate(payloads, 1)],
                 )
             return _notifications.reserve(
-                self._db, now=self._now, event=self._event("batch", target),
+                self._db, store=self._store, now=self._now, event=self._event("batch", target),
                 batch=target, worker=worker, kind="new", channel=channel,
             )
 
@@ -155,7 +155,7 @@ class DispatcherReplay:
             ).fetchone():
                 raise BridgeRejection("No active tasks in this batch for the specified worker.")
             return _notifications.reserve(
-                self._db, now=self._now, event=event, batch=ref, worker=worker, kind="manual", channel=channel,
+                self._db, store=self._store, now=self._now, event=event, batch=ref, worker=worker, kind="manual", channel=channel,
             )
 
         return _replay_or_apply(previous, apply)
@@ -215,14 +215,14 @@ class DispatcherReplay:
             else:
                 self._db.execute("UPDATE tasks SET revision = ? WHERE id = ?", (revision, task_id))
             ids = [_notifications.reserve(
-                self._db, now=self._now, event=event, batch=target["batch"],
+                self._db, store=self._store, now=self._now, event=event, batch=target["batch"],
                 worker=value if operation == "reassign" else target["worker"],
                 kind="new_assignment" if operation == "reassign" else "update",
                 channel="auto", task=task_id,
             )]
             if operation == "reassign" and ClaimLeases(self._db, self._now).is_live(target):
                 ids.append(_notifications.reserve(
-                    self._db, now=self._now, event=event, batch=target["batch"], worker=target["worker"],
+                    self._db, store=self._store, now=self._now, event=event, batch=target["batch"], worker=target["worker"],
                     kind="revoked", channel="auto", task=task_id,
                 ))
             return ids
