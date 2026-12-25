@@ -865,6 +865,8 @@ class _Store:
             for statement in HUB_V4_SCHEMA_STATEMENTS:
                 db.execute(statement)
             _upgrade_review_schema_in(db, hub=True, now=int(self._clock()), legacy=False)
+            self._validate_schema(db, version=HUB_STORAGE_VERSION)
+            validate_review_image_in(db, hub=True)
             store_id = secrets.token_hex(16)
             mac = format_mac(self._hub_keys, store_id, FORMAT_VERSION)
             db.execute(
@@ -957,6 +959,8 @@ class _Store:
                 for statement in V2_SCHEMA_STATEMENTS:
                     db.execute(statement)
                 _upgrade_review_schema_in(db, hub=False, now=int(self._clock()), legacy=False)
+                self._validate_schema(db, version=STORAGE_VERSION)
+                validate_review_image_in(db, hub=False)
                 db.execute(f"PRAGMA user_version = {STORAGE_VERSION}")
                 db.execute(f"PRAGMA application_id = {STORAGE_APPLICATION_ID}")
                 db.commit()
@@ -977,6 +981,7 @@ class _Store:
                         "database. Start v2 on a fresh BaboJUBus database path.",
                     )
                 self._validate_schema(db, version=version)
+                validate_review_image_in(db, hub=False)
                 db.rollback()
                 return
             if version == 0 or version == 1:

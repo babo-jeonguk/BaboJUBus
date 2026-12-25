@@ -204,10 +204,12 @@ def validate_review_image_in(db: sqlite3.Connection, *, hub: bool) -> None:
 
 def _validate_events(db: sqlite3.Connection, invalid: ValueError) -> None:
     losses = db.execute("SELECT COUNT(*) FROM hub_incident_loss").fetchone()[0]
-    count, last = db.execute("SELECT COUNT(*), COALESCE(MAX(seq), 0) FROM hub_incident_events").fetchone()
+    count, first, last = db.execute(
+        "SELECT COUNT(*), COALESCE(MIN(seq), 1), COALESCE(MAX(seq), 0) FROM hub_incident_events",
+    ).fetchone()
     sequence = db.execute("SELECT seq FROM sqlite_sequence WHERE name = 'hub_incident_events'").fetchone()
     allocated = 0 if sequence is None else sequence["seq"]
-    if losses != 1 or count > AUDIT_MAX_ROWS or type(allocated) is not int or allocated < last:
+    if losses != 1 or count > AUDIT_MAX_ROWS or first < 1 or type(allocated) is not int or allocated < last:
         raise invalid
     if db.execute(
         """SELECT 1 FROM hub_incident_events e WHERE kind = 'claim_granted'

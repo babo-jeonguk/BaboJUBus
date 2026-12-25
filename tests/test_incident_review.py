@@ -77,6 +77,11 @@ class IncidentReviewContractTests(unittest.TestCase):
         ):
             with self.subTest(bad=bad[:40]):
                 self.assert_rejected("INVALID_INCIDENT_PAGE", review.decode_cursor, bad, 1, EPOCH, "dot", 10, 20)
+        for sequence in (0, -1):
+            token = review.encode_cursor(review.AUDIT_CURSOR, EPOCH, "dot", 10, 20, 15, sequence)
+            self.assert_rejected(
+                "INVALID_INCIDENT_PAGE", review.decode_cursor, token, review.AUDIT_CURSOR, EPOCH, "dot", 10, 20,
+            )
 
     def test_answers_from_a_hub_must_match_the_request_exactly(self):
         start, until = review.format_utc(100), review.format_utc(200)

@@ -190,7 +190,7 @@ def decode_cursor(
         *_, ts, key = anchor
         valid = (
             lo <= ts < hi
-            and (is_count(key) if kind == AUDIT_CURSOR else isinstance(key, str))
+            and (is_count(key) and key > 0 if kind == AUDIT_CURSOR else isinstance(key, str))
             # Rebuilding it also proves the kind, epoch, filter, arity and canonical encoding.
             and is_count(ts) and encode_cursor(kind, epoch, worker, lo, hi, ts, key) == token
         )

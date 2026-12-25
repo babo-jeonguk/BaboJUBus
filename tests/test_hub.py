@@ -552,6 +552,7 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
             event + "(1, 'claim_granted', 'dot', 'batch-missing:1', NULL)",
             event + "(1, 'subscription_removed', 'dot', 'sub-local', NULL)",
             "UPDATE sqlite_sequence SET seq = 0",
+            "INSERT INTO hub_incident_events(seq, at, kind, worker) VALUES (0, 1, 'worker_resumed', 'dot')",
             "ALTER TABLE hub_incident_events ADD COLUMN note TEXT",
         ):
             with self.subTest(damage=damage):

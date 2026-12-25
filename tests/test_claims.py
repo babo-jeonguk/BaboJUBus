@@ -17,6 +17,7 @@ from pydantic import ValidationError
 from babojubus.core._encoding import encoded
 from babojubus.core._hub_status import legacy_status
 from babojubus.core._incident_review import format_utc
+from babojubus.storage import _storage
 from babojubus.storage._storage import REVIEW_SCHEMA_STATEMENTS, STORAGE_APPLICATION_ID, _Store
 from babojubus.core.errors import BridgeRejection
 from babojubus.prepare.prepare_inputs import TaskSpec
@@ -149,10 +150,14 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([legacy_status(queue.status(batch)) for batch in ("done", "open")], expected)
 
     def test_refused_standalone_formats_are_left_unchanged(self):
+        claim = self.claim_one("done")
+        self.queue.submit("dot", claim["task_id"], claim["claim_token"], 1, COMPLETED)
         self.claim_one()
         broken = "CREATE INDEX IF NOT EXISTS incident_unknown ON tasks(unknown_by,worker)"
         cases = {
             "untagged-current": (None, "PRAGMA application_id = 0", None),
+            # An answer with neither time would silently be missing from a complete search.
+            "untimed": (None, "UPDATE tasks SET terminal_at = NULL WHERE state = 'completed'", None),
             "extra-column": (2, "ALTER TABLE tasks ADD COLUMN terminal_at INTEGER", None),
             # The new columns exist by the time this statement leaves the wrong index behind.
             "halfway": (2, None, (*REVIEW_SCHEMA_STATEMENTS[:1], broken, *REVIEW_SCHEMA_STATEMENTS[2:])),
@@ -174,6 +179,19 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(path.read_bytes(), before)
                 if statements:
                     _Store(str(path), clock=self.clock)
+
+    def test_new_database_is_checked_before_it_is_published(self):
+        broken = "CREATE INDEX IF NOT EXISTS incident_unknown ON tasks(unknown_by,worker)"
+        hub = {"mode": "hub", "key_source": bytes(32)}
+        for name, options in (("REVIEW_SCHEMA_STATEMENTS", {}), ("HUB_REVIEW_SCHEMA_STATEMENTS", hub)):
+            with self.subTest(name=name):
+                path = self.root / f"{name}.sqlite"
+                statements = getattr(_storage, name)
+                statements = (*statements[:1], broken, *statements[2:])
+                with patch.object(_storage, name, statements), self.assertRaises(ValueError):
+                    _Store(str(path), clock=self.clock, **options)
+                self.assertEqual(self.rows("SELECT name FROM sqlite_schema", database=path), [])
+                _Store(str(path), clock=self.clock, **options)
 
     def test_queue_boundary_retains_batch_identity_and_count_checks(self):
         for batch, tasks, message in (
@@ -828,7 +846,10 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
             '"outcome":"blocked","run_reference":null}'
         )
         with closing(sqlite3.connect(self.database)) as db, db:
-            db.execute("UPDATE tasks SET state = 'blocked', result = ?, lease_until = NULL WHERE id = ?", (historical, task))
+            db.execute(
+                "UPDATE tasks SET state = 'blocked', result = ?, lease_until = NULL, unknown_by = 1000 WHERE id = ?",
+                (historical, task),
+            )
         self.now = claim["lease_until"] + 1
         reopened = Queue(self.database, 60, clock=self.clock)
         status, = reopened.status("batch")["tasks"]
