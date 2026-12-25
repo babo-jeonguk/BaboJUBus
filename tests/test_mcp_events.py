@@ -77,6 +77,12 @@ def params(key=KEY, *, url=URL, **extra):
     return {"name": EVENT, "delivery": delivery, **extra}
 
 
+def dns_answer(ip):
+    if ":" in ip:
+        return socket.AF_INET6, socket.SOCK_STREAM, 6, "", (ip, 443, 0, 0)
+    return socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 443)
+
+
 async def during_reserved_write(database, operation, *, writes):
     """A second connection releases its writer lock only after the loop runs."""
     loop = asyncio.get_running_loop()
@@ -1013,16 +1019,38 @@ class EventSubscriptionsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(b"Host: [2606:4700::1111]\r\n", writes)
 
     def test_callback_validates_all_addresses_and_charges_dns(self):
-        public = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", 443))
-        for ip in ("127.0.0.1", "224.0.0.1", "240.0.0.1"):
-            private = (*public[:4], (ip, 443))
+        # Loading the system certificates dominates the table and TLS is never reached.
+        self.enterContext(patch.object(ssl.SSLContext, "load_default_certs"))
+        public = dns_answer("8.8.8.8")
+        for ip in (
+            "0.0.0.1", "10.0.0.1", "100.100.100.200", "127.0.0.1", "168.63.129.16", "169.254.169.254", "172.16.0.1",
+            "192.0.0.9", "192.0.2.1", "192.88.99.1", "192.168.0.1", "198.18.0.1", "198.51.100.1", "203.0.113.1",
+            "224.0.0.1", "240.0.0.1", "::1", "::ffff:8.8.8.8", "::ffff:127.0.0.1", "64:ff9b::808:808",
+            "fd00:ec2::254", "fe80::1", "ff02::1", "2001::1", "2001:1::1", "2001:db8::1", "2002:808:808::1", "3fff::1",
+        ):
+            for answers in ([public, dns_answer(ip)], [dns_answer(ip), public]):
+                with (
+                    self.subTest(blocked=ip),
+                    patch("babojubus.notify._webhook.socket.getaddrinfo", return_value=answers),
+                    patch("babojubus.notify._webhook.socket.socket") as create_socket,
+                ):
+                    with self.assertRaisesRegex(ValueError, "public IP"):
+                        post_callback(URL, "sub", "event", {}, (KEY,))
+                    create_socket.assert_not_called()
+        # The system resolver parses these literals without a network query.
+        for host in ("127.0.0.1", "168.63.129.16", "[::ffff:127.0.0.1]", "[fd00:ec2::254]", "[3fff::1]"):
+            with self.subTest(literal=host), patch("babojubus.notify._webhook.socket.socket") as create_socket:
+                with self.assertRaisesRegex(ValueError, "public IP"):
+                    post_callback(f"https://{host}/callback", "sub", "event", {}, (KEY,))
+                create_socket.assert_not_called()
+        for ip in ("168.63.129.17", "192.0.1.1", "2001:200::1", "2606:4700::1111", "3fff:1000::1"):
             with (
-                patch("babojubus.notify._webhook.socket.getaddrinfo", return_value=[public, private]),
-                patch("babojubus.notify._webhook.socket.socket") as create_socket,
-                self.assertRaisesRegex(ValueError, "public IP"),
+                self.subTest(allowed=ip),
+                patch("babojubus.notify._webhook.socket.getaddrinfo", return_value=[dns_answer(ip)]),
+                patch("babojubus.notify._webhook.socket.socket", side_effect=OSError("reached the socket")),
+                self.assertRaisesRegex(OSError, "reached the socket"),
             ):
                 post_callback(URL, "sub", "event", {}, (KEY,))
-            create_socket.assert_not_called()
         with (
             patch("babojubus.notify._webhook.socket.getaddrinfo", return_value=[public]),
             patch("babojubus.notify._webhook.socket.socket") as create_socket,

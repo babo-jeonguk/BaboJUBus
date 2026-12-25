@@ -18,6 +18,31 @@ from ..core.errors import BridgeRejection
 
 CALLBACK_TIMEOUT = 5
 
+# Listed here because the ipaddress classification flags change between Python releases.
+_GLOBAL_IPV6 = ipaddress.ip_network("2000::/3")
+_BLOCKED_NETWORKS = tuple(map(ipaddress.ip_network, (
+    "0.0.0.0/8",
+    "10.0.0.0/8",
+    "100.64.0.0/10",  # shared address space, including Alibaba Cloud metadata
+    "127.0.0.0/8",
+    "168.63.129.16/32",  # Azure platform endpoint on a public address
+    "169.254.0.0/16",  # link-local, including cloud metadata
+    "172.16.0.0/12",
+    "192.0.0.0/24",
+    "192.0.2.0/24",
+    "192.88.99.0/24",
+    "192.168.0.0/16",
+    "198.18.0.0/15",
+    "198.51.100.0/24",
+    "203.0.113.0/24",
+    "224.0.0.0/4",
+    "240.0.0.0/4",
+    "2001::/23",  # IETF special purpose, including Teredo
+    "2001:db8::/32",
+    "2002::/16",  # 6to4 embeds an IPv4 destination
+    "3fff::/20",
+)))
+
 
 class Callback(Protocol):
     def __call__(
@@ -57,6 +82,13 @@ def _remaining(deadline: float) -> float:
     return remaining
 
 
+def _allowed_address(value: str) -> bool:
+    ip = ipaddress.ip_address(value)
+    if ip.version == 6 and ip not in _GLOBAL_IPV6:
+        return False
+    return not any(ip in network for network in _BLOCKED_NETWORKS)
+
+
 class _DeadlineSocket(ssl.SSLSocket):
     _deadline: float
 
@@ -94,10 +126,8 @@ class PublicHTTPSConnection(http.client.HTTPSConnection):
             _remaining(self._deadline)
             raise
         _remaining(self._deadline)
-        for _, _, _, _, address in addresses:
-            ip = ipaddress.ip_address(address[0])
-            if not ip.is_global or ip.is_multicast or ip.is_reserved:
-                raise BridgeRejection("Webhook address must resolve only to public IP addresses.")
+        if not all(_allowed_address(address[0]) for *_, address in addresses):
+            raise BridgeRejection("Webhook address must resolve only to public IP addresses.")
         last_error = OSError("No webhook addresses found.")
         for family, socktype, proto, _, address in addresses:
             _remaining(self._deadline)
