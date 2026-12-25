@@ -1,4 +1,5 @@
 import asyncio
+import gc
 import os
 import shutil
 import sqlite3
@@ -1154,6 +1155,45 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(logs.output, [
             "WARNING:babojubus.runtime:Access history cleanup failed; it will be retried.",
         ])
+
+    async def test_cleanup_that_fails_during_shutdown_logs_only_the_fixed_warning(self):
+        started, release, reported = threading.Event(), threading.Event(), []
+        asyncio.get_running_loop().set_exception_handler(lambda _loop, context: reported.append(context))
+
+        def failing_prune(_store, _now):
+            started.set()
+            release.wait(timeout=10)
+            raise sqlite3.OperationalError("private path")
+
+        with patch.object(runtime, "_prune_aged_audit", failing_prune), \
+                self.assertLogs("babojubus.runtime", "WARNING") as logs:
+            sweep = asyncio.create_task(runtime._sweep_aged_audit(self.store, self.clock))
+            self.assertTrue(await asyncio.to_thread(started.wait, 10))
+            sweep.cancel()
+            asyncio.get_running_loop().call_later(0.05, release.set)
+            with self.assertRaises(asyncio.CancelledError):
+                await sweep
+            del sweep
+            gc.collect()
+            self.assertEqual(reported, [])
+        self.assertEqual(logs.output, [
+            "WARNING:babojubus.runtime:Access history cleanup failed; it will be retried.",
+        ])
+
+    def test_live_cleanup_looks_for_aged_history_without_counting_it(self):
+        with self.store.transaction() as db:
+            append_events_in(db, 10_000, [AuditInput("worker_resumed", "dot")] * 300)
+        connect, statements = self.store._connect, []
+
+        def traced():
+            db = connect()
+            db.set_trace_callback(statements.append)
+            return db
+
+        with patch.object(self.store, "_connect", traced):
+            removed = [runtime._prune_aged_audit(self.store, 10_000 + AUDIT_AGE_SECONDS) for _ in range(3)]
+        self.assertEqual(removed, [256, 44, 0])
+        self.assertEqual([sql for sql in statements if "COUNT(" in sql], [])
 
     def test_suspension_revokes_claims_and_keeps_the_owners_record(self):
         results = {

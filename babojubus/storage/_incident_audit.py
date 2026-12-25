@@ -158,6 +158,13 @@ def read_audit_in(
     }
 
 
+def audit_due_in(db: sqlite3.Connection, now: int) -> bool:
+    """Look for one event past the age limit without counting the rest."""
+    return db.execute(
+        "SELECT 1 FROM hub_incident_events WHERE at <= ? LIMIT 1", (now - AUDIT_AGE_SECONDS,),
+    ).fetchone() is not None
+
+
 def audit_due_count_in(db: sqlite3.Connection, now: int) -> int:
     return db.execute(
         "SELECT COUNT(*) FROM hub_incident_events WHERE at <= ?", (now - AUDIT_AGE_SECONDS,),

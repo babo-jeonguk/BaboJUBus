@@ -13,13 +13,14 @@ from functools import partial
 from pathlib import Path
 from unittest.mock import patch
 
+from babojubus import runtime
 from babojubus.hub import hub_instance
 from babojubus.maintenance import hub_maintenance
 from babojubus.hub._hub_nodes import HubNodes
 from babojubus.storage._hub_storage import generate_hub_key
 from babojubus.core._retention_policy import DEFAULT_COMPLETED_RETENTION, DISABLED_COMPLETED_RETENTION
 from babojubus.core._incident_review import format_utc
-from babojubus.storage._incident_audit import AUDIT_AGE_SECONDS, resume_review_lineage_in
+from babojubus.storage._incident_audit import AUDIT_AGE_SECONDS
 from babojubus.storage._storage import open_hub
 from babojubus.storage._worker_access import set_suspended_in
 from babojubus.hub._hub_workers import HubWorkers
@@ -323,7 +324,9 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
 
     def test_backup_and_restore_carry_review_metadata_and_break_its_lineage(self):
         start = self.now = 2 * AUDIT_AGE_SECONDS
-        config_path, database, store, _nodes, enrollment = self.make_hub("review", retention=DISABLED_COMPLETED_RETENTION)
+        config_path, database, store, _nodes, enrollment = self.make_hub(
+            "review", workers={"dot": {"token_env": "REVIEW_DOT_TOKEN"}}, retention=DISABLED_COMPLETED_RETENTION,
+        )
         HubQueue(store, 1800, enrollment.node_id, clock=self.clock).enqueue("done", "dot", [task()], "none")
         worker = Queue(store, 1800, clock=self.clock)
         claim, = worker.claim("dot", 1)
@@ -380,10 +383,26 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
         # Inspecting or opening the stage does not resume it. Only serving does, and only once.
         staged = self.open_hub_store(stage / "hub.sqlite3", retention=DISABLED_COMPLETED_RETENTION)
         self.assertEqual(review(stage / "hub.sqlite3")["epoch"], restored["epoch"])
+        config = Config.load(config_path).model_copy(update={"database": str(stage / "hub.sqlite3")})
+        served = []
+
+        class StoppedServer:
+            def __init__(self, _config, *, on_listening):
+                pass
+
+            def run(self):
+                served.append(review(stage / "hub.sqlite3")["epoch"])
+
         for now in (start + 50, start + 90):
-            with staged.transaction() as db:
-                resume_review_lineage_in(db, now)
-            self.assertEqual(review(stage / "hub.sqlite3")["epoch"], (restored["epoch"][0], start, start + 51))
+            self.now = now
+            with patch.object(runtime, "_HubUvicornServer", StoppedServer), \
+                    patch.dict(os.environ, {"REVIEW_DOT_TOKEN": "x" * 32}):
+                runtime.start_hub(config, clock=self.clock)
+        self.assertEqual(served, [(restored["epoch"][0], start, start + 51)] * 2)
+        queue = HubQueue(staged, 1800, enrollment.node_id, clock=self.clock)
+        for begin, reasons in ((start + 50, ["restored_history"]), (start + 51, [])):
+            page = queue.find_results("dot", format_utc(begin), format_utc(start + 60))
+            self.assertEqual(page["coverage"]["reasons"], reasons)
 
     async def test_restore_can_suspend_workers_that_an_older_snapshot_still_trusts(self):
         config_path, database, store, _nodes, enrollment = self.make_hub("stale")

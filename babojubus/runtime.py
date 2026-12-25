@@ -23,7 +23,7 @@ from .dispatch._dispatch_target import bind_dispatch_target, require_standalone
 from .dispatch._dispatcher_contract import DispatcherOperations
 from .hub._hub_nodes import HubNodes
 from .hub._hub_operator import require_hub_operator
-from .storage._incident_audit import audit_due_count_in, prune_audit_age_in, resume_review_lineage_in
+from .storage._incident_audit import audit_due_in, prune_audit_age_in, resume_review_lineage_in
 from .storage._storage import _Store, open_hub
 from .notify._subscriptions import EventSubscriptions
 from .core.config import Config
@@ -38,6 +38,7 @@ from .hub.server import HubASGIErrorShield, hub_node_routes, hub_work_routes, wo
 logger = logging.getLogger(__name__)
 
 _AUDIT_SWEEP_INTERVAL = 60.0
+_AUDIT_SWEEP_FAILED = "Access history cleanup failed; it will be retried."
 
 
 def _local_parts(config: Config, *, database: str | None = None):
@@ -119,7 +120,7 @@ def hub_status(config: Config) -> dict[str, Any]:
 def _prune_aged_audit(store: _Store, now: int) -> int:
     # Look first: an idle Hub must not take the writer lock every minute.
     with store.transaction(read_only=True) as db:
-        if not audit_due_count_in(db, now):
+        if not audit_due_in(db, now):
             return 0
     with store.transaction() as db:
         return prune_audit_age_in(db, now)
@@ -135,9 +136,11 @@ async def _sweep_aged_audit(store: _Store, clock: Callable[[], float]) -> None:
             except asyncio.CancelledError:
                 # The thread cannot be interrupted, so let its transaction end before shutdown goes on.
                 await asyncio.wait({chunk})
+                if chunk.exception() is not None:
+                    logger.warning(_AUDIT_SWEEP_FAILED)
                 raise
     except Exception:
-        logger.warning("Access history cleanup failed; it will be retried.")
+        logger.warning(_AUDIT_SWEEP_FAILED)
 
 
 @asynccontextmanager
