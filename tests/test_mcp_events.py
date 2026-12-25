@@ -139,6 +139,11 @@ def simulated_receiver(*attempts):
             sock.close()
 
 
+def echo_challenge(request):
+    body = json.dumps({"challenge": json.loads(request.partition(b"\r\n\r\n")[2])["challenge"]}).encode()
+    return b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%b" % (len(body), body)
+
+
 async def during_reserved_write(database, operation, *, writes):
     """A second connection releases its writer lock only after the loop runs."""
     loop = asyncio.get_running_loop()
@@ -1380,6 +1385,32 @@ class EventSubscriptionsTests(unittest.IsolatedAsyncioTestCase):
                 signed = f"{headers['webhook-id']}.{headers['webhook-timestamp']}.".encode() + body
                 signature = base64.b64encode(hmac.new(KEY, signed, hashlib.sha256).digest()).decode()
                 self.assertEqual(headers["webhook-signature"], "v1," + signature)
+
+    async def test_default_callback_reaches_each_family_and_follows_no_redirect(self):
+        self.events = EventSubscriptions(self.store, clock=lambda: self.now)
+        redirect = b"HTTP/1.1 302 Found\r\nLocation: https://receiver.example.com/next\r\nContent-Length: 0\r\n\r\n"
+        for ip in ("8.8.8.8", "2606:4700::1111"):
+            with self.subTest(ip=ip), simulated_receiver(
+                ([ip], echo_challenge), ([ip], b"HTTP/1.1 204 No Content\r\n\r\n"), ([ip], redirect),
+            ) as receiver:
+                await self.subscribe()
+                self.assertEqual(await self.deliver(), Outcome("accepted", "MCP event acknowledged (HTTP 204)."))
+                self.assertEqual(await self.deliver(), Outcome("failed", "MCP event rejected (HTTP 302)."))
+                self.assertEqual(receiver.destinations, [dns_answer(ip)[4]] * 3)
+                self.assertEqual(receiver.hostnames, ["receiver.example.com"] * 3)
+                self.events.unsubscribe("dot", url=URL)
+
+    async def test_blocked_verification_activates_nothing(self):
+        original = await self.subscribe()
+        events = EventSubscriptions(self.store, clock=lambda: self.now)
+        blocked = ["8.8.8.8", "168.63.129.16"]
+        with simulated_receiver((blocked, None), (blocked, None)):
+            for url in (URL, URL + "/new"):
+                with self.assertRaises(CallbackError) as error:
+                    await events.subscribe("dot", url=url, secret=signing_secret(NEW_KEY))
+                self.assertEqual(error.exception.reason, "challenge_failed")
+        # One delivery with the first key: neither the rotation nor the new URL took effect.
+        await self.assert_delivery_keys(original.id, (KEY,))
 
     async def test_event_capability_advertisement_buffers_complete_json_response(self):
         async def run(inner, method="initialize", *, body=b"", cap=1024 * 1024, chunk_cap=256):
