@@ -16,7 +16,7 @@ Use the [hardened deployment profile](references/deploy.md#hardened-deployment-p
 
 - [Deploy](references/deploy.md) a fresh Hub or verify HTTPS, Worker OAuth and notifications. Use the [Dot template](references/dot-instructions.md) on owner request.
 - [Release approval and offline install](references/releases.md) independently approve, verify, install, switch and roll back releases for both roles.
-- [Contain a compromised Worker account](references/operations.md#worker-access) by suspending it, then recover it before resuming. Revoking a node does not stop a Worker.
+- [Contain a compromised Worker account](references/operations.md#worker-access) by suspending it, then recover it before resuming. Revoking a node does not stop a Worker. Then [scope and set aside its answers](references/operations.md#suspect-answers) with their owners.
 - [Administer](references/operations.md) nodes, credential lifetime, renewal, revocation, retention, timers, upgrades or removal.
 - [Recover](references/recovery.md) from backup, restore an older Hub safely or migrate a standalone queue.
 - [Migrate](references/phase1-migration.md) an existing Hub in staged isolation to least-privilege access and separate recovery keys.

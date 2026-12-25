@@ -188,7 +188,7 @@ The check opens no database and makes no network requests. Service health, HTTPS
 
 Use `mode: "hub"` and an owner-only key file. Only one Hub can serve a database. `hub status` reports `configured`, `reachable`, `ready` and `origin` without opening the database. Verify public HTTPS separately.
 
-Opening a compatible encrypted Hub v2 or v3 database with its original key authenticates it and upgrades the schema to v4 while preserving the Hub ID and data. Earlier releases refuse a v4 database, so stop every process of the earlier release and [back up](#prepare-and-back-up) first. The Hub rejects plaintext and unsupported databases unchanged. A stopped standalone v2 queue requires a separate [staged import](#migrate-a-stopped-standalone-queue).
+Opening a compatible encrypted Hub v2, v3 or v4 database with its original key authenticates it and upgrades the schema to v5 while preserving the Hub ID and data. Earlier releases refuse a v5 database, so stop every process of the earlier release and [back up](#prepare-and-back-up) first. The Hub rejects plaintext and unsupported databases unchanged. A stopped standalone queue requires a separate [staged import](#migrate-a-stopped-standalone-queue).
 
 - `hub init-key` creates a random 32-byte key at `hub.key_file` for a fresh database. Use a dedicated owner-only directory. The command creates a new `0600` file exclusively and reports only creation status. Existing databases require their original key.
 - `hub start` opens the protected Hub store, reuses the existing Worker MCP/OAuth and notification wiring, and serves the versioned node identity routes (`/hub/v1/nodes/enroll`, `/hub/v1/nodes/whoami`, `/hub/v1/nodes/renew`) beside `/mcp`. Direct TLS requires certificate and key; ingress mode requires explicit `trusted_upstream` and a loopback or Unix-socket upstream. Access logging is disabled and unexpected errors return fixed messages.
@@ -250,6 +250,48 @@ babojubus --config /absolute/private/hub.json hub workers resume WORKER_ID
 ```
 
 After `resume`, the Worker claims its unfinished work again with a new token and subscribes again for MCP Events. Old claim tokens, subscriptions and notices never come back, and the Hub does not announce waiting work. Send a reminder with a new request ID if the Worker needs one.
+
+### Audit a Worker's access
+
+Use `hub audit` to see when the Hub gave a Worker access. Run it on the Hub host with the Hub key, while the Hub is running or stopped. No node, Worker or network route can read this history.
+
+```sh
+babojubus --config /absolute/private/hub.json hub audit --worker WORKER_ID \
+  --from 2026-01-02T09:00:00Z --until 2026-01-02T10:00:00Z
+```
+
+The window, `--limit` and `--cursor` work as in [`results`](#results). The Worker may already be missing from the configuration.
+
+```json
+{
+  "worker": "personal-dot",
+  "from_utc": "2026-01-02T09:00:00Z",
+  "until_utc": "2026-01-02T10:00:00Z",
+  "events": [
+    {"sequence": 41, "at": "2026-01-02T09:12:30Z", "kind": "claim_granted", "worker": "personal-dot", "subject": "batch-0123456789abcdef0123456789abcdef:1", "expires_at": null}
+  ],
+  "coverage": {"complete": true, "reasons": [], "age_seconds": 2592000, "max_rows": 10000},
+  "next_cursor": null
+}
+```
+
+| `kind` | `subject` | What happened |
+| --- | --- | --- |
+| `claim_granted` | Hub task ID | The Worker claimed the task. This does not show that it read any content. |
+| `subscription_added`, `subscription_renewed`, `subscription_rotated` | Subscription ID | A webhook subscription was verified and stays valid until `expires_at` unless a later event ends it. |
+| `subscription_removed` | Subscription ID | The Worker removed a live subscription. |
+| `worker_suspended`, `worker_resumed` | `null` | An operator changed the [suspension](#suspend-a-worker). Suspending ends every claim and subscription without a separate event for each. |
+
+The history holds no task content, answers, tokens, webhook addresses, signing secrets or batch names. It does not record reads, progress, failed sign-ins or empty claims. For what a Worker submitted, each owner uses [`results`](#results).
+
+The Hub keeps events for 30 days and at most 10,000 events across all Workers. Neither limit is configurable, and `completed_retention` does not affect them. `complete` is `false` when part of the window may be missing.
+
+| Reason | Meaning |
+| --- | --- |
+| `before_tracking` | The window starts before this database began recording. |
+| `restored_history` | The window starts before a restored database went back into service. |
+| `age_limit` | The window starts more than 30 days ago. |
+| `row_loss` | Events from the window or later were removed or were never recorded, for example by the row limit or a standalone import. |
 
 ### `remote`
 
@@ -468,6 +510,78 @@ Inspect task states, progress, results, and notification delivery attempts. Like
 - Remote Hub status includes the latest 100 notifications for the resolved batch in chronological order, with the latest 20 delivery attempts per notification; older history is omitted from that projection but retained in the store for delivery and replay. Task states, progress and complete results are always returned within the remote response limit. Responses exceeding those cardinalities or containing invalid progress, result or receipt text are rejected as invalid Hub responses; valid multiline progress is preserved. Standalone status keeps the full notification history.
 - Completed status results include the reported `model`, `effort` and `run_reference`; incomplete completed projections are rejected as invalid Hub responses.
 
+- Every task has a `review` field, and `review_support` shows whether the queue can report it. Check both before relying on an answer.
+
+| `review_support` | `review` | Meaning |
+| --- | --- | --- |
+| `available` | `{"flagged": true, "generation": 1, "epoch": "..."}` | The owner [set this answer aside](#results). Do not act on it. |
+| `available` | `{"flagged": false, "generation": 0, "epoch": "..."}` | No mark is set. This does not verify the answer. |
+| `available` | `null` | The task has no answer. |
+| `unavailable` | `null` | The Hub runs a release without this feature. Marks are unknown. |
+
+### `results`
+
+Use `results` when a Worker's account or token may have been compromised. It finds your answers from that Worker and sets them aside without changing them. Each owner sees only its own work. The operator can [audit access](#audit-a-workers-access) but has no command to set or clear these marks.
+
+```sh
+"$cli" --config "$config" results find --worker WORKER_ID \
+  --from 2026-01-02T09:00:00Z --until 2026-01-02T10:00:00Z
+"$cli" --config "$config" results flag TASK_ID --expected-generation 0 --expected-epoch EPOCH
+"$cli" --config "$config" results clear TASK_ID --expected-generation 1 --expected-epoch EPOCH
+```
+
+`find` lists `completed`, `unverified` and `blocked` answers by the time the queue first accepted them. It names the Worker that submitted the answer, not one that held the task earlier.
+
+```json
+{
+  "worker": "personal-dot",
+  "from_utc": "2026-01-02T09:00:00Z",
+  "until_utc": "2026-01-02T10:00:00Z",
+  "results": [
+    {
+      "batch_id": "review-round-1",
+      "task_id": "batch-0123456789abcdef0123456789abcdef:1",
+      "worker": "personal-dot",
+      "state": "completed",
+      "submitted_at": "2026-01-02T09:20:00Z",
+      "review": {"flagged": false, "generation": 0, "epoch": "0123456789abcdef0123456789abcdef"}
+    }
+  ],
+  "coverage": {"complete": true, "reasons": [], "completed_retention_seconds": 604800},
+  "next_cursor": null
+}
+```
+
+- Write times exactly as `YYYY-MM-DDTHH:MM:SSZ`. `--from` is included and `--until` is not. The window must have ended by the queue's own clock.
+- `--limit` takes 1 to 100 and defaults to 50. While `next_cursor` is not `null`, repeat the command with the same window and `--cursor TOKEN`. Each page shows the queue at that moment, so repeat the whole window after a restore or other large change.
+- `completed_retention_seconds` is the configured [retention](#protected-hub-storage-and-retention), or `null` when answers do not expire.
+
+`complete` is `false` when answers from the window may be missing. An empty or complete list never proves that nothing was compromised.
+
+| Reason | Meaning |
+| --- | --- |
+| `before_tracking` | The window starts before this database began recording submission times. |
+| `restored_history` | The window starts before a restored database went back into service. |
+| `unknown_submission_time` | One of your answers from this Worker has no recorded time and may belong here. Find it through `status` of your batches. |
+| `result_expired` | One of your answers from this window has expired. |
+
+`flag` and `clear` take `generation` and `epoch` from the latest `status` or `find`. They return the task ID and its new `review`. The original answer, its evidence and the task state stay as they were, and nobody is notified. Clearing removes the mark. It does not approve the answer.
+
+After a lost response, read the status first, then repeat the identical command if needed. A repeat that already took effect returns the same receipt. An answer still expires on schedule while it is flagged.
+
+| Error | What to do |
+| --- | --- |
+| `INVALID_INCIDENT_WINDOW`, `INVALID_INCIDENT_PAGE`, `INVALID_REVIEW_REQUEST` | Correct the times, the page arguments or the review values. |
+| `UNKNOWN_RESULT` | Check the task ID and the node. Another owner's task gives the same error as one that never existed. |
+| `RESULT_NOT_READY` | The task has no answer yet. |
+| `RESULT_EXPIRED` | The answer is gone. This says nothing about whether it was sound. |
+| `REVIEW_CONFLICT` | The mark or the database changed since you read it. Read the status again and decide again. |
+| `REVIEW_LIMIT` | This answer's mark cannot change any more. |
+| `REVIEW_CLIENT_REQUIRED` | Upgrade this node. Its release cannot show that an answer in the batch is set aside. An older node reports only `Hub rejected the request.` |
+| `REVIEW_UNAVAILABLE` | The Hub release has no result review. Upgrade the Hub. |
+
+Upgrade the Hub before its nodes. An older node keeps working until an answer in the batch is set aside.
+
 ### `dispatcher` and `worker`
 
 - `babojubus [--config PATH] dispatcher`: runs the local dispatcher MCP server on stdio after the bounded regular-file, unique-key config read.
@@ -503,7 +617,7 @@ If you see `MAINTENANCE_PARTIAL_OUTPUT`, the protected configuration copy was pu
 
 The backup includes committed WAL content. The Hub key authenticates the manifest, including the Hub ID, origin, capture time, image digest, configuration binding and inventory. Check the identity against independent records. Keep the key separate and retain both the backup and the key. Historical snapshots can contain content that has expired on the live Hub. Backups exclude the material listed under [backup exclusions](../skills/setup-babojubus-hub/references/recovery.md#backup-exclusions). Restoring an older Hub backup does not establish current authorization; follow [stale Hub backup restore](../skills/setup-babojubus-hub/references/recovery.md#stale-hub-backup-restore).
 
-Standalone v2 databases, their sidecars, configuration and backups are plaintext and contain task content and claim tokens. Protect them with owner-only permissions and encrypted storage, and delete or securely treat them as retained plaintext after a verified migration. Hub encryption does not protect the original standalone files.
+Standalone databases, their sidecars, configuration and backups are plaintext and contain task content and claim tokens. Protect them with owner-only permissions and encrypted storage, and delete or securely treat them as retained plaintext after a verified migration. Hub encryption does not protect the original standalone files.
 
 ### Test restore and reconciliation
 
@@ -518,6 +632,7 @@ A restored Hub preserves its Hub ID, node IDs/owners/generations/invitations, ow
 
 - Apply credential revocations or rotations that happened after the snapshot before activating. `--revoke-node NODE_ID` applies a known revocation to the staged copy only. Review `hub nodes` and other audit records for later changes.
 - Suspend every Worker whose account or token was compromised or replaced after the snapshot, even if it is active again today. The snapshot can still hold its old claims, result tokens and subscriptions. Repeat `--suspend-worker WORKER_ID` for each one. It changes only the staged copy and also accepts an ID that is no longer configured. The report lists `suspended_workers` for the staged copy, `snapshot_suspended_workers` for the backup and `requested_suspend_workers` for this command.
+- Compare the marks on answers and the access history with independent records. Both end at the snapshot. A restored database gets a new review epoch, so requests prepared before the restore fail with `REVIEW_CONFLICT`. Ask each owner to set aside again what it had flagged later.
 - Reconcile work accepted, instructions/reassignments, deliveries, invites and other side effects that happened after the snapshot. Staging starts no service or sender. Until reconciliation is complete, keep writers and senders stopped.
 - Review `retention_due_tasks` and notification delivery states. `--apply-retention` applies normal completion expiry to the staged copy only. Otherwise the first normal Hub open under its retention clock applies expiry. A restored backup cannot contain later writes and cannot resolve those differences.
 
@@ -540,7 +655,7 @@ Use an existing Hub and distinct input and output paths without aliases or hardl
 
 Check the private receipt for new Hub references and any remapped notification IDs. Migration verifies the original submission and preserves assignments, revisions, changes, retained content and delivery history. The Hub protects imported content and replaces supported terminal claim tokens with keyed verifiers.
 
-Standalone v2 lacks per-task completion times. Choose a policy for terminal tasks even if Hub retention is disabled.
+A standalone v3 queue records when each answer was submitted. Migration keeps those times and any [set-aside marks](#results), and a `--completed-at` entry that disagrees stops it. Standalone v2 lacks these times, and so do answers that a v3 queue already held when it was upgraded from v2. Choose a policy for those terminal tasks even if Hub retention is disabled. A supplied time sets expiry only. `results find` still reports `unknown_submission_time` for them.
 
 | Option | Result |
 | --- | --- |
@@ -572,6 +687,8 @@ Verify live routing, DNS and TLS separately. Offline checks cannot establish tha
 
 Keep a separate backup of the original 32-byte Hub key. A missing or wrong key or a plaintext database prevents Hub startup. See [key initialization](#hub) for a fresh installation.
 
+Opening a standalone v2 queue upgrades it to v3 in place. Earlier releases refuse a v3 queue. Stop every CLI, Dispatcher and Worker process of the earlier release and copy the database with its sidecars first. A process that is already running does not notice the change.
+
 Set top-level `completed_retention` in the Hub config to positive whole seconds (default 604800, seven days) or `null` to disable expiry. The clock starts at first terminal submission. Identical retries do not reset it. Opening the store and writing can remove eligible content.
 
 Expired tasks show `expired` without a result. Unfinished tasks remain available. Reusing an expired batch ID cannot enqueue another review. Use a fresh ID for new work. Historical backups have their own lifetime. See [Hub storage](architecture.md) for exposed metadata, encryption, recovery and retry details.
@@ -587,6 +704,8 @@ Expired tasks show `expired` without a result. Unfinished tasks remain available
 | `bridge_add_instruction` | Append in-scope guidance to an active task and increment its revision. Expanded scope requires a new task. |
 | `bridge_reassign_task` | Requeue for another worker, invalidate the claim, increment revision and notify affected workers. Share only with the named worker or authorized pool. Clarify any new destination first. |
 | `bridge_batch_status` | Read a batch and expire stale claims across the queue. |
+| `bridge_find_results` | List retained answers that one Worker submitted in a closed UTC window, without their bodies. Takes `worker`, `from_utc`, `until_utc` and optional `limit` and `cursor`. See [`results`](#results). |
+| `bridge_set_result_review` | Set one answer aside or remove the mark without changing the answer. Takes `task_id`, `flagged`, `expected_generation` and `expected_epoch`. |
 | `bridge_connection_health` | Remote mode only. Return this Dispatcher's credential and verified peer-certificate expiry report with no parameters and no renewal. Absent in standalone mode and on Worker servers. |
 
 ### Worker (`babojubus worker`, Streamable HTTP)
@@ -603,7 +722,7 @@ On a Hub, all of these tools fail while the Worker is [suspended](#suspend-a-wor
 
 ## Task states and notification channels
 
-Tasks move from `queued` to `claimed`, then to `completed`, `unverified`, or `blocked`. Claiming requeues expired work for that worker. Status does so globally. Expiration clears progress. All three terminal outcomes release lease capacity immediately and are immutable. A fresh review requires a new authorized batch. Read `result.body` for every terminal result.
+Tasks move from `queued` to `claimed`, then to `completed`, `unverified`, or `blocked`. Claiming requeues expired work for that worker. Status does so globally. Expiration clears progress. All three terminal outcomes release lease capacity immediately and are immutable. A fresh review requires a new authorized batch. Read `result.body` for every terminal result after checking its [review state](#status).
 
 ### Result validation
 

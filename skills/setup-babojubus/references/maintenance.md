@@ -48,7 +48,7 @@ Register both the absolute `.exe` launcher with `--config` and the HTTPS proxy/t
 
 On a managed (unattended) host, never upgrade in place and do not use `uv`, `pipx`, `git+` or a checkout as the update path. Use the independently approved release verify, install, switch and rollback procedure from the verified operations kit supplied by the operator. If the verified operations kit is absent, stop and ask the operator for it; do not install from `pipx` as a fallback. Keep the previous release usable if a candidate is refused.
 
-Before replacing a local or development installation, pause submissions, account for active work and verify a private backup as in section 3.
+Before replacing a local or development installation, pause submissions, account for active work and verify a private backup as in section 3. A newer release can upgrade the queue's format when it first opens it, and earlier releases then refuse it. Stop every earlier Dispatcher, Worker and CLI process before that.
 
 - For a pinned local tool install, repeat the [installation](installation.md) with the new reviewed ref and `uv tool install --reinstall` or `pipx install --force`.
 - For a clean development checkout, fetch the target, detach at the reviewed SHA, verify HEAD and reinstall in its existing environment.

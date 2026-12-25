@@ -8,8 +8,15 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
+
+from babojubus.core._incident_review import format_utc
+from babojubus.core._task_outcome import Result
+from babojubus.core.task_snapshot import Task
+from babojubus.queue.queue import Queue
+from babojubus.storage._storage import _Store
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -293,6 +300,44 @@ class SkillBundleTests(unittest.TestCase):
             self.assertTrue((work / "task-1.json").exists())
 
     @unittest.skipIf(sys.platform == "win32" or shutil.which("bash") is None, "Bash recipe test requires POSIX bash")
+    def test_suspect_answer_recipes_find_flag_and_clear(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            status_text = (_copy_skill(root) / "references" / "status.md").read_text(encoding="utf-8")
+            # The recipes are indented under their numbered steps.
+            find, flag, clear = BASH_BLOCK_PATTERN.findall(status_text.replace("\n   ", "\n"))
+            config = root / "config.json"
+            config.write_text('{"workers":{"personal-dot":{}},"database":"state.sqlite3"}\n', encoding="utf-8")
+            submitted = int(time.time()) - 60
+            queue = Queue(_Store(str(root / "state.sqlite3"), clock=lambda: submitted), 1800, clock=lambda: submitted)
+            queue.enqueue("suspect", "personal-dot", [Task(
+                task_version=2, project="Example", instruction="Review.", model="gpt-6.3-astra", effort="high",
+                allowed_paths=["a.txt"], artifacts={"a.txt": "x"},
+            )], "none")
+            claim, = queue.claim("personal-dot", 1, "suspect")
+            queue.submit(
+                "personal-dot", claim["task_id"], claim["claim_token"], 1, Result(outcome="blocked", body="No access."),
+            )
+            env = _isolated_git_env({
+                "cli": str(_write_cli(root)), "config": str(config), "worker": "personal-dot",
+                "from_utc": format_utc(submitted), "until_utc": format_utc(submitted + 1),
+            })
+
+            def run(command):
+                done = subprocess.run(["bash", "-eu", "-c", command], env=env, capture_output=True, text=True)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                return json.loads(done.stdout)
+
+            row, = run(find)["results"]
+            for command, flagged in ((flag, True), (clear, False)):
+                env |= {
+                    "task_id": row["task_id"], "epoch": row["review"]["epoch"],
+                    "generation": str(row["review"]["generation"]),
+                }
+                run(command)
+                row, = run(find)["results"]
+                self.assertEqual(row["review"]["flagged"], flagged)
+
     def test_public_doc_examples_prepare_manifest_and_submit(self):
         readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         ref_text = (REPO_ROOT / "docs" / "reference.md").read_text(encoding="utf-8")

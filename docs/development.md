@@ -143,6 +143,25 @@ On Windows use `.venv\Scripts\python.exe` for Python and Git Bash or WSL for the
 
 The hook and CI screen messages for local paths and credentials. To check a proposed message run `printf '%s\n' "<message>" | bash scripts/check-public-content.sh`.
 
+## Incident review benchmarks
+
+Use these programs to compare a change to claims, results, status or the access history with an earlier revision. They use synthetic data, temporary databases and loopback TLS. No notice leaves the machine.
+
+```bash
+.venv/bin/python scripts/bench-incident-worker.py --impl CHECKOUT --workers 1 --audit empty --out RESULTS/ab-01-before.json
+.venv/bin/python scripts/bench-incident-dispatch.py --impl CHECKOUT --out OTHER_RESULTS/ab-01-before.json
+.venv/bin/python scripts/bench-incident-dispatch.py --impl CHECKOUT --probe-find
+.venv/bin/python scripts/bench_incident.py RESULTS
+```
+
+Use one results directory per workload and option set. Name the runs of a pair `ab-NN-before.json` and `ab-NN-after.json`. Name pairs of the same revision `aa-NN-before.json` and `aa-NN-after.json`. The last command compares one directory.
+
+Each run takes about a minute. Run on an otherwise idle machine, with both checkouts in identical environments. Alternate the order within pairs. Collect at least 10 `ab` pairs and 10 `aa` pairs per workload; the `aa` pairs measure noise. Discard a run only for a recorded host or setup failure, never because it was slow.
+
+Accept a change when the upper end of the 95% interval stays below a 5% loss for median latency and throughput and below 10% for p95. Otherwise the result is inconclusive or a regression: add pairs or fix the cause, then measure the final commit again. `--probe-find` checks only the query plan and time of the new lookup and has no earlier revision to compare with.
+
+These timings do not replace the [ordinary suite or the disposable root lane](#evidence-tiers).
+
 ## MCP SDK upgrades
 
 Before changing the pin, test clean installs on Python 3.11 and 3.12 with `python -m pip check` and the quality gates. Verify worker startup and shutdown, authenticated requests, legacy and modern protocol negotiation, event discovery, subscription and delivery.

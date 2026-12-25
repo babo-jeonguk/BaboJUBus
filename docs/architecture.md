@@ -15,6 +15,8 @@ The Hub authenticates a node separately from the Worker that claims tasks. Each 
 
 Use the local ID for Dispatcher calls. The Hub assigns a stable, unique batch reference for Worker claims, notifications and task IDs. Work owned by another node appears unknown.
 
+Each owner can find its own answers by the Worker that submitted them and [set them aside](reference.md#results). Another owner's answers, marks and gaps in history stay hidden. Only the operator can read the [access history](reference.md#audit-a-workers-access) across owners.
+
 ## Hub node enrollment and remote connections
 
 An operator issues a single-use, expiring invitation. The node verifies the Hub over HTTPS. It stores a credential bound to its configuration path, origin, Hub ID and node ID.
@@ -33,6 +35,8 @@ The Hub terminates TLS directly or trusts an explicitly configured, isolated ing
 | Verify, install and switch a release, or roll back to an explicitly approved compatible predecessor | A trusted host administrator using the root-owned verifier and switch procedure and receipt/high-water state. Repository writers and normal Dispatcher/Worker requests cannot authorize or replace these controls. |
 | Issue an invitation, rotate a node manually or revoke a node | Hub operator with the Hub key and local operator access. |
 | Suspend or resume a Worker | Hub operator with the Hub key and local operator access. No node, Worker or network route can do this. |
+| Read when a Worker was given access | Hub operator with the Hub key and local operator access. Nodes, Workers and network routes cannot read it. |
+| Set an answer aside or remove the mark | The node that owns the task, or the private standalone Dispatcher. Neither action verifies the answer or permits acting on it. |
 | Approve restored or migrated Hub state and reopen access | Operator after independent identity, revocation, inventory and recovery checks; restoring a backup alone grants no authority. |
 | Allow routine node credential exchange | Hub records the lease and accepts one conditional replacement; the enrolled Dispatcher may exchange its own credential while unexpired, legacy or due. No operator action is needed. |
 | Submit or read work | An enrolled node with a current credential for its own owner; Worker OAuth or assigned Worker credentials separately gate claims and results. |
@@ -71,15 +75,17 @@ Treat a compromised host or root differently from a stolen constrained identity.
 
 Standalone databases and sidecars contain plaintext, including task content and claim tokens. Protect them, private workspaces and backups with owner-only access. Keep SMTP secrets on the sending host and Worker credentials on the serving host.
 
-The Hub encrypts content such as snapshots, changes, progress, results and webhook secrets. It uses keyed lookups for sensitive identifiers. Operational metadata remains visible, including node, batch, task and Worker IDs, which Workers are suspended, states, revisions, times, delivery channels, counts and record sizes.
+The Hub encrypts content such as snapshots, changes, progress, results and webhook secrets. It uses keyed lookups for sensitive identifiers. Operational metadata remains visible, including node, batch, task and Worker IDs, which Workers are suspended, when Workers were given access, set-aside marks, states, revisions, times, delivery channels, counts and record sizes.
 
 Trust the running Hub and anyone with both the database and master key. Encryption at rest cannot protect process memory, plaintext exports or old standalone copies. Keep the key and its backup separate from database backups. Losing either the key or the database prevents recovery.
 
-An authentic backup can be stale. [Offline recovery](reference.md#backup-restore-and-standalone-migration) stages a separate database. Importing a stopped standalone v2 queue into an existing Hub leaves the plaintext source intact. Backups exclude the material listed under [backup exclusions](../skills/setup-babojubus-hub/references/recovery.md#backup-exclusions). Reconcile later work, deliveries, revocations, invitations and renewals before activating a single sender. [Stale Hub backup restore](../skills/setup-babojubus-hub/references/recovery.md#stale-hub-backup-restore) replaces surviving credentials through a fenced ceremony rather than trusting an old generation or snapshot.
+An authentic backup can be stale. [Offline recovery](reference.md#backup-restore-and-standalone-migration) stages a separate database. Importing a stopped standalone queue into an existing Hub leaves the plaintext source intact. Backups exclude the material listed under [backup exclusions](../skills/setup-babojubus-hub/references/recovery.md#backup-exclusions). Reconcile later work, deliveries, revocations, invitations and renewals before activating a single sender. [Stale Hub backup restore](../skills/setup-babojubus-hub/references/recovery.md#stale-hub-backup-restore) replaces surviving credentials through a fenced ceremony rather than trusting an old generation or snapshot.
 
 ## Review authority
 
 Snapshots are primary. Indexed tasks return only an artifact index to `bridge_get_task`; the parent reads bounded UTF-8 byte ranges with its private `claim_token` and relays only assigned content, never the token, to a subagent. `allowed_paths` limits payload keys. `committed_paths` identifies candidates for supplementary read-only GitHub checks under the [review access rules](reference.md#review-access). Neither field grants permissions. The bridge cannot enforce or audit independent Git, connector or filesystem access.
+
+A returned answer is information, not permission. This includes commands inside it and holds for every outcome, whether or not the answer is set aside.
 
 A profile selects requested settings. Instructions define the work within the approved scope. Neither repository text nor follow-ups can expand access.
 
@@ -90,6 +96,23 @@ A profile selects requested settings. Instructions define the work within the ap
 3. An instruction changes the revision. Reassignment also revokes the current claim. A worker must review the latest revision before submitting.
 4. A terminal answer releases capacity and remains immutable. The bridge checks reported evidence for consistency. Only independent runtime records can confirm the actual execution.
 5. [Hub retention](reference.md#protected-hub-storage-and-retention) can expire terminal content. Replay protection survives expiry. Historical backups follow their own retention policy.
+
+### Records for an incident
+
+```mermaid
+flowchart LR
+  A[Worker claims] -->|same transaction| H[Access history]
+  B[Subscription or suspension changes] -->|same transaction| H
+  C[First accepted answer] --> R[Answer and submission time, never changed]
+  O[Owner sets aside or clears] --> M[Separate mark]
+  M -.describes.-> R
+```
+
+The queue records the submission time with the first accepted answer. Later retries do not change it. The owner's mark is stored beside the answer, so the answer and its evidence stay as submitted. The mark disappears when the answer expires.
+
+A Hub also records each claim, subscription change and suspension in the transaction that makes it. The entry holds IDs and times only. It shows that access was given, not that content was read. The history is limited in age and size, and it can be missing after an upgrade, import or restore. Each lookup reports such gaps instead of presenting a partial list as complete. Standalone queues keep no access history.
+
+A Hub administrator can change the database, so these records support an investigation but are not tamper-proof.
 
 ### Worker suspension
 

@@ -34,7 +34,7 @@ Use the matching configuration and recovered key. Pin the independently recorded
 "$cli" --config "$config" hub restore --from "$snapshot" --stage "$stage" --expected-hub-id "$hub_id" --expected-origin "$origin" --check-only
 ```
 
-Review claims, outstanding notices and retention due at first open. Reconcile later invitations, rotations, revocations and accepted changes against independent records. Apply known revocations with repeated `--revoke-node ID`. Suspend each Worker whose account or token was compromised or replaced after the snapshot with repeated `--suspend-worker ID`, even if it is active again today. Resolve stale invitations and credentials before reopening access. Use `--apply-retention` for approved staged expiry. For an older snapshot whose surviving node credentials, invitations or generations are stale, do not reopen directly: follow [stale Hub backup restore](recovery.md#stale-hub-backup-restore).
+Review claims, outstanding notices and retention due at first open. Reconcile later invitations, rotations, revocations and accepted changes against independent records. Apply known revocations with repeated `--revoke-node ID`. Suspend each Worker whose account or token was compromised or replaced after the snapshot with repeated `--suspend-worker ID`, even if it is active again today. Resolve stale invitations and credentials before reopening access. Compare access history and set-aside marks with independent records, because both end at the snapshot. A missing mark does not clear an answer. Use `--apply-retention` for approved staged expiry. For an older snapshot whose surviving node credentials, invitations or generations are stale, do not reopen directly: follow [stale Hub backup restore](recovery.md#stale-hub-backup-restore).
 
 ### Backups from an earlier storage version
 
@@ -43,10 +43,14 @@ Restore accepts only a backup with the current storage version. Before upgrading
 To recover such a backup later, work on an isolated host with network access and senders blocked:
 
 1. Validate and stage the backup with the release that wrote it. Keep the original backup and its receipt unchanged.
-2. Copy the staged database. Point an isolated config at the copy and open it once with the current release, for example with `hub nodes`. This upgrades the copy and applies due retention.
+2. Copy the staged database. Point an isolated config at the copy and open it once with the current release, for example with `hub nodes`. This upgrades the copy and applies due retention. It does not prove that the history is complete.
 3. Take a new backup of the upgraded copy with the current release. Restore from that backup with the `--revoke-node` and `--suspend-worker` options you need.
 
 If the earlier release is unavailable, stop. Never change a version marker or edit a manifest.
+
+Always run step 3. Only a restore with the current release marks the history as restored.
+
+A backup keeps its access history for as long as you keep the backup. The Hub's 30-day limit applies again to each new backup and restored stage.
 
 ## Stale Hub backup restore
 
@@ -77,6 +81,7 @@ until the last step passes.
    - Validate without staging first.
    - Stage into a fresh sibling path with a `--revoke-node` option for every **present** node not positively authorized.
    - Add a `--suspend-worker` option for every Worker in that record, including one that was resumed since. The snapshot can still hold its old claims, result tokens, subscriptions and notices. An ID that is no longer configured is accepted.
+   - Ask each owner which answers it set aside after the backup. The owners must flag them again before anyone uses them. Discard review requests prepared before the restore.
    - Keep already-revoked nodes revoked. Absent or later-revoked IDs remain independently denied and are not created.
    - Rebuild SSH admission only from current records.
    - Missing identities enrolled after the backup, or post-backup work, need independent reconciliation, never reassignment.
@@ -390,7 +395,7 @@ Prepare an existing Hub with active destination nodes. Follow [backup](recovery.
 "$cli" --config "$config" hub migrate-standalone --source-config "$source_config" --owners "$owners" --stage "$stage" --stopped --check-only
 ```
 
-For terminal tasks supply `--completed-at FILE` mapping task IDs to trusted Unix timestamps. The default blocks missing times. With approval, `--missing-timestamp-policy expire` discards undated terminal content and keeps replay tombstones.
+A standalone v3 queue already records submission times and set-aside marks, and migration keeps both. For terminal tasks without a recorded time supply `--completed-at FILE` mapping task IDs to trusted Unix timestamps. The default blocks missing times. With approval, `--missing-timestamp-policy expire` discards undated terminal content and keeps replay tombstones.
 
 ## Verify and activate either stage
 
