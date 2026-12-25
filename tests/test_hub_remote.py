@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import socket
 import sqlite3
 import ssl
@@ -1306,6 +1307,196 @@ class RemoteHubIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(restarted_a["tasks"][0]["revision"], 2)
         self.assertEqual(restarted_b["tasks"][0]["revision"], 2)
         self.assertEqual(_run_cli(config_b, "remote", "status").returncode, 0)
+
+    async def test_two_owners_set_aside_a_suspect_workers_answers(self):
+        self._start_hub()
+        config_a, _ = self._remote_config("node-a")
+        config_b, _ = self._remote_config("node-b")
+        self._connect(config_a, self._invite("invite-a.txt"))
+        self._connect(config_b, self._invite("invite-b.txt"))
+        started = int(time.time())
+
+        def cli(config, *args):
+            code, out, err = _invoke_cli(config, *args)
+            self.assertEqual(code, 0, err)
+            return json.loads(out)
+
+        def refusal(config, *args):
+            code, out, err = _invoke_cli(config, "--json-errors", *args)
+            self.assertEqual((code, out), (2, ""))
+            return json.loads(err)["error"]
+
+        # Both owners use the same local batch ID, and the suspect Worker "dot" answers for both.
+        async with Client(self._stdio_params(config_a), mode="legacy") as client:
+            sent = await client.call_tool("bridge_batch_send", {
+                "batch_id": "shared", "worker": "dot", "channel": "none",
+                "tasks": [make_task(f"a-{name}-mark").model_dump(mode="json") for name in ("kept", "moved", "blocked")],
+            })
+            self.assertFalse(sent.is_error, sent)
+        work, path = make_work(self.root, "work-b", make_task("b-kept-mark"))
+        _run_cli_data(config_b, "dispatch", "shared", "--worker", "dot", "--channel", "none", "--task", str(path))
+
+        secrets = [WORKER_TOKEN, OTHER_WORKER_TOKEN]
+        async with self.worker_client() as suspect, self.worker_client(OTHER_WORKER_TOKEN) as other:
+            for worker in (suspect, other):
+                names = {tool.name for tool in (await worker.list_tools()).tools}
+                self.assertFalse({name for name in names if "find" in name or "review" in name or "audit" in name})
+
+            async def claim(worker, limit):
+                claims = (await worker.call_tool("bridge_claim_tasks", {"limit": limit})).structured_content["tasks"]
+                read = {}
+                for item in claims:
+                    secrets.append(item["claim_token"])
+                    keys = {"task_id": item["task_id"], "claim_token": item["claim_token"]}
+                    task = (await worker.call_tool("bridge_get_task", keys)).structured_content
+                    marker, = re.findall(r"[ab]-[a-z]+-mark", task["instruction"])
+                    read[marker] = {**keys, "revision": item["revision"]}
+                return read
+
+            async def answer(worker, keys, result):
+                reply = await worker.call_tool("bridge_submit_result", {**keys, "result": result.model_dump(mode="json")})
+                return reply.is_error
+
+            held = await claim(suspect, 4)
+            self.assertEqual(set(held), {"a-kept-mark", "a-moved-mark", "a-blocked-mark", "b-kept-mark"})
+            moved_id = held["a-moved-mark"]["task_id"]
+            async with Client(self._stdio_params(config_a), mode="legacy") as client:
+                moved = await client.call_tool("bridge_reassign_task", {
+                    "task_id": moved_id, "request_id": "move", "worker": "other",
+                })
+                self.assertFalse(moved.is_error, moved)
+            self.assertTrue(await answer(suspect, held["a-moved-mark"], make_result("stale")))
+            self.assertFalse(await answer(suspect, held["a-kept-mark"], make_result("a-kept-answer")))
+            self.assertFalse(await answer(
+                suspect, held["a-blocked-mark"], Result(outcome="blocked", body="a-blocked-answer"),
+            ))
+            self.assertFalse(await answer(suspect, held["b-kept-mark"], make_result("b-kept-answer")))
+            retaken = await claim(other, 1)
+            self.assertEqual(retaken["a-moved-mark"]["task_id"], moved_id)
+            self.assertFalse(await answer(other, retaken["a-moved-mark"], make_result("a-moved-answer")))
+
+        def format_second(second):
+            return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(second))
+
+        # The window ends before the current second, which could still receive an answer.
+        closed = int(time.time()) + 1
+        while time.time() < closed:
+            await asyncio.sleep(0.05)
+        window = ("--from", format_second(started), "--until", format_second(closed))
+        original_a = _run_cli_data(config_a, "status", "shared")
+        original_b = _run_cli_data(config_b, "status", "shared")
+        kept_a, _, blocked_a = (task["task_id"] for task in original_a["tasks"])
+        kept_b = original_b["tasks"][0]["task_id"]
+        self.assertEqual(
+            [task["result"]["body"] for task in original_a["tasks"]],
+            ["Findings: a-kept-answer.", "Findings: a-moved-answer.", "a-blocked-answer"],
+        )
+
+        found = _run_cli_data(config_a, "results", "find", "--worker", "dot", *window)
+        self.assertEqual({row["task_id"] for row in found["results"]}, {kept_a, blocked_a})
+        self.assertEqual({row["batch_id"] for row in found["results"]}, {"shared"})
+        self.assertTrue(found["coverage"]["complete"], found["coverage"])
+        self.assertEqual(
+            [row["task_id"] for row in cli(config_a, "results", "find", "--worker", "other", *window)["results"]],
+            [moved_id],
+        )
+        epoch = found["results"][0]["review"]["epoch"]
+
+        # Each owner sets its own answer aside: one over stdio, the other from the CLI after a lost reply.
+        async with Client(self._stdio_params(config_b), mode="legacy") as client:
+            page = (await client.call_tool("bridge_find_results", {
+                "worker": "dot", "from_utc": window[1], "until_utc": window[3],
+            })).structured_content
+            self.assertEqual([row["task_id"] for row in page["results"]], [kept_b])
+            flags = {}
+            for label, task_id in (("foreign", kept_a), ("invented", "invented:1")):
+                for flagged in (True, False):
+                    reply = await client.call_tool("bridge_set_result_review", {
+                        "task_id": task_id, "flagged": flagged, "expected_generation": 0, "expected_epoch": epoch,
+                    })
+                    self.assertTrue(reply.is_error)
+                    flags.setdefault(label, []).append(reply.content[0].text)
+            self.assertEqual(flags["foreign"], flags["invented"])
+            self.assertIn("UNKNOWN_RESULT: Unknown task.", flags["foreign"][0])
+            flagged_b = await client.call_tool("bridge_set_result_review", {
+                "task_id": kept_b, "flagged": True, "expected_generation": 0, "expected_epoch": epoch,
+            })
+            self.assertFalse(flagged_b.is_error, flagged_b)
+        marked = {"flagged": True, "generation": 1, "epoch": epoch}
+        flag_b = _run_cli_data(config_b, "status", "shared")
+        self.assertEqual(flag_b["tasks"][0]["review"], marked)
+        self.assertEqual(_run_cli_data(config_a, "status", "shared"), original_a)
+
+        credential = remote._read_credential(Config.load(config_a), config_a).credential
+        secrets.append(credential)
+        destination = remote.bound_destination(Config.load(config_a), config_a).public()
+        flag_body = {
+            "destination": destination, "task_id": kept_a, "flagged": True,
+            "expected_generation": 0, "expected_epoch": epoch,
+        }
+        find_body = {
+            "destination": destination, "worker": "dot", "from_utc": window[1], "until_utc": window[3],
+            "limit": 50, "cursor": None,
+        }
+        async with httpx2.AsyncClient(
+            verify=ssl.create_default_context(cafile=str(self.root / "ca.crt")),
+            trust_env=False, follow_redirects=False, timeout=15,
+        ) as http:
+            async def post(path, body, token=credential):
+                return await http.post(
+                    self.origin + path, json=body, headers={"Authorization": f"Bearer {token}"},
+                )
+
+            for path, body in (
+                (remote.WORK_PATHS["find_results"], find_body), (remote.WORK_PATHS["set_result_review"], flag_body),
+            ):
+                self.assertEqual((await post(path, body, WORKER_TOKEN)).status_code, 401)
+            self.assertEqual((await post("/hub/v1/work/audit", find_body)).status_code, 404)
+            # A node without review support still reads a batch until an answer in it is set aside.
+            status_body = {"destination": destination, "batch_id": "shared"}
+            self.assertEqual((await post(remote.WORK_PATHS["status"], status_body)).status_code, 200)
+            self.assertEqual((await post(remote.WORK_PATHS["set_result_review"], flag_body)).status_code, 200)
+            refused = await post(remote.WORK_PATHS["status"], status_body)
+            self.assertEqual((refused.status_code, refused.json()["error"]["code"]), (409, "REVIEW_CLIENT_REQUIRED"))
+            self.assertNotIn("a-kept-answer", refused.text)
+        expected = ("--expected-generation", "0", "--expected-epoch", epoch)
+        self.assertEqual(
+            _run_cli_data(config_a, "results", "flag", kept_a, *expected), {"task_id": kept_a, "review": marked},
+        )
+        self.assertEqual(refusal(config_a, "results", "clear", kept_a, *expected)["code"], "REVIEW_CONFLICT")
+
+        flagged_a = {**original_a, "tasks": [{**original_a["tasks"][0], "review": marked}, *original_a["tasks"][1:]]}
+        audit = _run_cli(self.hub_config_path, "hub", "audit", "--worker", "dot", *window)
+        self.assertEqual(audit.returncode, 0, audit.stderr)
+        events = json.loads(audit.stdout)["events"]
+        self.assertEqual(
+            sorted((event["kind"], event["subject"]) for event in events),
+            sorted(("claim_granted", keys["task_id"]) for keys in held.values()),
+        )
+        for private in (*secrets, "-mark", "-answer", "shared"):
+            self.assertNotIn(private, audit.stdout + audit.stderr)
+
+        # Neither a new Hub process nor a new Dispatcher process forgets the mark or changes the answer.
+        self._stop_hub()
+        self._start_hub()
+        async with Client(self._stdio_params(config_a), mode="legacy") as client:
+            status = await client.call_tool("bridge_batch_status", {"batch_id": "shared"})
+            self.assertEqual(status.structured_content, flagged_a)
+        self.assertEqual(_run_cli_data(config_b, "status", "shared"), flag_b)
+        self.assertEqual(
+            _run_cli_data(self.hub_config_path, "hub", "audit", "--worker", "dot", *window)["events"], events,
+        )
+        again = ("--expected-generation", "1", "--expected-epoch", epoch)
+        self.assertEqual(
+            refusal(config_b, "results", "clear", kept_a, *again),
+            refusal(config_b, "results", "clear", "invented:1", *again),
+        )
+        cleared = cli(config_a, "results", "clear", kept_a, *again)
+        self.assertEqual(cleared["review"], {"flagged": False, "generation": 2, "epoch": epoch})
+        self.assertEqual(cli(config_a, "status", "shared"), {
+            **original_a, "tasks": [{**original_a["tasks"][0], "review": cleared["review"]}, *original_a["tasks"][1:]],
+        })
+        self.assertEqual(cli(config_b, "status", "shared"), flag_b)
 
     async def test_worker_suspend_cli_mcp_two_owners_restart_resume(self):
         self._start_hub()
