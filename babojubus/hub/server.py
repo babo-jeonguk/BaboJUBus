@@ -590,6 +590,15 @@ def hub_work_routes(
                 except (OSError, ValueError):
                     return _work_json_error(503, "PROFILES_UNAVAILABLE", "Shared profiles unavailable.")
                 return JSONResponse(catalog, headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
+            if operation == "resolve_worker":
+                try:
+                    worker = config.sole_worker()
+                except PublicBridgeError as error:
+                    return _work_json_error(409, error.code, str(error))
+                return JSONResponse(
+                    _work_protocol.sole_worker_reply(worker),
+                    headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+                )
             queue = nodes.queue_for(principal, config.lease_seconds, clock=clock)
             if operation == "submit":
                 batch_id = _work_identifier(document["batch_id"])

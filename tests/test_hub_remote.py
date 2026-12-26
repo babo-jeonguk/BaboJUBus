@@ -326,7 +326,7 @@ class HubWorkRequestTests(unittest.TestCase):
             "client": ("127.0.0.1", 1234), "server": ("127.0.0.1", 8743),
         }, receive)
 
-    def _routes(self, nodes):
+    def _routes(self, nodes, workers=("dot",)):
         from babojubus.hub.server import hub_work_routes
 
         def unexpected_receipt(notification_id):
@@ -334,23 +334,41 @@ class HubWorkRequestTests(unittest.TestCase):
 
         return {
             route.path: route.endpoint for route in hub_work_routes(
-                nodes, Config(workers={"dot": {}}),
+                nodes, Config(workers={worker: {} for worker in workers}),
                 read_receipt=unexpected_receipt, clock=time.time,
             )
         }
 
-    def test_profiles_require_auth_destination_and_no_path_input(self):
+    def test_lookups_require_auth_destination_and_no_other_input(self):
         nodes = self.Nodes()
-        route = self._routes(nodes)[remote.WORK_PATHS["profiles"]]
-        request = self._request("profiles", {"destination": self.destination})
-        request.scope["headers"].pop()
-        self.assertEqual(asyncio.run(route(request)).status_code, 401)
-        for body, status in (
-            ({"destination": dict(self.destination, node_id="other")}, 409),
-            ({"destination": self.destination, "path": "profiles.json"}, 400),
-        ):
-            self.assertEqual(asyncio.run(route(self._request("profiles", body))).status_code, status)
+        for operation in ("profiles", "resolve_worker"):
+            route = self._routes(nodes)[remote.WORK_PATHS[operation]]
+            request = self._request(operation, {"destination": self.destination})
+            request.scope["headers"].pop()
+            self.assertEqual(asyncio.run(route(request)).status_code, 401)
+            for body, status in (
+                ({"destination": dict(self.destination, node_id="other")}, 409),
+                ({"destination": self.destination, "path": "profiles.json"}, 400),
+                ({"destination": self.destination, "worker": "dot"}, 400),
+            ):
+                with self.subTest(operation=operation, status=status):
+                    self.assertEqual(asyncio.run(route(self._request(operation, body))).status_code, status)
         self.assertFalse(nodes.writes)
+
+    def test_worker_lookup_names_the_only_registration_and_never_the_directory(self):
+        nodes = self.Nodes()
+        nodes.queue_for = None  # The lookup must answer before any queue is opened.
+        for workers, status, expected in (
+            (("dot",), 200, {"worker": "dot", "reason": "sole_registered"}),
+            (("dot", "private-other"), 409, "WORKER_REQUIRED"),
+        ):
+            with self.subTest(workers=workers):
+                route = self._routes(nodes, workers)[remote.WORK_PATHS["resolve_worker"]]
+                reply = asyncio.run(route(self._request("resolve_worker", {"destination": self.destination})))
+                self.assertEqual((reply.status_code, reply.headers["cache-control"]), (status, "no-store"))
+                document = json.loads(reply.body)
+                self.assertEqual(document if status == 200 else document["error"]["code"], expected)
+                self.assertNotIn(b"private-other", reply.body)
 
     def test_deeply_nested_malformed_work_request_is_rejected_before_queue(self):
         nodes = self.Nodes()
@@ -461,7 +479,7 @@ class WorkProtocolFixtureTests(unittest.TestCase):
         "node_id": "node_one", "protocol_version": 1,
     }
     paths = {
-        "/hub/v1/work/profiles", "/hub/v1/work/submit", "/hub/v1/work/status",
+        "/hub/v1/work/profiles", "/hub/v1/work/resolve-worker", "/hub/v1/work/submit", "/hub/v1/work/status",
         "/hub/v1/work/ring", "/hub/v1/work/instruction", "/hub/v1/work/reassign",
         "/hub/v1/work/find-results", "/hub/v1/work/set-result-review",
     }
@@ -2114,8 +2132,8 @@ class RemoteWorkClientTests(unittest.TestCase):
                         self.config, self.config_path, self.destination, "submit", self.body,
                     )
                 self.assertEqual(caught.exception.code, "REMOTE_OUTCOME_UNKNOWN")
-                self.assertIn("batch b", str(caught.exception))
-                self.assertIn("same batch ID", str(caught.exception))
+                self.assertIn("batch b to Worker dot:", str(caught.exception))
+                self.assertIn("same batch ID and this explicit Worker ID", str(caught.exception))
                 self.assertNotIn("response-secret-marker", str(caught.exception))
                 self.assertEqual([request[0] for request in self.server.requests], ["GET", "POST"])
 

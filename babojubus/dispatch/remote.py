@@ -68,6 +68,7 @@ _CLIENT_REJECTIONS = {
     "BATCH_EXPIRED": "This batch has expired.",
     "UNKNOWN_BATCH": "Unknown batch.",
     "UNKNOWN_WORKER": "Unknown worker.",
+    "WORKER_REQUIRED": "Several Workers are registered on the Hub; pass the exact ID of one or set remote.default_worker.",
     "REQUEST_CONFLICT": "This request ID was already used for a different request.",
     "REQUEST_EXPIRED": "This request has expired.",
     "TASK_UNAVAILABLE": "Expected an active task.",
@@ -77,7 +78,7 @@ _CLIENT_REJECTIONS = {
     **{code: message for code, (_status, message) in INCIDENT_ERRORS.items()},
 }
 # These lookups change nothing, so a lost answer never leaves an uncertain write.
-_READ_ONLY_OPERATIONS = frozenset({"profiles", "find_results"})
+_READ_ONLY_OPERATIONS = frozenset({"profiles", "resolve_worker", "find_results"})
 _REVIEW_OPERATIONS = frozenset({"find_results", "set_result_review"})
 _MAX_RESPONSE_BYTES = 16 * 1024
 _MAX_INVITATION_CHARS = 1024
@@ -1183,6 +1184,8 @@ def _safe_label(value: Any) -> str:
 def _guidance_for(operation: str, body: dict[str, Any]) -> str:
     if operation == "profiles":
         return "Could not read Hub profiles. Retry the profile lookup."
+    if operation == "resolve_worker":
+        return "Could not read the Worker selection from the Hub. Retry the lookup or pass an explicit Worker ID."
     if operation == "find_results":
         return "Could not read results from the Hub. Retry the same lookup."
     if operation == "set_result_review":
@@ -1192,9 +1195,10 @@ def _guidance_for(operation: str, body: dict[str, Any]) -> str:
         )
     if operation == "submit":
         return (
-            f"Outcome is unknown for batch {_safe_label(body.get('batch_id'))}: the Hub may have accepted it. "
-            "Check status for this batch or retry the identical submission with the same batch ID; "
-            "do not create a new batch ID."
+            f"Outcome is unknown for batch {_safe_label(body.get('batch_id'))} "
+            f"to Worker {_safe_label(body.get('worker'))}: the Hub may have accepted it. "
+            "Check status for this batch first. To retry, repeat the identical submission with the same batch ID "
+            "and this explicit Worker ID; do not create a new batch ID."
         )
     if operation == "ring":
         return (
@@ -1219,6 +1223,11 @@ def _raise_work_rejection(operation: str, status: int, code: Any) -> None:
         raise PublicBridgeError(code, _CLIENT_REJECTIONS[code])
     if operation in _REVIEW_OPERATIONS and status in (404, 405):
         raise incident_error(REVIEW_UNAVAILABLE)
+    if operation == "resolve_worker" and status in (404, 405):
+        raise PublicBridgeError(
+            "WORKER_RESOLUTION_UNSUPPORTED",
+            "This Hub cannot select a Worker; pass an explicit Worker ID or upgrade the Hub.",
+        )
     raise PublicBridgeError("REMOTE_REJECTED", "Hub rejected the request.")
 
 

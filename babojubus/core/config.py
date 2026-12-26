@@ -577,6 +577,12 @@ class Config(BaseModel):
             raise PublicBridgeError("UNKNOWN_WORKER", "Unknown worker.")
         return self.workers[worker_id]
 
+    def sole_worker(self) -> str:
+        """Name the only registered Worker, whether or not it is connected or suspended."""
+        if len(self.workers) != 1:
+            raise PublicBridgeError("WORKER_REQUIRED", "Several Workers are registered; pass the exact ID of one.")
+        return next(iter(self.workers))
+
 
 @dataclass(frozen=True)
 class OAuthWorker:

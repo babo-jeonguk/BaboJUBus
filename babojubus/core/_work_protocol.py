@@ -9,11 +9,12 @@ from __future__ import annotations
 
 from typing import Any, Final, Literal
 
-from ._wire_rules import NOTIFICATION_STATES, valid_notice_detail, valid_text
+from ._wire_rules import IDENTIFIER, NOTIFICATION_STATES, valid_notice_detail, valid_text
 
 
 WORK_PATHS: Final[dict[str, str]] = {
     "profiles": "/hub/v1/work/profiles",
+    "resolve_worker": "/hub/v1/work/resolve-worker",
     "submit": "/hub/v1/work/submit",
     "status": "/hub/v1/work/status",
     "ring": "/hub/v1/work/ring",
@@ -31,6 +32,7 @@ StatusRepresentation = Literal["legacy", "modern"]
 
 WORK_BODY_KEYS: Final[dict[str, frozenset[str]]] = {
     "profiles": frozenset(),
+    "resolve_worker": frozenset(),
     "submit": frozenset({"batch_id", "worker", "channel", "tasks"}),
     "status": frozenset({"batch_id"}),
     "ring": frozenset({"batch_id", "worker", "request_id", "channel"}),
@@ -73,6 +75,18 @@ def announced_status_representation(values: list[str]) -> StatusRepresentation |
 def document_status_representation(document: dict[str, Any]) -> StatusRepresentation:
     """Name the schema the status document claims, without validating its fields."""
     return "modern" if "review_support" in document else "legacy"
+
+
+def sole_worker_reply(worker: str) -> dict[str, str]:
+    return {"worker": worker, "reason": "sole_registered"}
+
+
+def decode_sole_worker_reply(document: dict[str, Any]) -> str:
+    """Return the only registered Worker ID. The Hub can give no other reason for its choice."""
+    worker = document.get("worker")
+    if not isinstance(worker, str) or not IDENTIFIER.fullmatch(worker) or document != sole_worker_reply(worker):
+        raise ValueError("Invalid Worker selection response.")
+    return worker
 
 
 def valid_receipt(value: Any) -> bool:
