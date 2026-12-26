@@ -11,7 +11,10 @@ import calendar
 import json
 import re
 from datetime import datetime, timedelta
-from typing import Any, Final, Literal, TypedDict, get_args
+from typing import Any, Final, Literal, get_args
+
+# Pydantic builds tool schemas from these types and rejects typing.TypedDict before Python 3.12.
+from typing_extensions import TypedDict
 
 from ._retention_policy import valid_completed_retention
 from ._task_outcome import RESULT_STATES, TerminalOutcome
