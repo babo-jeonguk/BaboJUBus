@@ -2,7 +2,7 @@
 
 Stored details pass an allowlist so that a transport error cannot leak its text.
 
-Completed attempt states are listed strongest first; each reader owns its tie order.
+The three ranked attempt outcomes are listed strongest first; each reader owns its tie order.
 """
 
 import re

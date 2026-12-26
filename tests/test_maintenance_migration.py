@@ -626,6 +626,7 @@ class MigrationRegressionTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(db.execute("SELECT lost_through FROM hub_incident_loss").fetchone()[0], self.now)
                     return db.execute(
                         """SELECT state, terminal_at, expired_at, unknown_by, review_generation, result IS NULL,
+                                  progress IS NULL,
                                   COALESCE(payload, progress, claim_token, claimed_at, lease_until) IS NULL
                            FROM tasks""",
                     ).fetchone()
@@ -645,18 +646,18 @@ class MigrationRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ahead(), "MAINTENANCE_SOURCE_INVALID")
         self.now = NOW + 200
         self.assertEqual(disputed(completed_at=NOW - 1), conflict)
-        self.assertEqual(observed(completed_at=NOW), ("completed", NOW, None, None, 3, 0, 0))
+        self.assertEqual(observed(completed_at=NOW), ("completed", NOW, None, None, 3, 0, 0, 0))
         for expired in (overdue, just_due):
-            self.assertEqual(expired(), ("expired", NOW, self.now, None, 0, 1, 1))
-        self.assertEqual(kept(), ("completed", NOW, None, None, 3, 0, 0))
+            self.assertEqual(expired(), ("expired", NOW, self.now, None, 0, 1, 1, 1))
+        self.assertEqual(kept(), ("completed", NOW, None, None, 3, 0, 0, 0))
         self.assertEqual(unknown(), missing)
-        self.assertEqual(unknown(completed_at=NOW), ("completed", NOW, None, NOW - 7, 3, 0, 0))
+        self.assertEqual(unknown(completed_at=NOW), ("completed", NOW, None, NOW - 7, 3, 0, 0, 0))
         self.assertEqual(
-            lapsed(missing_timestamp_policy="expire"), ("expired", self.now, self.now, NOW - 7, 0, 1, 1),
+            lapsed(missing_timestamp_policy="expire"), ("expired", self.now, self.now, NOW - 7, 0, 1, 1, 1),
         )
-        self.assertEqual(older(completed_at=NOW), ("completed", NOW, None, self.now, 0, 0, 0))
+        self.assertEqual(older(completed_at=NOW), ("completed", NOW, None, self.now, 0, 0, 0, 0))
         self.assertEqual(
-            dropped(missing_timestamp_policy="expire"), ("expired", self.now, self.now, self.now, 0, 1, 1),
+            dropped(missing_timestamp_policy="expire"), ("expired", self.now, self.now, self.now, 0, 1, 1, 1),
         )
 
     def test_migration_refuses_work_for_a_suspended_worker(self):

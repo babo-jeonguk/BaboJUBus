@@ -1,7 +1,8 @@
 """Shared Hub work v1 wire contract: fixed paths, request fields and receipts.
 
-This module handles JSON values only. Authentication, transport, local
-credentials, storage and worker registration remain in their adapters.
+This module handles JSON values and review-header values only. Authentication,
+transport, local credentials, storage and worker registration remain in their
+adapters.
 """
 
 from __future__ import annotations

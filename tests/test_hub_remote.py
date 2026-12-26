@@ -745,16 +745,15 @@ class WorkProtocolFixtureTests(unittest.TestCase):
         older = status()
         self.assertEqual(older.status_code, 200)
         self.assertNotIn("bb-result-review", older.headers)
-        self.assertEqual(self._json(older), {
-            "batch_id": "b", "notifications": [],
-            "tasks": [
-                {key: value for key, value in task.items() if key != "review"} for task in queue.current["tasks"]
-            ],
-        })
-        self.assertTrue(older.body.startswith(
-            b'{"batch_id":"b","notifications":[],"tasks":[{"task_id":"b:1","worker":"dot","state":"blocked",'
-            b'"revision":1,"claimed_at":null,"lease_until":null,"progress":null,"result":{',
-        ), older.body)
+        self.assertEqual(
+            older.body,
+            b'{"batch_id":"b","notifications":[],"tasks":['
+            b'{"task_id":"b:1","worker":"dot","state":"blocked","revision":1,"claimed_at":null,'
+            b'"lease_until":null,"progress":null,"result":{"outcome":"blocked","body":"No answer.",'
+            b'"model":null,"effort":null,"run_reference":null}},'
+            b'{"task_id":"b:2","worker":"dot","state":"queued","revision":1,"claimed_at":null,'
+            b'"lease_until":null,"progress":null,"result":null}]}',
+        )
         newer = status(b"1")
         self.assertEqual(newer.headers.getlist("bb-result-review"), ["1"])
         self.assertEqual(self._json(newer), queue.current)
