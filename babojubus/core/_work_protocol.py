@@ -6,7 +6,7 @@ credentials, storage and worker registration remain in their adapters.
 
 from __future__ import annotations
 
-from typing import Any, Final
+from typing import Any, Final, Literal
 
 from ._wire_rules import NOTIFICATION_STATES, valid_notice_detail, valid_text
 
@@ -25,6 +25,8 @@ WORK_PATHS: Final[dict[str, str]] = {
 # Status alone negotiates: a node that sends this header gets review fields and the same header back.
 REVIEW_HEADER: Final = "BB-Result-Review"
 REVIEW_VERSION: Final = "1"
+# A legacy document is the exact v1 shape without review fields; a modern one always carries them.
+StatusRepresentation = Literal["legacy", "modern"]
 
 WORK_BODY_KEYS: Final[dict[str, frozenset[str]]] = {
     "profiles": frozenset(),
@@ -56,6 +58,20 @@ def check_fields(operation: str, document: Any, *, enveloped: bool) -> None:
         expected.add("destination")
     if set(document) != expected:
         raise ValueError("Invalid work request fields.")
+
+
+def announced_status_representation(values: list[str]) -> StatusRepresentation | None:
+    """Read all review-header values: absent is legacy, one supported version is modern, anything else is invalid."""
+    if not values:
+        return "legacy"
+    if values == [REVIEW_VERSION]:
+        return "modern"
+    return None
+
+
+def document_status_representation(document: dict[str, Any]) -> StatusRepresentation:
+    """Name the schema the status document claims, without validating its fields."""
+    return "modern" if "review_support" in document else "legacy"
 
 
 def valid_receipt(value: Any) -> bool:
