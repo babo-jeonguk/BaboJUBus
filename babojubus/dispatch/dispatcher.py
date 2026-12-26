@@ -39,34 +39,35 @@ class Dispatcher:
         else:
             self._standalone_destination = Standalone()
 
-    def _validate_destination(
-        self, worker: str, channel: Channel, destination: Destination | None = None,
-    ) -> None:
+    def _validate_destination(self, channel: Channel, destination: Destination | None = None) -> None:
         if channel not in get_args(Channel):
             raise BridgeRejection("Expected notification channel auto, events, smtp, or none.")
         require_supplied_destination(self._standalone_destination, destination)
-        self.config.worker(worker)
 
     async def batch_send(
         self, batch_id: str, worker: str, tasks: list[Task], *, channel: Channel,
         destination: Destination | None = None,
     ) -> BatchSubmission:
-        self._validate_destination(worker, channel, destination)
+        self._validate_destination(channel, destination)
         admitted = await asyncio.to_thread(admit_submitted_tasks, batch_id, tasks)
         return await self._store_and_deliver(admitted, worker, channel)
 
     async def send_admitted(self, batch: AdmittedBatch, worker: str, *, channel: Channel) -> BatchSubmission:
         """Submit an already validated batch from the raw dispatcher CLI."""
-        self._validate_destination(worker, channel)
+        self._validate_destination(channel)
         return await self._store_and_deliver(batch, worker, channel)
 
     async def _store_and_deliver(self, batch: AdmittedBatch, worker: str, channel: Channel) -> BatchSubmission:
-        notification_id = await asyncio.to_thread(self.queue.enqueue_admitted, batch, worker, channel)
+        # Only a new batch needs a registered Worker; an identical retry returns the original receipt.
+        notification_id = await asyncio.to_thread(
+            self.queue.enqueue_admitted, batch, worker, channel, validate_worker=self.config.worker,
+        )
         notification = await self.doorbell.deliver(notification_id)
         return {"batch_id": batch.batch_id, "notification": notification}
 
     async def ring_doorbell(self, batch_id: str, worker: str, request_id: str, *, channel: Channel) -> DeliveryReceipt:
-        self._validate_destination(worker, channel)
+        self._validate_destination(channel)
+        self.config.worker(worker)
         notification_id = await asyncio.to_thread(self.queue.ring, batch_id, worker, request_id, channel)
         return await self.doorbell.deliver(notification_id)
 
