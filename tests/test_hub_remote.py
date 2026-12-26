@@ -1050,7 +1050,7 @@ class RemoteHubIntegrationTests(unittest.IsolatedAsyncioTestCase):
         _write_config(self.hub_config_path, hub)
         self._start_hub(**start)
 
-    def _set_default_worker(self, config: Path, worker: str):
+    def _set_default_worker(self, config: Path, worker: str | None):
         document = json.loads(config.read_text(encoding="utf-8"))
         document["remote"]["default_worker"] = worker
         _write_config(config, document)
@@ -1652,6 +1652,14 @@ class RemoteHubIntegrationTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(_run_cli_error(config_a, "status", "stale")["error"]["code"], "UNKNOWN_BATCH")
 
+            # Suspension does not hide the only registration, and admission still refuses it.
+            _run_cli_data(self.hub_config_path, "hub", "workers", "suspend", "other")
+            self._set_default_worker(config_b, None)
+            self.assertEqual(
+                _run_cli_data(config_b, "workers", "resolve"), {"worker": "other", "reason": "sole_registered"},
+            )
+            await assert_refused("WORKER_SUSPENDED", client_b, config_b)
+
     async def test_hub_without_worker_lookup_still_accepts_an_explicit_or_default_worker(self):
         self._register_workers("dot", without="resolve_worker")
         config, _ = self._remote_config("node")
@@ -1838,12 +1846,32 @@ class RemoteHubIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(tasks(config_a, "earlier"), before_a)
             self.assertEqual(tasks(config_b, "shared"), before_b)
             self.assertEqual(_run_cli_error(config_b, "status", "earlier")["error"]["code"], "UNKNOWN_BATCH")
-            later = _run_cli(
-                config_a, "dispatch", "later", "--worker", "dot", "--channel", "events",
-                stdin=make_task("later").model_dump_json(),
+            # New work for the held Worker is refused even though another Worker is active.
+            later = self.root / "later.json"
+            _write_private(later, make_task("later").model_dump_json())
+            self._set_default_worker(config_b, "dot")
+            for config, worker in ((config_a, ("--worker", "dot")), (config_b, ())):
+                attempt = _run_cli_error(
+                    config, "dispatch", "later", *worker, "--channel", "events", "--task", str(later),
+                )
+                self.assertEqual(attempt["error"]["code"], "WORKER_SUSPENDED")
+            async with Client(self._stdio_params(config_b), mode="legacy") as client_b:
+                reply = await client_b.call_tool("bridge_batch_send", {
+                    "batch_id": "later", "tasks": [make_task("later").model_dump(mode="json")], "channel": "events",
+                })
+                self.assertTrue(reply.is_error)
+                self.assertIn("WORKER_SUSPENDED: ", reply.content[0].text)
+            for config in (config_a, config_b):
+                self.assertEqual(_run_cli_error(config, "status", "later")["error"]["code"], "UNKNOWN_BATCH")
+            # A repeated submission still returns the receipt of the batch it created.
+            replay = _run_cli(
+                config_a, "dispatch", "earlier", "--worker", "dot", "--channel", "none",
+                stdin=make_task("earlier").model_dump_json(),
             )
-            self.assertEqual(later.returncode, 0, later.stderr)
-            self.assertEqual(json.loads(later.stdout)["notification"]["state"], "disabled")
+            self.assertEqual(replay.returncode, 0, replay.stderr)
+            self.assertEqual(
+                json.loads(replay.stdout)["notification"]["id"], json.loads(earlier.stdout)["notification"]["id"],
+            )
 
         # The hold needs no running service and survives a restart with unchanged credentials.
         self._stop_hub()
@@ -1878,7 +1906,9 @@ class RemoteHubIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([task["result"]["body"] for task in final_a], ["Findings: res-a."])
         self.assertEqual([task["result"]["body"] for task in final_b], ["Findings: res-b."])
         self.assertEqual(tasks(config_a, "earlier"), before_a)
-        self.assertEqual([task["state"] for task in tasks(config_a, "later")], ["queued"])
+        self.assertEqual(_run_cli_data(
+            config_a, "dispatch", "later", "--worker", "dot", "--channel", "none", "--task", str(later),
+        )["batch_id"], "later")
 
     async def test_cli_migrate_standalone_cutover_ownership_and_worker_completion(self):
         self._start_hub()

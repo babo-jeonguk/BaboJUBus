@@ -164,7 +164,7 @@ Custom profiles can request hidden models. Known models require supported effort
 
 Place global options before the subcommand. Use `--config PATH` (overrides `BABOJUBUS_CONFIG` and the platform per-user default) and `--profiles-file PATH` (explicit absolute profiles catalog path; defaults to `profiles.json` beside the selected config path).
 
-Use the global `--json-errors` flag before the subcommand for machine-readable argument and command errors on stderr (exit 2). The envelope is `{"error":{"code":"UNKNOWN_BATCH","retryable":false}}`. Codes include `INVALID_ARGUMENTS`, `CONFIG_INVALID`, `INVALID_INPUT`, `INVALID_SUBMISSION`, `WORKER_REQUIRED`, `WORKER_RESOLUTION_UNSUPPORTED`, `UNKNOWN_WORKER`, `UNKNOWN_BATCH`, `BATCH_CONFLICT`, `DATABASE_ERROR`, `IO_ERROR` and `GIT_TIMEOUT`. Stop on these errors. A lost response needs separate recovery. Delivery outcomes remain part of successful submission responses.
+Use the global `--json-errors` flag before the subcommand for machine-readable argument and command errors on stderr (exit 2). The envelope is `{"error":{"code":"UNKNOWN_BATCH","retryable":false}}`. Codes include `INVALID_ARGUMENTS`, `CONFIG_INVALID`, `INVALID_INPUT`, `INVALID_SUBMISSION`, `WORKER_REQUIRED`, `WORKER_RESOLUTION_UNSUPPORTED`, `UNKNOWN_WORKER`, `WORKER_SUSPENDED`, `UNKNOWN_BATCH`, `BATCH_CONFLICT`, `DATABASE_ERROR`, `IO_ERROR` and `GIT_TIMEOUT`. Stop on these errors. A lost response needs separate recovery. Delivery outcomes remain part of successful submission responses.
 
 ### `doctor`
 
@@ -238,7 +238,7 @@ While a Worker is suspended:
 | Who | What they see |
 | --- | --- |
 | The Worker | Every task tool and event method fails with `Worker access is suspended.` This includes repeating a result that was already accepted. Connecting and listing tools still work. |
-| Task owners | Submissions, reminders, instructions and reassignments that name the Worker still succeed. Work stays `queued` with its last reported progress and no lease. New notices are `disabled` with `Notification suppressed while Worker access was suspended.` |
+| Task owners | A new submission fails with `WORKER_SUSPENDED` and leaves nothing in the queue. Repeating a submission that the Hub already accepted still returns its receipt. Reminders, instructions and reassignments that name the Worker still succeed. Existing work stays `queued` with its last reported progress and no lease. New notices are `disabled` with `Notification suppressed while Worker access was suspended.` |
 | Other Workers | Nothing changes. |
 
 A delivery attempt that had already started becomes `uncertain`. Its notice becomes `accepted` if another of its attempts was acknowledged, otherwise `uncertain`. Check the attempts of each notice to find every send with an unknown outcome. Accepted answers stay available to their owner. An owner can reassign held work to another Worker. The Hub never does that on its own.
@@ -474,6 +474,7 @@ An offline or suspended Worker still counts as registered. The choice never move
 | `WORKER_REQUIRED` | Several Workers are registered and nothing selects one. Pass the exact ID. |
 | `WORKER_RESOLUTION_UNSUPPORTED` | The Hub is an earlier release without this lookup. Pass an explicit ID, set `remote.default_worker` or upgrade the Hub. |
 | `UNKNOWN_WORKER` | The selected ID is not registered. The queue accepted no work. |
+| `WORKER_SUSPENDED` | The Hub operator [suspended](#suspend-a-worker) the selected Worker. The queue accepted no work. Wait for the operator or approve another Worker. A Hub from an earlier release accepts and holds the work instead. |
 
 Only the `sole_registered` choice of a remote node contacts the Hub. Connection, credential and destination errors keep their own codes, and none of them switches queues. Reminders and reassignments always need an explicit ID.
 
@@ -509,7 +510,7 @@ Check the selected Worker ID in `manifest.json`. Inspect the manifest and both t
   --approved-sha256 "$manifest_sha256"
 ```
 
-Both dry-run and live `submit` keep the approved Worker, even if the default or the registered Workers changed since. `--worker` is optional here and must match the manifest exactly. The queue checks at submission that the Worker is still registered. For a different Worker, confirm delegation and approve a new manifest with a fresh batch ID.
+Both dry-run and live `submit` keep the approved Worker, even if the default or the registered Workers changed since. `--worker` is optional here and must match the manifest exactly. The queue checks at submission that the Worker is still registered and not suspended. For a different Worker, confirm delegation and approve a new manifest with a fresh batch ID.
 
 - `manifest` requires a private user-owned POSIX directory with 1–6 distinct regular task files directly inside it. Use absolute CLI, config and work paths. Existing manifests are preserved.
 - `submit` verifies the digest, bindings, paths and exact task bytes. Use a readable regular config file with unique JSON keys (1 MiB maximum). Preserve the approved files for retries.

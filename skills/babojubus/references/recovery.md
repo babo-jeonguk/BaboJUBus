@@ -6,6 +6,7 @@
 | Conflict, unknown batch, missing originals, validation or unclear error | Stop and preserve originals. Check [bindings](bindings.md) and report the error. |
 | Legacy task or manifest definitively rejected | Preserve originals. Prepare a fresh batch ID and approve the [new manifest](dispatch.md). Never edit or downgrade approved files. |
 | `UNKNOWN_WORKER` for a new submission | The approved Worker is no longer registered and nothing was queued. Ask the user whether to restore it or approve another Worker with a fresh batch ID. |
+| `WORKER_SUSPENDED` for a new submission | The Hub operator suspended the approved Worker and nothing was queued. Report it. Wait for the operator, or approve another Worker with a fresh batch ID if the user asks for one. |
 | Unsupported database | Stop and hand off to the operator. Preserve the database and sidecars. Do not initialize or select another queue on the operator’s behalf. |
 | `Unknown worker.` after an update or reassignment committed | Have the operator restore the original worker binding and reload the standalone Dispatcher or Hub. Replay the same request ID and arguments. |
 

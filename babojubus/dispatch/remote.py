@@ -68,6 +68,7 @@ _CLIENT_REJECTIONS = {
     "BATCH_EXPIRED": "This batch has expired.",
     "UNKNOWN_BATCH": "Unknown batch.",
     "UNKNOWN_WORKER": "Unknown worker.",
+    "WORKER_SUSPENDED": "Worker access is suspended.",
     "WORKER_REQUIRED": "Several Workers are registered on the Hub; pass the exact ID of one or set remote.default_worker.",
     "REQUEST_CONFLICT": "This request ID was already used for a different request.",
     "REQUEST_EXPIRED": "This request has expired.",
