@@ -14,7 +14,7 @@ from urllib.parse import quote
 
 from ..core._delivery import CHANNELS, NOTICE_KINDS, TRANSPORTS, is_stored_detail
 from ..storage._hub_storage import FORMAT_VERSION, HubStorageError, RESULT_STATES_SQL
-from ..core._retention_policy import DEFAULT_COMPLETED_RETENTION
+from ..core._retention_policy import DEFAULT_COMPLETED_RETENTION, answer_due_through
 from ..storage._incident_audit import audit_due_count_in, validate_review_image_in
 from ..storage._storage import (
     HUB_STORAGE_APPLICATION_ID,
@@ -359,8 +359,8 @@ def _validate_hub_invariants(view: _Store, db: sqlite3.Connection) -> dict[str, 
         "SELECT COUNT(*) FROM notifications WHERE state = 'pending'",
     ).fetchone()[0])
     retention_due = []
-    if retention is not None:
-        cutoff = now - retention
+    cutoff = answer_due_through(now, retention)
+    if cutoff is not None:
         retention_due = [
             row["id"] for row in db.execute(
                 f"SELECT id FROM tasks WHERE state IN ({RESULT_STATES_SQL}) "

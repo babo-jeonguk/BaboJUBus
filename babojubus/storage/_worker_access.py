@@ -10,7 +10,7 @@ from __future__ import annotations
 import sqlite3
 
 from ._incident_audit import AuditInput, append_events_in
-from ..core._delivery import SUSPENDED_ATTEMPT_DETAIL, SUSPENDED_NOTICE_DETAIL
+from ..core._delivery import ATTEMPT_STATES_STRONGEST_FIRST, SUSPENDED_ATTEMPT_DETAIL, SUSPENDED_NOTICE_DETAIL
 from ..core.errors import PublicBridgeError
 
 
@@ -81,9 +81,9 @@ def _settle_notices(db: sqlite3.Connection, worker: str, now: int) -> None:
     for notice in sending:
         best = db.execute(
             """SELECT state, detail FROM deliveries WHERE notification = ?
-               ORDER BY CASE state WHEN 'accepted' THEN 0 WHEN 'uncertain' THEN 1
-                                   WHEN 'failed' THEN 2 ELSE 3 END, sequence DESC LIMIT 1""",
-            (notice["id"],),
+               ORDER BY CASE state WHEN ? THEN 0 WHEN ? THEN 1
+                                   WHEN ? THEN 2 ELSE 3 END, sequence DESC LIMIT 1""",
+            (notice["id"], *ATTEMPT_STATES_STRONGEST_FIRST),
         ).fetchone()
         if best is not None and best["state"] in ("accepted", "failed"):
             state, detail = best["state"], best["detail"]

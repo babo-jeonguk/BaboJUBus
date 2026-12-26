@@ -42,16 +42,14 @@ from ._hub_nodes import (
     NodeRenewalConflict,
     NodeRenewalError,
 )
-from ..core._hub_status import legacy_status, validate_status
+from ..core._hub_status import status_reply_for_node
 from ..core._incident_review import (
     DEFAULT_PAGE_LIMIT,
     INCIDENT_ERRORS,
     MAX_GENERATION,
     MAX_PAGE_LIMIT,
-    REVIEW_CLIENT_REQUIRED,
     ResultPage,
     ReviewReceipt,
-    incident_error,
 )
 from ._identity import authenticated_worker
 from ..core._node_protocol import (
@@ -629,21 +627,17 @@ def hub_work_routes(
                 )
             if operation == "status":
                 batch_id = _work_identifier(document["batch_id"])
-                requested = request.headers.getlist(_work_protocol.REVIEW_HEADER)
-                if requested not in ([], [_work_protocol.REVIEW_VERSION]):
-                    raise _WorkRequestError(400, "INVALID_REQUEST", "Invalid request headers.")
-                result = validate_status(
-                    await asyncio.to_thread(queue.status, batch_id), batch_id, representation="modern",
+                representation = _work_protocol.announced_status_representation(
+                    request.headers.getlist(_work_protocol.REVIEW_HEADER),
                 )
-                headers = {"Cache-Control": "no-store", "Pragma": "no-cache"}
-                if requested:
-                    return JSONResponse(
-                        result, headers={**headers, _work_protocol.REVIEW_HEADER: _work_protocol.REVIEW_VERSION},
-                    )
-                # An older node cannot show the mark, so it must not show the answer as if it were clear.
-                if any(task["review"] is not None and task["review"]["flagged"] for task in result["tasks"]):
-                    raise incident_error(REVIEW_CLIENT_REQUIRED)
-                return JSONResponse(legacy_status(result), headers=headers)
+                if representation is None:
+                    raise _WorkRequestError(400, "INVALID_REQUEST", "Invalid request headers.")
+                body, review_headers = status_reply_for_node(
+                    await asyncio.to_thread(queue.status, batch_id), batch_id, representation=representation,
+                )
+                return JSONResponse(
+                    body, headers={"Cache-Control": "no-store", "Pragma": "no-cache", **review_headers},
+                )
             if operation == "find_results":
                 result = await asyncio.to_thread(
                     queue.find_results, _work_identifier(document["worker"]),

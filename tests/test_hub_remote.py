@@ -745,12 +745,15 @@ class WorkProtocolFixtureTests(unittest.TestCase):
         older = status()
         self.assertEqual(older.status_code, 200)
         self.assertNotIn("bb-result-review", older.headers)
-        self.assertEqual(self._json(older), {
-            "batch_id": "b", "notifications": [],
-            "tasks": [
-                {key: value for key, value in task.items() if key != "review"} for task in queue.current["tasks"]
-            ],
-        })
+        self.assertEqual(
+            older.body,
+            b'{"batch_id":"b","notifications":[],"tasks":['
+            b'{"task_id":"b:1","worker":"dot","state":"blocked","revision":1,"claimed_at":null,'
+            b'"lease_until":null,"progress":null,"result":{"outcome":"blocked","body":"No answer.",'
+            b'"model":null,"effort":null,"run_reference":null}},'
+            b'{"task_id":"b:2","worker":"dot","state":"queued","revision":1,"claimed_at":null,'
+            b'"lease_until":null,"progress":null,"result":null}]}',
+        )
         newer = status(b"1")
         self.assertEqual(newer.headers.getlist("bb-result-review"), ["1"])
         self.assertEqual(self._json(newer), queue.current)
@@ -764,8 +767,12 @@ class WorkProtocolFixtureTests(unittest.TestCase):
         self.assertEqual(self._json(status(b"1")), queue.current)
         for values in ((b"2",), (b"",), (b"1", b"1"), (b"1, 1",)):
             with self.subTest(values=values):
+                queue.calls.clear()
                 response = status(*values)
-                self.assertEqual((response.status_code, self._json(response)["error"]["code"]), (400, "INVALID_REQUEST"))
+                self.assertEqual((response.status_code, self._json(response)), (400, {
+                    "error": {"code": "INVALID_REQUEST", "message": "Invalid request headers."},
+                }))
+                self.assertEqual(queue.calls, [])
         queue.current = self.modern_status(("blocked", None))
         for values in ((), (b"1",)):
             self.assertEqual(status(*values).status_code, 500)
@@ -2374,6 +2381,23 @@ class RemoteWorkClientTests(unittest.TestCase):
         self.server.reply = 409, {"error": {"code": "REVIEW_CLIENT_REQUIRED", "message": "peer-marker"}}, []
         with self.assertRaisesRegex(PublicBridgeError, "^Use a review-capable Dispatcher to read this batch.$"):
             dispatcher.batch_status("b")
+
+    def test_scripted_status_reply_requires_no_http_metadata(self):
+        answer = {"outcome": "blocked", "body": "No answer available."}
+        task = {
+            "task_id": "b:1", "worker": "dot", "state": "blocked", "revision": 1,
+            "claimed_at": None, "lease_until": None, "progress": None, "result": answer,
+        }
+        local = {
+            "batch_id": "b", "notifications": [], "review_support": "unavailable",
+            "tasks": [{**task, "review": None}],
+        }
+        dispatcher = self._answering("status", {"batch_id": "b", "notifications": [], "tasks": [task]}, local)
+        self.assertEqual(dispatcher.batch_status("b"), local)
+        # Only a node calls review unavailable, so a peer that sends this result is not trusted.
+        with self.assertRaisesRegex(PublicBridgeError, r"^Hub returned an invalid status response\.$") as caught:
+            dispatcher.batch_status("b")
+        self.assertEqual(caught.exception.code, "REMOTE_HUB_ERROR")
 
     def test_review_calls_check_input_locally_and_classify_refusals(self):
         dispatcher = RemoteDispatcher(self.config, self.config_path, self.destination)

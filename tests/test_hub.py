@@ -1291,6 +1291,8 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
 
     def test_suspension_settles_every_open_notice_by_its_strongest_attempt(self):
         accepted, failed = "MCP event acknowledged (HTTP 202).", "MCP event rejected (HTTP 503)."
+        created, empty = "MCP event acknowledged (HTTP 201).", "MCP event acknowledged (HTTP 204)."
+        silent = "Notification suppressed by channel=none."
         off, unsure = HELD_NOTICE, HELD_ATTEMPT
         # Each case is the stored notice, its attempts, and both as they must read afterwards.
         cases = {
@@ -1307,6 +1309,16 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
                 ("uncertain", unsure), [("uncertain", "OSError"), ("failed", failed)],
             ),
             "settled": (("failed", failed), [("failed", failed)], ("failed", failed), [("failed", failed)]),
+            "equal-accepted-latest-sequence": (
+                ("sending", None), [("accepted", created), ("accepted", empty), ("failed", failed)],
+                ("accepted", empty), [("accepted", created), ("accepted", empty), ("failed", failed)],
+            ),
+            # Stored evidence may hold a disabled attempt, which never settles a notice.
+            "disabled-only": (("sending", None), [("disabled", silent)], ("disabled", off), [("disabled", silent)]),
+            "failed-beats-unranked": (
+                ("sending", None), [("failed", failed), ("disabled", silent)],
+                ("failed", failed), [("failed", failed), ("disabled", silent)],
+            ),
         }
         ids = {}
         for name, (notice, attempts, _, _) in cases.items():
@@ -1314,9 +1326,10 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
                 ids[name, worker] = notice_id = self.a_queue.enqueue(f"{name}-{worker}", worker, [TASK], "events")
                 with closing(sqlite3.connect(self.database)) as db, db:
                     db.execute("UPDATE notifications SET state = ?, detail = ? WHERE id = ?", (*notice, notice_id))
+                    # Earlier attempts carry later update times, so only the sequence can break a tie.
                     db.executemany(
-                        "INSERT INTO deliveries VALUES (?, ?, 'mcp-events', ?, ?, 1)",
-                        [(notice_id, number, *attempt) for number, attempt in enumerate(attempts, 1)],
+                        "INSERT INTO deliveries VALUES (?, ?, 'mcp-events', ?, ?, ?)",
+                        [(notice_id, number, *attempt, 9 - number) for number, attempt in enumerate(attempts, 1)],
                     )
         self.set_suspended("dot", True)
         with closing(sqlite3.connect(self.database)) as db:

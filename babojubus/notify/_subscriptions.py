@@ -14,7 +14,7 @@ from datetime import UTC, datetime
 from functools import partial
 from typing import Any, Literal, cast
 
-from ..core._delivery import Notice, Outcome
+from ..core._delivery import ATTEMPT_STATES_STRONGEST_FIRST, Notice, Outcome
 from ..core._encoding import encoded
 from ..core._incident_review import AuditKind
 from ..storage._incident_audit import AuditInput, append_events_in
@@ -31,7 +31,7 @@ VERIFY_CACHE_SECONDS = 3600
 MAX_ACTIVE_SUBSCRIPTIONS_PER_WORKER = 8
 _SUPERSEDED_ERROR = "Subscription verification was superseded. Subscribe again."
 _QUOTA_ERROR = "Active webhook subscription limit reached for this worker."
-_OUTCOME_RANK = {"failed": 0, "uncertain": 1, "accepted": 2}
+_OUTCOME_RANK = {state: rank for rank, state in enumerate(reversed(ATTEMPT_STATES_STRONGEST_FIRST))}
 logger = logging.getLogger("babojubus._subscriptions")  # operators filter on this name
 
 Sleeper = Callable[[float], Awaitable[None]]
