@@ -199,6 +199,24 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "Unknown batch"):
             reopened.batch_status("fresh")
 
+    async def test_ambiguous_omission_notifies_nobody_and_a_choice_notifies_only_that_worker(self):
+        callback = ScriptedCallback()
+        events = EventSubscriptions(self.store, clock=self.clock, callback=callback)
+        subscriptions = {
+            worker: (await events.subscribe(worker, url=URL, secret=signing_secret())).id
+            for worker in ("dot", "other")
+        }
+        callback.calls.clear()
+        dispatcher = self.open_dispatcher(self.store, self.queue, self.config, events=events)
+        with self.assertRaises(PublicBridgeError) as refused:
+            await dispatcher.batch_send("batch", None, [TASK], channel="events")
+        self.assertEqual((refused.exception.code, callback.calls), ("WORKER_REQUIRED", []))
+        with self.assertRaisesRegex(ValueError, "Unknown batch"):
+            dispatcher.batch_status("batch")
+
+        await dispatcher.batch_send("batch", "other", [TASK], channel="events")
+        self.assertEqual([call[1] for call in callback.calls], [subscriptions["other"]])
+
     async def test_task_and_admitted_submission_reject_destination_before_delivery(self):
         from babojubus.core._batch_admission import admit_batch
 
@@ -778,7 +796,7 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
 
         for call, message in (
             (lambda: bridge_call(public_async), "Public async rejection."),
-            (lambda: bridge_call(public_sync), "Unknown worker."),
+            (lambda: bridge_call(public_sync), "UNKNOWN_WORKER: Unknown worker."),
             (lambda: bridge_call(asyncio.to_thread, public_thread), "Public thread rejection."),
         ):
             with self.subTest(message=message):

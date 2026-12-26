@@ -21,7 +21,7 @@ from .core._batch_admission import (
     validate_batch_identity,
 )
 from .core._delivery import Channel
-from .dispatch._dispatch_target import cli_expected_destination, resolve_submission_worker
+from .dispatch._dispatch_target import cli_expected_destination, resolve_worker
 from .dispatch._dispatcher_contract import DispatcherOperations
 from .core._encoding import MAX_TASK_BYTES
 from .core._incident_review import DEFAULT_PAGE_LIMIT
@@ -326,7 +326,11 @@ def main():
     )
     remote_commands.add_parser("status", help="Show local remote settings and fresh server-confirmed node identity")
     remote_commands.add_parser("disconnect", help="Remove local remote connection credentials only")
-    worker_help = "Destination worker ID; omit only in remote mode to use remote.default_worker"
+    workers = commands.add_parser("workers", help="Select the Worker for new work")
+    workers.add_subparsers(dest="workers_command", required=True).add_parser(
+        "resolve", help="Print the Worker a submission without --worker would use, and why, without sending anything",
+    )
+    worker_help = "Destination Worker ID; omit to use remote.default_worker or the only registered Worker"
     submit = commands.add_parser("dispatch", help="Register task JSON and request a worker notification.")
     submit.add_argument("batch_id", help="Unique batch ID; reuse it if retrying the same submission")
     submit.add_argument("--worker", metavar="ID", help=worker_help)
@@ -385,7 +389,7 @@ def main():
     manifest_cmd.add_argument("--task", action="append", required=True, type=Path, metavar="FILE")
     submit = commands.add_parser("submit", help="Validate an approved manifest and dispatch its ordered tasks")
     submit.add_argument("batch_id")
-    submit.add_argument("--worker", metavar="ID", help=worker_help)
+    submit.add_argument("--worker", metavar="ID", help="Approved Worker ID; omit to use the one in the manifest")
     submit.add_argument("--channel", choices=get_args(Channel), default="auto")
     submit.add_argument("--cli", required=True)
     submit.add_argument("--work", type=Path, required=True)
@@ -653,9 +657,12 @@ def main():
             runtime.build_worker_server(config, args.port, oauth=args.oauth, host=args.host).run(transport="streamable-http")
             return
         expected_destination = cli_expected_destination(config, config_path, None)
+        if args.command == "workers":
+            print(json.dumps(resolve_worker(config, config_path, expected_destination), indent=2))
+            return
         dispatch_batch = None
         if args.command == "dispatch":
-            selected_worker = resolve_submission_worker(config, args.worker)
+            selected_worker = resolve_worker(config, config_path, expected_destination, args.worker)["worker"]
             dispatch_batch = _load_dispatch_batch(args)
         dispatcher = runtime.select_dispatcher(
             config, config_path=config_path, expected_destination=expected_destination,

@@ -8,11 +8,12 @@ import sys
 import tempfile
 import unittest
 import urllib.parse
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
 import httpx
+from mcp import Client
 from starlette.testclient import TestClient
 
 from babojubus import __main__ as cli
@@ -21,6 +22,7 @@ from babojubus.dispatch import remote
 from babojubus import runtime
 from babojubus.core._encoding import MAX_WORK_RESPONSE_BYTES
 from babojubus.hub._hub_nodes import HubNodes, NodeAuthenticationError
+from babojubus.hub.server import dispatcher_server
 from babojubus.core._node_protocol import PROTOCOL_VERSION
 from babojubus.storage._hub_storage import generate_hub_key
 from babojubus.dispatch._remote_dispatcher import RemoteDispatcher
@@ -395,6 +397,61 @@ class WorkRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 "UNKNOWN_WORKER",
             )
             self.assertEqual(self.dispatcher.batch_status("registry"), committed)
+
+    def _register_workers(self, *workers: str) -> None:
+        self.hub_config = self.hub_config.model_copy(deep=True)
+        self.hub_config.workers = {
+            worker: Worker(token_env=f"HUB_RECOVERY_{worker.upper()}_TOKEN") for worker in workers
+        }
+        self._restart_hub()
+
+    async def test_lost_automatic_submission_is_recovered_with_the_worker_it_names(self):
+        task = make_task("lost")
+        path = self.root / "lost.json"
+        write_private(path, task.model_dump_json())
+
+        async def cli_send(batch, worker=None):
+            output, errors = io.StringIO(), io.StringIO()
+            argv = [
+                "babojubus", "--config", str(self.config_path), "dispatch", batch, "--channel", "events",
+                "--task", str(path), *(("--worker", worker) if worker else ()),
+            ]
+
+            def run():
+                with patch.object(sys, "argv", argv), redirect_stdout(output), redirect_stderr(errors):
+                    cli.main()
+
+            try:
+                await asyncio.to_thread(run)
+            except SystemExit:
+                return None, errors.getvalue()
+            return json.loads(output.getvalue()), None
+
+        async def mcp_send(batch, worker=None):
+            async with Client(dispatcher_server(self.dispatcher)) as client:
+                reply = await client.call_tool("bridge_batch_send", {
+                    "batch_id": batch, "tasks": [task.model_dump(mode="json")], "channel": "events",
+                    **({"worker": worker} if worker else {}),
+                })
+            return (None, reply.content[0].text) if reply.is_error else (reply.structured_content, None)
+
+        for batch, send in (("lost-cli", cli_send), ("lost-mcp", mcp_send)):
+            with self.subTest(batch=batch), self._remote_client():
+                self._register_workers("dot")
+                self.loss.lose_next("/hub/v1/work/submit")
+                _, failure = await send(batch)
+                self.assertIn(f"Outcome is unknown for batch {batch} to Worker dot", failure)
+                committed = self.dispatcher.batch_status(batch)
+
+                self._register_workers("dot", "other")
+                self.assertIn("Several Workers are registered", (await send(batch))[1])
+                self._register_workers("other")
+                self.assertIn("batch ID", (await send(batch))[1])
+                receipt, _ = await send(batch, "dot")
+                notice, = committed["notifications"]
+                self.assertEqual((receipt["batch_id"], receipt["notification"]["id"]), (batch, notice["id"]))
+                self.assertEqual(self.dispatcher.batch_status(batch), committed)
+                self.assertEqual([entry["worker"] for entry in committed["tasks"]], ["dot"])
 
     async def test_failed_simulated_notice_leaves_work_for_explicit_reminder(self):
         await self.parts.events.subscribe("dot", url=EVENT_URL, secret=EVENT_SECRET)

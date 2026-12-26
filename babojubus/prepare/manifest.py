@@ -17,7 +17,7 @@ from ..dispatch._destination import Destination, Remote, Standalone
 from ..dispatch._dispatch_target import (
     bind_approval,
     destination_for_manifest,
-    resolve_submission_worker,
+    resolve_worker,
     resolve_standalone_database,
     standalone_destination,
 )
@@ -28,7 +28,7 @@ from .private_workspace import MANIFEST_NAME as MANIFEST_NAME, inspect_work
 from ..core.task_snapshot import Task, parse_task_json
 
 
-MANIFEST_VERSION = 2
+MANIFEST_VERSION = 2  # Standalone approvals from earlier releases; new manifests also bind a destination.
 DESTINATION_MANIFEST_VERSION = 3
 BINDING_KEYS = ("cli", "config", "batch_id", "worker", "channel", "work")
 MANIFEST_KEYS = frozenset(("version", *BINDING_KEYS, "tasks"))
@@ -168,8 +168,7 @@ def create_manifest(
     )
     config_object = Config.load_verified(Path(config_value))
     destination = destination_for_manifest(config_object, config_value)
-    worker_value = resolve_submission_worker(config_object, worker)
-    version = DESTINATION_MANIFEST_VERSION if isinstance(destination, Remote) else MANIFEST_VERSION
+    worker_value = resolve_worker(config_object, config_value, destination, worker)["worker"]
     if not 1 <= len(tasks) <= MAX_BATCH_TASKS:
         raise ValueError("A manifest requires 1–6 task files.")
     checked = inspect_work(work)
@@ -198,7 +197,7 @@ def create_manifest(
             raise ValueError(f"Task file {index} is not a valid v2 task JSON: {error}.") from None
         task_entries.append({"path": str(resolved), "sha256": _sha256(data)})
     manifest = {
-        "version": version,
+        "version": DESTINATION_MANIFEST_VERSION,
         "cli": cli_value,
         "config": config_value,
         "batch_id": batch_value,
@@ -206,9 +205,8 @@ def create_manifest(
         "channel": channel_value,
         "work": str(work_real),
         "tasks": task_entries,
+        "destination": destination.public(),
     }
-    if version == DESTINATION_MANIFEST_VERSION:
-        manifest["destination"] = destination.public()
     content = (json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
     path = checked.create_manifest_exclusive(content)
     return {"manifest": str(path), "sha256": _sha256(content)}
@@ -270,9 +268,9 @@ def load_approved_manifest(
     config_object = Config.load_verified(Path(config_value))
     expected = _parse_destination(manifest["destination"]) if "destination" in manifest else None
     destination = bind_approval(config_object, config_value, expected)
-    # A default only selects a worker. It must never move an approval to another one.
-    worker_value = resolve_submission_worker(config_object, worker)
-    if manifest["worker"] != worker_value:
+    # The approval already names its Worker. Never select one again, whatever is registered now.
+    worker_value = identifier(_validate_text(manifest["worker"], "worker"))
+    if worker is not None and worker != worker_value:
         raise ValueError("Approved worker does not match the manifest.")
     bindings = VerifiedBindings(
         cli_value, config_value, batch_value, worker_value, channel_value, work_real, destination,

@@ -13,6 +13,8 @@ Dot connects to the Worker through authenticated HTTPS in both modes. A remote n
 
 The Hub authenticates a node separately from the Worker that claims tasks. Each node owns its submissions. Two nodes can use the same local batch ID without seeing or changing each other’s work. Reassigning a task changes the Worker and leaves ownership intact.
 
+New work can omit the Worker. The [selection rule](reference.md#worker-selection) then applies to the registry of the queue that receives the work. A node asks its enrolled Hub for the only registered Worker. The Hub answers with that ID or reports that a choice is needed, and shows no list of Workers. The approved manifest records the ID, so later registry changes cannot move the work.
+
 Use the local ID for Dispatcher calls. The Hub assigns a stable, unique batch reference for Worker claims, notifications and task IDs. Work owned by another node appears unknown.
 
 Each owner can find its own answers by the Worker that submitted them and [set them aside](reference.md#results). Another owner's answers, marks and gaps in history stay hidden. Only the operator can read the [access history](reference.md#audit-a-workers-access) across owners.

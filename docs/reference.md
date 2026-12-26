@@ -44,7 +44,7 @@ If the database format is unsupported, pause submissions and reconcile outstandi
 | `hub` | For `mode: "hub"` | `null` | Required Hub settings: canonical HTTPS `origin`, separate protected `key_file`, and `listen` (`direct-tls` with `tls.cert_file`/`tls.key_file`, or `ingress` with `trusted_upstream: true` and a loopback `host` or `unix_socket`). Paths resolve relative to the config file. |
 | `hub.node_credential_lifetime_days` | No | `90` | Hub only. Whole integer from `30` to `365` days for newly issued or renewed managed node credentials. Booleans, floats, strings and out-of-range values are rejected. Existing legacy records and already issued expiries are not reinterpreted. |
 | `remote` | For `mode: "remote"` | `null` | Required remote node settings: canonical HTTPS `origin`, optional `ca_file`, and protected local `credential_file`. Remote configs forbid Hub database, key, local `workers`, OAuth, SMTP and lease settings. Paths resolve relative to the config file. |
-| `remote.default_worker` | No | `null` | Remote only. Omit or set to `null` for no default. Otherwise use a case-sensitive ID matching the `workers` key rules. Invalid values fail config validation even with `--worker`. |
+| `remote.default_worker` | No | `null` | Remote only. Omit or set to `null` for no default. Otherwise use a case-sensitive ID matching the `workers` key rules. It receives new work that [names no Worker](#worker-selection). Invalid values fail config validation even with `--worker`. |
 
 Each entry under `workers.<worker_id>` accepts:
 
@@ -164,7 +164,7 @@ Custom profiles can request hidden models. Known models require supported effort
 
 Place global options before the subcommand. Use `--config PATH` (overrides `BABOJUBUS_CONFIG` and the platform per-user default) and `--profiles-file PATH` (explicit absolute profiles catalog path; defaults to `profiles.json` beside the selected config path).
 
-Use the global `--json-errors` flag before the subcommand for machine-readable argument and command errors on stderr (exit 2). The envelope is `{"error":{"code":"UNKNOWN_BATCH","retryable":false}}`. Codes include `INVALID_ARGUMENTS`, `CONFIG_INVALID`, `INVALID_INPUT`, `INVALID_SUBMISSION`, `WORKER_REQUIRED`, `UNKNOWN_WORKER`, `UNKNOWN_BATCH`, `BATCH_CONFLICT`, `DATABASE_ERROR`, `IO_ERROR` and `GIT_TIMEOUT`. Stop on these errors. A lost response needs separate recovery. Delivery outcomes remain part of successful submission responses.
+Use the global `--json-errors` flag before the subcommand for machine-readable argument and command errors on stderr (exit 2). The envelope is `{"error":{"code":"UNKNOWN_BATCH","retryable":false}}`. Codes include `INVALID_ARGUMENTS`, `CONFIG_INVALID`, `INVALID_INPUT`, `INVALID_SUBMISSION`, `WORKER_REQUIRED`, `WORKER_RESOLUTION_UNSUPPORTED`, `UNKNOWN_WORKER`, `UNKNOWN_BATCH`, `BATCH_CONFLICT`, `DATABASE_ERROR`, `IO_ERROR` and `GIT_TIMEOUT`. Stop on these errors. A lost response needs separate recovery. Delivery outcomes remain part of successful submission responses.
 
 ### `doctor`
 
@@ -447,9 +447,39 @@ When the task allows supplementary checks and a GitHub read is necessary, use th
 
 The approved scope stays fixed across instructions and updates. Review is read-only. Keep project commands, writes and credential requests out of the review. See [data boundaries](architecture.md#data-boundaries).
 
+### Worker selection
+
+`dispatch`, `manifest` and `bridge_batch_send` send new work to the first of these that applies:
+
+| Worker | `reason` |
+| --- | --- |
+| The ID you pass | `explicit` |
+| [`remote.default_worker`](#fields), in remote mode | `remote_default` |
+| The only registered Worker, in the standalone config or on the enrolled Hub | `sole_registered` |
+
+`workers resolve`, or `bridge_resolve_worker` over MCP, shows the choice without `--worker` before you share anything. It stores and sends no work.
+
+```sh
+babojubus --config "$config" workers resolve
+```
+
+```json
+{"worker": "personal-dot", "reason": "sole_registered"}
+```
+
+An offline or suspended Worker still counts as registered. The choice never moves to another Worker because one is unavailable. It does not use earlier batches or task content.
+
+| Error | What to do |
+| --- | --- |
+| `WORKER_REQUIRED` | Several Workers are registered and nothing selects one. Pass the exact ID. |
+| `WORKER_RESOLUTION_UNSUPPORTED` | The Hub is an earlier release without this lookup. Pass an explicit ID, set `remote.default_worker` or upgrade the Hub. |
+| `UNKNOWN_WORKER` | The selected ID is not registered. The queue accepted no work. |
+
+Only the `sole_registered` choice of a remote node contacts the Hub. Connection, credential and destination errors keep their own codes, and none of them switches queues. Reminders and reassignments always need an explicit ID.
+
 ### `dispatch`, `manifest`, and `submit`
 
-All three commands accept `--worker ID`. Standalone requires it even with one Worker. In remote mode an explicit ID overrides [`remote.default_worker`](#fields). Omitting the flag without a default returns `WORKER_REQUIRED` (exit 2) only after earlier checks pass. Resolve missing remote credentials, a Hub config or an invalid approval digest first. MCP tools still require explicit Worker IDs for sending, ringing and reassignment.
+`dispatch` and `manifest` accept `--worker ID` or [select the Worker](#worker-selection). `submit` uses the Worker in the manifest.
 
 Use the spec above with a repository containing the selected paths and two commits. Replace the paths and choose an unused batch ID.
 
@@ -479,11 +509,11 @@ Check the selected Worker ID in `manifest.json`. Inspect the manifest and both t
   --approved-sha256 "$manifest_sha256"
 ```
 
-Both dry-run and live `submit` select the Worker again and require an exact match with the manifest. Without `--worker`, a missing or mismatched default stops submission before sending. For an authorized [retry](#retries), pass the approved ID explicitly. For a different Worker, confirm delegation and approve a new manifest with a fresh batch ID.
+Both dry-run and live `submit` keep the approved Worker, even if the default or the registered Workers changed since. `--worker` is optional here and must match the manifest exactly. The queue checks at submission that the Worker is still registered. For a different Worker, confirm delegation and approve a new manifest with a fresh batch ID.
 
 - `manifest` requires a private user-owned POSIX directory with 1–6 distinct regular task files directly inside it. Use absolute CLI, config and work paths. Existing manifests are preserved.
 - `submit` verifies the digest, bindings, paths and exact task bytes. Use a readable regular config file with unique JSON keys (1 MiB maximum). Preserve the approved files for retries.
-- For MCP, use `submit --dry-run` offline and pass the entire returned `send_args` unchanged to `bridge_batch_send`. The Dispatcher checks `destination` before accepting work. Omitting it makes a raw submission without that approval check.
+- For MCP, use `submit --dry-run` offline and pass the entire returned `send_args` unchanged to `bridge_batch_send`. The Dispatcher checks `destination` before accepting work and rejects a `destination` without its `worker`. Omitting `destination` makes a raw submission without that approval check.
 - For direct submission use `babojubus --config PATH dispatch BATCH_ID [--worker ID] [--channel auto] --task FILE`. Repeat `--task` in order. Omit it or use `-` for one task on stdin. Inspect and retain the original payloads yourself.
 - Raw tasks require `task_version: 2`, project, instruction, explicit model and effort, allowed paths and artifacts. Use `prepare` output as a template. Duplicate keys, unknown fields, `role` and author selectors such as `profile` are rejected.
 
@@ -491,8 +521,10 @@ Both dry-run and live `submit` select the Worker again and require an exact matc
 
 | Dispatcher mode | Task | Manifest | Destination check |
 | --- | --- | --- | --- |
-| Standalone | v2 | v2 | Manifest binds the config path. MCP dry-run identifies the canonical config path and resolved database path by digest. |
-| Remote | v2 | v3 | Manifest also binds `origin`, `hub_id`, `node_id` and `protocol_version` from the local enrollment. |
+| Standalone | v2 | v3 | Manifest binds the config path and identifies the canonical config path and resolved database path by digest. |
+| Remote | v2 | v3 | Manifest binds the config path and `origin`, `hub_id`, `node_id` and `protocol_version` from the local enrollment. |
+
+Standalone also accepts v2 manifests from earlier releases. They bind the config path only.
 
 Confirm the queue separately. A running standalone Dispatcher keeps its resolved path even if an alias changes. Replacing the database at that same path cannot be detected by path checks.
 
@@ -699,7 +731,8 @@ Expired tasks show `expired` without a result. Unfinished tasks remain available
 
 | Tool | Purpose |
 | --- | --- |
-| `bridge_batch_send` | Queue ordered tasks for a worker and request a notice (default `auto`). Standalone and remote stdio accept an optional approved `destination` (remote tuple or SHA-256-bound standalone identity) and reject a mismatch with the selected Dispatcher before opening or storing work. |
+| `bridge_resolve_worker` | Name the Worker for new work without an explicit ID, and the reason. Takes no parameters and sends nothing. See [Worker selection](#worker-selection). |
+| `bridge_batch_send` | Queue ordered tasks for a worker and request a notice (default `auto`). `worker` is optional for raw submissions and required with `destination`. Standalone and remote stdio accept an optional approved `destination` (remote tuple or SHA-256-bound standalone identity) and reject a mismatch with the selected Dispatcher before opening or storing work. |
 | `bridge_ring_doorbell` | Notify a worker about active tasks without creating work. |
 | `bridge_add_instruction` | Append in-scope guidance to an active task and increment its revision. Expanded scope requires a new task. |
 | `bridge_reassign_task` | Requeue for another worker, invalidate the claim, increment revision and notify affected workers. Share only with the named worker or authorized pool. Clarify any new destination first. |
@@ -790,6 +823,8 @@ The Hub rechecks before sending, including after restart. Disabling the setting 
 ### Retries
 
 If submission may have succeeded, check status on the original queue first. Never switch queues or issue a new ID to resolve uncertainty.
+
+Status shows the Worker of each task, and an uncertain remote submission names it in the error. Retry with that explicit ID. An automatic choice can differ by then. In that case the retry returns `BATCH_CONFLICT` or a [selection error](#worker-selection) and creates no second assignment or notice.
 
 - **Approved submission** — replay only through the original interface with the same destination, manifest, approved digest and exact task files. Preserve the batch ID, worker, channel and task order.
 - **Raw CLI or MCP submission** — direct `dispatch` and raw `bridge_batch_send` require no approval digest. Replay only on the same queue and interface with the original batch ID, worker, channel and identical ordered payloads. Preserve any supplied destination.

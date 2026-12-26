@@ -8,8 +8,8 @@ from pydantic import TypeAdapter
 from ..core._batch_admission import AdmittedBatch, admit_submitted_tasks
 from ..core._delivery import Channel, DeliveryReceipt
 from ._destination import Destination, Standalone, require_supplied_destination
-from ._dispatch_target import standalone_destination
-from ._dispatcher_contract import BatchSubmission, ChangeDelivery
+from ._dispatch_target import resolve_worker, standalone_destination
+from ._dispatcher_contract import BatchSubmission, ChangeDelivery, WorkerSelection
 from ..core._hub_status import BatchStatus
 from ..core._incident_review import DEFAULT_PAGE_LIMIT, ResultPage, ReviewReceipt
 from ..core._task_outcome import Instruction, TERMINAL_STATES
@@ -44,11 +44,16 @@ class Dispatcher:
             raise BridgeRejection("Expected notification channel auto, events, smtp, or none.")
         require_supplied_destination(self._standalone_destination, destination)
 
+    def resolve_worker(self) -> WorkerSelection:
+        return resolve_worker(self.config, None, self._standalone_destination)
+
     async def batch_send(
-        self, batch_id: str, worker: str, tasks: list[Task], *, channel: Channel,
+        self, batch_id: str, worker: str | None, tasks: list[Task], *, channel: Channel,
         destination: Destination | None = None,
     ) -> BatchSubmission:
         self._validate_destination(channel, destination)
+        if worker is None:
+            worker = self.resolve_worker()["worker"]
         admitted = await asyncio.to_thread(admit_submitted_tasks, batch_id, tasks)
         return await self._store_and_deliver(admitted, worker, channel)
 
