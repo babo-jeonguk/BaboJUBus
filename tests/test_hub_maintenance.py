@@ -6,16 +6,21 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import closing
+from functools import partial
 from pathlib import Path
 from unittest.mock import patch
 
+from babojubus import runtime
 from babojubus.hub import hub_instance
 from babojubus.maintenance import hub_maintenance
 from babojubus.hub._hub_nodes import HubNodes
 from babojubus.storage._hub_storage import generate_hub_key
 from babojubus.core._retention_policy import DEFAULT_COMPLETED_RETENTION, DISABLED_COMPLETED_RETENTION
+from babojubus.core._incident_review import format_utc
+from babojubus.storage._incident_audit import AUDIT_AGE_SECONDS
 from babojubus.storage._storage import open_hub
 from babojubus.storage._worker_access import set_suspended_in
 from babojubus.hub._hub_workers import HubWorkers
@@ -29,6 +34,7 @@ from babojubus.notify.hub_delivery import HubDelivery
 from babojubus.queue.queue import HubQueue, Queue
 from babojubus.core._task_outcome import Result
 from babojubus.core.task_snapshot import Task
+from old_formats import rewrite_as
 from test_hub_nodes import _invoke_cli
 
 
@@ -316,6 +322,88 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
             HubNodes(revoked_store, origin=ORIGIN, clock=self.clock).authenticate(enrollment.credential)
         self.assertEqual((backup_dir / "hub.sqlite3").read_bytes(), backup_bytes)
 
+    def test_backup_and_restore_carry_review_metadata_and_break_its_lineage(self):
+        start = self.now = 2 * AUDIT_AGE_SECONDS
+        config_path, database, store, _nodes, enrollment = self.make_hub(
+            "review", workers={"dot": {"token_env": "REVIEW_DOT_TOKEN"}}, retention=DISABLED_COMPLETED_RETENTION,
+        )
+        HubQueue(store, 1800, enrollment.node_id, clock=self.clock).enqueue("done", "dot", [task()], "none")
+        worker = Queue(store, 1800, clock=self.clock)
+        claim, = worker.claim("dot", 1)
+        worker.submit("dot", claim["task_id"], claim["claim_token"], 1, completed())
+        aged = [(self.now - AUDIT_AGE_SECONDS - offset,) for offset in range(600)]
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute("UPDATE tasks SET review_generation = 1")
+            db.execute("DELETE FROM hub_incident_events")
+            db.executemany("INSERT INTO hub_incident_events(at, kind, worker) VALUES (?, 'worker_suspended', 'dot')", aged)
+            db.execute(
+                "INSERT INTO hub_incident_events(at, kind, worker) VALUES (?, 'worker_resumed', 'dot')",
+                (self.now - AUDIT_AGE_SECONDS + 1,),
+            )
+
+        def review(path):
+            with closing(sqlite3.connect(path)) as db:
+                return {
+                    "epoch": db.execute("SELECT epoch, started_at, restored_from FROM review_epoch").fetchone(),
+                    "lost": db.execute("SELECT lost_through FROM hub_incident_loss").fetchone()[0],
+                    "events": db.execute("SELECT COUNT(*) FROM hub_incident_events").fetchone()[0],
+                    "task": db.execute("SELECT terminal_at, unknown_by, review_generation, result FROM tasks").fetchone(),
+                }
+
+        source = review(database)
+        source_bytes = database.read_bytes()
+        backup_dir, stage = self.root / "review-backup", self.root / "review-stage"
+        counts = hub_maintenance.backup(config_path, backup_dir, stopped=True, clock=self.clock)["counts"]
+        self.assertEqual(database.read_bytes(), source_bytes)
+        self.assertEqual(
+            {key: counts[key] for key in (
+                "review_flagged", "submission_time_unknown", "incident_events", "incident_age_due",
+            )},
+            {"review_flagged": 1, "submission_time_unknown": 0, "incident_events": 1, "incident_age_due": 0},
+        )
+        copied = review(backup_dir / "hub.sqlite3")
+        self.assertEqual(copied, {**source, "events": 1, "lost": self.now - AUDIT_AGE_SECONDS})
+
+        backup_bytes = (backup_dir / "hub.sqlite3").read_bytes()
+        restore = partial(hub_maintenance.stage_restore, config_path, backup_dir, clock=self.clock)
+        checked = restore(self.root / "review-check", check_only=True)
+        self.assertIn("A missing marker does not clear an answer", checked["warning"])
+        self.now += 5
+        report = restore(stage)
+        self.assertIn("A missing marker does not clear an answer", report["warning"])
+        restored = review(stage / "hub.sqlite3")
+        self.assertEqual(restored["task"], source["task"])
+        self.assertEqual((restored["epoch"][1:], restored["events"]), ((start, -1), 0))
+        self.assertNotEqual(restored["epoch"][0], source["epoch"][0])
+        staged_bytes = (stage / "hub.sqlite3").read_bytes()
+        self.assertTrue(restore(stage)["replayed"])
+        self.assertEqual((stage / "hub.sqlite3").read_bytes(), staged_bytes)
+        self.assertEqual((backup_dir / "hub.sqlite3").read_bytes(), backup_bytes)
+
+        # Inspecting or opening the stage does not resume it. Only serving does, and only once.
+        staged = self.open_hub_store(stage / "hub.sqlite3", retention=DISABLED_COMPLETED_RETENTION)
+        self.assertEqual(review(stage / "hub.sqlite3")["epoch"], restored["epoch"])
+        config = Config.load(config_path).model_copy(update={"database": str(stage / "hub.sqlite3")})
+        served = []
+
+        class StoppedServer:
+            def __init__(self, _config, *, on_listening):
+                pass
+
+            def run(self):
+                served.append(review(stage / "hub.sqlite3")["epoch"])
+
+        for now in (start + 50, start + 90):
+            self.now = now
+            with patch.object(runtime, "_HubUvicornServer", StoppedServer), \
+                    patch.dict(os.environ, {"REVIEW_DOT_TOKEN": "x" * 32}):
+                runtime.start_hub(config, clock=self.clock)
+        self.assertEqual(served, [(restored["epoch"][0], start, start + 51)] * 2)
+        queue = HubQueue(staged, 1800, enrollment.node_id, clock=self.clock)
+        for begin, reasons in ((start + 50, ["restored_history"]), (start + 51, [])):
+            page = queue.find_results("dot", format_utc(begin), format_utc(start + 60))
+            self.assertEqual(page["coverage"]["reasons"], reasons)
+
     async def test_restore_can_suspend_workers_that_an_older_snapshot_still_trusts(self):
         config_path, database, store, _nodes, enrollment = self.make_hub("stale")
         queue = HubQueue(store, 1800, enrollment.node_id, clock=self.clock)
@@ -459,6 +547,7 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
         # SQLite names a WAL after the path it opened, so an alias would miss the service's changes.
         os.link(variant("linked.sqlite3"), self.root / "alias.sqlite3")
         drop = "DROP TABLE hub_worker_suspensions"
+        old = {version: rewrite_as(variant(f"v{version}.sqlite3"), "hub", version).name for version in (3, 4)}
         wrong_key = self.root / "wrong.key"
         generate_hub_key(wrong_key)
         open_key = self.root / "open.key"
@@ -470,10 +559,10 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
         write_private(garbage, b"not a database, but long enough to be read as one" * 100)
         for label, changes, code in (
             ("missing", {"database": "missing.sqlite3"}, "HUB_DATABASE_MISSING"),
-            ("v3", {"database": variant("v3.sqlite3", drop, "PRAGMA user_version = 3").name},
-             "HUB_SCHEMA_UPGRADE_REQUIRED"),
+            ("v3", {"database": old[3]}, "HUB_SCHEMA_UPGRADE_REQUIRED"),
+            ("v4", {"database": old[4]}, "HUB_SCHEMA_UPGRADE_REQUIRED"),
             ("v3-shape", {"database": variant("shape.sqlite3", drop).name}, "HUB_DATABASE_INVALID"),
-            ("future", {"database": variant("future.sqlite3", "PRAGMA user_version = 5").name},
+            ("future", {"database": variant("future.sqlite3", "PRAGMA user_version = 6").name},
              "HUB_DATABASE_INVALID"),
             ("standalone", {"database": standalone_database.name}, "HUB_DATABASE_INVALID"),
             ("garbage", {"database": garbage.name}, "HUB_DATABASE_INVALID"),
@@ -488,6 +577,85 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
                 with self.subTest(label=label, args=args):
                     self.assertEqual(run(*args, config=config), code)
                     self.assertEqual(path.read_bytes() if path.exists() else None, before)
+
+    async def test_audit_command_reads_one_worker_without_changing_or_revealing_anything(self):
+        # The command reads the real clock, so the recorded access has to be recent.
+        began = self.now = int(time.time()) - 60
+        config_path, database, store, _nodes, enrollment = self.make_hub(
+            "audited", workers={"dot": {}, "other": {}},
+        )
+        queue = HubQueue(store, 1800, enrollment.node_id, clock=self.clock)
+        worker = Queue(store, 1800, clock=self.clock)
+        events = EventSubscriptions(store, clock=self.clock, callback=self.callback)
+        claims = {}
+        for name in ("dot", "other"):
+            queue.enqueue(name, name, [task(MARK)], "none")
+            claims[name], = worker.claim(name, 1)
+            worker.progress(name, claims[name]["task_id"], claims[name]["claim_token"], MARK)
+        subscription = await events.subscribe("dot", url=URL, secret=SECRET)
+        with store.transaction() as db:
+            set_suspended_in(db, "dot", True, self.now + 1)
+        start, until = format_utc(began), format_utc(began + 2)
+
+        def run(*args, config=config_path, json_errors=True):
+            code, out, err = _invoke_cli(config, *(["--json-errors"] if json_errors else []), "hub", "audit", *args)
+            return (code, json.loads(out)) if code == 0 else (code, err)
+
+        before = database.read_bytes()
+        window = ("--worker", "dot", "--from", start, "--until", until)
+        code, page = run(*window, "--limit", "2")
+        self.assertEqual(code, 0)
+        rest = run(*window, "--limit", "2", "--cursor", page["next_cursor"])[1]
+        self.assertEqual(page["events"] + rest["events"], [
+            {"sequence": 1, "at": start, "kind": "claim_granted", "worker": "dot",
+             "subject": claims["dot"]["task_id"], "expires_at": None},
+            {"sequence": 3, "at": start, "kind": "subscription_added", "worker": "dot",
+             "subject": subscription.id, "expires_at": format_utc(subscription.expires_at)},
+            {"sequence": 4, "at": format_utc(began + 1), "kind": "worker_suspended", "worker": "dot",
+             "subject": None, "expires_at": None},
+        ])
+        self.assertEqual(rest["next_cursor"], None)
+        self.assertEqual(
+            {key: rest[key] for key in ("worker", "from_utc", "until_utc", "coverage")},
+            {"worker": "dot", "from_utc": start, "until_utc": until, "coverage": {
+                "complete": True, "reasons": [], "age_seconds": 2_592_000, "max_rows": 10_000,
+            }},
+        )
+        self.assertEqual(run(*window[:1], "never-seen", *window[2:])[1]["events"], [])
+        with closing(sqlite3.connect(database)) as db:
+            recorded = repr(db.execute("SELECT * FROM hub_incident_events").fetchall())
+        for private in (
+            MARK, SECRET, URL, enrollment.node_id, enrollment.credential, claims["dot"]["claim_token"], "progress",
+        ):
+            self.assertNotIn(private, recorded + json.dumps([page, rest]))
+
+        # Bad values never come back in the message.
+        for args, expected in (
+            ((*window[:4], "--until", "9999-01-01T00:00:00Z"), "INVALID_INCIDENT_WINDOW"),
+            ((*window[:3], "PRIVATE", *window[4:]), "INVALID_INCIDENT_WINDOW"),
+            ((*window, "--limit", "0"), "INVALID_INCIDENT_PAGE"),
+            ((*window, "--limit", "PRIVATE"), "INVALID_ARGUMENTS"),
+            ((*window, "--cursor", "PRIVATE"), "INVALID_INCIDENT_PAGE"),
+            (("--worker", "PRIVATE id", *window[2:]), "INVALID_INPUT"),
+            ((*window, "PRIVATE"), "INVALID_ARGUMENTS"),
+            (window[:4], "INVALID_ARGUMENTS"),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(run(*args), (2, json.dumps({"error": {"code": expected, "retryable": False}}) + "\n"))
+                code, message = run(*args, json_errors=False)
+                self.assertEqual(code, 2)
+                self.assertNotIn("PRIVATE", message)
+        self.assertEqual(database.read_bytes(), before)
+
+        old = self.root / "old.sqlite3"
+        write_private(old, before)
+        rewrite_as(old, "hub", 4)
+        for name, code in (("missing.sqlite3", "HUB_DATABASE_MISSING"), (old.name, "HUB_SCHEMA_UPGRADE_REQUIRED")):
+            document = {**json.loads(config_path.read_text()), "database": name}
+            write_private(self.root / f"{name}.json", json.dumps(document))
+            unchanged = old.read_bytes()
+            self.assertIn(code, run(*window, config=self.root / f"{name}.json")[1])
+            self.assertEqual((old.read_bytes(), (self.root / "missing.sqlite3").exists()), (unchanged, False))
 
     async def test_migration_mixed_queue_cutover_remote_replay_and_subscription(self):
         # Destination Hub with two active nodes and existing overlapping/local work.
@@ -719,6 +887,7 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
         sq.submit("dot", claim["task_id"], claim["claim_token"], view["revision"], completed())
         owners = self.root / "owners.json"
         write_private(owners, json.dumps({"old": node.node_id}))
+        rewrite_as(source_db, "standalone", 2)
         source_bytes = source_db.read_bytes()
         block_stage = self.root / "blocked"
         with self.assertRaises(BridgeError) as caught:

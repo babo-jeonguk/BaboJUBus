@@ -17,6 +17,7 @@ from babojubus.notify._subscriptions import EventSubscriptions
 from babojubus.core.config import Config
 from babojubus.notify.doorbell import Doorbell
 from babojubus.queue.queue import HubQueue, Queue
+from old_formats import rewrite_as
 from test_hub_maintenance import (
     MARK,
     NOW,
@@ -211,6 +212,8 @@ class MaintenanceStateTests(unittest.IsolatedAsyncioTestCase):
         write_private(owners, json.dumps({
             "whole": enrollment.node_id, "mixed": enrollment.node_id,
         }))
+        # Only an older queue lacks submission times, so only it needs the timestamp policy.
+        rewrite_as(source_db, "standalone", 2)
         source_bytes = source_db.read_bytes()
         hub_bytes = hub_db.read_bytes()
         stage = self.root / "state-migrated"

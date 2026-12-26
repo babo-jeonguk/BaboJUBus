@@ -989,10 +989,11 @@ inaccessible marker locations, and refuses an open window. Keep the root-managed
 drop-ins and independent Phase 1 fences in place; never clear Phase 1 markers.
 
 Check the Hub storage version before approving a predecessor. Starting a release with
-storage version 4 upgrades the database, and a release with version 3 then refuses it.
+storage version 5 upgrades the database, and a release with version 4 then refuses it.
 Its `compatibility_epoch` does not show this, because both use `lease-v1`. After that
 first start, `reject` and `rollback` work only with a release that also supports storage
-version 4 and enforces [Worker suspension](operations.md#worker-access). Rehearse the
+version 5, enforces [Worker suspension](operations.md#worker-access) and shows
+[set-aside answers](operations.md#suspect-answers). Rehearse the
 switch, `reject` and `rollback` with both releases on a copy of the current database. If
 no such predecessor exists, do not use the managed switch for this upgrade. Plan a fenced
 upgrade that can only move forward. Never lower the version marker, drop a table or

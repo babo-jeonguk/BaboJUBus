@@ -2,8 +2,10 @@ import hashlib
 import json
 import os
 import shutil
+import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -200,7 +202,15 @@ class MaintenanceInputTests(unittest.TestCase):
             report = hub_maintenance.stage_restore(config_path, backup_a, stage, clock=self.clock)
         self.assertTrue(replaced["done"])
         self.assertEqual(report["counts"]["tasks"], 1)
-        self.assertEqual((stage / "hub.sqlite3").read_bytes(), image_a)
+        # A restore changes nothing but the lineage of the image it verified.
+        verified = self.root / "verified.sqlite3"
+        write_private(verified, image_a)
+
+        def content(path):
+            with closing(sqlite3.connect(path)) as db:
+                return [line for line in db.iterdump() if not line.startswith('INSERT INTO "review_epoch"')]
+
+        self.assertEqual(content(stage / "hub.sqlite3"), content(verified))
 
 
 if __name__ == "__main__":

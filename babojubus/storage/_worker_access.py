@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import sqlite3
 
+from ._incident_audit import AuditInput, append_events_in
 from ..core._delivery import SUSPENDED_ATTEMPT_DETAIL, SUSPENDED_NOTICE_DETAIL
 from ..core.errors import PublicBridgeError
 
@@ -36,13 +37,17 @@ def set_suspended_in(db: sqlite3.Connection, worker: str, suspended: bool, now: 
     only lifts the denial, so nothing revoked here comes back.
     """
     if not suspended:
-        return db.execute("DELETE FROM hub_worker_suspensions WHERE worker = ?", (worker,)).rowcount == 1
+        removed = db.execute("DELETE FROM hub_worker_suspensions WHERE worker = ?", (worker,)).rowcount == 1
+        if removed:
+            append_events_in(db, now, [AuditInput("worker_resumed", worker)])
+        return removed
     added = db.execute(
         "INSERT INTO hub_worker_suspensions(worker) VALUES (?) ON CONFLICT(worker) DO NOTHING", (worker,),
     ).rowcount == 1
     if added:
         _revoke_grants(db, worker)
         _settle_notices(db, worker, now)
+        append_events_in(db, now, [AuditInput("worker_suspended", worker)])
     return added
 
 

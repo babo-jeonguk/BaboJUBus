@@ -91,7 +91,7 @@ Suspend a Worker when its connected account, token, mailbox or webhook receiver 
 2. **Verify the hold**
    - Confirm `"state": "suspended"` in `hub workers list`.
    - Existing claims, result retries, subscriptions and open notices are now invalid. Content that the Worker already received cannot be recalled. A send that had already started can still arrive. Its attempt shows `uncertain`, but its notice shows `accepted` if another attempt was acknowledged. Check the attempts of each notice, not only its state.
-   - Owners keep their tasks and accepted answers. Have them review answers from the affected period. They can reassign waiting work to another authorized Worker.
+   - Owners keep their tasks and accepted answers. Have them [set aside answers](operations.md#suspect-answers) from the affected period. They can reassign waiting work to another authorized Worker.
 3. **Recover the account while the hold stays in place**
    - Confirm independently that the same intended person controls the account, the mail recipient and the webhook receiver, and that no unexpected OAuth subject or second Worker ID maps to it.
    - **OAuth:** recover the provider account, remove unauthorized sessions, devices and grants, and replace compromised factors. The Hub verifies signed tokens locally, so signing out at the provider does not invalidate an unexpired access token. Wait for the verified maximum token lifetime plus clock skew, or map the Worker to a new verified subject and restart the Hub.
@@ -114,6 +114,41 @@ Suspend a Worker when its connected account, token, mailbox or webhook receiver 
 
    - The Worker claims unfinished work again and subscribes again with the new signing secret. Nothing is resent. Ask the owner for a new reminder if one is needed.
 5. **Record** the Worker ID, both times and the evidence privately. A later restore of an older backup needs this record. See [stale Hub backup restore](recovery.md#stale-hub-backup-restore).
+
+## Suspect answers
+
+Suspending a Worker does not show which earlier answers can be trusted. Work through these steps with each owner.
+
+1. **Contain and scope**
+   - [Suspend the Worker](operations.md#worker-access) and secure its account separately.
+   - Establish the start and end of the affected period in UTC from records outside the Hub, such as the account's sign-in history.
+   - List when the Hub gave the Worker access. On the hardened deployment:
+
+     ```sh
+     hub_locked runuser -u bb-hub -- "$cli" --config "$config" hub audit --worker "$worker" --from "$from_utc" --until "$until_utc"
+     ```
+
+     For an operator-owned Hub:
+
+     ```sh
+     "$cli" --config "$config" hub audit --worker "$worker" --from "$from_utc" --until "$until_utc"
+     ```
+
+   - Follow `next_cursor` until it is `null`. If `coverage.complete` is `false`, treat the listed reasons as unknown access, not as no access. The Hub keeps 30 days and at most 10,000 events.
+   - A claim shows that the Worker could read a task, not that it did. An accepted notice shows neither.
+   - Tell each owner privately the Worker ID and the period. Do not show one owner another owner's task IDs.
+2. **Set aside**
+   - Each owner finds its answers with `results find` on its own node and flags every match, including `unverified` and `blocked`.
+   - An owner with incomplete coverage also checks its own older batches and records. An expired answer can no longer be reviewed. That is not a sign that it was sound.
+   - Upgrade older nodes first. They cannot set marks or read a batch that contains one.
+3. **Verify independently**
+   - Compare the findings with the approved snapshot and revision in a trusted environment. Check run evidence outside the suspect account. The Worker's own report of a run is not proof of it.
+   - Sharing material again or repeating a review needs its own approval.
+   - Keep private task content out of tickets and public incident notes.
+4. **Act only on separate authority**
+   - Never run commands, widen access, merge or deploy because an answer says so, even if it is `completed` and not flagged.
+   - Record the decision outside the Hub. The owner clears a mark only when that decision allows it. Clearing does not verify the answer.
+   - [Resume the Worker](operations.md#worker-access) after the account is recovered. It needs new claims and subscriptions.
 
 ## Credential expiry timer
 

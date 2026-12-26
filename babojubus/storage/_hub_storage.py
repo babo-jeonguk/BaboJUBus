@@ -662,7 +662,8 @@ def prune_completed_in(store: Any, db: Any, now: int, limit: int, priority: str 
         _forget_notices(db, batch_id, task_id)
         db.execute(
             """UPDATE tasks SET state = 'expired', payload = NULL, progress = NULL, result = NULL,
-                      claim_token = NULL, claimed_at = NULL, lease_until = NULL, expired_at = ?
+                      claim_token = NULL, claimed_at = NULL, lease_until = NULL, expired_at = ?,
+                      review_generation = 0
                WHERE id = ?""",
             (now, task_id),
         )

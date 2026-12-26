@@ -8,6 +8,7 @@ from ..core._batch_admission import AdmittedBatch
 from ..core._delivery import Channel, DeliveryReceipt
 from ._destination import Destination
 from ..core._hub_status import BatchStatus
+from ..core._incident_review import DEFAULT_PAGE_LIMIT, ResultPage, ReviewReceipt
 from ..core._task_outcome import Instruction
 from ..core.task_snapshot import Task
 
@@ -37,3 +38,11 @@ class DispatcherOperations(Protocol):
     async def reassign_task(self, task_id: str, request_id: str, worker: str) -> ChangeDelivery: ...
 
     def batch_status(self, batch_id: str, *, wait: int = 0) -> BatchStatus: ...
+
+    def find_results(
+        self, worker: str, start: str, until: str, *, limit: int = DEFAULT_PAGE_LIMIT, cursor: str | None = None,
+    ) -> ResultPage: ...
+
+    def set_result_review(
+        self, task_id: str, *, flagged: bool, expected_generation: int, expected_epoch: str,
+    ) -> ReviewReceipt: ...

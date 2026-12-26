@@ -5,6 +5,9 @@ from pathlib import Path
 import re
 import unittest
 
+from pydantic import TypeAdapter
+
+from babojubus.core._incident_review import AuditPage, validate_result_page
 from babojubus.core.config import Config
 from babojubus.prepare.manifest import DESTINATION_MANIFEST_VERSION, MANIFEST_VERSION
 from babojubus.dispatch.profiles import Catalog
@@ -122,3 +125,13 @@ class PublicDocsTests(unittest.TestCase):
                     Config.model_validate({**oauth, **value} if "smtp" in value else value)
                 if isinstance(value, dict) and "profiles" in value:
                     Catalog.model_validate(value)
+
+    def test_incident_examples_match_the_result_and_audit_contracts(self):
+        pages = {}
+        for block in re.findall(r"```json\n(.*?)\n```", REFERENCE.read_text(encoding="utf-8"), re.S):
+            value = json.loads(block)
+            if isinstance(value, dict):
+                pages |= {name: value for name in ("results", "events") if name in value}
+        page, audit = pages["results"], pages["events"]
+        validate_result_page(page, page["worker"], page["from_utc"], page["until_utc"], 50, None)
+        self.assertEqual(TypeAdapter(AuditPage).validate_python(audit, strict=True), audit)

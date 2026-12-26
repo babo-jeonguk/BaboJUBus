@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import time
@@ -22,6 +23,7 @@ from .dispatch._dispatch_target import bind_dispatch_target, require_standalone
 from .dispatch._dispatcher_contract import DispatcherOperations
 from .hub._hub_nodes import HubNodes
 from .hub._hub_operator import require_hub_operator
+from .storage._incident_audit import audit_due_in, prune_audit_age_in, resume_review_lineage_in
 from .storage._storage import _Store, open_hub
 from .notify._subscriptions import EventSubscriptions
 from .core.config import Config
@@ -31,6 +33,12 @@ from .core.errors import BridgeError, BridgeRejection
 from .notify.hub_delivery import HubDelivery
 from .queue.queue import Queue
 from .hub.server import HubASGIErrorShield, hub_node_routes, hub_work_routes, worker_server
+
+
+logger = logging.getLogger(__name__)
+
+_AUDIT_SWEEP_INTERVAL = 60.0
+_AUDIT_SWEEP_FAILED = "Access history cleanup failed; it will be retried."
 
 
 def _local_parts(config: Config, *, database: str | None = None):
@@ -109,6 +117,49 @@ def hub_status(config: Config) -> dict[str, Any]:
     return hub_instance.status(config)
 
 
+def _prune_aged_audit(store: _Store, now: int) -> int:
+    # Look first: an idle Hub must not take the writer lock every minute.
+    with store.transaction(read_only=True) as db:
+        if not audit_due_in(db, now):
+            return 0
+    with store.transaction() as db:
+        return prune_audit_age_in(db, now)
+
+
+async def _sweep_aged_audit(store: _Store, clock: Callable[[], float]) -> None:
+    try:
+        removed = 1
+        while removed:
+            chunk = asyncio.create_task(asyncio.to_thread(_prune_aged_audit, store, int(clock())))
+            try:
+                removed = await asyncio.shield(chunk)
+            except asyncio.CancelledError:
+                # The thread cannot be interrupted, so let its transaction end before shutdown goes on.
+                await asyncio.wait({chunk})
+                if chunk.exception() is not None:
+                    logger.warning(_AUDIT_SWEEP_FAILED)
+                raise
+    except Exception:
+        logger.warning(_AUDIT_SWEEP_FAILED)
+
+
+@asynccontextmanager
+async def _audit_retention(store: _Store, clock: Callable[[], float]):
+    """Erase access history past its age limit before serving and every minute while the Hub runs."""
+    async def sweep_forever():
+        while True:
+            await asyncio.sleep(_AUDIT_SWEEP_INTERVAL)
+            await _sweep_aged_audit(store, clock)
+
+    await _sweep_aged_audit(store, clock)
+    task = asyncio.create_task(sweep_forever())
+    try:
+        yield
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 def build_hub_app(config: Config, *, parts: HubParts | None = None, clock=time.time):
     if config.mode != "hub" or config.hub is None:
         raise BridgeError("HUB_MODE_REQUIRED", "Hub mode configuration is required.")
@@ -125,7 +176,7 @@ def build_hub_app(config: Config, *, parts: HubParts | None = None, clock=time.t
     @asynccontextmanager
     async def lifespan(app):
         async with worker_app.router.lifespan_context(worker_app):
-            async with delivery.running():
+            async with delivery.running(), _audit_retention(parts.store, parts.clock):
                 yield
 
     app = Starlette(
@@ -166,6 +217,8 @@ def start_hub(config: Config, *, clock=time.time) -> None:
     require_hub_operator(config)
     with hub_instance.own(config) as lease:
         parts = hub_parts(config, clock=clock)
+        with parts.store.transaction() as db:
+            resume_review_lineage_in(db, int(clock()))
         app = build_hub_app(config, parts=parts, clock=clock)
         kwargs: dict[str, Any] = {
             "access_log": False, "log_level": "warning",

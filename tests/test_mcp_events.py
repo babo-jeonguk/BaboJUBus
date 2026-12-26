@@ -747,7 +747,7 @@ class EventSubscriptionsTests(unittest.IsolatedAsyncioTestCase):
         _Store(fresh)
         with closing(sqlite3.connect(fresh)) as db:
             self.assertEqual(db.execute("PRAGMA application_id").fetchone()[0], STORAGE_APPLICATION_ID)
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 3)
         _Store(fresh)
 
         relabeled = str(root / "relabeled-v2.sqlite")
@@ -778,7 +778,7 @@ class EventSubscriptionsTests(unittest.IsolatedAsyncioTestCase):
             thread.join(timeout=10)
         self.assertEqual(errors, [])
         with closing(sqlite3.connect(database)) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 3)
             self.assertEqual(db.execute("PRAGMA application_id").fetchone()[0], STORAGE_APPLICATION_ID)
 
     async def test_unrelated_schema_objects_are_never_initialized(self):

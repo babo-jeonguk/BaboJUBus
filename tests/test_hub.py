@@ -1,4 +1,5 @@
 import asyncio
+import gc
 import os
 import shutil
 import sqlite3
@@ -6,13 +7,23 @@ import tempfile
 import threading
 import unittest
 from contextlib import closing, nullcontext
+from functools import partial
 from pathlib import Path
 from unittest.mock import patch
 
 from babojubus.maintenance._image_inspection import inspect_hub_database
+from babojubus import runtime
+from babojubus.core._hub_status import legacy_status
+from babojubus.core._incident_review import encode_cursor, format_utc
+from babojubus.core._retention_policy import DISABLED_COMPLETED_RETENTION
+from babojubus.notify._subscriptions import CallbackError
+from babojubus.storage._incident_audit import (
+    AUDIT_AGE_SECONDS, AuditInput, append_events_in, mark_restored_in, prune_audit_age_in, read_audit_in,
+    resume_review_lineage_in,
+)
 from babojubus.storage._worker_access import set_suspended_in
 from babojubus.storage._storage import (
-    HUB_STORAGE_APPLICATION_ID, HUB_STORAGE_VERSION, HUB_WORKER_SUSPENSIONS_STATEMENT, STORAGE_APPLICATION_ID, _Store,
+    HUB_STORAGE_APPLICATION_ID, HUB_STORAGE_VERSION, STORAGE_APPLICATION_ID, _Store,
 )
 from babojubus.core.config import Config
 from babojubus.dispatch.dispatcher import Dispatcher
@@ -27,6 +38,7 @@ from babojubus.core._batch_admission import admit_batch
 from babojubus.core._task_outcome import Result
 from babojubus.core.task_snapshot import Task
 from babojubus.hub.server import worker_server
+from old_formats import rewrite_as
 from test_bridge import OTHER, TOKEN, sdk_http_client
 from test_doorbell import INBOX, PASSWORD_ENV, SENDER, TASK, ScriptedSMTPFactory
 from test_mcp_events import URL, ScriptedCallback, echo_challenge, signing_secret, simulated_receiver
@@ -449,12 +461,7 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
     def test_hub_v2_schema_evolves_to_current_version_and_preserves_hub_id(self):
         store_id = self.store.store_id
         self.a_queue.enqueue("kept", "dot", [TASK], "none")
-        with closing(sqlite3.connect(self.database)) as db, db:
-            for table in (
-                "hub_node_credentials", "hub_node_invites", "hub_nodes", "hub_worker_suspensions",
-            ):
-                db.execute(f"DROP TABLE {table}")
-            db.execute("PRAGMA user_version = 2")
+        rewrite_as(self.database, "hub", 2)
         migrated = _Store(self.database, mode="hub", key_source=self.key, clock=self.clock)
         self.assertEqual(migrated.store_id, store_id)
         self.assertEqual(
@@ -467,14 +474,11 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(db.execute("SELECT COUNT(*) FROM hub_nodes").fetchone()[0], 0)
             self.assertEqual(db.execute("SELECT COUNT(*) FROM hub_worker_suspensions").fetchone()[0], 0)
 
-    def make_v3_database(self, name: str) -> str:
-        """Copy the fixture Hub to the exact version 3 shape, which only lacks the newest table."""
-        path = str(self.root / name)
+    def make_old_database(self, name: str, version: int = 3) -> str:
+        """Copy the fixture Hub as an earlier release would have written it."""
+        path = self.root / name
         shutil.copy2(self.database, path)
-        with closing(sqlite3.connect(path)) as db, db:
-            db.execute("DROP TABLE hub_worker_suspensions")
-            db.execute("PRAGMA user_version = 3")
-        return path
+        return str(rewrite_as(path, "hub", version))
 
     def test_hub_v3_upgrade_preserves_sealed_work_and_node_credentials(self):
         origin = "https://hub.example.test"
@@ -484,19 +488,84 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         notice = queue.enqueue("kept", "dot", [TASK], "none")
         claim, = self.worker_queue.claim("dot", 1)
         self.worker_queue.submit("dot", claim["task_id"], claim["claim_token"], 1, COMPLETED_A)
-        expected = queue.status("kept")
+        expected = legacy_status(queue.status("kept"))
 
         migrated = _Store(
-            self.make_v3_database("v3.sqlite"), mode="hub", key_source=self.key, clock=self.clock,
+            self.make_old_database("v3.sqlite"), mode="hub", key_source=self.key, clock=self.clock,
         )
         self.assertEqual(migrated.store_id, self.store.store_id)
         principal = HubNodes(migrated, origin=origin, clock=self.clock).authenticate(enrolled.credential)
         self.assertEqual(principal.node_id, enrolled.node_id)
         reopened = HubQueue(migrated, 1800, enrolled.node_id, clock=self.clock)
-        self.assertEqual(reopened.status("kept"), expected)
+        self.assertEqual(legacy_status(reopened.status("kept")), expected)
         self.assertEqual(reopened.enqueue("kept", "dot", [TASK], "none"), notice)
         with closing(sqlite3.connect(migrated.database)) as db:
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], HUB_STORAGE_VERSION)
+
+    def test_every_older_hub_upgrade_treats_existing_answers_as_unobserved(self):
+        claims = {batch: self.claimed(self.a_queue, batch) for batch in ("done", "open")}
+        self.worker_queue.submit("dot", claims["done"]["task_id"], claims["done"]["claim_token"], 1, COMPLETED_A)
+        expected = [legacy_status(self.a_queue.status(batch)) for batch in claims]
+        schema = "SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY name"
+        with closing(sqlite3.connect(self.database)) as db:
+            fresh_schema = db.execute(schema).fetchall()
+            sealed = db.execute("SELECT id, payload, result, claim_token FROM tasks ORDER BY id").fetchall()
+        for version in (2, 3, 4):
+            with self.subTest(version=version):
+                path = self.make_old_database(f"v{version}.sqlite", version)
+                store = _Store(path, mode="hub", key_source=self.key, clock=lambda: 10_500)
+                first = Path(path).read_bytes()
+                _Store(path, mode="hub", key_source=self.key, clock=lambda: 10_900)
+                self.assertEqual(Path(path).read_bytes(), first)
+                with closing(sqlite3.connect(path)) as db:
+                    self.assertEqual(db.execute(schema).fetchall(), fresh_schema)
+                    self.assertEqual(
+                        db.execute("SELECT id, payload, result, claim_token FROM tasks ORDER BY id").fetchall(),
+                        sealed,
+                    )
+                    # Retention keeps the old time, which a past import may have supplied.
+                    self.assertEqual(
+                        db.execute(
+                            "SELECT state, terminal_at, unknown_by, review_generation FROM tasks ORDER BY state",
+                        ).fetchall(),
+                        [("claimed", None, None, 0), ("completed", 10_000, 10_500, 0)],
+                    )
+                    self.assertEqual(
+                        db.execute("SELECT started_at, restored_from FROM review_epoch").fetchall(), [(10_500, None)],
+                    )
+                    self.assertEqual(db.execute("SELECT lost_through FROM hub_incident_loss").fetchall(), [(None,)])
+                queue = HubQueue(store, 1800, "node-a", clock=self.clock)
+                self.assertEqual([legacy_status(queue.status(batch)) for batch in claims], expected)
+
+    def test_current_hub_with_inconsistent_review_metadata_is_refused(self):
+        claim = self.claimed(self.a_queue, "done")
+        self.worker_queue.submit("dot", claim["task_id"], claim["claim_token"], 1, COMPLETED_A)
+        self.a_queue.enqueue("open", "dot", [TASK], "none")
+        event = "INSERT INTO hub_incident_events(at, kind, worker, subject, expires_at) VALUES "
+        for damage in (
+            "DELETE FROM review_epoch",
+            "UPDATE review_epoch SET epoch = 'Z' || substr(epoch, 2)",
+            "DELETE FROM hub_incident_loss",
+            "UPDATE tasks SET review_generation = 1 WHERE state = 'queued'",
+            "UPDATE tasks SET unknown_by = 5 WHERE state = 'queued'",
+            "UPDATE tasks SET terminal_at = 'soon' WHERE state = 'completed'",
+            "UPDATE tasks SET unknown_by = -1 WHERE state = 'completed'",
+            event + "(1, 'claim_granted', 'dot', 'batch-missing:1', NULL)",
+            event + "(1, 'subscription_removed', 'dot', 'sub-local', NULL)",
+            "UPDATE sqlite_sequence SET seq = 0",
+            "INSERT INTO hub_incident_events(seq, at, kind, worker) VALUES (0, 1, 'worker_resumed', 'dot')",
+            "ALTER TABLE hub_incident_events ADD COLUMN note TEXT",
+        ):
+            with self.subTest(damage=damage):
+                path = str(self.root / "damaged.sqlite")
+                shutil.copy2(self.database, path)
+                with closing(sqlite3.connect(path)) as db, db:
+                    db.execute(event + "(1, 'worker_suspended', 'dot', NULL, NULL)")
+                    db.execute(damage)
+                before = Path(path).read_bytes()
+                with self.assertRaises(ValueError):
+                    _Store(path, mode="hub", key_source=self.key, clock=self.clock)
+                self.assertEqual(Path(path).read_bytes(), before)
 
     def test_refused_hub_upgrade_leaves_the_older_database_unchanged(self):
         self.a_queue.enqueue("kept", "dot", [TASK], "none")
@@ -507,24 +576,16 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         def relabel_current(db):
             db.execute("CREATE TABLE hub_worker_suspensions (worker TEXT NOT NULL PRIMARY KEY)")
 
-        def drop_application_id(version):
-            def damage(db):
-                if version == 2:
-                    for table in ("hub_node_credentials", "hub_node_invites", "hub_nodes"):
-                        db.execute(f"DROP TABLE {table}")
-                elif version == 4:
-                    db.execute(HUB_WORKER_SUSPENSIONS_STATEMENT)
-                db.execute(f"PRAGMA user_version = {version}")
-                db.execute("PRAGMA application_id = 0")
-            return damage
+        def drop_application_id(db):
+            db.execute("PRAGMA application_id = 0")
 
         cases = {
-            **{f"no-id-v{version}": (drop_application_id(version), self.key, None) for version in (2, 3, 4)},
+            **{f"no-id-v{version}": (drop_application_id, self.key, None) for version in (2, 3, 4)},
             "corrupt": (corrupt_payload, self.key, None),
             "relabelled": (relabel_current, self.key, None),
-            "future": (lambda db: db.execute("PRAGMA user_version = 5"), self.key, None),
+            "future": (lambda db: db.execute(f"PRAGMA user_version = {HUB_STORAGE_VERSION + 1}"), self.key, None),
             "wrong-key": (lambda db: None, bytes(32), None),
-            # The new table is created before this check fails, so nothing may be committed.
+            # New tables and columns exist before this check fails, so nothing may be committed.
             "wrong-ddl": (
                 lambda db: None, self.key,
                 "CREATE TABLE IF NOT EXISTS hub_worker_suspensions (worker TEXT PRIMARY KEY)",
@@ -532,7 +593,8 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         }
         for label, (damage, key, statement) in cases.items():
             with self.subTest(label=label):
-                path = self.make_v3_database(f"{label}.sqlite")
+                version = int(label[-1]) if label.startswith("no-id-v") else 3
+                path = self.make_old_database(f"{label}.sqlite", version)
                 with closing(sqlite3.connect(path)) as db, db:
                     damage(db)
                 before = Path(path).read_bytes()
@@ -566,6 +628,572 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
             "progress": lambda: queue.progress(worker, task, token, "Late report."),
             "submit": lambda: queue.submit(worker, task, token, 1, result),
         }
+
+    def finished(self, queue, batch, *, at, worker="dot", result=COMPLETED_A) -> str:
+        self.now = at
+        claim = self.claimed(queue, batch, worker)
+        self.worker_queue.submit(worker, claim["task_id"], claim["claim_token"], 1, result)
+        return claim["task_id"]
+
+    def find(self, queue, start, until, *, worker="dot", **page):
+        return queue.find_results(worker, format_utc(start), format_utc(until), **page)
+
+    def assert_code(self, code, call, *args, **options):
+        with self.assertRaises(PublicBridgeError) as caught:
+            call(*args, **options)
+        self.assertEqual(caught.exception.code, code)
+        return str(caught.exception)
+
+    def test_owner_finds_answers_by_submitting_worker_inside_the_window(self):
+        unverified = Result(outcome="unverified", body="Partly checked.")
+        blocked = Result(outcome="blocked", body="No answer.")
+        self.finished(self.a_queue, "early", at=10_099)
+        first = self.finished(self.a_queue, "shared", at=10_100, result=unverified)
+        second = self.finished(self.a_queue, "next", at=10_101, result=blocked)
+        third = self.finished(self.a_queue, "same", at=10_101)
+        self.finished(self.a_queue, "late", at=10_200)
+        self.finished(self.a_queue, "elsewhere", at=10_150, worker="other")
+        foreign = self.finished(self.b_queue, "shared", at=10_150, result=COMPLETED_B)
+        # Only the Worker whose answer was accepted submitted it, whoever held the task before.
+        moved = self.claimed(self.a_queue, "moved")
+        self.a_queue.change(moved["task_id"], "move", "reassign", "other")
+        self.now = 10_160
+        taken, = self.worker_queue.claim("other", 1)
+        self.worker_queue.submit("other", taken["task_id"], taken["claim_token"], 2, COMPLETED_A)
+        self.claimed(self.a_queue, "open")
+        self.now = 10_300
+
+        page = self.find(self.a_queue, 10_100, 10_200)
+        found = [(row["batch_id"], row["task_id"], row["state"], row["submitted_at"]) for row in page["results"]]
+        self.assertEqual(found, sorted([
+            ("shared", first, "unverified", format_utc(10_100)), ("next", second, "blocked", format_utc(10_101)),
+            ("same", third, "completed", format_utc(10_101)),
+        ], key=lambda row: (row[3], row[1])))
+        self.assertEqual(page["coverage"], {
+            "complete": True, "reasons": [], "completed_retention_seconds": self.store.completed_retention,
+        })
+        self.assertNotIn("Partly checked.", repr(page))
+        self.assertEqual(
+            [row["task_id"] for row in self.find(self.a_queue, 10_100, 10_200, worker="other")["results"]],
+            [self.a_queue.status("elsewhere")["tasks"][0]["task_id"], taken["task_id"]],
+        )
+        self.assertEqual([row["task_id"] for row in self.find(self.b_queue, 10_100, 10_200)["results"]], [foreign])
+        self.assertEqual(self.find(self.b_queue, 10_100, 10_200, worker="never-seen")["results"], [])
+
+        pages, cursor = [], None
+        while True:
+            single = self.find(self.a_queue, 10_100, 10_200, limit=1, cursor=cursor)
+            pages += single["results"]
+            cursor = single["next_cursor"]
+            if cursor is None:
+                break
+        self.assertEqual(pages, page["results"])
+        anchor = self.find(self.a_queue, 10_100, 10_200, limit=1)["next_cursor"]
+        epoch = page["results"][0]["review"]["epoch"]
+        for queue, start, options in (
+            (self.b_queue, 10_100, {"cursor": anchor}), (self.a_queue, 10_099, {"cursor": anchor}),
+            (self.a_queue, 10_100, {"cursor": anchor, "worker": "other"}),
+            (self.a_queue, 10_100, {"cursor": encode_cursor(1, epoch, "dot", 10_100, 10_200, 10_150, "invented:1")}),
+            (self.a_queue, 10_100, {"cursor": encode_cursor(1, epoch, "dot", 10_100, 10_200, 10_150, foreign)}),
+            (self.a_queue, 10_100, {"cursor": encode_cursor(1, "0" * 32, "dot", 10_100, 10_200, 10_100, first)}),
+            (self.a_queue, 10_100, {"limit": True}), (self.a_queue, 10_100, {"limit": 101}),
+        ):
+            with self.subTest(options=options, start=start):
+                self.assert_code("INVALID_INCIDENT_PAGE", self.find, queue, start, 10_200, **options)
+        self.assert_code("INVALID_INCIDENT_WINDOW", self.find, self.a_queue, 10_100, self.now + 1)
+        self.assertEqual(self.find(self.a_queue, 10_100, self.now)["coverage"]["complete"], True)
+        with self.assertRaises(BridgeRejection):
+            self.find(self.a_queue, 10_100, 10_200, worker="not a worker")
+        with self.assertRaises(BridgeRejection):
+            self.find(self.worker_queue, 10_100, 10_200)
+
+    def test_coverage_reports_only_gaps_in_this_owners_window(self):
+        def reasons(queue, start, until, **options):
+            return self.find(queue, start, until, **options)["coverage"]["reasons"]
+
+        self.store = _Store(
+            self.database, mode="hub", key_source=self.key, clock=self.clock, completed_retention=1000,
+        )
+        self.a_queue, self.b_queue = (
+            HubQueue(self.store, 1800, owner, clock=self.clock) for owner in ("node-a", "node-b")
+        )
+        self.worker_queue = Queue(self.store, 1800, clock=self.clock)
+        kept = self.finished(self.a_queue, "kept", at=10_100)
+        self.now = 11_099
+        self.assertEqual(reasons(self.a_queue, 10_100, 10_101), [])
+        self.assertEqual(reasons(self.a_queue, 9_999, 10_050), ["before_tracking"])
+        review = self.find(self.a_queue, 10_100, 10_101)["results"][0]["review"]
+
+        # An answer is gone from every new interface at its deadline, before anything erases it.
+        self.now = 11_100
+        due = self.find(self.a_queue, 10_100, 10_101)
+        self.assertEqual((due["results"], due["coverage"]["reasons"]), ([], ["result_expired"]))
+        self.assert_code(
+            "RESULT_EXPIRED", self.a_queue.set_result_review, kept, flagged=True,
+            expected_generation=0, expected_epoch=review["epoch"],
+        )
+        self.assertEqual(reasons(self.b_queue, 10_100, 10_101), [])
+        self.assertEqual(reasons(self.a_queue, 10_100, 10_101, worker="other"), [])
+        self.assertEqual(reasons(self.a_queue, 10_101, 10_200), [])
+        self.store.prune_completed()
+        self.assertEqual(reasons(self.a_queue, 10_100, 10_101), ["result_expired"])
+        # Disabling retention later does not bring the erased answer back.
+        unlimited = _Store(
+            self.database, mode="hub", key_source=self.key, clock=self.clock,
+            completed_retention=DISABLED_COMPLETED_RETENTION,
+        )
+        reader = HubQueue(unlimited, 1800, "node-a", clock=self.clock)
+        self.assertEqual(self.find(reader, 10_100, 10_101)["coverage"], {
+            "complete": False, "reasons": ["result_expired"], "completed_retention_seconds": None,
+        })
+
+        old = self.finished(self.a_queue, "old", at=11_200)
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("UPDATE tasks SET unknown_by = 11300 WHERE id = ?", (old,))
+        self.now = 11_400
+        for start, expected in ((11_150, True), (11_300, True), (11_301, False)):
+            page = self.find(self.a_queue, start, 11_400)
+            self.assertEqual(page["results"], [])
+            self.assertEqual(page["coverage"]["reasons"], ["unknown_submission_time"] if expected else [])
+        self.assertEqual(reasons(self.b_queue, 11_150, 11_400), [])
+        self.assertTrue(self.a_queue.set_result_review(
+            old, flagged=True, expected_generation=0, expected_epoch=review["epoch"],
+        )["review"]["flagged"])
+
+        with self.store.transaction() as db:
+            mark_restored_in(db)
+        self.assertEqual(reasons(self.b_queue, 11_350, 11_400), ["restored_history"])
+        with self.store.transaction() as db:
+            resume_review_lineage_in(db, 11_360)
+        self.assertEqual(reasons(self.b_queue, 11_360, 11_400), ["restored_history"])
+        self.assertEqual(reasons(self.b_queue, 11_361, 11_400), [])
+
+    def test_paging_survives_expiry_of_its_anchor_without_leaking_overdue_answers(self):
+        for index in range(25):
+            self.finished(self.a_queue, f"batch-{index}", at=10_000 + index)
+        self.now = 10_100
+        anchor = self.find(self.a_queue, 10_000, 10_100, limit=5)["next_cursor"]
+        limited = _Store(
+            self.database, mode="hub", key_source=self.key, clock=lambda: 10_100,
+            completed_retention=DISABLED_COMPLETED_RETENTION,
+        )
+        self.store = _Store(self.database, mode="hub", key_source=self.key, clock=self.clock, completed_retention=80)
+        queue = HubQueue(self.store, 1800, "node-a", clock=self.clock)
+        rest = self.find(queue, 10_000, 10_100, cursor=anchor)
+        # Everything through the cutoff second is due, whether or not a bounded sweep reached it.
+        self.assertEqual([row["submitted_at"] for row in rest["results"]], [format_utc(at) for at in range(10_021, 10_025)])
+        self.assertEqual(rest["coverage"]["reasons"], ["result_expired"])
+        self.assertEqual(len(self.find(HubQueue(limited, 1800, "node-a", clock=self.clock), 10_000, 10_100)["results"]), 4)
+
+    def test_set_aside_changes_one_owned_counter_and_nothing_else(self):
+        results = {
+            "completed": COMPLETED_A, "unverified": Result(outcome="unverified", body="Partly checked."),
+            "blocked": Result(outcome="blocked", body="No answer."),
+        }
+        tasks = {name: self.finished(self.a_queue, name, at=10_100, result=result) for name, result in results.items()}
+        foreign = self.finished(self.b_queue, "completed", at=10_100)
+        queued = self.a_queue.enqueue("queued", "other", [TASK], "none") and self.a_queue.status("queued")
+        active = self.claimed(self.a_queue, "active")
+        self.now = 10_200
+        epoch = self.find(self.a_queue, 10_100, 10_101)["results"][0]["review"]["epoch"]
+        set_review = partial(self.a_queue.set_result_review, expected_epoch=epoch)
+        columns = "id, batch, worker, payload, state, revision, claim_token, claimed_at, lease_until, progress, " \
+                  "result, terminal_at, expired_at, unknown_by"
+
+        def snapshot():
+            with closing(sqlite3.connect(self.database)) as db:
+                return db.execute(f"SELECT {columns} FROM tasks ORDER BY rowid").fetchall(), [
+                    db.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
+                    for table in ("batches", "changes", "notifications", "deliveries", "hub_incident_events")
+                ]
+
+        before = snapshot()
+        for task in tasks.values():
+            for flagged, expected, generation in (
+                (False, 0, 0), (True, 0, 1), (True, 0, 1), (True, 1, 1), (False, 1, 2), (False, 1, 2),
+            ):
+                self.assertEqual(
+                    set_review(task, flagged=flagged, expected_generation=expected),
+                    {"task_id": task, "review": {"flagged": flagged, "generation": generation, "epoch": epoch}},
+                )
+            set_review(task, flagged=True, expected_generation=2)
+            # A delayed request cannot undo or confirm a decision made since.
+            for flagged, expected in ((True, 0), (False, 0), (False, 1), (False, 2), (True, 4), (False, 4)):
+                self.assert_code(
+                    "REVIEW_CONFLICT", set_review, task, flagged=flagged, expected_generation=expected,
+                )
+            self.assert_code(
+                "REVIEW_CONFLICT", self.a_queue.set_result_review, task, flagged=True,
+                expected_generation=3, expected_epoch="0" * 32,
+            )
+        self.assertEqual(snapshot(), before)
+        self.assertEqual([row["review"]["flagged"] for row in self.find(self.a_queue, 10_100, 10_101)["results"]], [True] * 3)
+        self.assertEqual(self.find(self.b_queue, 10_100, 10_101)["results"][0]["review"]["generation"], 0)
+
+        refusal = {self.assert_code("UNKNOWN_RESULT", set_review, task, flagged=flagged, expected_generation=0)
+                   for task in (foreign, "invented:1") for flagged in (True, False)}
+        self.assertEqual(refusal, {"Unknown task."})
+        for task in (queued["tasks"][0]["task_id"], active["task_id"]):
+            self.assert_code("RESULT_NOT_READY", set_review, task, flagged=False, expected_generation=0)
+        good = {"flagged": True, "expected_generation": 0, "expected_epoch": epoch}
+        for change in (
+            {"flagged": 1}, {"flagged": "false"}, {"expected_generation": True}, {"expected_generation": -1},
+            {"expected_generation": "0"}, {"expected_generation": 2**53}, {"expected_epoch": epoch.upper() + "g"},
+            {"expected_epoch": None},
+        ):
+            self.assert_code("INVALID_REVIEW_REQUEST", self.a_queue.set_result_review, foreign, **{**good, **change})
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("UPDATE tasks SET review_generation = ? WHERE id = ?", (2**53 - 1, tasks["completed"]))
+        self.assert_code(
+            "REVIEW_LIMIT", set_review, tasks["completed"], flagged=False, expected_generation=2**53 - 1,
+        )
+
+        # Expiry erases the mark with the answer it belonged to.
+        due = _Store(self.database, mode="hub", key_source=self.key, clock=self.clock, completed_retention=100)
+        with closing(sqlite3.connect(self.database)) as db:
+            self.assertEqual(
+                db.execute("SELECT DISTINCT state, review_generation FROM tasks WHERE terminal_at IS NOT NULL").fetchall(),
+                [("expired", 0)],
+            )
+        self.assert_code(
+            "RESULT_EXPIRED", HubQueue(due, 1800, "node-a", clock=self.clock).set_result_review,
+            tasks["blocked"], flagged=False, expected_generation=3, expected_epoch=epoch,
+        )
+
+    def test_competing_and_interrupted_reviews_leave_one_decision(self):
+        task = self.finished(self.a_queue, "done", at=10_100)
+        self.now = 10_200
+        epoch = self.find(self.a_queue, 10_100, 10_101)["results"][0]["review"]["epoch"]
+        self.a_queue.set_result_review(task, flagged=True, expected_generation=0, expected_epoch=epoch)
+        barrier, outcomes = threading.Barrier(2), {}
+
+        def write(flagged):
+            queue = HubQueue(
+                _Store(self.database, mode="hub", key_source=self.key, clock=self.clock), 1800, "node-a", clock=self.clock,
+            )
+            barrier.wait(timeout=5)
+            try:
+                outcomes[flagged] = queue.set_result_review(
+                    task, flagged=flagged, expected_generation=1, expected_epoch=epoch,
+                )["review"]["generation"]
+            except PublicBridgeError as error:
+                outcomes[flagged] = error.code
+
+        threads = [threading.Thread(target=write, args=(flagged,)) for flagged in (True, False)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        self.assertEqual(outcomes[False], 2)
+        self.assertIn(outcomes[True], (1, "REVIEW_CONFLICT"))
+
+        revoked = False
+
+        def authorize(_db):
+            if revoked:
+                raise PublicBridgeError("NODE_REVOKED", "Node access was revoked.")
+
+        queue = HubQueue(self.store, 1800, "node-a", clock=self.clock, authorize=authorize)
+        self.find(queue, 10_100, 10_101)
+        revoked = True
+        self.assert_code("NODE_REVOKED", self.find, queue, 10_100, 10_101)
+        self.assert_code(
+            "NODE_REVOKED", queue.set_result_review, task, flagged=True, expected_generation=2, expected_epoch=epoch,
+        )
+        with patch("babojubus.queue.queue.review_value", side_effect=RuntimeError("simulated")), \
+                self.assertRaises(RuntimeError):
+            self.a_queue.set_result_review(task, flagged=True, expected_generation=2, expected_epoch=epoch)
+        # That reply was lost after its commit, so the same request reports the same decision.
+        self.assertEqual(
+            self.a_queue.set_result_review(task, flagged=True, expected_generation=2, expected_epoch=epoch)["review"],
+            {"flagged": True, "generation": 3, "epoch": epoch},
+        )
+
+    def access_history(self, *, since: int = 0) -> list[tuple]:
+        """Read committed rows from a separate connection."""
+        with closing(sqlite3.connect(self.database)) as db:
+            return db.execute(
+                "SELECT at, kind, worker, subject, expires_at FROM hub_incident_events WHERE seq > ? ORDER BY seq",
+                (since,),
+            ).fetchall()
+
+    def test_access_history_records_grants_and_nothing_a_worker_does_with_them(self):
+        first = self.claimed(self.a_queue, "shared")
+        task, token = first["task_id"], first["claim_token"]
+        for _ in range(3):
+            self.worker_queue.get_task("dot", task, token)
+            self.worker_queue.read_artifact("dot", task, token, 1, "main.py", 0, 1)
+            self.worker_queue.progress("dot", task, token, "Reading.")
+            self.worker_queue.claim("dot", 1)
+            self.a_queue.status("shared")
+        with self.assertRaises(ValueError):
+            self.worker_queue.get_task("other", task, token)
+        granted = (10_000, "claim_granted", "dot", task, None)
+        self.assertEqual(self.access_history(), [granted])
+
+        # A lapsed lease is granted again, and a reassigned task belongs to its new Worker.
+        self.now += 1801
+        regained, = self.worker_queue.claim("dot", 1)
+        self.a_queue.change(task, "move", "reassign", "other")
+        moved, = self.worker_queue.claim("other", 1)
+        with self.assertRaises(ValueError):
+            self.worker_queue.submit("dot", task, regained["claim_token"], 1, COMPLETED_A)
+        self.worker_queue.submit("other", task, moved["claim_token"], 2, COMPLETED_A)
+        for batch in ("one", "two"):
+            self.b_queue.enqueue(batch, "dot", [TASK], "none")
+        pair = self.worker_queue.claim("dot", 2)
+        self.assertEqual(self.access_history(), [
+            granted, (11_801, "claim_granted", "dot", task, None), (11_801, "claim_granted", "other", task, None),
+            *((11_801, "claim_granted", "dot", claim["task_id"], None) for claim in pair),
+        ])
+
+    async def test_access_history_records_each_committed_subscription_change(self):
+        async def subscribe(key=b"k" * 32, ttl_ms=None):
+            return await self.events.subscribe("dot", url=URL, secret=signing_secret(key), ttl_ms=ttl_ms)
+
+        seen = 0
+
+        def new_events():
+            nonlocal seen
+            rows = self.access_history(since=seen)
+            seen += len(rows)
+            return [(at, kind, expires) for at, kind, worker, subject, expires in rows
+                    if (worker, subject) == ("dot", subscription.id)]
+
+        subscription = await subscribe()
+        self.assertEqual(new_events(), [(10_000, "subscription_added", 96_400)])
+        await subscribe()
+        self.assertEqual(new_events(), [])
+        await subscribe(ttl_ms=60_000)
+        self.assertEqual(new_events(), [(10_000, "subscription_renewed", 10_060)])
+        self.now += 5
+        await subscribe(b"n" * 32)
+        self.assertEqual(new_events(), [(10_005, "subscription_rotated", 96_405)])
+        self.now += 3601
+        await subscribe(b"n" * 32)
+        self.assertEqual(new_events(), [(13_606, "subscription_renewed", 100_006)])
+
+        # A refused check keeps the earlier grant and records no new one.
+        self.now += 3601
+        self.callback.verification = lambda *_: (500, b"")
+        with self.assertRaises(CallbackError):
+            await subscribe(b"n" * 32)
+        self.callback.verification = None
+        self.assertEqual(new_events(), [])
+        for _ in range(2):
+            self.events.unsubscribe("dot", url=URL)
+        self.assertEqual(new_events(), [(17_207, "subscription_removed", None)])
+
+        # Lapsing is visible in the last recorded expiry, so removing the leftover row adds nothing.
+        await subscribe(ttl_ms=10_000)
+        self.now += 10
+        self.events.unsubscribe("dot", url=URL)
+        self.assertEqual(new_events(), [(17_207, "subscription_added", 17_217)])
+        await subscribe()
+        self.set_suspended("dot", True)
+        self.set_suspended("dot", True)
+        with self.assertRaises(PublicBridgeError):
+            await subscribe()
+        self.set_suspended("dot", False)
+        self.set_suspended("dot", False)
+        await subscribe()
+        self.assertEqual([(row[1], row[3]) for row in self.access_history(since=seen)], [
+            ("subscription_added", subscription.id), ("worker_suspended", None),
+            ("worker_resumed", None), ("subscription_added", subscription.id),
+        ])
+
+    async def test_grant_and_its_history_commit_together_or_not_at_all(self):
+        self.a_queue.enqueue("open", "dot", [TASK], "none")
+        await self.subscribe()
+
+        def committed():
+            with closing(sqlite3.connect(self.database)) as db:
+                access = [
+                    db.execute(f"SELECT * FROM {table}").fetchall()
+                    for table in ("event_subscriptions", "hub_worker_suspensions")
+                ]
+            return self.state_snapshot(), self.access_history(), access
+
+        before = committed()
+
+        def record_then_fail(db, now, rows):
+            append_events_in(db, now, rows)
+            raise sqlite3.OperationalError("simulated")
+
+        async def rotate():
+            await self.events.subscribe("dot", url=URL, secret=signing_secret(b"n" * 32))
+
+        operations = {
+            "babojubus.queue.queue": lambda: self.worker_queue.claim("dot", 1),
+            "babojubus.storage._worker_access": lambda: self.set_suspended("dot", True),
+            "babojubus.notify._subscriptions": lambda: self.events.unsubscribe("dot", url=URL),
+        }
+        for module, operation in operations.items():
+            with self.subTest(module=module), patch(f"{module}.append_events_in", record_then_fail):
+                with self.assertRaises(sqlite3.OperationalError):
+                    operation()
+                self.assertEqual(committed(), before)
+        with patch("babojubus.notify._subscriptions.append_events_in", record_then_fail):
+            with self.assertRaises(sqlite3.OperationalError):
+                await rotate()
+        self.assertEqual(committed(), before)
+
+    def read_audit(self, start, until, *, worker="dot", limit=100, cursor=None, now=None):
+        with self.store.transaction(read_only=True) as db:
+            return read_audit_in(db, worker, (start, until), limit, cursor, self.now if now is None else now)
+
+    def test_access_history_keeps_a_hard_row_bound_and_admits_what_it_dropped(self):
+        def append(count, at, worker="dot"):
+            with self.store.transaction() as db:
+                append_events_in(db, at, [AuditInput("worker_resumed", worker)] * count)
+
+        self.now = 20_000
+        append(9_999, 10_005)
+        append(1, 10_001)
+        self.assertTrue(self.read_audit(10_001, 10_002)["coverage"]["complete"])
+        # The oldest rows go by position. A clock that ran backwards cannot protect them.
+        append(3, 10_000, "other")
+        self.assertEqual(len(self.access_history()), 10_000)
+        report = self.read_audit(10_001, 10_006)
+        self.assertEqual(report["coverage"]["reasons"], ["row_loss"])
+        self.assertTrue(self.read_audit(10_006, 10_007)["coverage"]["complete"])
+
+        writers = [_Store(self.database, mode="hub", key_source=self.key, clock=self.clock) for _ in range(2)]
+        barrier = threading.Barrier(2)
+
+        def write(store):
+            barrier.wait(timeout=5)
+            for _ in range(20):
+                with store.transaction() as db:
+                    append_events_in(db, 10_010, [AuditInput("worker_resumed", "dot")] * 3)
+
+        threads = [threading.Thread(target=write, args=(store,)) for store in writers]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        rows = self.access_history()
+        self.assertEqual((len(rows), sum(row[0] == 10_010 for row in rows)), (10_000, 120))
+
+    def test_access_history_age_limit_hides_at_once_and_erases_on_the_next_sweep(self):
+        for at in range(10_000, 10_600):
+            with self.store.transaction() as db:
+                append_events_in(db, at, [AuditInput("worker_resumed", "dot"), AuditInput("worker_resumed", "other")])
+        # Rows sharing one second page in the order they were written, without repeats.
+        self.now = 10_600
+        collected, cursor = [], None
+        while True:
+            page = self.read_audit(10_100, 10_110, limit=3, cursor=cursor)
+            collected += page["events"]
+            cursor = page["next_cursor"]
+            if cursor is None:
+                break
+        self.assertEqual([event["at"] for event in collected], [format_utc(at) for at in range(10_100, 10_110)])
+        self.assertEqual({event["worker"] for event in collected}, {"dot"})
+        before = self.access_history()
+        second = self.read_audit(10_100, 10_110, limit=3)["next_cursor"]
+
+        self.now = 10_104 + AUDIT_AGE_SECONDS
+        late = self.read_audit(10_100, 10_110)
+        self.assertEqual([event["at"] for event in late["events"]], [format_utc(at) for at in range(10_105, 10_110)])
+        self.assertEqual(late["coverage"]["reasons"], ["age_limit"])
+        self.assertEqual(self.access_history(), before)
+        self.assertEqual(self.read_audit(10_105, 10_110)["coverage"]["reasons"], [])
+        with self.store.transaction() as db:
+            self.assertEqual([prune_audit_age_in(db, self.now) for _ in range(2)], [210, 0])
+        self.assertEqual([row[0] for row in self.access_history()[:2]], [10_105, 10_105])
+        # The rows a cursor names can disappear. It then only skips what the reader already saw.
+        self.assertEqual(self.read_audit(10_100, 10_110, cursor=second)["events"], late["events"])
+        # A clock set back does not turn erased history into complete history.
+        self.assertEqual(self.read_audit(10_104, 10_110, now=11_000)["coverage"]["reasons"], ["row_loss"])
+
+        for start, until, now, expected in (
+            (9_999, 10_001, 11_000, ["before_tracking", "row_loss"]),
+            (10_200, 11_001, 11_000, None),
+        ):
+            with self.subTest(start=start):
+                if expected is None:
+                    with self.assertRaises(PublicBridgeError) as caught:
+                        self.read_audit(start, until, now=now)
+                    self.assertEqual(caught.exception.code, "INVALID_INCIDENT_WINDOW")
+                else:
+                    self.assertEqual(self.read_audit(start, until, now=now)["coverage"]["reasons"], expected)
+        with self.store.transaction() as db:
+            mark_restored_in(db)
+        self.assertEqual(self.read_audit(10_300, 10_301)["coverage"]["reasons"], ["restored_history"])
+        with self.assertRaises(PublicBridgeError):
+            self.read_audit(10_100, 10_110, cursor=second)
+
+    async def test_running_hub_erases_aged_history_and_waits_for_its_last_write(self):
+        with self.store.transaction() as db:
+            append_events_in(db, 10_000, [AuditInput("worker_resumed", "dot")] * 600)
+        self.now = 10_000 + AUDIT_AGE_SECONDS
+        started, release = threading.Event(), threading.Event()
+        real_prune = runtime._prune_aged_audit
+
+        def slow_prune(store, now):
+            started.set()
+            release.wait(timeout=10)
+            return real_prune(store, now)
+
+        with patch.object(runtime, "_AUDIT_SWEEP_INTERVAL", 0.01):
+            async with runtime._audit_retention(self.store, self.clock):
+                self.assertEqual(self.access_history(), [])
+                with self.store.transaction() as db:
+                    append_events_in(db, 10_000, [AuditInput("worker_resumed", "dot")] * 2)
+                with patch.object(runtime, "_prune_aged_audit", slow_prune):
+                    self.assertTrue(await asyncio.to_thread(started.wait, 10))
+                    asyncio.get_running_loop().call_later(0.05, release.set)
+            # Leaving the block had to wait for the write already under way.
+        self.assertEqual(self.access_history(), [])
+
+        # A failure is logged without its details and the service still starts.
+        with patch.object(runtime, "_prune_aged_audit", side_effect=sqlite3.OperationalError("private path")), \
+                self.assertLogs("babojubus.runtime", "WARNING") as logs:
+            async with runtime._audit_retention(self.store, self.clock):
+                pass
+        self.assertEqual(logs.output, [
+            "WARNING:babojubus.runtime:Access history cleanup failed; it will be retried.",
+        ])
+
+    async def test_cleanup_that_fails_during_shutdown_logs_only_the_fixed_warning(self):
+        started, release, reported = threading.Event(), threading.Event(), []
+        asyncio.get_running_loop().set_exception_handler(lambda _loop, context: reported.append(context))
+
+        def failing_prune(_store, _now):
+            started.set()
+            release.wait(timeout=10)
+            raise sqlite3.OperationalError("private path")
+
+        with patch.object(runtime, "_prune_aged_audit", failing_prune), \
+                self.assertLogs("babojubus.runtime", "WARNING") as logs:
+            sweep = asyncio.create_task(runtime._sweep_aged_audit(self.store, self.clock))
+            self.assertTrue(await asyncio.to_thread(started.wait, 10))
+            sweep.cancel()
+            asyncio.get_running_loop().call_later(0.05, release.set)
+            with self.assertRaises(asyncio.CancelledError):
+                await sweep
+            del sweep
+            gc.collect()
+            self.assertEqual(reported, [])
+        self.assertEqual(logs.output, [
+            "WARNING:babojubus.runtime:Access history cleanup failed; it will be retried.",
+        ])
+
+    def test_live_cleanup_looks_for_aged_history_without_counting_it(self):
+        with self.store.transaction() as db:
+            append_events_in(db, 10_000, [AuditInput("worker_resumed", "dot")] * 300)
+        connect, statements = self.store._connect, []
+
+        def traced():
+            db = connect()
+            db.set_trace_callback(statements.append)
+            return db
+
+        with patch.object(self.store, "_connect", traced):
+            removed = [runtime._prune_aged_audit(self.store, 10_000 + AUDIT_AGE_SECONDS) for _ in range(3)]
+        self.assertEqual(removed, [256, 44, 0])
+        self.assertEqual([sql for sql in statements if "COUNT(" in sql], [])
 
     def test_suspension_revokes_claims_and_keeps_the_owners_record(self):
         results = {

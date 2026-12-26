@@ -22,3 +22,14 @@ A notice failure never requires resubmission. Check [task status](status.md) bef
 | `disabled` | For `none`, ask Dot directly to claim. Otherwise check SMTP configuration or the MCP Events subscription. |
 
 If work stays queued, check worker and tunnel availability and the limit of 6 active leases per worker. Terminal tasks are ineligible for follow-ups. A fresh review requires a new authorized batch.
+
+## Set-aside marks
+
+| Evidence | Next action |
+| --- | --- |
+| Response interrupted or outcome unknown | Read [status](status.md) on the same queue. If the mark is missing, repeat the identical request with the same task, state, generation and epoch. Never submit new work instead. |
+| `REVIEW_CONFLICT` | The mark or the database changed. Read status again and ask the user before overriding a newer decision. |
+| `UNKNOWN_RESULT` | Check the task ID and the [original queue](bindings.md). The task may belong to another node. |
+| `RESULT_EXPIRED` | Report that the answer is gone. This is not a finding about its quality. |
+| `REVIEW_UNAVAILABLE` | The Hub needs an upgrade. Treat the suspect answers as untrusted and record them privately until then. |
+| `Hub rejected the request.` for a status that worked before | This node may be older than the Hub and unable to show a set-aside answer. Upgrade it before reading the batch. |

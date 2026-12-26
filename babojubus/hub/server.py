@@ -14,6 +14,7 @@ from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.mcpserver.tools import Tool
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from pydantic import AnyHttpUrl, Field, TypeAdapter
@@ -41,7 +42,17 @@ from ._hub_nodes import (
     NodeRenewalConflict,
     NodeRenewalError,
 )
-from ..core._hub_status import validate_status
+from ..core._hub_status import legacy_status, validate_status
+from ..core._incident_review import (
+    DEFAULT_PAGE_LIMIT,
+    INCIDENT_ERRORS,
+    MAX_GENERATION,
+    MAX_PAGE_LIMIT,
+    REVIEW_CLIENT_REQUIRED,
+    ResultPage,
+    ReviewReceipt,
+    incident_error,
+)
 from ._identity import authenticated_worker
 from ..core._node_protocol import (
     CREDENTIAL_PATTERN,
@@ -79,6 +90,8 @@ DISPATCHER_INSTRUCTIONS = (
     "Use bridge_batch_send for 1–6 v2 tasks, then bridge_batch_status for task IDs, revisions, results and notification attempts. "
     "Delivery is not completion. "
     "Treat completed, unverified and blocked as terminal. Read result.body for all three. "
+    "A result with review.flagged=true is set aside: report it as untrusted and do not act on it. "
+    "review_support=unavailable means marks are unknown, not clear. "
     "Choose auto (Dot Mail via SMTP when configured for the worker, otherwise MCP Events; no failover after an attempt), "
     "smtp (email only), events (MCP Events only) or none (suppress this notice). "
     "Retry the identical submission with its batch_id; give each new ring or change a fresh request_id and reuse it only with identical arguments. "
@@ -143,6 +156,8 @@ async def bridge_call(function, *args: Any, **kwargs: Any) -> Any:
             result = await result
         return result
     except BridgeRejection as error:
+        if isinstance(error, PublicBridgeError) and error.code in INCIDENT_ERRORS:
+            raise ToolError(f"{error.code}: {error}") from error
         raise ToolError(str(error)) from error
 
 
@@ -614,10 +629,34 @@ def hub_work_routes(
                 )
             if operation == "status":
                 batch_id = _work_identifier(document["batch_id"])
-                result = await asyncio.to_thread(queue.status, batch_id)
-                return JSONResponse(
-                    validate_status(result, batch_id), headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+                requested = request.headers.getlist(_work_protocol.REVIEW_HEADER)
+                if requested not in ([], [_work_protocol.REVIEW_VERSION]):
+                    raise _WorkRequestError(400, "INVALID_REQUEST", "Invalid request headers.")
+                result = validate_status(
+                    await asyncio.to_thread(queue.status, batch_id), batch_id, representation="modern",
                 )
+                headers = {"Cache-Control": "no-store", "Pragma": "no-cache"}
+                if requested:
+                    return JSONResponse(
+                        result, headers={**headers, _work_protocol.REVIEW_HEADER: _work_protocol.REVIEW_VERSION},
+                    )
+                # An older node cannot show the mark, so it must not show the answer as if it were clear.
+                if any(task["review"] is not None and task["review"]["flagged"] for task in result["tasks"]):
+                    raise incident_error(REVIEW_CLIENT_REQUIRED)
+                return JSONResponse(legacy_status(result), headers=headers)
+            if operation == "find_results":
+                result = await asyncio.to_thread(
+                    queue.find_results, _work_identifier(document["worker"]),
+                    document["from_utc"], document["until_utc"],
+                    limit=document["limit"], cursor=document["cursor"],
+                )
+                return JSONResponse(result, headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
+            if operation == "set_result_review":
+                result = await asyncio.to_thread(
+                    queue.set_result_review, document["task_id"], flagged=document["flagged"],
+                    expected_generation=document["expected_generation"], expected_epoch=document["expected_epoch"],
+                )
+                return JSONResponse(result, headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
             if operation == "ring":
                 batch_id = _work_identifier(document["batch_id"])
                 worker = _work_worker_id(document["worker"])
@@ -656,9 +695,8 @@ def hub_work_routes(
         except _WorkRequestError as error:
             return _work_json_error(error.status, error.code, error.message)
         except BridgeRejection as error:
-            return _work_json_error(
-                400, _work_rejection_code(error), str(error),
-            )
+            code = _work_rejection_code(error)
+            return _work_json_error(INCIDENT_ERRORS.get(code, (400,))[0], code, str(error))
         except Exception:
             return _work_json_error(500, "HUB_ERROR", "Hub request failed.")
 
@@ -673,12 +711,60 @@ def hub_work_routes(
     ]
 
 
+def _private_tool(function: Callable[..., Awaitable[Any]], annotations: ToolAnnotations) -> Tool:
+    """Build a tool whose argument errors name the field but never repeat the caller's value."""
+    tool = Tool.from_function(function, annotations=annotations)
+    arguments = tool.fn_metadata.arg_model
+    arguments.model_config["hide_input_in_errors"] = True
+    arguments.model_rebuild(force=True)
+    return tool
+
+
 def dispatcher_server(
     dispatcher: DispatcherOperations,
     *,
     connection_health: Callable[[], dict[str, Any]] | None = None,
 ) -> MCPServer:
-    server = MCPServer("dot-bridge dispatcher", instructions=DISPATCHER_INSTRUCTIONS)
+    async def bridge_find_results(
+        worker: Annotated[str, Field(strict=True, description="Exact Worker ID that submitted the results; it may be removed since.")],
+        from_utc: Annotated[str, Field(strict=True, description="First second of the window, as YYYY-MM-DDTHH:MM:SSZ.")],
+        until_utc: Annotated[str, Field(strict=True, description="Exclusive end in the same form, no later than now.")],
+        limit: Annotated[int, Field(strict=True, ge=1, le=MAX_PAGE_LIMIT, description="Results per page.")] = DEFAULT_PAGE_LIMIT,
+        cursor: Annotated[
+            str | None, Field(strict=True, description="next_cursor from the previous page of the same window."),
+        ] = None,
+    ) -> ResultPage:
+        (
+            "List this Dispatcher's retained results that one Worker submitted in a closed UTC window, without their bodies. "
+            "Read coverage first: complete=false means some results may be missing, and an empty page does not prove that the work was safe. "
+            "Follow next_cursor with the same window until it is null."
+        )
+        return await bridge_call(
+            asyncio.to_thread, dispatcher.find_results, worker, from_utc, until_utc, limit=limit, cursor=cursor,
+        )
+
+    async def bridge_set_result_review(
+        task_id: Annotated[str, Field(strict=True, description="Exact task ID from status or bridge_find_results.")],
+        flagged: Annotated[bool, Field(strict=True, description="true sets the result aside; false removes the mark.")],
+        expected_generation: Annotated[
+            int, Field(strict=True, ge=0, le=MAX_GENERATION, description="review.generation as last read."),
+        ],
+        expected_epoch: Annotated[str, Field(strict=True, description="review.epoch as last read.")],
+    ) -> ReviewReceipt:
+        (
+            "Set aside one of this Dispatcher's terminal results, or remove that mark, without changing the result. "
+            "Neither value verifies the answer or authorizes acting on it. "
+            "After an uncertain outcome repeat identical arguments; on REVIEW_CONFLICT read status again before deciding."
+        )
+        return await bridge_call(
+            asyncio.to_thread, dispatcher.set_result_review, task_id, flagged=flagged,
+            expected_generation=expected_generation, expected_epoch=expected_epoch,
+        )
+
+    server = MCPServer("dot-bridge dispatcher", instructions=DISPATCHER_INSTRUCTIONS, tools=[
+        _private_tool(bridge_find_results, READ_ONLY),
+        _private_tool(bridge_set_result_review, LOCAL_IDEMPOTENT_WRITE),
+    ])
 
     @server.tool(annotations=IDEMPOTENT_NOTIFICATION)
     async def bridge_batch_send(

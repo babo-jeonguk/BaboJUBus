@@ -22,7 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import warnings
 from contextlib import closing
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import httpx
 import httpx2
@@ -1557,7 +1557,7 @@ class HubLockAndProtectionTests(unittest.TestCase):
             except BaseException as error:  # pragma: no cover - assertion helper
                 outcomes.append(error)
 
-        with patch.object(runtime, "hub_parts", return_value=object()), \
+        with patch.object(runtime, "hub_parts", return_value=MagicMock()), \
                 patch.object(runtime, "build_hub_app", return_value=object()), \
                 patch.object(runtime, "_HubUvicornServer", BlockingServer), \
                 patch.object(runtime.uvicorn, "Config", side_effect=lambda app, **kwargs: (app, kwargs)):
@@ -1588,7 +1588,7 @@ class HubLockAndProtectionTests(unittest.TestCase):
             order.append("parts")
             self.assertTrue(hub_instance.hub_state_path(self.config).exists())
             observed["parts"] = hub_instance.status(self.config)
-            return object()
+            return MagicMock()
 
         def fake_build(config, *, parts=None, clock):
             order.append("app")
@@ -1665,7 +1665,7 @@ class HubLockAndProtectionTests(unittest.TestCase):
                                 created.close()
                         raise RuntimeError("simulated startup failure")
 
-                with patch.object(runtime, "hub_parts", return_value=object()), \
+                with patch.object(runtime, "hub_parts", return_value=MagicMock()), \
                         patch.object(runtime, "build_hub_app", return_value=object()), \
                         patch.object(runtime, "_HubUvicornServer", CreatingServer), \
                         patch.object(

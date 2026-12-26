@@ -24,6 +24,7 @@ from .core._delivery import Channel
 from .dispatch._dispatch_target import cli_expected_destination, resolve_submission_worker
 from .dispatch._dispatcher_contract import DispatcherOperations
 from .core._encoding import MAX_TASK_BYTES
+from .core._incident_review import DEFAULT_PAGE_LIMIT
 from .core.config import Config, resolve_config_path
 from .doctor import diagnose, render_text
 from .core.errors import BridgeError
@@ -137,10 +138,35 @@ def _print_diagnostic(
 
 
 class Parser(argparse.ArgumentParser):
+    # New commands set this, so a mistyped private value is not repeated on the terminal or in a log.
+    fixed_error: str | None = None
+
+    def parse_args(self, args=None, namespace=None):
+        parsed, unrecognized = self.parse_known_args(args, namespace)
+        if unrecognized:
+            # argparse reports these through the main parser, whichever command they followed.
+            if parsed.command == "results" or parsed.command == "hub" and parsed.hub_command == "audit":
+                self.fixed_error = "Unrecognized arguments."
+            self.error("unrecognized arguments: " + " ".join(unrecognized))
+        return parsed
+
     def error(self, message):
+        message = self.fixed_error or message
         if "--json-errors" in sys.argv[1:]:
             self.exit(2, error_json("INVALID_ARGUMENTS") + "\n")
         super().error(message)
+
+
+def _add_window_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--worker", required=True, metavar="ID", help="Exact Worker ID, including one since removed")
+    parser.add_argument(
+        "--from", dest="start", required=True, metavar="UTC", help="First second, as YYYY-MM-DDTHH:MM:SSZ",
+    )
+    parser.add_argument("--until", required=True, metavar="UTC", help="Exclusive end, no later than now")
+    parser.add_argument(
+        "--limit", type=int, default=DEFAULT_PAGE_LIMIT, metavar="N", help="Rows per page, 1 to 100 (default 50)",
+    )
+    parser.add_argument("--cursor", metavar="TOKEN", help="next_cursor from the previous page of the same window")
 
 
 def main():
@@ -213,7 +239,7 @@ def main():
         help="Apply normal completion retention expiry to the staged copy only",
     )
     hub_migrate = hub_commands.add_parser(
-        "migrate-standalone", help="Stage stopped standalone v2 work into a clone of an authenticated Hub",
+        "migrate-standalone", help="Stage stopped standalone work into a clone of an authenticated Hub",
     )
     hub_migrate.add_argument("--source-config", type=Path, required=True, metavar="OLD")
     hub_migrate.add_argument("--owners", required=True, metavar="MAP", help="JSON file mapping every legacy batch to an active node ID")
@@ -251,6 +277,11 @@ def main():
         "resume", help="Allow a suspended Worker again after its credentials are secured",
     )
     workers_resume.add_argument("worker_id", metavar="WORKER_ID")
+    hub_audit = hub_commands.add_parser(
+        "audit", help="Read one Worker's recorded grants, subscriptions and suspensions in a closed window",
+    )
+    hub_audit.fixed_error = "Invalid arguments."
+    _add_window_arguments(hub_audit)
     hub_health = hub_commands.add_parser(
         "credential-health", help="Check node expiry and public certificates locally as the Hub operator",
     )
@@ -311,6 +342,22 @@ def main():
     status = commands.add_parser("status", help=status_help, description=status_help)
     status.add_argument("batch_id")
     status.add_argument("--wait", type=int, default=0, metavar="SECONDS", help="Wait up to this long for task results")
+    results = commands.add_parser("results", help="Find or set aside results that a suspect Worker submitted")
+    results_commands = results.add_subparsers(dest="results_command", required=True)
+    results_find = results_commands.add_parser(
+        "find", help="List your retained results that one Worker submitted in a closed UTC window",
+    )
+    _add_window_arguments(results_find)
+    results_flag = results_commands.add_parser("flag", help="Set one result aside without changing it")
+    results_clear = results_commands.add_parser("clear", help="Remove the mark; this verifies nothing")
+    for review in (results_flag, results_clear):
+        review.add_argument("task_id")
+        review.add_argument(
+            "--expected-generation", type=int, required=True, metavar="N", help="review.generation as last read",
+        )
+        review.add_argument("--expected-epoch", required=True, metavar="EPOCH", help="review.epoch as last read")
+    for private in (results, results_find, results_flag, results_clear):
+        private.fixed_error = "Invalid arguments."
     prepare = commands.add_parser("prepare", help="Prepare one or more local review tasks from selected committed Git files")
     prepare.add_argument("--output-workspace", action="store_true", help="Save private POSIX task files and print their paths as JSON")
     prepare.add_argument("--indexed", action="store_true", help="Force indexed artifact reads even when artifacts fit 512 KiB; larger prepared snapshots index automatically within the 2 MiB serialized task limit")
@@ -347,7 +394,7 @@ def main():
     args = parser.parse_args()
     try:
         if args.command in (
-            "doctor", "models", "prepare", "dispatch", "status", "manifest", "submit", "hub", "remote",
+            "doctor", "models", "prepare", "dispatch", "status", "results", "manifest", "submit", "hub", "remote",
         ) and hasattr(sys.stdout, "reconfigure"):
             sys.stdout.reconfigure(encoding="utf-8")
         if args.command == "hub":
@@ -405,6 +452,12 @@ def main():
                     report = workers.suspend(args.worker_id)
                 else:
                     report = workers.resume(args.worker_id)
+                print(json.dumps(report, ensure_ascii=False, indent=2))
+                return
+            if args.hub_command == "audit":
+                report = HubWorkers(config).audit(
+                    args.worker, args.start, args.until, limit=args.limit, cursor=args.cursor,
+                )
                 print(json.dumps(report, ensure_ascii=False, indent=2))
                 return
             nodes = runtime.open_hub_nodes(config)
@@ -618,6 +671,17 @@ def main():
                 asyncio.run(dispatcher.send_admitted(dispatch_batch, selected_worker, channel=args.channel)),
                 ensure_ascii=False, indent=2,
             ))
+        elif args.command == "results":
+            if args.results_command == "find":
+                report = dispatcher.find_results(
+                    args.worker, args.start, args.until, limit=args.limit, cursor=args.cursor,
+                )
+            else:
+                report = dispatcher.set_result_review(
+                    args.task_id, flagged=args.results_command == "flag",
+                    expected_generation=args.expected_generation, expected_epoch=args.expected_epoch,
+                )
+            print(json.dumps(report, ensure_ascii=False, indent=2))
         else:
             status = dispatcher.batch_status(args.batch_id, wait=args.wait)
             print(json.dumps(status, ensure_ascii=False, indent=2))

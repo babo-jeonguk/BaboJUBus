@@ -32,6 +32,7 @@ from ..storage._hub_storage import FORMAT_VERSION, HubStorageError, derive_keys,
 from ._image_inspection import inspect_hub_database, inspect_standalone_database, open_sqlite_readonly
 from ._maintenance_errors import MaintenanceError, _fail
 from ._offline_migration import prepare_migration
+from ..storage._incident_audit import mark_restored_in, prune_audit_age_in
 from ..storage._storage import HUB_STORAGE_VERSION, StoreMode, _Store
 from ..storage._worker_access import set_suspended_in
 from ..core.config import Config, canonical_https_origin, identifier
@@ -48,8 +49,8 @@ _MANIFEST_KEYS = frozenset({
     "config_binding_sha256", "config_sha256", "config_backup",
     "counts", "inventory", "mac",
 })
-_MIGRATION_RECEIPT_VERSION = 1
-_RESTORE_RECEIPT_VERSION = 2
+_MIGRATION_RECEIPT_VERSION = 2
+_RESTORE_RECEIPT_VERSION = 3
 _RECEIPT_KIND_RESTORE = "babojubus-hub-restore-receipt"
 _RECEIPT_KIND_MIGRATION = "babojubus-hub-migration-receipt"
 _RESTORE_RECEIPT_KEYS = frozenset({
@@ -62,6 +63,10 @@ _NOT_STARTED_WARNING = "No Hub service or notification sender was started; recon
 _STALE_GRANTS_WARNING = (
     "Snapshot Worker grants may predate suspension or recovery. Keep routes and senders closed; reconcile "
     "current Worker identities, claims, subscriptions and later suspensions before activation."
+)
+_STALE_REVIEW_WARNING = (
+    "Set-aside markers and access history end at the snapshot. A missing marker does not clear an answer; "
+    "reconcile later markers with their owning nodes and discard earlier review requests."
 )
 _MIGRATION_RECEIPT_KEYS = frozenset({
     "version", "kind", "hub_id", "origin", "input_binding_sha256",
@@ -629,6 +634,15 @@ def _finalize_single_file(database: Path) -> None:
     publication.sync_path(database)
 
 
+def _prune_aged_events(view: _Store, clock: Any) -> None:
+    """Drop every event past the age limit from a private copy before it is published."""
+    now = int(clock())
+    removed = True
+    while removed:
+        with view.transaction() as db:
+            removed = prune_audit_age_in(db, now)
+
+
 def _validate_hub_snapshot_image(
     database: Path, *, config: Config, key_path: Path, expected_store_id: str | None,
     clock: Any,
@@ -928,6 +942,16 @@ def backup(
                 temp_db, config=config, key_path=key_path,
                 expected_store_id=None, clock=clock,
             )
+            if inventory["counts"]["incident_age_due"]:
+                _prune_aged_events(_Store.for_existing_image(
+                    temp_db, mode=StoreMode.HUB, key_source=key_path, store_id=inventory["hub_id"],
+                    completed_retention=config.completed_retention, clock=clock,
+                ), clock)
+                _finalize_single_file(temp_db)
+                inventory = _validate_hub_snapshot_image(
+                    temp_db, config=config, key_path=key_path,
+                    expected_store_id=inventory["hub_id"], clock=clock,
+                )
             captured_at = int(clock())
             image_sha = _sha256_file(temp_db)
             image_bytes = temp_db.stat().st_size
@@ -1120,34 +1144,34 @@ def stage_restore(
         )
 
     def build(temp_db: Path) -> tuple[dict[str, Any], dict[str, Any]]:
-        inventory = validate_verified_copy(temp_db)
-        if revoke_list or suspend_list or apply_retention:
-            view = _Store.for_existing_image(
-                temp_db, mode=StoreMode.HUB, key_source=key_path, store_id=manifest["hub_id"],
-                completed_retention=config.completed_retention, clock=clock,
-            )
-            if revoke_list:
-                from ..hub._hub_nodes import HubNodes
-                nodes = HubNodes(view, origin=config.hub.origin, clock=clock)
-                for node_id in revoke_list:
-                    nodes.revoke(node_id)
-            if suspend_list:
-                with view.transaction() as db:
-                    for worker in suspend_list:
-                        set_suspended_in(db, worker, True, int(clock()))
-            if apply_retention and config.completed_retention is not None:
-                now = int(clock())
-                while True:
-                    removed = view.prune_completed(now, limit=1000)
-                    if removed <= 0:
-                        break
-            _finalize_single_file(temp_db)
-            restored_inventory = _validate_hub_snapshot_image(
-                temp_db, config=config, key_path=key_path,
-                expected_store_id=manifest["hub_id"], clock=clock,
-            )
-        else:
-            restored_inventory = inventory
+        validate_verified_copy(temp_db)
+        view = _Store.for_existing_image(
+            temp_db, mode=StoreMode.HUB, key_source=key_path, store_id=manifest["hub_id"],
+            completed_retention=config.completed_retention, clock=clock,
+        )
+        with view.transaction() as db:
+            mark_restored_in(db)
+        _prune_aged_events(view, clock)
+        if revoke_list:
+            from ..hub._hub_nodes import HubNodes
+            nodes = HubNodes(view, origin=config.hub.origin, clock=clock)
+            for node_id in revoke_list:
+                nodes.revoke(node_id)
+        if suspend_list:
+            with view.transaction() as db:
+                for worker in suspend_list:
+                    set_suspended_in(db, worker, True, int(clock()))
+        if apply_retention and config.completed_retention is not None:
+            now = int(clock())
+            while True:
+                removed = view.prune_completed(now, limit=1000)
+                if removed <= 0:
+                    break
+        _finalize_single_file(temp_db)
+        restored_inventory = _validate_hub_snapshot_image(
+            temp_db, config=config, key_path=key_path,
+            expected_store_id=manifest["hub_id"], clock=clock,
+        )
         input_binding = restore_binding()
         published_at = int(clock())
         receipt = {
@@ -1210,7 +1234,7 @@ def _restore_report(
         "requested_suspend_workers": suspend_workers,
         "published_at": None if receipt is None else receipt.get("published_at"),
         "senders_enabled": False,
-        "warning": f"{_NOT_STARTED_WARNING} {_STALE_GRANTS_WARNING}",
+        "warning": f"{_NOT_STARTED_WARNING} {_STALE_GRANTS_WARNING} {_STALE_REVIEW_WARNING}",
     }
 
 
@@ -1267,7 +1291,7 @@ def stage_migration(
     completed_at: str | os.PathLike[str] | None = None, stopped: bool = False,
     clock: Any = time.time,
 ) -> dict[str, Any]:
-    """Stage a standalone v2 queue into a clone of a stopped Hub without touching originals."""
+    """Stage a standalone queue into a clone of a stopped Hub without touching originals."""
     if not stopped:
         raise _fail(
             "MAINTENANCE_STOPPED_REQUIRED",
@@ -1461,7 +1485,7 @@ def _migration_report(
         "nodes": inventory.get("nodes", []),
         "published_at": receipt.get("published_at"),
         "senders_enabled": False,
-        "warning": _NOT_STARTED_WARNING,
+        "warning": f"{_NOT_STARTED_WARNING} {_STALE_REVIEW_WARNING}",
     }
     if source_inventory is not None:
         report["source_inventory"] = {

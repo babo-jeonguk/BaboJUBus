@@ -15,7 +15,17 @@ from ..core._batch_admission import AdmittedBatch, admit_submitted_tasks
 from ..core._delivery import Channel, DeliveryReceipt
 from ._destination import Destination, Remote as RemoteDestination, require_supplied_destination
 from ._dispatcher_contract import BatchSubmission, ChangeDelivery
-from ..core._hub_status import BatchStatus, validate_status
+from ..core._hub_status import BatchStatus, status_without_review, validate_status
+from ..core._incident_review import (
+    DEFAULT_PAGE_LIMIT,
+    ResultPage,
+    ReviewReceipt,
+    parse_window,
+    validate_page_args,
+    validate_result_page,
+    validate_review_receipt,
+    validate_review_request,
+)
 from ..core._task_outcome import Instruction, TERMINAL_STATES
 from ..core._wire_rules import valid_text
 from ..core.config import Config, identifier
@@ -140,7 +150,11 @@ class RemoteDispatcher:
         while True:
             document = self._work_call("status", {"batch_id": batch_id})
             try:
-                status = validate_status(document, batch_id)
+                # Exactly one of the two documented shapes. An older Hub knows nothing about marks.
+                if "review_support" in document:
+                    status = validate_status(document, batch_id, representation="modern")
+                else:
+                    status = status_without_review(validate_status(document, batch_id, representation="legacy"))
             except (ValueError, TypeError):
                 raise PublicBridgeError("REMOTE_HUB_ERROR", "Hub returned an invalid status response.") from None
             if wait == 0 or all(task["state"] in TERMINAL_STATES for task in status["tasks"]):
@@ -149,3 +163,33 @@ class RemoteDispatcher:
             if remaining <= 0:
                 return status
             time.sleep(min(2, remaining))
+
+    def find_results(
+        self, worker: str, start: str, until: str, *, limit: int = DEFAULT_PAGE_LIMIT, cursor: str | None = None,
+    ) -> ResultPage:
+        self._bounded_identifier(worker, "worker")
+        parse_window(start, until)
+        validate_page_args(limit, cursor)
+        document = self._work_call("find_results", {
+            "worker": worker, "from_utc": start, "until_utc": until, "limit": limit, "cursor": cursor,
+        })
+        try:
+            return validate_result_page(document, worker, start, until, limit, cursor)
+        except (ValueError, TypeError):
+            raise PublicBridgeError("REMOTE_HUB_ERROR", "Hub returned an invalid result page.") from None
+
+    def set_result_review(
+        self, task_id: str, *, flagged: bool, expected_generation: int, expected_epoch: str,
+    ) -> ReviewReceipt:
+        validate_review_request(
+            task_id, flagged=flagged, expected_generation=expected_generation, expected_epoch=expected_epoch,
+        )
+        body = {
+            "task_id": task_id, "flagged": flagged,
+            "expected_generation": expected_generation, "expected_epoch": expected_epoch,
+        }
+        document = self._work_call("set_result_review", body)
+        try:
+            return validate_review_receipt(document, task_id, flagged, expected_generation, expected_epoch)
+        except (ValueError, TypeError):
+            raise unknown_work_outcome("set_result_review", body) from None

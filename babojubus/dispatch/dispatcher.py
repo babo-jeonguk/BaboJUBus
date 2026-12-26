@@ -11,6 +11,7 @@ from ._destination import Destination, Standalone, require_supplied_destination
 from ._dispatch_target import standalone_destination
 from ._dispatcher_contract import BatchSubmission, ChangeDelivery
 from ..core._hub_status import BatchStatus
+from ..core._incident_review import DEFAULT_PAGE_LIMIT, ResultPage, ReviewReceipt
 from ..core._task_outcome import Instruction, TERMINAL_STATES
 from ..core.config import Config
 from ..notify.doorbell import Doorbell
@@ -94,3 +95,15 @@ class Dispatcher:
             if remaining <= 0:
                 return status
             time.sleep(min(2, remaining))
+
+    def find_results(
+        self, worker: str, start: str, until: str, *, limit: int = DEFAULT_PAGE_LIMIT, cursor: str | None = None,
+    ) -> ResultPage:
+        return self.queue.find_results(worker, start, until, limit=limit, cursor=cursor)
+
+    def set_result_review(
+        self, task_id: str, *, flagged: bool, expected_generation: int, expected_epoch: str,
+    ) -> ReviewReceipt:
+        return self.queue.set_result_review(
+            task_id, flagged=flagged, expected_generation=expected_generation, expected_epoch=expected_epoch,
+        )

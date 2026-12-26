@@ -23,6 +23,7 @@ from babojubus.dispatch._dispatch_target import standalone_destination
 from babojubus.core._batch_admission import AdmittedBatch, admit_batch
 from babojubus.hub._hub_operator import write_protected_output
 from babojubus.core._hub_status import BatchStatus
+from babojubus.core._incident_review import ResultPage, ReviewReceipt
 from babojubus.core._task_outcome import Instruction
 from babojubus.core.task_snapshot import Task
 
@@ -131,7 +132,17 @@ class RecordingBackend:
         self.record("batch_status", batch_id=batch_id, wait=wait)
         if batch_id == "reject":
             raise BridgeRejection("Backend rejected status.")
-        return {"batch_id": batch_id, "tasks": [], "notifications": []}
+        return {"batch_id": batch_id, "tasks": [], "notifications": [], "review_support": "available"}
+
+    def find_results(
+        self, worker: str, start: str, until: str, *, limit: int = 50, cursor: str | None = None,
+    ) -> ResultPage:
+        raise AssertionError("not used")
+
+    def set_result_review(
+        self, task_id: str, *, flagged: bool, expected_generation: int, expected_epoch: str,
+    ) -> ReviewReceipt:
+        raise AssertionError("not used")
 
 
 def serve_stdio(log_path, config_path):
@@ -193,7 +204,9 @@ class RuntimeSelectionTests(RuntimeFixture, unittest.TestCase):
 
             code, out, err = self.run_cli("status", "batch-1", "--wait", "7")
             self.assertEqual((code, err), (0, ""))
-            self.assertEqual(json.loads(out), {"batch_id": "batch-1", "tasks": [], "notifications": []})
+            self.assertEqual(json.loads(out), {
+                "batch_id": "batch-1", "tasks": [], "notifications": [], "review_support": "available",
+            })
             self.assertEqual(backend.calls[-1], {"op": "batch_status", "batch_id": "batch-1", "wait": 7})
 
             code, out, err = self.run_cli("status", "reject")
@@ -360,7 +373,7 @@ class McpRuntimeTests(RuntimeFixture, unittest.IsolatedAsyncioTestCase):
             status = await client.call_tool("bridge_batch_status", {"batch_id": "stdio-batch"})
             self.assertFalse(status.is_error)
             self.assertEqual(status.structured_content, {
-                "batch_id": "stdio-batch", "tasks": [], "notifications": [],
+                "batch_id": "stdio-batch", "tasks": [], "notifications": [], "review_support": "available",
             })
             rejected = await client.call_tool("bridge_batch_send", {
                 "batch_id": "reject", "worker": "dot", "tasks": [task_payload],

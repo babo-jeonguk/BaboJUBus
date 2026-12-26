@@ -2,24 +2,30 @@ import asyncio
 import hashlib
 import json
 import re
+import shutil
 import sqlite3
 import tempfile
 import threading
 import unittest
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext, suppress
+from functools import partial
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 from pydantic import ValidationError
 
 from babojubus.core._encoding import encoded
-from babojubus.storage._storage import _Store
+from babojubus.core._hub_status import legacy_status
+from babojubus.core._incident_review import format_utc
+from babojubus.storage import _storage
+from babojubus.storage._storage import REVIEW_SCHEMA_STATEMENTS, STORAGE_APPLICATION_ID, _Store
 from babojubus.core.errors import BridgeRejection
 from babojubus.prepare.prepare_inputs import TaskSpec
 from babojubus.queue.queue import Queue
 from babojubus.core._batch_admission import TaskAdmissionError, admit_submitted_tasks, admit_task_documents
 from babojubus.core._task_outcome import Result
 from babojubus.core.task_snapshot import DIFF_ARTIFACT, LEGACY_TASK_ERROR, Task, build_task, parse_task_json, task_wire_payload
+from old_formats import rewrite_as
 from test_doorbell import TASK
 
 
@@ -43,10 +49,10 @@ MEDIUM_COMPLETED = COMPLETED.model_copy(update={"effort": "medium"})
 
 class ClaimsTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.database = str(root / "queue.sqlite")
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.database = str(self.root / "queue.sqlite")
         self.now = 1000
-        self.queue = Queue(_Store(self.database), 60, clock=self.clock)
+        self.queue = Queue(_Store(self.database, clock=self.clock), 60, clock=self.clock)
 
     def clock(self):
         return self.now
@@ -56,9 +62,9 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
         claim, = self.queue.claim("dot", 1, batch)
         return claim
 
-    def test_fresh_store_initializes_v2_sentinel(self):
+    def test_fresh_store_initializes_current_sentinel(self):
         with closing(sqlite3.connect(self.database)) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 3)
             tables = {
                 row[0] for row in db.execute(
                     "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
@@ -66,8 +72,126 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
             }
         self.assertEqual(tables, {
             "batches", "tasks", "changes", "notifications", "deliveries",
-            "event_subscriptions", "event_verifications",
+            "event_subscriptions", "event_verifications", "review_epoch",
         })
+
+    def rows(self, sql, *values, database=None):
+        with closing(sqlite3.connect(database or self.database)) as db:
+            return db.execute(sql, values).fetchall()
+
+    def test_submission_time_is_the_first_accepted_write(self):
+        claim = self.claim_one()
+        self.now = 1010
+        for result in (BLOCKED, BLOCKED, COMPLETED):
+            with suppress(BridgeRejection):
+                self.queue.submit("dot", claim["task_id"], claim["claim_token"], 1, result)
+            self.now += 5
+        self.assertEqual(
+            self.rows("SELECT state, terminal_at, unknown_by, review_generation FROM tasks"),
+            [("blocked", 1010, None, 0)],
+        )
+
+    def test_standalone_owner_finds_and_sets_aside_answers_across_reopen(self):
+        claims = {}
+        for at, batch in ((1100, "one"), (1101, "two")):
+            self.now = at
+            claims[batch] = self.claim_one(batch)
+            self.queue.submit("dot", claims[batch]["task_id"], claims[batch]["claim_token"], 1, BLOCKED)
+        self.now = 10**9
+        window = "dot", format_utc(1100), format_utc(1101)
+        page = self.queue.find_results(*window)
+        row, = page["results"]
+        self.assertEqual((row["batch_id"], row["task_id"], row["state"]), ("one", "one:1", "blocked"))
+        # A standalone queue never expires answers and keeps no access history.
+        self.assertEqual(page["coverage"], {"complete": True, "reasons": [], "completed_retention_seconds": None})
+        self.assertEqual(self.rows("SELECT name FROM sqlite_schema WHERE name LIKE 'hub_%'"), [])
+        epoch = row["review"]["epoch"]
+        self.queue.set_result_review("one:1", flagged=True, expected_generation=0, expected_epoch=epoch)
+        self.queue = Queue(_Store(self.database), 60, clock=self.clock)
+        self.assertEqual(
+            self.queue.find_results(*window)["results"],
+            [{**row, "review": {"flagged": True, "generation": 1, "epoch": epoch}}],
+        )
+        first = self.queue.find_results("dot", format_utc(1100), format_utc(1200), limit=1)
+        second = self.queue.find_results("dot", format_utc(1100), format_utc(1200), limit=1, cursor=first["next_cursor"])
+        self.assertEqual([item["batch_id"] for item in second["results"]], ["two"])
+        self.assertIsNone(second["next_cursor"])
+
+    def test_older_standalone_queue_upgrades_once_without_inventing_times(self):
+        claims = [self.claim_one(batch) for batch in ("done", "open")]
+        self.queue.submit("dot", claims[0]["task_id"], claims[0]["claim_token"], 1, COMPLETED)
+        expected = [legacy_status(self.queue.status(batch)) for batch in ("done", "open")]
+        fresh_schema = self.rows("SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY name")
+        for label, application_id in (("tagged", None), ("untagged", 0)):
+            with self.subTest(label=label):
+                path = self.root / f"{label}.sqlite"
+                shutil.copy2(self.database, path)
+                rewrite_as(path, "standalone", 2, application_id=application_id)
+                self.now = 5000
+                store = _Store(str(path), clock=self.clock)
+                first = path.read_bytes()
+                self.now = 6000
+                _Store(str(path), clock=self.clock)
+                self.assertEqual(path.read_bytes(), first)
+                rows = partial(self.rows, database=path)
+                self.assertEqual(
+                    rows("SELECT state, terminal_at, unknown_by, review_generation FROM tasks ORDER BY id"),
+                    [("completed", None, 5000, 0), ("claimed", None, None, 0)],
+                )
+                self.assertEqual(
+                    (rows("PRAGMA user_version"), rows("PRAGMA application_id")),
+                    ([(3,)], [(STORAGE_APPLICATION_ID,)]),
+                )
+                self.assertEqual(
+                    rows("SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY name"), fresh_schema,
+                )
+                self.assertEqual(rows("SELECT started_at, restored_from FROM review_epoch"), [(5000, None)])
+                queue = Queue(store, 60, clock=lambda: 1000)
+                self.assertEqual([legacy_status(queue.status(batch)) for batch in ("done", "open")], expected)
+
+    def test_refused_standalone_formats_are_left_unchanged(self):
+        claim = self.claim_one("done")
+        self.queue.submit("dot", claim["task_id"], claim["claim_token"], 1, COMPLETED)
+        self.claim_one()
+        broken = "CREATE INDEX IF NOT EXISTS incident_unknown ON tasks(unknown_by,worker)"
+        cases = {
+            "untagged-current": (None, "PRAGMA application_id = 0", None),
+            # An answer with neither time would silently be missing from a complete search.
+            "untimed": (None, "UPDATE tasks SET terminal_at = NULL WHERE state = 'completed'", None),
+            "extra-column": (2, "ALTER TABLE tasks ADD COLUMN terminal_at INTEGER", None),
+            # The new columns exist by the time this statement leaves the wrong index behind.
+            "halfway": (2, None, (*REVIEW_SCHEMA_STATEMENTS[:1], broken, *REVIEW_SCHEMA_STATEMENTS[2:])),
+            "failed-statement": (2, None, (*REVIEW_SCHEMA_STATEMENTS, "CREATE TABLE")),
+        }
+        for label, (version, damage, statements) in cases.items():
+            with self.subTest(label=label):
+                path = self.root / f"{label}.sqlite"
+                shutil.copy2(self.database, path)
+                if version is not None:
+                    rewrite_as(path, "standalone", version)
+                if damage is not None:
+                    with closing(sqlite3.connect(path)) as db, db:
+                        db.execute(damage)
+                before = path.read_bytes()
+                replaced = patch("babojubus.storage._storage.REVIEW_SCHEMA_STATEMENTS", statements)
+                with replaced if statements else nullcontext(), self.assertRaises((ValueError, sqlite3.Error)):
+                    _Store(str(path), clock=self.clock)
+                self.assertEqual(path.read_bytes(), before)
+                if statements:
+                    _Store(str(path), clock=self.clock)
+
+    def test_new_database_is_checked_before_it_is_published(self):
+        broken = "CREATE INDEX IF NOT EXISTS incident_unknown ON tasks(unknown_by,worker)"
+        hub = {"mode": "hub", "key_source": bytes(32)}
+        for name, options in (("REVIEW_SCHEMA_STATEMENTS", {}), ("HUB_REVIEW_SCHEMA_STATEMENTS", hub)):
+            with self.subTest(name=name):
+                path = self.root / f"{name}.sqlite"
+                statements = getattr(_storage, name)
+                statements = (*statements[:1], broken, *statements[2:])
+                with patch.object(_storage, name, statements), self.assertRaises(ValueError):
+                    _Store(str(path), clock=self.clock, **options)
+                self.assertEqual(self.rows("SELECT name FROM sqlite_schema", database=path), [])
+                _Store(str(path), clock=self.clock, **options)
 
     def test_queue_boundary_retains_batch_identity_and_count_checks(self):
         for batch, tasks, message in (
@@ -109,6 +233,7 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.queue.status("batch")["tasks"][0], {
             "task_id": task, "worker": "dot", "state": "queued", "revision": 1,
             "claimed_at": 1000, "lease_until": None, "progress": None, "result": None,
+            "review": None,
         })
 
     def test_legacy_stored_payload_is_rejected_strictly_without_mutation(self):
@@ -696,6 +821,7 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
                     "task_id": task, "worker": "dot", "state": result.outcome, "revision": 2,
                     "claimed_at": claim["lease_until"] - 60, "lease_until": None,
                     "progress": "Checking", "result": result.model_dump(),
+                    "review": {"flagged": False, "generation": 0, "epoch": status["review"]["epoch"]},
                 })
                 self.assertEqual(self.queue.claim("dot", 1, batch), [])
 
@@ -720,7 +846,10 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
             '"outcome":"blocked","run_reference":null}'
         )
         with closing(sqlite3.connect(self.database)) as db, db:
-            db.execute("UPDATE tasks SET state = 'blocked', result = ?, lease_until = NULL WHERE id = ?", (historical, task))
+            db.execute(
+                "UPDATE tasks SET state = 'blocked', result = ?, lease_until = NULL, unknown_by = 1000 WHERE id = ?",
+                (historical, task),
+            )
         self.now = claim["lease_until"] + 1
         reopened = Queue(self.database, 60, clock=self.clock)
         status, = reopened.status("batch")["tasks"]
@@ -763,6 +892,7 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.queue.status("another")["tasks"], [{
             "task_id": other["task_id"], "worker": "other", "state": "queued", "revision": 1,
             "claimed_at": other["lease_until"] - 60, "lease_until": None, "progress": None, "result": None,
+            "review": None,
         }])
 
     async def test_concurrent_queues_share_cross_batch_cap(self):
@@ -801,6 +931,7 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(after["tasks"], [{
             "task_id": task_id, "worker": "other", "state": "queued", "revision": 2,
             "claimed_at": None, "lease_until": None, "progress": None, "result": None,
+            "review": None,
         }])
         self.assertEqual(self.queue.change(task_id, "move", "reassign", "other"), ids)
         self.assertEqual(self.queue.status("batch"), after)
