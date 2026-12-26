@@ -15,7 +15,7 @@ from ..core._batch_admission import AdmittedBatch, admit_submitted_tasks
 from ..core._delivery import Channel, DeliveryReceipt
 from ._destination import Destination, Remote as RemoteDestination, require_supplied_destination
 from ._dispatcher_contract import BatchSubmission, ChangeDelivery
-from ..core._hub_status import BatchStatus, status_without_review, validate_status
+from ..core._hub_status import BatchStatus, decode_status_reply
 from ..core._incident_review import (
     DEFAULT_PAGE_LIMIT,
     ResultPage,
@@ -150,11 +150,7 @@ class RemoteDispatcher:
         while True:
             document = self._work_call("status", {"batch_id": batch_id})
             try:
-                # Exactly one of the two documented shapes. An older Hub knows nothing about marks.
-                if "review_support" in document:
-                    status = validate_status(document, batch_id, representation="modern")
-                else:
-                    status = status_without_review(validate_status(document, batch_id, representation="legacy"))
+                status = decode_status_reply(document, batch_id)
             except (ValueError, TypeError):
                 raise PublicBridgeError("REMOTE_HUB_ERROR", "Hub returned an invalid status response.") from None
             if wait == 0 or all(task["state"] in TERMINAL_STATES for task in status["tasks"]):

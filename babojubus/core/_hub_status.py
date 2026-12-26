@@ -7,13 +7,19 @@ from pydantic import TypeAdapter
 from ._batch_admission import MAX_BATCH_TASKS
 from ._delivery import NotificationStatus
 from ._encoding import bounded_utf8
-from ._incident_review import Review, validate_review
+from ._incident_review import REVIEW_CLIENT_REQUIRED, Review, incident_error, validate_review
 from ._task_outcome import Instruction, RESULT_STATES, Result, TASK_STATES, TaskState
 from ._wire_rules import (
     DELIVERY_STATES,
     NOTIFICATION_STATES,
     valid_notice_detail,
     valid_text,
+)
+from ._work_protocol import (
+    REVIEW_HEADER,
+    REVIEW_VERSION,
+    StatusRepresentation,
+    document_status_representation,
 )
 
 
@@ -39,10 +45,6 @@ class BatchStatus(TypedDict):
     tasks: list[TaskStatus]
     notifications: list[NotificationStatus]
     review_support: Literal["available", "unavailable"]
-
-
-# A legacy document is the exact v1 shape without review fields; a modern one always carries them.
-StatusRepresentation = Literal["legacy", "modern"]
 
 
 _instruction_adapter = TypeAdapter(Instruction)
@@ -206,3 +208,25 @@ def validate_status(document: Any, batch_id: str, *, representation: StatusRepre
             raise ValueError("Invalid batch status.")
         notification_ids.add(notice["id"])
     return document
+
+
+def status_reply_for_node(
+    document: Any, batch_id: str, *, representation: StatusRepresentation,
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """Validate the Hub's status, then produce its wire document and review headers without hiding a set-aside answer."""
+    modern = validate_status(document, batch_id, representation="modern")
+    if representation == "modern":
+        return modern, {REVIEW_HEADER: REVIEW_VERSION}
+    # An older node cannot show the mark, so it must not show the answer as if it were clear.
+    if any(task["review"] is not None and task["review"]["flagged"] for task in modern["tasks"]):
+        raise incident_error(REVIEW_CLIENT_REQUIRED)
+    return legacy_status(modern), {}
+
+
+def decode_status_reply(document: dict[str, Any], batch_id: str) -> BatchStatus:
+    """Validate a decoded work reply for this batch; expose marks from a legacy Hub as unknown."""
+    representation = document_status_representation(document)
+    valid = validate_status(document, batch_id, representation=representation)
+    if representation == "legacy":
+        return status_without_review(valid)
+    return valid

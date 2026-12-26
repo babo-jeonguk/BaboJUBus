@@ -599,7 +599,9 @@ class MigrationRegressionTests(unittest.IsolatedAsyncioTestCase):
             with closing(sqlite3.connect(source_db)) as db, db:
                 if unknown_by is not None:
                     db.execute("UPDATE tasks SET terminal_at = NULL, unknown_by = ?", (unknown_by,))
-                db.execute("UPDATE tasks SET review_generation = ?", (3 if flagged else 0,))
+                db.execute(
+                    "UPDATE tasks SET review_generation = ?, progress = 'Halfway.'", (3 if flagged else 0,),
+                )
             if version == 2:
                 rewrite_as(source_db, "standalone", 2)
             owners = self.write_json(f"owners-{label}.json", {"b": node.node_id})
@@ -623,14 +625,19 @@ class MigrationRegressionTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(db.execute("SELECT COUNT(*) FROM hub_incident_events").fetchone()[0], 0)
                     self.assertEqual(db.execute("SELECT lost_through FROM hub_incident_loss").fetchone()[0], self.now)
                     return db.execute(
-                        "SELECT state, terminal_at, unknown_by, review_generation, result IS NULL FROM tasks",
+                        """SELECT state, terminal_at, expired_at, unknown_by, review_generation, result IS NULL,
+                                  progress IS NULL,
+                                  COALESCE(payload, progress, claim_token, claimed_at, lease_until) IS NULL
+                           FROM tasks""",
                     ).fetchone()
             return migrate
 
         conflict, missing = "MAINTENANCE_CONFLICT", "MAINTENANCE_MISSING_TIMESTAMP"
         observed = make("observed", flagged=True)
         disputed = make("disputed", retention=DISABLED_COMPLETED_RETENTION)
-        overdue = make("overdue", flagged=True, retention=100)
+        overdue, just_due, kept = (
+            make(f"retain-{limit}", flagged=True, retention=limit) for limit in (100, 200, 201)
+        )
         ahead = make("ahead")
         unknown = make("unknown", unknown_by=NOW - 7, flagged=True)
         lapsed = make("lapsed", unknown_by=NOW - 7, flagged=True)
@@ -639,13 +646,19 @@ class MigrationRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ahead(), "MAINTENANCE_SOURCE_INVALID")
         self.now = NOW + 200
         self.assertEqual(disputed(completed_at=NOW - 1), conflict)
-        self.assertEqual(observed(completed_at=NOW), ("completed", NOW, None, 3, 0))
-        self.assertEqual(overdue(), ("expired", NOW, None, 0, 1))
+        self.assertEqual(observed(completed_at=NOW), ("completed", NOW, None, None, 3, 0, 0, 0))
+        for expired in (overdue, just_due):
+            self.assertEqual(expired(), ("expired", NOW, self.now, None, 0, 1, 1, 1))
+        self.assertEqual(kept(), ("completed", NOW, None, None, 3, 0, 0, 0))
         self.assertEqual(unknown(), missing)
-        self.assertEqual(unknown(completed_at=NOW), ("completed", NOW, NOW - 7, 3, 0))
-        self.assertEqual(lapsed(missing_timestamp_policy="expire"), ("expired", self.now, NOW - 7, 0, 1))
-        self.assertEqual(older(completed_at=NOW), ("completed", NOW, self.now, 0, 0))
-        self.assertEqual(dropped(missing_timestamp_policy="expire"), ("expired", self.now, self.now, 0, 1))
+        self.assertEqual(unknown(completed_at=NOW), ("completed", NOW, None, NOW - 7, 3, 0, 0, 0))
+        self.assertEqual(
+            lapsed(missing_timestamp_policy="expire"), ("expired", self.now, self.now, NOW - 7, 0, 1, 1, 1),
+        )
+        self.assertEqual(older(completed_at=NOW), ("completed", NOW, None, self.now, 0, 0, 0, 0))
+        self.assertEqual(
+            dropped(missing_timestamp_policy="expire"), ("expired", self.now, self.now, self.now, 0, 1, 1, 1),
+        )
 
     def test_migration_refuses_work_for_a_suspended_worker(self):
         def suspend(database, worker):

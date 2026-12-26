@@ -1303,9 +1303,10 @@ def work_call(
                             raise RemoteOutcomeUnknown(guidance)
                         if operation == "status":
                             # A Hub that announces review must send it, and only such a Hub may.
-                            announced = response.headers.get_list(_work_protocol.REVIEW_HEADER)
-                            expected = [_work_protocol.REVIEW_VERSION] if "review_support" in document else []
-                            if announced != expected:
+                            announced = _work_protocol.announced_status_representation(
+                                response.headers.get_list(_work_protocol.REVIEW_HEADER),
+                            )
+                            if announced != _work_protocol.document_status_representation(document):
                                 raise PublicBridgeError(
                                     "REMOTE_HUB_ERROR", "Hub returned an invalid status response.",
                                 )

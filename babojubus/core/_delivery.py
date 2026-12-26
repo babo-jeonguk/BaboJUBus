@@ -1,6 +1,8 @@
 """What a notice is, how its delivery is reported, and which details are safe to show.
 
 Stored details pass an allowlist so that a transport error cannot leak its text.
+
+The three ranked attempt outcomes are listed strongest first; each reader owns its tie order.
 """
 
 import re
@@ -65,6 +67,9 @@ class Notice:
 class Outcome:
     state: Literal["accepted", "failed", "uncertain"]
     detail: str
+
+
+ATTEMPT_STATES_STRONGEST_FIRST: Final[tuple[str, str, str]] = ("accepted", "uncertain", "failed")
 
 
 @dataclass(frozen=True)

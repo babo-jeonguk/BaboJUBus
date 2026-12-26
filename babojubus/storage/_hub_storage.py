@@ -24,7 +24,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-from ..core._retention_policy import valid_completed_retention
+from ..core._retention_policy import answer_due_through, valid_completed_retention
 from ..core._node_protocol import valid_node_credential_lease
 from ..core._task_outcome import RESULT_STATES
 
@@ -629,7 +629,7 @@ def prune_completed_in(store: Any, db: Any, now: int, limit: int, priority: str 
         raise ValueError("Prune limit must be a positive integer.")
     limit = min(limit, _MAX_RETENTION_DELETE)
     now = int(now)
-    cutoff = now - retention
+    cutoff = answer_due_through(now, retention)
     candidates = db.execute(
         f"""SELECT id, batch FROM tasks
            WHERE state IN ({RESULT_STATES_SQL})
