@@ -80,12 +80,10 @@ def _parse_destination(value: Any) -> Destination:
         raise ValueError("Manifest destination must be an object.")
     kind = value.get("kind")
     if kind == "standalone":
-        if not set(value) <= {"kind", "identity"}:
+        if set(value) != {"kind", "identity"}:
             raise ValueError("Manifest standalone destination has invalid fields.")
-        identity = value.get("identity")
-        if identity is not None and (
-            not isinstance(identity, str) or not SHA256_PATTERN.fullmatch(identity)
-        ):
+        identity = value["identity"]
+        if not isinstance(identity, str) or not SHA256_PATTERN.fullmatch(identity):
             raise ValueError("Manifest standalone destination identity is invalid.")
         return Standalone(identity)
     if kind != "remote":

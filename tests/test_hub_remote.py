@@ -1555,6 +1555,7 @@ class RemoteHubIntegrationTests(unittest.IsolatedAsyncioTestCase):
         task_a, task_b, approved, stale, chosen = (
             make_task(marker).model_copy(update=profiled) for marker in ("A", "B", "approved", "stale", "chosen")
         )
+        task_b = make_task("B")
 
         async def send(client, batch, task, **worker):
             return await client.call_tool("bridge_batch_send", {
@@ -1633,8 +1634,8 @@ class RemoteHubIntegrationTests(unittest.IsolatedAsyncioTestCase):
                         for claim in claims
                     }
                     self.assertCountEqual(
-                        [(task["instruction"], *(task[key] for key in profiled)) for task in fetched.values()],
-                        [(task.instruction, *profiled.values()) for task in expected],
+                        [(task["instruction"], *(task.get(key) for key in profiled)) for task in fetched.values()],
+                        [(task.instruction, *(getattr(task, key) for key in profiled)) for task in expected],
                     )
                     received.update(fetched)
             for config, sent in ((config_a, task_a), (config_b, task_b)):
@@ -2695,7 +2696,7 @@ class RemoteWorkClientTests(unittest.TestCase):
             (409, {"error": {"code": "WORKER_REQUIRED", "message": "peer-marker"}}, "WORKER_REQUIRED"),
             (404, None, "WORKER_RESOLUTION_UNSUPPORTED"), (405, None, "WORKER_RESOLUTION_UNSUPPORTED"),
             (401, {"error": {"code": "WORKER_REQUIRED"}}, "REMOTE_AUTH_REJECTED"),
-            (409, {"error": {"code": "DESTINATION_MISMATCH"}}, "REMOTE_REJECTED"),
+            (409, {"error": {"code": "DESTINATION_MISMATCH"}}, "REMOTE_DESTINATION_MISMATCH"),
             (500, {"error": {"code": "WORKER_REQUIRED"}}, "REMOTE_UNAVAILABLE"), (503, None, "REMOTE_UNAVAILABLE"),
             (200, [], "REMOTE_UNAVAILABLE"),
             (200, {**selection, "workers": ["dot", "other"]}, "REMOTE_HUB_ERROR"),

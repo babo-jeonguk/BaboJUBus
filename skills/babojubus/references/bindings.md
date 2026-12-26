@@ -17,11 +17,11 @@ For CLI discovery, omit the config option to check the environment or platform d
 "$cli" --json-errors --config "$config" doctor --json
 ```
 
-Resolve any failed static checks before proceeding. Resolve the [Worker ID](bindings.md#worker-id) for submissions, then check the config mode.
+Resolve any failed static checks before proceeding. Check the config mode, then resolve the [Worker ID](bindings.md#worker-id) for submissions.
 
-- **Standalone** (default) — for OAuth verify that the Worker is in `oauth_workers`.
+- **Standalone** (default) — for OAuth verify that the resolved Worker is in `oauth_workers`.
 - **Remote** — match the approved origin, Hub and node to the manifest destination. For live identity checks use `remote status` and require `server_confirmed`.
-- **Hub** — select the submitting node's remote config.
+- **Hub** — switch to the submitting node's remote config and repeat the check with it.
 
 Ask if the destination remains ambiguous.
 

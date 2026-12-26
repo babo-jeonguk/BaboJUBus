@@ -262,6 +262,10 @@ class ManifestTests(unittest.TestCase):
 
         approved = self.load(self.rewrite_manifest(as_earlier_release), worker=None)
         self.assertEqual((approved.bindings.worker, approved.bindings.destination), ("personal-dot", destination))
+        for unbound in ({"kind": "standalone"}, {"kind": "standalone", "identity": None}):
+            digest = self.rewrite_manifest(lambda data: data.update(version=3, destination=unbound))
+            with self.subTest(destination=unbound), self.assertRaisesRegex(ValueError, "standalone destination"):
+                self.load(digest)
 
     def test_config_is_read_once_and_only_after_the_approval_matches(self):
         with patch.object(Config, "load_verified", wraps=Config.load_verified) as read:

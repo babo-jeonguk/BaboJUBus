@@ -1221,6 +1221,10 @@ def unknown_work_outcome(operation: str, body: dict[str, Any]) -> RemoteOutcomeU
 def _raise_work_rejection(operation: str, status: int, code: Any) -> None:
     if isinstance(code, str) and code in _CLIENT_REJECTIONS:
         raise PublicBridgeError(code, _CLIENT_REJECTIONS[code])
+    if code == "DESTINATION_MISMATCH":
+        raise PublicBridgeError(
+            "REMOTE_DESTINATION_MISMATCH", "The Hub reports that this node does not match the request destination.",
+        )
     if operation in _REVIEW_OPERATIONS and status in (404, 405):
         raise incident_error(REVIEW_UNAVAILABLE)
     if operation == "resolve_worker" and status in (404, 405):

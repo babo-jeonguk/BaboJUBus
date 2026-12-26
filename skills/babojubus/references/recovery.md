@@ -2,7 +2,7 @@
 
 | Evidence | Next action |
 | --- | --- |
-| Submission response interrupted or explicitly uncertain | Check [status](status.md) on the original queue. Never switch queues for replay. If reconciliation requires replay, retry once using the identical [submission](dispatch.md), original interface, queue, batch ID, worker, channel, ordered files and digest. Pass the approved Worker ID, which status also shows. Never resolve the Worker again for a retry. A status lookup alone cannot confirm payload agreement. |
+| Submission response interrupted or explicitly uncertain | Check [status](status.md) on the original queue. Never switch queues for replay. If reconciliation requires replay, retry once using the identical [submission](dispatch.md), original interface, queue, batch ID, worker, channel, ordered files and digest. Pass the Worker ID from the manifest. Status shows the current Worker, which differs after a reassignment. Never omit or resolve the Worker again for a retry. A status lookup alone cannot confirm payload agreement. |
 | Conflict, unknown batch, missing originals, validation or unclear error | Stop and preserve originals. Check [bindings](bindings.md) and report the error. |
 | Legacy task or manifest definitively rejected | Preserve originals. Prepare a fresh batch ID and approve the [new manifest](dispatch.md). Never edit or downgrade approved files. |
 | `UNKNOWN_WORKER` for a new submission | The approved Worker is no longer registered and nothing was queued. Ask the user whether to restore it or approve another Worker with a fresh batch ID. |

@@ -92,7 +92,7 @@ DISPATCHER_TOOLS = {
         "Register 1–6 ordered, authorized snapshot reviews and request notification. Screen before sending; "
         "read-only GitHub checks for committed_paths in the same repository and pinned commits follow task scope, and this does not restrict independent worker permissions. "
         "Retry identical worker, tasks and channel with the same batch_id; changed submissions conflict. "
-        "If delivery is unclear, check status and retry with the worker it names.",
+        "If delivery is unclear, check status, then retry with the worker you originally sent to.",
         NOTIFICATION,
         {
             "batch_id": "Fresh stable submission ID; reuse only for an identical retry.",

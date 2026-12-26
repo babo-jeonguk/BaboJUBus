@@ -147,12 +147,6 @@ CLAIMED_TASK_ID = "Exact task ID from this claim."
 CLAIM_TOKEN = "Private token returned for this task; use only with the bridge."
 
 
-# Tool clients decide on these codes, so the message starts with one.
-_CODED_TOOL_ERRORS = frozenset({
-    *INCIDENT_ERRORS, "WORKER_REQUIRED", "WORKER_RESOLUTION_UNSUPPORTED", "UNKNOWN_WORKER",
-})
-
-
 async def bridge_call(function, *args: Any, **kwargs: Any) -> Any:
     """Map expected bridge-domain rejections to MCP tool errors instead of server crashes."""
     try:
@@ -161,7 +155,8 @@ async def bridge_call(function, *args: Any, **kwargs: Any) -> Any:
             result = await result
         return result
     except BridgeRejection as error:
-        if isinstance(error, PublicBridgeError) and error.code in _CODED_TOOL_ERRORS:
+        if isinstance(error, PublicBridgeError):
+            # Tool clients decide on the code, so the message starts with it.
             raise ToolError(f"{error.code}: {error}") from error
         raise ToolError(str(error)) from error
 
@@ -802,7 +797,7 @@ def dispatcher_server(
             "Register 1–6 ordered, authorized snapshot reviews and request notification. Screen before sending; "
             "read-only GitHub checks for committed_paths in the same repository and pinned commits follow task scope, and this does not restrict independent worker permissions. "
             "Retry identical worker, tasks and channel with the same batch_id; changed submissions conflict. "
-            "If delivery is unclear, check status and retry with the worker it names."
+            "If delivery is unclear, check status, then retry with the worker you originally sent to."
         )
         if destination is not None and worker is None:
             raise ToolError(
