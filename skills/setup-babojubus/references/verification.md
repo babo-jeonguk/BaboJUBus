@@ -29,7 +29,13 @@ umask 077
   --at HEAD --include="$test_file" > "$work/task-1.json"
 ```
 
-2. After successful preparation record the batch and task digest.
+2. Set `worker` to the ID the operator names, or to the `worker` that this command returns. If it returns `WORKER_REQUIRED`, ask the operator.
+
+```sh
+"$cli" --json-errors --config "$config" workers resolve
+```
+
+After successful preparation record the batch and task digest.
 
 ```sh
 "$cli" --json-errors --config "$config" manifest --work "$work" --cli "$cli" \

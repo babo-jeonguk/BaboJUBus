@@ -33,7 +33,7 @@ For an operator-owned Hub that runs under the operator's own account only, not t
 ```
 
 - **Join**
-  - Invite once per environment. Give the developer the HTTPS origin, CA trust information, recorded Hub ID and Worker ID.
+  - Invite once per environment. Give the developer the HTTPS origin, CA trust information, recorded Hub ID and Worker ID. A node needs the Worker ID when several Workers are registered. With only one, the Hub names it.
   - Transfer the expiring single-use file privately.
   - After redemption, compare the entry in `hub nodes` with the node ID confirmed by the node.
   - On the node, use `/setup-babojubus` (install with `npx skills add babo-jeonguk/BaboJUBus --skill setup-babojubus`).

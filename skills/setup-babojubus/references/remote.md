@@ -28,7 +28,7 @@ For a private CA set `remote.ca_file` to its verified certificate path. Run the 
 
 Require exit 0 and `server_confirmed: true`. Match `origin` and `hub_id` to operator records. Confirm the assigned `node_id` with the operator before sending work. Identity confirmation proves only that the current request authenticated; it does not prove that the credential will keep working, renew or survive expiry. Check managed credential state with `remote credential-health` or `remote maintain` below.
 
-To set an optional default Worker, keep passing `--worker` until setup is complete.
+A default Worker is optional. Without one, the Hub names the Worker when exactly one is registered. Set a default if several are registered, or if the Hub is an earlier release and returns `WORKER_RESOLUTION_UNSUPPORTED`. Keep passing `--worker` until setup is complete.
 
 1. Upgrade every CLI, stdio launcher and automation that reads this config. Update the skills. Older versions reject the key even when set to `null`.
 2. Run `doctor --json` with the intended launcher and config. Require exit 0 and check for `remote_default_worker`.

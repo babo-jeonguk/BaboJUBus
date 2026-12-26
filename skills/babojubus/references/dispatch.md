@@ -7,7 +7,7 @@ Set `$worker` to the ID from [bindings](bindings.md) and confirm [review scope](
 
 ## Record the manifest
 
-Check task v2 in both modes. Expect manifest v2 for standalone or v3 for remote. For remote, match origin, Hub ID, node ID and protocol version to the intended enrollment.
+Check task v2 in both modes. Expect manifest v3 with a `destination`. For remote, match origin, Hub ID, node ID and protocol version to the intended enrollment.
 
 Use the returned work directory and repeat `--task` for every file in submission order.
 
@@ -18,6 +18,8 @@ Use the returned work directory and repeat `--task` for every file in submission
 ```
 
 Inspect the exact frozen task JSON files and manifest. Stop if the manifest Worker ID differs from `$worker`. Check destination, instructions, requested settings, pins, deleted diff lines and attachments. Screen for secrets manually. The user's delegation request authorizes the destination and scope when clear. Resolve ambiguity or suspected secrets before sharing.
+
+The manifest fixes the Worker. Later changes to the default or the registered Workers do not move it. A different Worker needs a new manifest with a fresh batch ID.
 
 Set `manifest_sha256` to the printed SHA-256 after inspection. Keep the files unchanged. For changed inputs, prepare and inspect again with a fresh ID.
 
@@ -31,7 +33,7 @@ Set `manifest_sha256` to the printed SHA-256 after inspection. Keep the files un
   --approved-sha256 "$manifest_sha256"
 ```
 
-Pass the full returned `send_args` unchanged to `bridge_batch_send`, including `destination`. Stop on a mismatch. A standalone path check cannot detect a database replaced at the same path.
+Pass the full returned `send_args` unchanged to `bridge_batch_send`, including `worker` and `destination`. Stop on a mismatch. A standalone path check cannot detect a database replaced at the same path.
 
 ### CLI dispatch
 
