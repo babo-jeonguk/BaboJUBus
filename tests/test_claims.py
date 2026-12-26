@@ -107,11 +107,17 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.rows("SELECT name FROM sqlite_schema WHERE name LIKE 'hub_%'"), [])
         epoch = row["review"]["epoch"]
         self.queue.set_result_review("one:1", flagged=True, expected_generation=0, expected_epoch=epoch)
-        self.queue = Queue(_Store(self.database), 60, clock=self.clock)
-        self.assertEqual(
-            self.queue.find_results(*window)["results"],
-            [{**row, "review": {"flagged": True, "generation": 1, "epoch": epoch}}],
-        )
+        # Retention belongs to a Hub, so a period given to a standalone store changes nothing.
+        store = _Store(self.database, completed_retention=1, clock=self.clock)
+        self.queue = Queue(store, 60, clock=self.clock)
+        self.assertEqual(self.queue.find_results(*window), {
+            **page, "results": [{**row, "review": {"flagged": True, "generation": 1, "epoch": epoch}}],
+        })
+        self.assertTrue(self.queue.set_result_review(
+            "two:1", flagged=True, expected_generation=0, expected_epoch=epoch,
+        )["review"]["flagged"])
+        self.assertEqual(store.prune_completed(), 0)
+        self.assertEqual(self.queue.status("one")["tasks"][0]["result"]["body"], BLOCKED.body)
         first = self.queue.find_results("dot", format_utc(1100), format_utc(1200), limit=1)
         second = self.queue.find_results("dot", format_utc(1100), format_utc(1200), limit=1, cursor=first["next_cursor"])
         self.assertEqual([item["batch_id"] for item in second["results"]], ["two"])

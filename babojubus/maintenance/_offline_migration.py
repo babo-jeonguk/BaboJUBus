@@ -22,6 +22,7 @@ from pydantic import TypeAdapter
 from ..core._batch_admission import MAX_BATCH_TASKS
 from ..core._delivery import CHANNELS, NOTICE_KINDS, TRANSPORTS, is_stored_detail
 from ..core._encoding import encoded
+from ..core._retention_policy import answer_due_through
 from ._image_inspection import open_sqlite_readonly
 from ._maintenance_errors import MaintenanceError, _fail
 from ..storage._incident_audit import record_history_loss_in
@@ -754,35 +755,25 @@ class _PlanBuilder:
                     "Terminal standalone tasks have no completion timestamp; supply completion timestamps "
                     "or choose the explicit expire policy.",
                 )
-            task_plan.update({
-                "state": "expired",
-                "payload": None,
-                "progress": None,
-                "result": None,
-                "claim_verifier": None,
-                "claimed_at": None,
-                "lease_until": None,
-                "terminal_at": self.now,
-                "expired_at": self.now,
-                "review_generation": 0,
-            })
-            return
-        retention = self.config.completed_retention
-        if retention is not None and provided <= self.now - retention:
-            task_plan.update({
-                "state": "expired",
-                "payload": None,
-                "progress": None,
-                "result": None,
-                "claim_verifier": None,
-                "claimed_at": None,
-                "lease_until": None,
-                "terminal_at": provided,
-                "expired_at": self.now,
-                "review_generation": 0,
-            })
-            return
-        task_plan["terminal_at"] = provided
+            terminal_at = self.now
+        else:
+            cutoff = answer_due_through(self.now, self.config.completed_retention)
+            if cutoff is None or provided > cutoff:
+                task_plan["terminal_at"] = provided
+                return
+            terminal_at = provided
+        task_plan.update({
+            "state": "expired",
+            "payload": None,
+            "progress": None,
+            "result": None,
+            "claim_verifier": None,
+            "claimed_at": None,
+            "lease_until": None,
+            "terminal_at": terminal_at,
+            "expired_at": self.now,
+            "review_generation": 0,
+        })
 
 
 @dataclass(frozen=True, slots=True)

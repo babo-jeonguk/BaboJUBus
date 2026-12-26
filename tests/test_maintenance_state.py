@@ -131,6 +131,32 @@ class MaintenanceStateTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((receipt["id"], receipt["state"]), (notices[batch], expected))
         self.assertEqual(self.callback.delivered, [])
 
+    def test_inventory_reports_due_answers_without_pruning(self):
+        database = self.root / "due.sqlite3"
+        store = self.open_hub_store(database)
+        queue = HubQueue(store, 1800, "node-a", clock=self.clock)
+        worker = Queue(store, 1800, clock=self.clock)
+        answered = []
+        for batch in ("first", "second"):
+            queue.enqueue(batch, "dot", [task(batch)], "none")
+            claim, = worker.claim("dot", 1)
+            worker.submit("dot", claim["task_id"], claim["claim_token"], claim["revision"], completed(batch))
+            answered.append(claim["task_id"])
+            self.now += 1
+        self.now = NOW + 100
+        for retention, due in ((100, answered[:1]), (DISABLED_COMPLETED_RETENTION, [])):
+            with self.subTest(retention=retention):
+                inventory = inspect_hub_database(
+                    str(database), key_source=self.key, completed_retention=retention, clock=self.clock,
+                )
+                self.assertEqual(
+                    (inventory["retention_due_tasks"], inventory["retention_due_task_ids"]), (len(due), due),
+                )
+        with closing(sqlite3.connect(str(database))) as db:
+            self.assertEqual(
+                db.execute("SELECT state, result IS NULL FROM tasks").fetchall(), [("completed", 0)] * 2,
+            )
+
     async def test_migration_preserves_uncertain_history_for_expired_work(self):
         hub_cfg, hub_db = hub_config(
             self.root, "state-target", "hub.key",

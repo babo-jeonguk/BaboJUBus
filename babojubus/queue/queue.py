@@ -40,7 +40,7 @@ from ..core._incident_review import (
     validate_page_args,
     validate_review_request,
 )
-from ..core._retention_policy import DEFAULT_COMPLETED_RETENTION
+from ..core._retention_policy import DEFAULT_COMPLETED_RETENTION, answer_due_through
 from ..storage._hub_storage import RESULT_STATES_SQL
 from ..storage._incident_audit import AuditInput, append_events_in, review_epoch_in
 from ..storage._storage import _Store
@@ -431,9 +431,9 @@ class _DispatcherCore:
         return "tasks t", "t.batch"
 
     def _retention_cutoff(self, now: int) -> int:
-        """Return the last second whose answers are already due, or -1 when answers never expire."""
-        retention = self._store.completed_retention
-        return -1 if retention is None else now - retention
+        """Use -1 as the review comparison floor when answers do not expire by age."""
+        cutoff = answer_due_through(now, self._store.completed_retention)
+        return -1 if cutoff is None else cutoff
 
     def find_results(
         self, worker: str, start: str, until: str, *, limit: int = DEFAULT_PAGE_LIMIT, cursor: str | None = None,
