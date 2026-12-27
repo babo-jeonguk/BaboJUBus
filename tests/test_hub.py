@@ -33,10 +33,10 @@ from babojubus.core.errors import BridgeRejection, PublicBridgeError
 from babojubus.hub._hub_nodes import HubNodes
 from babojubus.hub.mcp_events import EventSubscriptions
 from babojubus.queue.queue import HubQueue, Queue
-from babojubus.core import _work_protocol
 from babojubus.core._batch_admission import admit_batch
 from babojubus.core._task_outcome import Result
 from babojubus.core.task_snapshot import Task
+from babojubus.core._work_protocol import call_work
 from babojubus.hub.server import worker_server
 from old_formats import rewrite_as
 from test_bridge import OTHER, TOKEN, sdk_http_client
@@ -1403,13 +1403,13 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
             },
         )
         self.assertEqual([call[3]["data"]["kind"] for call in self.callback.calls], ["new_assignment", "revoked"])
-        # The Dispatcher adds the Worker to its receipt. Released clients validate the rest with this decoder.
+        # The Dispatcher adds the Worker to its receipt. Released clients accept the rest only in this shape.
         self.assertEqual(replies["imported"]["worker"], "dot")
         kinds = {"imported": "submit", "edit": "instruction", "leave": "reassign", "arrive": "reassign"}
         for name, reply in replies.items():
             wire = {key: value for key, value in reply.items() if (name, key) != ("imported", "worker")}
             self.assertEqual(
-                _work_protocol.decode_mutation_reply(kinds.get(name, "ring"), wire, batch_id=name), wire,
+                call_work(lambda _operation, _body: wire, kinds.get(name, "ring"), {"batch_id": name}), wire,
             )
 
         status = self.a_queue.status("active")["tasks"][0]

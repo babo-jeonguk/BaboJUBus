@@ -18,13 +18,23 @@ from ._hub_status import (
     REVIEW_HEADER,
     REVIEW_VERSION,
     announced_status_representation,
+    decode_status_reply,
     document_status_representation,
 )
-from ._incident_review import INCIDENT_ERRORS, REVIEW_UNAVAILABLE, incident_error
+from ._incident_review import (
+    INCIDENT_ERRORS,
+    REVIEW_UNAVAILABLE,
+    incident_error,
+    validate_result_page,
+    validate_review_receipt,
+)
 from ._profile_contract import MAX_PROFILES_BYTES
 from ._wire_rules import IDENTIFIER, NOTIFICATION_STATES, valid_display_name, valid_notice_detail, valid_text
 from .errors import PublicBridgeError, RemoteOutcomeUnknown
 
+
+# Sends one operation with its body and returns the decoded, still unchecked reply document.
+RawWorkCall = Callable[[str, dict[str, Any]], dict[str, Any]]
 
 WORK_PATHS: Final[dict[str, str]] = {
     "profiles": "/hub/v1/work/profiles",
@@ -66,10 +76,16 @@ class WorkerDirectoryReply(TypedDict):
 
 
 _RECEIPT_KEYS = frozenset({"id", "state", "detail"})
-_MUTATION_OPERATIONS = frozenset({"submit", "ring", "instruction", "reassign"})
 # These lookups change nothing, so a lost answer never leaves an uncertain write.
 # Status is not listed although it changes nothing: its lost answer is reported as unknown.
 _LOOKUP_OPERATIONS = frozenset({"profiles", "resolve_worker", "list_workers", "find_results"})
+# A malformed answer to these is reported as a Hub error. To any other operation it counts as a missing answer.
+_MALFORMED_REPLIES = {
+    "resolve_worker": "Hub returned an invalid Worker selection.",
+    "list_workers": "Hub returned an invalid Worker directory.",
+    "status": "Hub returned an invalid status response.",
+    "find_results": "Hub returned an invalid result page.",
+}
 # The Hub's refusals that a Dispatcher repeats, each with its own fixed text and never the received one.
 _CLIENT_REJECTIONS = {
     "BATCH_CONFLICT": "This batch ID was already used for a different submission.",
@@ -234,7 +250,7 @@ def read_http_document(
     if operation == "status" and (
         announced_status_representation(header_values(REVIEW_HEADER)) != document_status_representation(document)
     ):
-        raise PublicBridgeError("REMOTE_HUB_ERROR", "Hub returned an invalid status response.")
+        raise PublicBridgeError("REMOTE_HUB_ERROR", _MALFORMED_REPLIES[operation])
     return document
 
 
@@ -242,7 +258,7 @@ def sole_worker_reply(worker: str) -> dict[str, str]:
     return {"worker": worker, "reason": "sole_registered"}
 
 
-def decode_sole_worker_reply(document: dict[str, Any]) -> str:
+def _decode_sole_worker(document: dict[str, Any]) -> str:
     """Return the only registered Worker ID. The Hub can give no other reason for its choice."""
     worker = document.get("worker")
     if not isinstance(worker, str) or not IDENTIFIER.fullmatch(worker) or document != sole_worker_reply(worker):
@@ -250,7 +266,7 @@ def decode_sole_worker_reply(document: dict[str, Any]) -> str:
     return worker
 
 
-def decode_worker_directory_reply(document: Any) -> WorkerDirectoryReply:
+def _decode_worker_directory(document: Any) -> WorkerDirectoryReply:
     """Copy a complete directory. One unexpected field, value or repeated ID rejects all of it."""
     rows = document.get("workers") if isinstance(document, dict) and set(document) == {"workers"} else None
     if not isinstance(rows, list) or not rows:
@@ -269,28 +285,30 @@ def decode_worker_directory_reply(document: Any) -> WorkerDirectoryReply:
     return {"workers": workers}
 
 
-def valid_receipt(value: Any) -> bool:
-    if not isinstance(value, dict) or set(value) != _RECEIPT_KEYS:
-        return False
-    return (
-        valid_text(value.get("id"))
-        and value.get("state") in NOTIFICATION_STATES
-        and valid_notice_detail(value["detail"])
-    )
-
-
-def _receipt_copy(value: Any) -> dict[str, Any]:
-    if not valid_receipt(value):
-        raise ValueError("Invalid delivery receipt.")
-    return {"id": value["id"], "state": value["state"], "detail": value["detail"]}
-
-
 def submission_reply(batch_id: str, notification: dict[str, Any]) -> dict[str, Any]:
     return {"batch_id": batch_id, "notification": notification}
 
 
 def change_reply(notifications: list[dict[str, Any]]) -> dict[str, Any]:
     return {"notifications": list(notifications)}
+
+
+def _receipt_copy(value: Any) -> dict[str, Any]:
+    if (
+        not isinstance(value, dict) or set(value) != _RECEIPT_KEYS or not valid_text(value["id"])
+        or value["state"] not in NOTIFICATION_STATES or not valid_notice_detail(value["detail"])
+    ):
+        raise ValueError("Invalid delivery receipt.")
+    return {"id": value["id"], "state": value["state"], "detail": value["detail"]}
+
+
+def _decode_submission(document: Any, batch_id: str) -> dict[str, Any]:
+    if (
+        not isinstance(document, dict) or set(document) != {"batch_id", "notification"}
+        or document["batch_id"] != batch_id
+    ):
+        raise ValueError("Invalid submission response.")
+    return submission_reply(batch_id, _receipt_copy(document["notification"]))
 
 
 def _decode_change_reply(document: Any, *, counts: tuple[int, ...]) -> dict[str, Any]:
@@ -305,24 +323,44 @@ def _decode_change_reply(document: Any, *, counts: tuple[int, ...]) -> dict[str,
     return change_reply(receipts)
 
 
-def decode_mutation_reply(
-    operation: str, document: Any, *, batch_id: str | None = None,
-) -> dict[str, Any]:
-    """Validate one successful mutation response and return its public shape."""
-    if operation not in _MUTATION_OPERATIONS:
-        raise ValueError("Unknown mutation operation.")
+def _decode_reply(operation: str, body: dict[str, Any], document: Any) -> Any:
+    if operation == "resolve_worker":
+        return _decode_sole_worker(document)
+    if operation == "list_workers":
+        return _decode_worker_directory(document)
     if operation == "submit":
-        if (
-            not isinstance(document, dict)
-            or set(document) != {"batch_id", "notification"}
-            or not isinstance(batch_id, str)
-            or document["batch_id"] != batch_id
-        ):
-            raise ValueError("Invalid submission response.")
-        notification = _receipt_copy(document["notification"])
-        return submission_reply(batch_id, notification)
+        return _decode_submission(document, body["batch_id"])
+    if operation == "status":
+        return decode_status_reply(document, body["batch_id"])
     if operation == "ring":
         return _receipt_copy(document)
     if operation == "instruction":
         return _decode_change_reply(document, counts=(1,))
-    return _decode_change_reply(document, counts=(1, 2))
+    if operation == "reassign":
+        return _decode_change_reply(document, counts=(1, 2))
+    if operation == "find_results":
+        return validate_result_page(
+            document, body["worker"], body["from_utc"], body["until_utc"], body["limit"], body["cursor"],
+        )
+    return validate_review_receipt(
+        document, body["task_id"], body["flagged"], body["expected_generation"], body["expected_epoch"],
+    )
+
+
+def call_work(raw_call: RawWorkCall, operation: str, body: dict[str, Any]) -> Any:
+    """Send one operation once and return its reply, checked against the request that it answers.
+
+    resolve_worker returns the Worker ID, list_workers a WorkerDirectoryReply, status a BatchStatus,
+    find_results a ResultPage and set_result_review a ReviewReceipt. ring returns one delivery receipt.
+    submit returns it with the batch ID, instruction and reassign return a list under "notifications".
+    The profile catalog has its own schema, so its reader uses the raw call.
+
+    An error of the raw call passes unchanged. A malformed reply raises the final public error.
+    """
+    document = raw_call(operation, body)
+    try:
+        return _decode_reply(operation, body, document)
+    except (ValueError, TypeError):
+        if operation in _MALFORMED_REPLIES:
+            raise PublicBridgeError("REMOTE_HUB_ERROR", _MALFORMED_REPLIES[operation]) from None
+        raise missing_reply_error(operation, body) from None

@@ -94,12 +94,12 @@ def configured_default_worker(config: Config) -> str | None:
 
 def _hub_lookup(
     operation: str, config_path: str | os.PathLike[str] | None, destination: Remote,
-    work_call: Callable[[str, dict[str, Any]], dict[str, Any]] | None,
-) -> dict[str, Any]:
+    work_call: _work_protocol.RawWorkCall | None,
+) -> Any:
     if work_call is None:
         from .remote import PinnedWorkCall
         work_call = PinnedWorkCall(config_path, destination)
-    return work_call(operation, {})
+    return _work_protocol.call_work(work_call, operation, {})
 
 
 def registered_workers(config: Config, *, suspended: Set[str]) -> list[_work_protocol.RegisteredWorker]:
@@ -112,18 +112,14 @@ def registered_workers(config: Config, *, suspended: Set[str]) -> list[_work_pro
 
 def list_workers(
     config: Config, config_path: str | os.PathLike[str] | None, destination: Destination | None, *,
-    work_call: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
+    work_call: _work_protocol.RawWorkCall | None = None,
 ) -> WorkerDirectory:
     """List the Workers registered at the destination and mark the default of this configuration.
 
     The list helps a user choose. It reserves nothing, and admission still decides.
     """
     if isinstance(destination, Remote):
-        document = _hub_lookup("list_workers", config_path, destination, work_call)
-        try:
-            workers = _work_protocol.decode_worker_directory_reply(document)["workers"]
-        except ValueError:
-            raise PublicBridgeError("REMOTE_HUB_ERROR", "Hub returned an invalid Worker directory.") from None
+        workers = _hub_lookup("list_workers", config_path, destination, work_call)["workers"]
     else:
         # Only a Hub can suspend a Worker.
         workers = registered_workers(config, suspended=frozenset())
@@ -138,7 +134,7 @@ def list_workers(
 def resolve_worker(
     config: Config, config_path: str | os.PathLike[str] | None, destination: Destination | None,
     requested: str | None = None, *,
-    work_call: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
+    work_call: _work_protocol.RawWorkCall | None = None,
 ) -> WorkerSelection:
     """Choose the Worker for new work: an explicit ID, the configured default, else the only registered one.
 
@@ -153,11 +149,7 @@ def resolve_worker(
         return {"worker": default, "reason": "remote_default" if is_remote else "standalone_default"}
     if not is_remote:
         return {"worker": config.sole_worker(), "reason": "sole_registered"}
-    document = _hub_lookup("resolve_worker", config_path, destination, work_call)
-    try:
-        worker = _work_protocol.decode_sole_worker_reply(document)
-    except ValueError:
-        raise PublicBridgeError("REMOTE_HUB_ERROR", "Hub returned an invalid Worker selection.") from None
+    worker = _hub_lookup("resolve_worker", config_path, destination, work_call)
     return {"worker": worker, "reason": "sole_registered"}
 
 
