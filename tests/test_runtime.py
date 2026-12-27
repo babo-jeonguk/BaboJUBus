@@ -85,7 +85,7 @@ class RecordingBackend:
                 handle.write(json.dumps(entry) + "\n")
 
     async def batch_send(
-        self, batch_id: str, worker: str, tasks: list[Task], *, channel: Channel,
+        self, batch_id: str, worker: str, tasks: list[Task], *, channel: Channel, destination=None,
     ) -> BatchSubmission:
         self.record(
             "batch_send", batch_id=batch_id, worker=worker,

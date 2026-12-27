@@ -28,19 +28,19 @@ class VerifiedSubmit:
             "send_args": {
                 **send_args,
                 "tasks": [task.model_dump(mode="json") for task in tasks],
-                "destination": self._approved.bindings.destination.public(),
+                "destination": send_args["destination"].public(),
             },
         }
 
     async def send(self) -> dict[str, Any]:
-        bindings = self._approved.bindings
-        config_path = Path(bindings.config)
+        send_args = self._approved.send_args()
+        config_path = Path(self._approved.bindings.config)
         config = Config.load_verified(config_path)
-        expected_destination = cli_expected_destination(config, config_path, bindings.destination)
+        expected_destination = cli_expected_destination(config, config_path, send_args["destination"])
         dispatcher = runtime.select_dispatcher(
             config, config_path=config_path, expected_destination=expected_destination,
         )
-        return await dispatcher.batch_send(**self._approved.send_args())
+        return await dispatcher.batch_send(**send_args)
 
 
 def verify(

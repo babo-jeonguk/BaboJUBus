@@ -3031,12 +3031,16 @@ class RemoteWorkClientTests(unittest.TestCase):
                 self.assertNotIn("worker", schema["required"])
                 self.server.requests.clear()
                 # An approved handoff that lost its worker must not be resolved again.
+                refusal = "Pass the approved worker with its destination, unchanged from dry-run; no work was sent."
                 dropped = await client.call_tool("bridge_batch_send", {
                     "batch_id": "b", "tasks": [task.model_dump(mode="json")], "channel": "none",
                     "destination": self.destination.public(),
                 })
                 self.assertTrue(dropped.is_error)
-                self.assertIn("INVALID_SUBMISSION: ", dropped.content[0].text)
+                self.assertTrue(dropped.content[0].text.endswith(f"INVALID_SUBMISSION: {refusal}"))
+                with self.assertRaises(PublicBridgeError) as refused:
+                    await dispatcher.batch_send("b", None, [task], channel="none", destination=self.destination)
+                self.assertEqual((refused.exception.code, str(refused.exception)), ("INVALID_SUBMISSION", refusal))
                 for name, arguments in (
                     ("bridge_ring_doorbell", {"batch_id": "b", "request_id": "r", "channel": "none"}),
                     ("bridge_reassign_task", {"task_id": "b:1", "request_id": "r"}),

@@ -16,8 +16,12 @@ from babojubus.core._node_protocol import PROTOCOL_VERSION
 from babojubus.core.config import Config
 from babojubus.core.errors import BridgeError
 from babojubus.prepare.manifest import create_manifest
+from babojubus.dispatch._destination import Remote
 from babojubus.dispatch._dispatch_target import standalone_destination
 from babojubus.core.task_snapshot import Task
+
+
+REMOTE_DESTINATION = Remote("https://hub.example.test", "hub_one", "node_one")
 
 
 def _task(index: int, **overrides) -> Task:
@@ -225,6 +229,7 @@ class ApprovedSubmitTests(unittest.TestCase):
         self.assertEqual(kwargs["expected_destination"], expected_destination)
         adapter.batch_send.assert_awaited_once_with(
             batch_id="batch", worker="dot", tasks=self.tasks, channel="none",
+            destination=expected_destination,
         )
 
     def test_live_submit_rejects_tampered_manifest_or_task_before_selection(self):
@@ -421,6 +426,7 @@ class ApprovedSubmitTests(unittest.TestCase):
                         self.assertEqual(code, 0, err)
                         batch_send.assert_awaited_once_with(
                             batch_id="batch", worker="dot", tasks=self.tasks, channel="none",
+                            destination=REMOTE_DESTINATION,
                         )
 
     def test_registry_change_never_moves_a_standalone_approval(self):
@@ -459,6 +465,7 @@ class ApprovedSubmitTests(unittest.TestCase):
                     asyncio.run(verified.send())
                 batch_send.assert_awaited_once_with(
                     batch_id="batch", worker="dot", tasks=self.tasks, channel="none",
+                    destination=REMOTE_DESTINATION,
                 )
 
     def test_manifest_and_submit_ask_for_config_before_a_worker(self):
@@ -498,6 +505,7 @@ class ApprovedSubmitTests(unittest.TestCase):
         self.assertEqual(result, {"batch_id": "batch"})
         batch_send.assert_awaited_once_with(
             batch_id="batch", worker="dot", tasks=self.tasks, channel="none",
+            destination=REMOTE_DESTINATION,
         )
         self.assertFalse(self.database.exists())
 

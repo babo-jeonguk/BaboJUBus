@@ -406,6 +406,7 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual([call.args for call in load.call_args_list], [(self.config,), (self.config,)])
         dispatch.assert_awaited_once_with(
             batch_id="batch-1", worker="personal-dot", tasks=[_task(1), _task(2)], channel="none",
+            destination=expected_destination,
         )
 
     def test_submit_and_dispatcher_reject_ambiguous_or_nonregular_config_before_work(self):

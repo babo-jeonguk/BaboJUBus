@@ -19,6 +19,7 @@ from mcp import Client, StdioServerParameters
 from babojubus.notify import _notifications
 from babojubus.storage._storage import _Store
 from babojubus.core.config import Config
+from babojubus.dispatch._destination import Standalone
 from babojubus.dispatch.dispatcher import Dispatcher
 from babojubus.notify.doorbell import Doorbell
 from babojubus.core.errors import BridgeError, BridgeRejection, PublicBridgeError
@@ -243,6 +244,26 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([call[1] for call in callback.calls], [subscriptions[worker] for worker in sent])
         for worker, batches in (("dot", ["again", "default"]), ("other", ["batch", "override"])):
             self.assertCountEqual([task["batch_id"] for task in self.queue.claim(worker, 6, None)], batches)
+
+    async def test_approved_destination_without_its_worker_is_refused_before_any_choice(self):
+        approved, elsewhere = Standalone("a" * 64), Standalone("b" * 64)
+        config = self.config.model_copy(update={"default_worker": "other"})
+        dispatcher = Dispatcher(self.queue, config, doorbell=self.dispatcher.doorbell, destination=approved)
+        for destination in (approved, elsewhere):
+            with self.subTest(destination=destination), self.assertRaises(PublicBridgeError) as refused:
+                await dispatcher.batch_send("batch", None, [TASK], channel="none", destination=destination)
+            self.assertEqual((refused.exception.code, str(refused.exception)), (
+                "INVALID_SUBMISSION",
+                "Pass the approved worker with its destination, unchanged from dry-run; no work was sent.",
+            ))
+        # The destination decides first in both modes, whatever else is wrong with the call.
+        with self.assertRaises(PublicBridgeError) as refused:
+            await dispatcher.batch_send("batch", "dot", [TASK], channel="unsupported", destination=elsewhere)
+        self.assertEqual(refused.exception.code, "STANDALONE_DESTINATION_MISMATCH")
+        with self.assertRaisesRegex(ValueError, "Unknown batch"):
+            dispatcher.batch_status("batch")
+        sent = await dispatcher.batch_send("batch", "dot", [TASK], channel="none", destination=approved)
+        self.assertEqual(sent["worker"], "dot")
 
     async def test_task_and_admitted_submission_reject_destination_before_delivery(self):
         from babojubus.core._batch_admission import admit_batch

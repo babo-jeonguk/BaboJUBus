@@ -57,6 +57,7 @@ class _SendArgs(TypedDict):
     worker: str
     tasks: list[Task]
     channel: str
+    destination: Destination
 
 
 @dataclass(frozen=True)
@@ -72,6 +73,7 @@ class ApprovedSubmission:
         return {
             "batch_id": self.bindings.batch_id, "worker": self.bindings.worker,
             "tasks": list(self.tasks), "channel": self.bindings.channel,
+            "destination": self.bindings.destination,
         }
 
 

@@ -800,12 +800,6 @@ def dispatcher_server(
             "Retry identical worker, tasks and channel with the same batch_id; changed submissions conflict. "
             "If delivery is unclear, check status, then retry with the worker you originally sent to."
         )
-        if destination is not None and worker is None:
-            raise ToolError(
-                "INVALID_SUBMISSION: Pass the approved worker with its destination, unchanged from dry-run; no work was sent."
-            )
-        if destination is None:
-            return await bridge_call(dispatcher.batch_send, batch_id, worker, tasks, channel=channel)
         return await bridge_call(
             dispatcher.batch_send, batch_id, worker, tasks,
             channel=channel, destination=destination,

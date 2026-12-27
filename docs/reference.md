@@ -455,7 +455,7 @@ The approved scope stays fixed across instructions and updates. Review is read-o
 
 ### Worker selection
 
-`dispatch`, `manifest` and `bridge_batch_send` send new work to the first of these that applies:
+`dispatch`, `manifest` and a raw `bridge_batch_send` choose the first of these that applies as the Worker for new work:
 
 | Worker | `reason` |
 | --- | --- |
@@ -580,7 +580,7 @@ Both dry-run and live `submit` keep the approved Worker, even if the default or 
 
 - `manifest` requires a private user-owned POSIX directory with 1–6 distinct regular task files directly inside it. Use absolute CLI, config and work paths. Existing manifests are preserved.
 - `submit` verifies the digest, bindings, paths and exact task bytes. Use a readable regular config file with unique JSON keys (1 MiB maximum). Preserve the approved files for retries.
-- For MCP, use `submit --dry-run` offline and pass the entire returned `send_args` unchanged to `bridge_batch_send`. The Dispatcher checks `destination` before accepting work and rejects a `destination` without its `worker`. Omitting `destination` makes a raw submission without that approval check.
+- For MCP, use `submit --dry-run` offline and pass the entire returned `send_args` unchanged to `bridge_batch_send`. Live `submit` passes the same values. The Dispatcher checks `destination` before accepting work and refuses a `destination` without its `worker` as `INVALID_SUBMISSION`. Omitting `destination` makes a raw submission without that approval check.
 - For direct submission use `babojubus --config PATH dispatch BATCH_ID [--worker ID] [--channel auto] --task FILE`. Repeat `--task` in order. Omit it or use `-` for one task on stdin. Inspect and retain the original payloads yourself.
 - Raw tasks require `task_version: 2`, project, instruction, explicit model and effort, allowed paths and artifacts. Use `prepare` output as a template. Duplicate keys, unknown fields, `role` and author selectors such as `profile` are rejected.
 

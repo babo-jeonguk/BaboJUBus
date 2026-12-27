@@ -48,11 +48,18 @@ class DispatcherOperations(Protocol):
     async def batch_send(
         self, batch_id: str, worker: str | None, tasks: list[Task], *, channel: Channel,
         destination: Destination | None = None,
-    ) -> BatchSubmission: ...
+    ) -> BatchSubmission:
+        """Submit tasks. Only raw work, without an approved destination, may leave the Worker to be selected.
+
+        Name the original Worker when retrying, because the selection can have changed.
+        """
+        ...
 
     async def send_admitted(
         self, batch: AdmittedBatch, worker: str, *, channel: Channel,
-    ) -> BatchSubmission: ...
+    ) -> BatchSubmission:
+        """Submit a batch admitted while it was read, to a Worker chosen before that."""
+        ...
 
     async def ring_doorbell(
         self, batch_id: str, worker: str, request_id: str, *, channel: Channel,

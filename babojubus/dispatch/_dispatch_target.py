@@ -1,18 +1,20 @@
-"""Bind approved and selected Dispatcher destinations before opening work resources."""
+"""Bind Dispatcher destinations and decide which Worker a submission goes to, before opening work resources."""
 
+import asyncio
 import hashlib
 import json
 import os
 from collections.abc import Callable, Set
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
-from ._destination import Destination, Remote, Standalone
+from ._destination import Destination, Remote, Standalone, require_supplied_destination
 from ._dispatcher_contract import WorkerDirectory, WorkerSelection
 from ..core import _work_protocol
+from ..core._delivery import Channel
 from ..core.config import Config, identifier
-from ..core.errors import BridgeError, PublicBridgeError
+from ..core.errors import BridgeError, BridgeRejection, PublicBridgeError
 
 
 @dataclass(frozen=True)
@@ -157,6 +159,32 @@ def resolve_worker(
     except ValueError:
         raise PublicBridgeError("REMOTE_HUB_ERROR", "Hub returned an invalid Worker selection.") from None
     return {"worker": worker, "reason": "sole_registered"}
+
+
+def validate_channel(channel: Channel) -> None:
+    if channel not in get_args(Channel):
+        raise BridgeRejection("Expected notification channel auto, events, smtp, or none.")
+
+
+async def submission_worker(
+    worker: str | None, *, expected_destination: Destination, destination: Destination | None,
+    channel: Channel, resolve_new: Callable[[], WorkerSelection],
+) -> str:
+    """Return the exact Worker of a submission, choosing one only for raw work that names none.
+
+    A supplied destination marks an approved submission. It must match the adapter and carry its
+    Worker, because a new choice could send approved work to someone else.
+    """
+    if destination is not None and worker is None:
+        raise PublicBridgeError(
+            "INVALID_SUBMISSION",
+            "Pass the approved worker with its destination, unchanged from dry-run; no work was sent.",
+        )
+    require_supplied_destination(expected_destination, destination)
+    validate_channel(channel)
+    if worker is not None:
+        return worker
+    return (await asyncio.to_thread(resolve_new))["worker"]
 
 
 def require_standalone(config: Config, operation: str) -> None:
