@@ -455,7 +455,7 @@ The approved scope stays fixed across instructions and updates. Review is read-o
 
 ### Worker selection
 
-`dispatch`, `manifest` and `bridge_batch_send` send new work to the first of these that applies:
+`dispatch`, `manifest` and a raw `bridge_batch_send` choose the first of these that applies as the Worker for new work:
 
 | Worker | `reason` |
 | --- | --- |
@@ -580,7 +580,7 @@ Both dry-run and live `submit` keep the approved Worker, even if the default or 
 
 - `manifest` requires a private user-owned POSIX directory with 1–6 distinct regular task files directly inside it. Use absolute CLI, config and work paths. Existing manifests are preserved.
 - `submit` verifies the digest, bindings, paths and exact task bytes. Use a readable regular config file with unique JSON keys (1 MiB maximum). Preserve the approved files for retries.
-- For MCP, use `submit --dry-run` offline and pass the entire returned `send_args` unchanged to `bridge_batch_send`. The Dispatcher checks `destination` before accepting work and rejects a `destination` without its `worker`. Omitting `destination` makes a raw submission without that approval check.
+- For MCP, use `submit --dry-run` offline and pass the entire returned `send_args` unchanged to `bridge_batch_send`. Live `submit` passes the same values. The Dispatcher checks `destination` before accepting work and refuses a `destination` without its `worker` as `INVALID_SUBMISSION`. Omitting `destination` makes a raw submission without that approval check.
 - For direct submission use `babojubus --config PATH dispatch BATCH_ID [--worker ID] [--channel auto] --task FILE`. Repeat `--task` in order. Omit it or use `-` for one task on stdin. Inspect and retain the original payloads yourself.
 - Raw tasks require `task_version: 2`, project, instruction, explicit model and effort, allowed paths and artifacts. Use `prepare` output as a template. Duplicate keys, unknown fields, `role` and author selectors such as `profile` are rejected.
 
@@ -794,7 +794,18 @@ Expired tasks show `expired` without a result. Unfinished tasks remain available
 
 ## MCP tools
 
-An error with a stable code starts its message with that code, as in `WORKER_REQUIRED: ...`. The codes match those of the CLI. Decide on the code, not the wording.
+An error with a stable code starts its message with that code, as in `WORKER_REQUIRED: ...`. The codes match those of the CLI. Decide on the code, not the wording, which can differ between a standalone queue and a Hub.
+
+These codes refuse a reminder, instruction or reassignment before anything changes. For `UNKNOWN_WORKER` see [retries](#retries), because a pending notice can also cause it.
+
+| Code | Meaning |
+| --- | --- |
+| `REQUEST_CONFLICT` | The `request_id` was already used with other arguments. |
+| `REQUEST_EXPIRED` | The request or its task has expired. |
+| `BATCH_EXPIRED` | The batch of a reminder has expired. |
+| `NO_ACTIVE_TASKS` | The Worker has no queued or claimed task in this batch. |
+| `TASK_UNAVAILABLE` | The task is unknown, finished or not yours. |
+| `REQUEST_REJECTED` | Any other refusal, such as reassigning to the current Worker. |
 
 ### Dispatcher (`babojubus dispatcher`, stdio)
 
@@ -896,12 +907,13 @@ If submission may have succeeded, check status on the original queue first. Neve
 
 Retry with the explicit ID of the original Worker. The manifest, `send_args` and every submission receipt record it. An uncertain remote submission names it in the error, also with `--json-errors`. Status shows it too, unless the task was reassigned. If you cannot establish the original Worker, stop and report the outcome as unknown.
 
-Never omit the ID on a retry, because the automatic choice can differ by then. If the queue accepted the first request, the retry creates no second assignment or notice. It returns the original receipt when the choice is unchanged, `BATCH_CONFLICT` when it changed, or a [selection error](#worker-selection) when no Worker can be selected. If the first request never arrived, the retry is new work and goes to the Worker selected now.
+Never omit the ID on a retry, because the automatic choice can differ by then. If the queue accepted the first request, the retry creates no second assignment or notice. It returns the same receipt ID with the current delivery state when the choice is unchanged, `BATCH_CONFLICT` when it changed, or a [selection error](#worker-selection) when no Worker can be selected. If the first request never arrived, the retry is new work and goes to the Worker selected now.
 
 - **Approved submission** — replay only through the original interface with the same destination, manifest, approved digest and exact task files. Preserve the batch ID, worker, channel and task order.
 - **Raw CLI or MCP submission** — direct `dispatch` and raw `bridge_batch_send` require no approval digest. Replay only on the same queue and interface with the original batch ID, worker, channel and identical ordered payloads. Preserve any supplied destination.
 - **Accepted work** — delivery is separate. The Hub drains pending notices, including after restart. It does not automatically resend sending, uncertain or failed attempts. Reconcile delivery before a fresh reminder. Never resubmit for a failed notice.
-- Retry a reminder or change with the same `request_id` and arguments. Instructions and reassignments share an ID namespace. If a pending recipient was removed, restore its configuration before replaying.
+- Retry a reminder or change with the same `request_id` and arguments. It creates no new notice and returns the same receipt ID with the current delivery state, even if the named Worker is no longer registered. Once the Hub's [retention](#protected-hub-storage-and-retention) has expired the batch or request, the retry is refused with `BATCH_EXPIRED` or `REQUEST_EXPIRED`. Other arguments under that ID are refused. Instructions and reassignments share an ID namespace.
+- If the recipient of a pending notice was removed, the result depends on the mode. A standalone Dispatcher reports `UNKNOWN_WORKER` and keeps the notice pending, so restore the Worker and replay. A Hub marks the notice `failed` when it tries to deliver it, not when the Worker is removed. Restoring the Worker after that does not send it again. Reconcile delivery before a fresh reminder.
 - A repeated claim can reserve additional work. A repeated identical result with the same token and revision returns its receipt even after lease expiry. A different terminal result conflicts. Suspending the Worker invalidates its old tokens, so repeating a result then fails too.
 
 ## Running in the background

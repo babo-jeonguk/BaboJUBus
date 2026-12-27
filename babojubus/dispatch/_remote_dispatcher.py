@@ -7,15 +7,21 @@ import os
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, get_args
+from typing import Any
 
 from pydantic import TypeAdapter
 
 from ..core import _work_protocol
 from ..core._batch_admission import AdmittedBatch, admit_submitted_tasks
 from ..core._delivery import Channel, DeliveryReceipt
-from ._destination import Destination, Remote as RemoteDestination, require_supplied_destination
-from ._dispatch_target import bind_dispatch_target, list_workers, resolve_worker
+from ._destination import Destination, Remote as RemoteDestination
+from ._dispatch_target import (
+    bind_dispatch_target,
+    list_workers,
+    resolve_worker,
+    submission_worker,
+    validate_channel,
+)
 from ._dispatcher_contract import BatchSubmission, ChangeDelivery, WorkerDirectory, WorkerSelection
 from ..core._hub_status import BatchStatus, decode_status_reply
 from ..core._incident_review import (
@@ -58,11 +64,6 @@ class RemoteDispatcher:
         )
 
     @staticmethod
-    def _channel(channel: Channel) -> None:
-        if channel not in get_args(Channel):
-            raise BridgeRejection("Expected notification channel auto, events, smtp, or none.")
-
-    @staticmethod
     def _bounded_identifier(value: Any, name: str) -> str:
         if not isinstance(value, str):
             raise BridgeRejection(f"Expected a bounded string for {name}.")
@@ -96,10 +97,10 @@ class RemoteDispatcher:
         self, batch_id: str, worker: str | None, tasks: list[Task], *, channel: Channel,
         destination: Destination | None = None,
     ) -> BatchSubmission:
-        require_supplied_destination(self._destination, destination)
-        self._channel(channel)
-        if worker is None:
-            worker = (await asyncio.to_thread(self.resolve_worker))["worker"]
+        worker = await submission_worker(
+            worker, expected_destination=self._destination, destination=destination,
+            channel=channel, resolve_new=self.resolve_worker,
+        )
         admitted = admit_submitted_tasks(batch_id, tasks)
         return await self.send_admitted(admitted, worker, channel=channel)
 
@@ -108,7 +109,7 @@ class RemoteDispatcher:
     ) -> BatchSubmission:
         if not isinstance(batch, AdmittedBatch):
             raise BridgeRejection("Expected an AdmittedBatch.")
-        self._channel(channel)
+        validate_channel(channel)
         if not isinstance(worker, str) or not worker or len(worker) > 128:
             raise BridgeRejection("Expected a registered destination worker ID.")
         body = {
@@ -127,7 +128,7 @@ class RemoteDispatcher:
     async def ring_doorbell(
         self, batch_id: str, worker: str, request_id: str, *, channel: Channel,
     ) -> DeliveryReceipt:
-        self._channel(channel)
+        validate_channel(channel)
         self._bounded_identifier(batch_id, "batch_id")
         self._bounded_identifier(request_id, "request_id")
         if not isinstance(worker, str) or not worker or len(worker) > 128:

@@ -851,6 +851,35 @@ class WorkProtocolFixtureTests(unittest.TestCase):
                 self.assertEqual(response.status_code, status)
                 self.assertEqual(self._json(response), {"error": {"code": code, "message": message}})
 
+    def test_hub_publishes_the_refusal_code_whatever_the_wording(self):
+        queue, routes, wake_calls, _ = self._build()
+
+        def post(path, document):
+            body = json.dumps({"destination": self.destination, **document}).encode()
+            return asyncio.run(routes[path](self._request(path, body)))
+
+        def review(refusal):
+            queue.rejection = refusal
+            return post("/hub/v1/work/set-result-review", self.review_request)
+
+        def submit(refusal):
+            with patch("babojubus.core._batch_admission.freeze_task", side_effect=refusal):
+                return post("/hub/v1/work/submit", {
+                    "batch_id": "b", "worker": "dot", "channel": "none", "tasks": [make_task("one").model_dump_json()],
+                })
+
+        for refusal, code in (
+            (PublicBridgeError("REQUEST_CONFLICT", "Choose another ID."), "REQUEST_CONFLICT"),
+            (BridgeRejection("This path was already used and has expired."), "REQUEST_REJECTED"),
+        ):
+            for send in (review, submit):
+                with self.subTest(code=code, send=send.__name__):
+                    response = send(refusal)
+                    self.assertEqual(response.status_code, 400)
+                    self.assertEqual(self._json(response), {"error": {"code": code, "message": str(refusal)}})
+        self.assertEqual([call[0] for call in queue.calls], ["review", "review"])
+        self.assertEqual(wake_calls, [])
+
     def test_rejects_missing_extra_and_duplicate_keys_before_queue(self):
         queue, routes, wake_calls, _ = self._build()
         path = "/hub/v1/work/submit"
@@ -973,30 +1002,6 @@ class WorkProtocolFixtureTests(unittest.TestCase):
             self.assertEqual(self._json(response)["error"]["code"], "INVALID_TASK")
         self.assertEqual(checked_tasks, [lazy_document["tasks"][0]])
         self.assertEqual(len(queue.calls), 1)
-
-    def test_freeze_stage_rejection_keeps_existing_code_and_message(self):
-        queue, routes, wake_calls, _ = self._build()
-        path = "/hub/v1/work/submit"
-        raw_task = (
-            '{"task_version":2,"project":"Example","instruction":"Review.",'
-            '"model":"m","effort":"high","allowed_paths":["a.txt"],'
-            '"artifacts":{"a.txt":"x"}}'
-        )
-        body = json.dumps({
-            "destination": self.destination, "batch_id": "b", "worker": "dot",
-            "channel": "none", "tasks": [raw_task],
-        }).encode("utf-8")
-        with patch(
-            "babojubus.core._batch_admission.freeze_task",
-            side_effect=BridgeRejection("Task payload exceeds the 2 MiB serialized limit."),
-        ):
-            response = asyncio.run(routes[path](self._request(path, body)))
-        self.assertEqual(response.status_code, 400)
-        error = self._json(response)["error"]
-        self.assertEqual(error["code"], "REQUEST_REJECTED")
-        self.assertEqual(error["message"], "Task payload exceeds the 2 MiB serialized limit.")
-        self.assertEqual(queue.calls, [])
-        self.assertEqual(wake_calls, [])
 
 
 class RemoteHubIntegrationTests(unittest.IsolatedAsyncioTestCase):
@@ -3026,12 +3031,16 @@ class RemoteWorkClientTests(unittest.TestCase):
                 self.assertNotIn("worker", schema["required"])
                 self.server.requests.clear()
                 # An approved handoff that lost its worker must not be resolved again.
+                refusal = "Pass the approved worker with its destination, unchanged from dry-run; no work was sent."
                 dropped = await client.call_tool("bridge_batch_send", {
                     "batch_id": "b", "tasks": [task.model_dump(mode="json")], "channel": "none",
                     "destination": self.destination.public(),
                 })
                 self.assertTrue(dropped.is_error)
-                self.assertIn("INVALID_SUBMISSION: ", dropped.content[0].text)
+                self.assertTrue(dropped.content[0].text.endswith(f"INVALID_SUBMISSION: {refusal}"))
+                with self.assertRaises(PublicBridgeError) as refused:
+                    await dispatcher.batch_send("b", None, [task], channel="none", destination=self.destination)
+                self.assertEqual((refused.exception.code, str(refused.exception)), ("INVALID_SUBMISSION", refusal))
                 for name, arguments in (
                     ("bridge_ring_doorbell", {"batch_id": "b", "request_id": "r", "channel": "none"}),
                     ("bridge_reassign_task", {"task_id": "b:1", "request_id": "r"}),

@@ -13,7 +13,7 @@ Dot connects to the Worker through authenticated HTTPS in both modes. A remote n
 
 The Hub authenticates a node separately from the Worker that claims tasks. Each node owns its submissions. Two nodes can use the same local batch ID without seeing or changing each other’s work. Reassigning a task changes the Worker and leaves ownership intact.
 
-New work can omit the Worker. The [selection rule](reference.md#worker-selection) then applies to the registry of the queue that receives the work. A node asks its enrolled Hub for the only registered Worker. The Hub answers with that ID or reports that a choice is needed. The approved manifest records the ID, so later changes to the registry, a label or a default cannot move the work.
+New work can omit the Worker. The [selection rule](reference.md#worker-selection) then applies to the registry of the queue that receives the work. A node asks its enrolled Hub for the only registered Worker. The Hub answers with that ID or reports that a choice is needed. The approved manifest records the ID, so later changes to the registry, a label or a default cannot move the work. A Dispatcher refuses an approved destination that arrives without its Worker instead of choosing one.
 
 A node can also ask for the [list of Workers](reference.md#list-workers) to help its user choose. The Hub returns the ID, label and suspension of each Worker in its running configuration. Every enrolled node gets the same list. It leaves out contacts, sign-in subjects, credentials, work and Workers that only the operator's records still name. The default stays in each Dispatcher's own configuration, and the Hub neither stores nor sees it.
 
@@ -101,6 +101,8 @@ A profile selects requested settings. Instructions define the work within the ap
 4. A terminal answer releases capacity and remains immutable. The bridge checks reported evidence for consistency. Only independent runtime records can confirm the actual execution.
 5. [Hub retention](reference.md#protected-hub-storage-and-retention) can expire terminal content. Replay protection survives expiry. Historical backups follow their own retention policy.
 
+The queue looks for an earlier request with the same ID before it checks that the recipient is registered, in one transaction. A retried submission, reminder or change therefore creates no new notice and returns the same receipt ID with the current delivery state after the Worker is removed, until Hub retention expires the batch or request. A new submission, reminder or reassignment needs a registered Worker. Delivery of a notice that is still pending is a separate step. If its recipient is gone, the [outcome depends on the mode](reference.md#retries).
+
 ### Records for an incident
 
 ```mermaid
@@ -115,6 +117,8 @@ flowchart LR
 The queue records the submission time with the first accepted answer. Later retries do not change it. The owner's mark is stored beside the answer, so the answer and its evidence stay as submitted. The mark disappears when the answer expires.
 
 A Hub also records each claim, subscription change and suspension in the transaction that makes it. The entry holds IDs and times only. It shows that access was given, not that content was read. The history is limited in age and size, and it can be missing after an upgrade, import or restore. Each lookup reports such gaps instead of presenting a partial list as complete. Standalone queues keep no access history.
+
+The queue decides which of the owner's answers and gaps a results lookup reports. A remote node checks every page it receives against its own request.
 
 A Hub administrator can change the database, so these records support an investigation but are not tamper-proof.
 

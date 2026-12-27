@@ -31,9 +31,8 @@ from ..core._incident_review import (
     ResultPage,
     ResultReason,
     ReviewReceipt,
+    build_result_page,
     decode_cursor,
-    encode_cursor,
-    format_utc,
     incident_error,
     parse_window,
     review_value,
@@ -352,7 +351,7 @@ class _DispatcherCore:
 
     def _require_dispatcher(self) -> None:
         if self._store.is_hub and self._owner is None:
-            raise BridgeRejection("A Hub dispatcher queue requires a bound node identity.")
+            raise PublicBridgeError("REQUEST_REJECTED", "A Hub dispatcher queue requires a bound node identity.")
 
     def _prune_in(self, db: sqlite3.Connection, now: int, local_id: str) -> None:
         if self._store.is_hub:
@@ -487,31 +486,16 @@ class _DispatcherCore:
                                  AND (t.state = 'expired' OR t.terminal_at <= :due))""",
                 named,
             ).fetchone()
-        reasons: list[ResultReason] = []
-        if lo < history.started_at:
-            reasons.append("before_tracking")
-        if history.restored_after(lo):
-            reasons.append("restored_history")
-        if unknown:
-            reasons.append("unknown_submission_time")
-        if expired:
-            reasons.append("result_expired")
-        page = rows[:limit]
-        return {
-            "worker": worker, "from_utc": format_utc(lo), "until_utc": format_utc(hi),
-            "results": [{
-                "batch_id": row["batch_id"], "task_id": row["task_id"], "worker": row["worker"],
-                "state": row["state"], "submitted_at": format_utc(row["terminal_at"]),
-                "review": review_value(history.epoch, row["review_generation"]),
-            } for row in page],
-            "coverage": {
-                "complete": not reasons, "reasons": reasons,
-                "completed_retention_seconds": self._store.completed_retention,
-            },
-            "next_cursor": None if len(rows) <= limit else encode_cursor(
-                RESULT_CURSOR, history.epoch, worker, lo, hi, page[-1]["terminal_at"], page[-1]["task_id"],
-            ),
+        coverage_facts: dict[ResultReason, bool] = {
+            "before_tracking": lo < history.started_at,
+            "restored_history": history.restored_after(lo),
+            "unknown_submission_time": bool(unknown),
+            "result_expired": bool(expired),
         }
+        return build_result_page(
+            worker, (lo, hi), history.epoch, [dict(row) for row in rows], limit=limit,
+            coverage_facts=coverage_facts, completed_retention_seconds=self._store.completed_retention,
+        )
 
     def set_result_review(
         self, task_id: str, *, flagged: bool, expected_generation: int, expected_epoch: str,

@@ -19,6 +19,7 @@ from mcp import Client, StdioServerParameters
 from babojubus.notify import _notifications
 from babojubus.storage._storage import _Store
 from babojubus.core.config import Config
+from babojubus.dispatch._destination import Standalone
 from babojubus.dispatch.dispatcher import Dispatcher
 from babojubus.notify.doorbell import Doorbell
 from babojubus.core.errors import BridgeError, BridgeRejection, PublicBridgeError
@@ -163,11 +164,14 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
         ):
             with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
                 await self.submit(batch, worker=worker, tasks=tasks, channel=channel)
-        for worker, channel, error in (("bad", "unsupported", "channel"), ("bad", "auto", "Unknown worker")):
+        for request, channel, error in (
+            ("bad id", "unsupported", "channel"), ("bad id", "auto", "80 letters"), ("ring", "auto", "Unknown worker"),
+        ):
             with self.assertRaisesRegex(ValueError, error):
-                await self.dispatcher.ring_doorbell("missing", worker, "bad id", channel=channel)
-        with self.assertRaisesRegex(ValueError, "Unknown worker"):
-            await self.dispatcher.reassign_task("missing", "bad id", "bad")
+                await self.dispatcher.ring_doorbell("missing", "bad", request, channel=channel)
+        for request, error in (("bad id", "80 letters"), ("move", "Unknown worker")):
+            with self.assertRaisesRegex(ValueError, error):
+                await self.dispatcher.reassign_task("missing", request, "bad")
         with self.assertRaisesRegex(ValueError, "at least 1 character"):
             await self.dispatcher.add_instruction("missing", "bad id", "  ")
         for batch in ("empty", "too-many", "bad-task"):
@@ -178,26 +182,44 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(TypeError, "channel"):
             await self.dispatcher.ring_doorbell("batch", "dot", "ring")
 
-    async def test_retry_returns_the_first_receipt_after_the_worker_is_removed(self):
+    async def test_retries_return_the_first_receipt_after_the_worker_is_removed(self):
         callback = ScriptedCallback()
         events = EventSubscriptions(self.store, clock=self.clock, callback=callback)
         await events.subscribe("dot", url=URL, secret=signing_secret())
         dispatcher = self.open_dispatcher(self.store, self.queue, self.config, events=events)
         sent = await dispatcher.batch_send("batch", "dot", [TASK], channel="events")
-        before, calls = dispatcher.batch_status("batch"), len(callback.calls)
+        rung = await dispatcher.ring_doorbell("batch", "dot", "ring", channel="events")
+        await dispatcher.batch_send("moved", "other", [TASK, TASK], channel="none")
+        moved = await dispatcher.reassign_task("moved:1", "move", "dot")
+        before, calls = [dispatcher.batch_status(batch) for batch in ("batch", "moved")], len(callback.calls)
 
         remaining = self.config.model_copy(update={"workers": {"other": {}}})
         reopened = self.open_dispatcher(self.store, self.queue, remaining, events=events)
         self.assertEqual(await reopened.batch_send("batch", "dot", [TASK], channel="events"), sent)
+        self.assertEqual(await reopened.ring_doorbell("batch", "dot", "ring", channel="events"), rung)
+        self.assertEqual(await reopened.reassign_task("moved:1", "move", "dot"), moved)
         for batch, worker, code in (("batch", "other", "BATCH_CONFLICT"), ("fresh", "dot", "UNKNOWN_WORKER")):
             with self.subTest(batch=batch), self.assertRaises(BridgeError) as refused:
                 await reopened.batch_send(batch, worker, [TASK], channel="events")
             self.assertEqual(refused.exception.code, code)
-        with self.assertRaisesRegex(ValueError, "Unknown worker"):
-            await reopened.ring_doorbell("batch", "dot", "ring", channel="events")
-        self.assertEqual((reopened.batch_status("batch"), len(callback.calls)), (before, calls))
+        for request, error in (("ring", "already used"), ("fresh-ring", "Unknown worker")):
+            with self.subTest(request=request), self.assertRaisesRegex(ValueError, error):
+                await reopened.ring_doorbell("batch", "dot", request, channel="none")
+        for request, error in (("move", "already used"), ("fresh-move", "Unknown worker")):
+            with self.subTest(request=request), self.assertRaisesRegex(ValueError, error):
+                await reopened.reassign_task("moved:2", request, "dot")
+        self.assertEqual(
+            ([reopened.batch_status(batch) for batch in ("batch", "moved")], len(callback.calls)), (before, calls),
+        )
         with self.assertRaisesRegex(ValueError, "Unknown batch"):
             reopened.batch_status("fresh")
+
+        # A refused request ID stays free for the same request once the Worker is back.
+        ring = await dispatcher.ring_doorbell("batch", "dot", "fresh-ring", channel="none")
+        move, = (await dispatcher.reassign_task("moved:2", "fresh-move", "dot"))["notifications"]
+        after = [dispatcher.batch_status(batch) for batch in ("batch", "moved")]
+        self.assertEqual([status["notifications"][-1]["id"] for status in after], [ring["id"], move["id"]])
+        self.assertEqual((after[1]["tasks"][1]["worker"], after[1]["tasks"][1]["revision"]), ("dot", 2))
 
     async def test_ambiguous_omission_notifies_nobody_and_a_choice_notifies_only_that_worker(self):
         callback = ScriptedCallback()
@@ -229,6 +251,26 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([call[1] for call in callback.calls], [subscriptions[worker] for worker in sent])
         for worker, batches in (("dot", ["again", "default"]), ("other", ["batch", "override"])):
             self.assertCountEqual([task["batch_id"] for task in self.queue.claim(worker, 6, None)], batches)
+
+    async def test_approved_destination_without_its_worker_is_refused_before_any_choice(self):
+        approved, elsewhere = Standalone("a" * 64), Standalone("b" * 64)
+        config = self.config.model_copy(update={"default_worker": "other"})
+        dispatcher = Dispatcher(self.queue, config, doorbell=self.dispatcher.doorbell, destination=approved)
+        for destination in (approved, elsewhere):
+            with self.subTest(destination=destination), self.assertRaises(PublicBridgeError) as refused:
+                await dispatcher.batch_send("batch", None, [TASK], channel="none", destination=destination)
+            self.assertEqual((refused.exception.code, str(refused.exception)), (
+                "INVALID_SUBMISSION",
+                "Pass the approved worker with its destination, unchanged from dry-run; no work was sent.",
+            ))
+        # The destination decides first in both modes, whatever else is wrong with the call.
+        with self.assertRaises(PublicBridgeError) as refused:
+            await dispatcher.batch_send("batch", "dot", [TASK], channel="unsupported", destination=elsewhere)
+        self.assertEqual(refused.exception.code, "STANDALONE_DESTINATION_MISMATCH")
+        with self.assertRaisesRegex(ValueError, "Unknown batch"):
+            dispatcher.batch_status("batch")
+        sent = await dispatcher.batch_send("batch", "dot", [TASK], channel="none", destination=approved)
+        self.assertEqual(sent["worker"], "dot")
 
     async def test_task_and_admitted_submission_reject_destination_before_delivery(self):
         from babojubus.core._batch_admission import admit_batch
@@ -305,6 +347,37 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await self.dispatcher.add_instruction(task, f"{batch}-update", "Check the boundary."), instruction)
                 self.assertEqual(await self.dispatcher.reassign_task(task, f"{batch}-move", "other"), move)
                 self.assertEqual(self.dispatcher.batch_status(batch), snapshot)
+
+    async def test_refused_follow_ups_name_a_code_and_leave_the_batch_unchanged(self):
+        await self.submit(tasks=[TASK, TASK])
+        claim, = self.queue.claim("dot", 1, "batch")
+        self.queue.submit("dot", claim["task_id"], claim["claim_token"], 1, BLOCKED)
+        await self.dispatcher.ring_doorbell("batch", "dot", "ring", channel="none")
+        await self.dispatcher.add_instruction("batch:2", "change", "Check the boundary.")
+        before = self.dispatcher.batch_status("batch")
+        ring = {"batch_id": "batch", "worker": "dot", "request_id": "ring", "channel": "none"}
+        move = {"task_id": "batch:2", "worker": "other", "request_id": "move"}
+        async with Client(dispatcher_server(self.dispatcher), mode="legacy") as client:
+            for tool, arguments, message in (
+                ("bridge_ring_doorbell", {**ring, "channel": "events"},
+                 "REQUEST_CONFLICT: This ring request ID was already used."),
+                ("bridge_ring_doorbell", {**ring, "worker": "other", "request_id": "idle"},
+                 "NO_ACTIVE_TASKS: No active tasks in this batch for the specified worker."),
+                ("bridge_reassign_task", {**move, "request_id": "change"},
+                 "REQUEST_CONFLICT: This change request ID was already used."),
+                ("bridge_reassign_task", {**move, "task_id": "batch:1"},
+                 "TASK_UNAVAILABLE: Expected an active task."),
+                ("bridge_reassign_task", {**move, "worker": "dot"},
+                 "REQUEST_REJECTED: The task is already assigned to that worker."),
+                # An argument error decides nothing about queued work and keeps its plain text.
+                ("bridge_reassign_task", {**move, "request_id": "bad id"},
+                 "Use 1–80 letters, digits, dots, underscores or hyphens for IDs."),
+            ):
+                with self.subTest(tool=tool, arguments=arguments):
+                    refused = await client.call_tool(tool, arguments)
+                    self.assertTrue(refused.is_error)
+                    self.assertEqual(refused.content[0].text.removeprefix(f"Error executing tool {tool}: "), message)
+        self.assertEqual(self.dispatcher.batch_status("batch"), before)
 
     async def test_ring_allows_active_task_in_mixed_batch(self):
         await self.submit(tasks=[TASK] * 4)
@@ -436,6 +509,48 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await change(affected), receipt)
                 self.assertEqual([call[3]["data"]["kind"] for call in callback.calls], kinds)
                 self.assertEqual(restored.batch_status(operation)["tasks"][0]["revision"], 2)
+
+    async def test_pending_notice_to_a_removed_target_is_delivered_once_after_its_return(self):
+        callback = ScriptedCallback()
+        events = EventSubscriptions(self.store, clock=self.clock, callback=callback)
+        await events.subscribe("dot", url=URL, secret=signing_secret())
+        restored = self.open_dispatcher(self.store, self.queue, self.config, events=events)
+        reduced = Config(database=self.config.database, workers={"other": {}})
+        affected = self.open_dispatcher(self.store, self.queue, reduced, events=events)
+
+        async def ring(dispatcher):
+            return [await dispatcher.ring_doorbell("ring", "dot", "again", channel="events")]
+
+        async def move(dispatcher):
+            return (await dispatcher.reassign_task("move:1", "again", "dot"))["notifications"]
+
+        registered = {"validate_worker": self.config.worker}
+        for batch, first, revision, replay, commit in (
+            ("ring", "dot", 1, ring, lambda: self.queue.ring("ring", "dot", "again", "events", **registered)),
+            ("move", "other", 2, move, lambda: self.queue.change("move:1", "again", "reassign", "dot", **registered)),
+        ):
+            with self.subTest(batch=batch):
+                await self.submit(batch, worker=first)
+                callback.calls.clear()
+                # The Dispatcher stopped after the queue committed the request and before delivery.
+                commit()
+                before = self.queue.status(batch)
+                task, notice = before["tasks"][0], before["notifications"][-1]
+                self.assertEqual((task["worker"], task["revision"]), ("dot", revision))
+                self.assertEqual((notice["worker"], notice["state"], notice["attempts"]), ("dot", "pending", []))
+                for _ in range(2):
+                    with self.assertRaises(PublicBridgeError) as refused:
+                        await replay(affected)
+                    self.assertEqual(refused.exception.code, "UNKNOWN_WORKER")
+                    self.assertEqual((self.queue.status(batch), callback.calls), (before, []))
+                receipt = await replay(restored)
+                self.assertEqual([(sent["id"], sent["state"]) for sent in receipt], [(notice["id"], "accepted")])
+                self.assertEqual(await replay(restored), receipt)
+                after = self.queue.status(batch)
+                self.assertEqual(after["tasks"], before["tasks"])
+                self.assertEqual([sent["id"] for sent in after["notifications"]],
+                                 [sent["id"] for sent in before["notifications"]])
+                self.assertEqual(len(callback.calls), 1)
 
     async def test_reassign_queued_expired_and_same_worker(self):
         await self.submit(tasks=[TASK, TASK])
