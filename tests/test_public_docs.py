@@ -9,6 +9,7 @@ from pydantic import TypeAdapter
 
 from babojubus.core._incident_review import AuditPage, validate_result_page
 from babojubus.core.config import Config
+from babojubus.dispatch._dispatcher_contract import WorkerDirectory
 from babojubus.prepare.manifest import DESTINATION_MANIFEST_VERSION
 from babojubus.dispatch.profiles import Catalog
 
@@ -121,7 +122,10 @@ class PublicDocsTests(unittest.TestCase):
         for path in (README, REFERENCE):
             for block in re.findall(r"```json\n(.*?)\n```", path.read_text(encoding="utf-8"), re.S):
                 value = json.loads(block)
-                if isinstance(value, dict) and "workers" in value:
+                if isinstance(value, dict) and "default_missing" in value:
+                    # The Worker list shares a key with a config, but not its shape.
+                    self.assertEqual(TypeAdapter(WorkerDirectory).validate_python(value, strict=True), value)
+                elif isinstance(value, dict) and "workers" in value:
                     Config.model_validate({**oauth, **value} if "smtp" in value else value)
                 if isinstance(value, dict) and "profiles" in value:
                     Catalog.model_validate(value)

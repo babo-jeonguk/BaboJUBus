@@ -10,6 +10,36 @@ On native Windows use PowerShell `& $cli --json-errors --config $config doctor -
 
 Check the path, permissions and schema. Exit 1 includes failed checks. For OAuth verify the target ID in `oauth_workers`. SMTP checks describe the current process. Skipped checks remain unverified.
 
+### Worker labels and the default
+
+With several accounts, give each Worker a label and choose a default if the owner wants one. Edit the private config and keep its other settings, path and permissions.
+
+```json
+{
+  "default_worker": "personal-dot",
+  "workers": {
+    "personal-dot": {"display_name": "Personal", "token_env": "PERSONAL_DOT_TOKEN"},
+    "work-dot": {"display_name": "Work", "token_env": "WORK_DOT_TOKEN"}
+  }
+}
+```
+
+- `display_name` is optional text beside the ID. Use an alias, never an email address or other personal data. Labels never select a Worker.
+- `default_worker` is for standalone configs. On a node, set [`remote.default_worker`](remote.md#connect-a-dispatcher) instead. The operator sets the labels on the Hub.
+- Upgrade every program that reads this config before adding either key. Earlier releases reject both, even as `null`. Remove them before a rollback.
+
+Check after setting, changing or clearing the default. To clear it, remove the key or set it to `null`.
+
+```sh
+"$cli" --json-errors --config "$config" doctor --json
+"$cli" --json-errors --config "$config" workers list --json
+"$cli" --json-errors --config "$config" workers resolve
+```
+
+`doctor` shows the ID as `standalone_default_worker` or `remote_default_worker`. `DEFAULT_WORKER_NOT_REGISTERED` means that the standalone default names no Worker in this config. In the list require `default_missing: false` and `suspended: false` for the default. `workers resolve` returns `standalone_default` or `remote_default` as the reason. `--worker` overrides the default for one submission and never changes it.
+
+The commands read the file as it is now. With approval, restart a running standalone Dispatcher and Worker to apply the change there. Then compare `bridge_list_workers` on that connection. A remote Dispatcher needs no restart.
+
 ## Layer 1b — local startup
 
 Reuse a running worker. Otherwise confirm the database path and approval to initialize it, then start the [worker](connection.md) on a free port. Verify the intended bind (default `127.0.0.1:8731`, configurable via `--host` and `--port`) and check for configuration or authentication errors.
@@ -29,7 +59,7 @@ umask 077
   --at HEAD --include="$test_file" > "$work/task-1.json"
 ```
 
-2. Set `worker` to the ID the operator names, or to the `worker` that this command returns. If it returns `WORKER_REQUIRED`, ask the operator.
+2. Set `worker` to the ID the operator names, or to the `worker` that this command returns. If it returns `WORKER_REQUIRED`, show the operator `workers list` and ask for an exact ID.
 
 ```sh
 "$cli" --json-errors --config "$config" workers resolve
@@ -62,6 +92,26 @@ Inspect the task and manifest for secrets, pins, destination and channel. Set `m
 ```
 
 Read `result.body` for completed, unverified and blocked tasks. Report delivery, answer and execution evidence separately. A blocked model run can still confirm a successful round trip. Preserve unresolved files and check the original batch after a notice failure.
+
+### Two accounts
+
+This checks that two Dot accounts stay apart. It needs approval, a test queue and two Workers that sign in with different ChatGPT accounts. Two Worker IDs for one account prove nothing. On a Hub, use a second enrolled node as well.
+
+1. Confirm with the operator that each Worker ID belongs to its own account and has a working notification channel. Set the default to the first account and verify it [as above](verification.md#worker-labels-and-the-default). On a second node, check that its own default did not change.
+2. Prepare three nonsensitive tasks with different markers and a fresh batch ID each. Before every submission show the exact Worker ID and destination.
+
+   | Batch | Worker | Expected `worker` in the receipt |
+   | --- | --- | --- |
+   | 1 | Omit `--worker` when recording the manifest | First account |
+   | 2 | `--worker` with the ID of the second account | Second account |
+   | 3 | Omit `--worker` again | First account |
+
+3. After batch 2 confirm that the config file and `workers resolve` are unchanged.
+4. For each batch, record in both accounts whether a notice arrived. Only the assigned account may receive one.
+5. Read `status` and take the batch reference from `task_id`, the part before the last `:`. Before the assigned account claims, ask the other account to claim that reference. It must receive no task. Then let the assigned account claim and answer.
+6. Read `status` for all three batches from the submitting config. On a second node the same batch IDs must be unknown.
+
+Record receipts, notices, claims and answers separately. If an account, a notice or a claim could not be checked, report this test as unverified.
 
 ## Layer 4 — service restart
 

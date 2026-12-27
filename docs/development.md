@@ -32,6 +32,8 @@ After editing, review the rendered changes against the applicable questions belo
 
 When changing access guidance, review the installed skills alongside [review access](reference.md#review-access). Walk through two upgrades separately, one with mixed versions and one with unknown rollout status. In each case the instructions must keep the review within the supplied snapshot. Also check that preparing a snapshot alone never implies approval to share it or switch workers.
 
+When changing Worker selection, walk through a node with a Hub that lacks the lookup, and through a config with new keys read by an earlier release. The suite uses synthetic Workers and cannot show that two real accounts stay apart. Follow [two accounts](../skills/setup-babojubus/references/verification.md#two-accounts) with operator approval, and report the result as unverified until then.
+
 ### Automated checks
 
 Run `.venv/bin/python -B -m unittest tests.test_public_docs` for links, decision tables and configuration examples. For changes to commands, skills or CI evidence, run the relevant modules from `tests.test_skill_bundle`, `tests.test_setup_skill_bundle`, `tests.test_setup_modes` and `tests.test_release_approval`. These exercise copied bundles and CLI examples with temporary state, including the installed guides without a checkout and the documented credential-health, maintain and restore-node options. Live OAuth, TLS and transport delivery need separate authorization.

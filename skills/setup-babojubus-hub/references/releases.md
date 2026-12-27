@@ -999,6 +999,10 @@ no such predecessor exists, do not use the managed switch for this upgrade. Plan
 upgrade that can only move forward. Never lower the version marker, drop a table or
 restore an old database to make a predecessor start.
 
+Check the Hub config as well. A release without [Worker labels](operations.md#worker-registrations-and-labels)
+refuses a config that contains `display_name`. Add labels only after the new release is
+committed, and remove them before `rollback`.
+
 ### Steps in operator order
 
 1. **Forward switch:** Write the forward approval from the active `FROM` to `TO`. Stage,
