@@ -15,8 +15,8 @@ from ..core import _work_protocol
 from ..core._batch_admission import AdmittedBatch, admit_submitted_tasks
 from ..core._delivery import Channel, DeliveryReceipt
 from ._destination import Destination, Remote as RemoteDestination, require_supplied_destination
-from ._dispatch_target import bind_dispatch_target, resolve_worker
-from ._dispatcher_contract import BatchSubmission, ChangeDelivery, WorkerSelection
+from ._dispatch_target import bind_dispatch_target, list_workers, resolve_worker
+from ._dispatcher_contract import BatchSubmission, ChangeDelivery, WorkerDirectory, WorkerSelection
 from ..core._hub_status import BatchStatus, decode_status_reply
 from ..core._incident_review import (
     DEFAULT_PAGE_LIMIT,
@@ -75,12 +75,22 @@ class RemoteDispatcher:
             raise BridgeRejection("Expected a bounded task ID.")
         return value
 
-    def resolve_worker(self) -> WorkerSelection:
+    def _current_config(self) -> Config:
         # Honor a default edited since this Dispatcher started, but only for the same enrolled node.
         with public_config_errors():
             config = Config.load_verified(Path(self._config_path))
         bind_dispatch_target(config, self._config_path, self._destination)
-        return resolve_worker(config, self._config_path, self._destination, work_call=self._work_call)
+        return config
+
+    def list_workers(self) -> WorkerDirectory:
+        return list_workers(
+            self._current_config(), self._config_path, self._destination, work_call=self._work_call,
+        )
+
+    def resolve_worker(self) -> WorkerSelection:
+        return resolve_worker(
+            self._current_config(), self._config_path, self._destination, work_call=self._work_call,
+        )
 
     async def batch_send(
         self, batch_id: str, worker: str | None, tasks: list[Task], *, channel: Channel,

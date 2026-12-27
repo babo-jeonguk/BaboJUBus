@@ -16,7 +16,7 @@ description: Prepare or delegate reviews and design checks to ChatGPT Dot via Ba
 Start at the requested operation. Existing batches skip preparation and submission.
 
 1. For new work, [prepare a snapshot](references/prepare.md) or [prepare multiple tasks](references/workflow.md). For preparation alone, report the paths and stop without resolving a worker or queue.
-2. For submission, resolve the [destination, queue and worker](references/bindings.md), then [inspect and submit](references/dispatch.md). Report batch ID and notification state separately.
+2. For submission, resolve the [destination, queue and worker](references/bindings.md), then [inspect and submit](references/dispatch.md). Name the exact Worker ID before sharing. Report the batch ID, the assigned Worker ID and the notification state separately.
 3. For progress or answers, [check status](references/status.md) and report all available results and pending tasks. If a Worker may have been compromised, [set its answers aside](references/status.md#answers-from-a-suspect-worker) before using any of them.
 4. For active tasks, [update, reassign or remind](references/follow-up.md) on the original queue. Report the change and delivery outcome.
 

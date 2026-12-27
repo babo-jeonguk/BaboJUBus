@@ -109,6 +109,43 @@ class MaintenanceInputTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "MAINTENANCE_CONFIG_MISMATCH")
         self.assertFalse(stage.exists())
 
+    def test_labels_do_not_change_what_a_backup_is_bound_to(self):
+        config = Config.model_validate({
+            "mode": "hub",
+            "workers": {
+                "dot": {
+                    "token_env": "DOT_TOKEN", "oauth_subject": "subject",
+                    "dot_email": "dot@example.dotmail.com", "owner_email": "owner@example.com",
+                },
+                "other": {},
+            },
+            "hub": {
+                "origin": ORIGIN, "key_file": "hub.key", "listen": {"mode": "ingress", "trusted_upstream": True},
+            },
+        })
+        # Written by the release before labels existed. Backups from that release must stay restorable.
+        self.assertEqual(
+            hub_maintenance._config_binding_sha256(config),
+            "4c845b2205d7946a7dbf67c34804d503752e445fcf66720f791b24595ebaac22",
+        )
+
+        config_path, *_ = self.make_hub("labels")
+        document = json.loads(config_path.read_bytes())
+        for step, (saved, current) in enumerate(((None, "Work"), ("Work", "Renamed"), ("Renamed", None))):
+            with self.subTest(saved=saved, current=current):
+                document["workers"]["dot"] = {} if saved is None else {"display_name": saved}
+                write_private(config_path, json.dumps(document))
+                snapshot = self.root / f"labels-{step}"
+                hub_maintenance.backup(config_path, snapshot, stopped=True, clock=self.clock)
+                document["workers"]["dot"] = {} if current is None else {"display_name": current}
+                write_private(config_path, json.dumps(document))
+                report = hub_maintenance.stage_restore(
+                    config_path, snapshot, self.root / f"labels-stage-{step}", check_only=True, clock=self.clock,
+                )
+                self.assertEqual(report["config_binding_sha256"], json.loads(
+                    (snapshot / "manifest.json").read_text(),
+                )["config_binding_sha256"])
+
     def test_outputs_reserve_live_database_lock_and_sidecars(self):
         config_path, database, store, nodes, enrollment = self.make_hub(
             "live", database_name="live/hub.sqlite3",

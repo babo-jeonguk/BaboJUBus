@@ -19,7 +19,9 @@ Use the returned work directory and repeat `--task` for every file in submission
 
 Inspect the exact frozen task JSON files and manifest. Stop if the manifest Worker ID differs from `$worker`. Check destination, instructions, requested settings, pins, deleted diff lines and attachments. Screen for secrets manually. The user's delegation request authorizes the destination and scope when clear. Resolve ambiguity or suspected secrets before sharing.
 
-The manifest fixes the Worker. Later changes to the default or the registered Workers do not move it. A different Worker needs a new manifest with a fresh batch ID.
+Before sharing, tell the user the exact Worker ID, why it was selected and the destination. A label may accompany the ID but never replace it.
+
+The manifest fixes the Worker. Later changes to the default, a label or the registered Workers do not move it. A different Worker needs a new manifest with a fresh batch ID.
 
 Set `manifest_sha256` to the printed SHA-256 after inspection. Keep the files unchanged. For changed inputs, prepare and inspect again with a fresh ID.
 

@@ -3,13 +3,13 @@
 import hashlib
 import json
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Set
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from ._destination import Destination, Remote, Standalone
-from ._dispatcher_contract import WorkerSelection
+from ._dispatcher_contract import WorkerDirectory, WorkerSelection
 from ..core import _work_protocol
 from ..core.config import Config, identifier
 from ..core.errors import BridgeError, PublicBridgeError
@@ -85,26 +85,73 @@ def bind_approval(config: Config, config_path: str, expected: Destination | None
     return current
 
 
+def configured_default_worker(config: Config) -> str | None:
+    """Return the default this Dispatcher's own configuration names, registered or not."""
+    return config.remote.default_worker if config.remote is not None else config.default_worker
+
+
+def _hub_lookup(
+    operation: str, config_path: str | os.PathLike[str] | None, destination: Remote,
+    work_call: Callable[[str, dict[str, Any]], dict[str, Any]] | None,
+) -> dict[str, Any]:
+    if work_call is None:
+        from .remote import PinnedWorkCall
+        work_call = PinnedWorkCall(config_path, destination)
+    return work_call(operation, {})
+
+
+def registered_workers(config: Config, *, suspended: Set[str]) -> list[_work_protocol.RegisteredWorker]:
+    """Reduce this registry to what a Dispatcher needs to choose a Worker, sorted by ID."""
+    return [
+        {"worker_id": worker_id, "display_name": worker.display_name, "suspended": worker_id in suspended}
+        for worker_id, worker in sorted(config.workers.items())
+    ]
+
+
+def list_workers(
+    config: Config, config_path: str | os.PathLike[str] | None, destination: Destination | None, *,
+    work_call: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
+) -> WorkerDirectory:
+    """List the Workers registered at the destination and mark the default of this configuration.
+
+    The list helps a user choose. It reserves nothing, and admission still decides.
+    """
+    if isinstance(destination, Remote):
+        document = _hub_lookup("list_workers", config_path, destination, work_call)
+        try:
+            workers = _work_protocol.decode_worker_directory_reply(document)["workers"]
+        except ValueError:
+            raise PublicBridgeError("REMOTE_HUB_ERROR", "Hub returned an invalid Worker directory.") from None
+    else:
+        # Only a Hub can suspend a Worker.
+        workers = registered_workers(config, suspended=frozenset())
+    default = configured_default_worker(config)
+    return {
+        "workers": [{**worker, "is_default": worker["worker_id"] == default} for worker in workers],
+        "default_worker": default,
+        "default_missing": default is not None and all(worker["worker_id"] != default for worker in workers),
+    }
+
+
 def resolve_worker(
     config: Config, config_path: str | os.PathLike[str] | None, destination: Destination | None,
     requested: str | None = None, *,
     work_call: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
 ) -> WorkerSelection:
-    """Choose the Worker for new work: an explicit ID, the remote default, else the only registered one.
+    """Choose the Worker for new work: an explicit ID, the configured default, else the only registered one.
 
     Admission checks that the chosen Worker is registered and not suspended. An approved
     submission already names its Worker and must not be resolved again.
     """
     if requested is not None:
         return {"worker": identifier(requested), "reason": "explicit"}
-    if not isinstance(destination, Remote):
+    is_remote = isinstance(destination, Remote)
+    default = configured_default_worker(config)
+    if default is not None:
+        return {"worker": default, "reason": "remote_default" if is_remote else "standalone_default"}
+    if not is_remote:
         return {"worker": config.sole_worker(), "reason": "sole_registered"}
-    if config.remote is not None and config.remote.default_worker is not None:
-        return {"worker": config.remote.default_worker, "reason": "remote_default"}
-    if work_call is None:
-        from .remote import PinnedWorkCall
-        work_call = PinnedWorkCall(config_path, destination)
-    document = work_call("resolve_worker", {})
+    document = _hub_lookup("resolve_worker", config_path, destination, work_call)
     try:
         worker = _work_protocol.decode_sole_worker_reply(document)
     except ValueError:

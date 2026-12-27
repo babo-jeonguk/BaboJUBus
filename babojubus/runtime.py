@@ -25,6 +25,7 @@ from .hub._hub_nodes import HubNodes
 from .hub._hub_operator import require_hub_operator
 from .storage._incident_audit import audit_due_in, prune_audit_age_in, resume_review_lineage_in
 from .storage._storage import _Store, open_hub
+from .storage._worker_access import suspended_ids_in
 from .notify._subscriptions import EventSubscriptions
 from .core.config import Config
 from .dispatch.dispatcher import Dispatcher
@@ -173,6 +174,10 @@ def build_hub_app(config: Config, *, parts: HubParts | None = None, clock=time.t
     worker_app = server.streamable_http_app()
     delivery = HubDelivery(parts.store, parts.doorbell, config, clock=parts.clock)
 
+    def read_suspended() -> set[str]:
+        with parts.store.transaction(read_only=True) as db:
+            return suspended_ids_in(db)
+
     @asynccontextmanager
     async def lifespan(app):
         async with worker_app.router.lifespan_context(worker_app):
@@ -184,7 +189,7 @@ def build_hub_app(config: Config, *, parts: HubParts | None = None, clock=time.t
             *hub_node_routes(parts.nodes),
             *hub_work_routes(
                 parts.nodes, config, read_receipt=parts.doorbell.notification_receipt,
-                clock=parts.clock, wake=delivery.wake,
+                read_suspended=read_suspended, clock=parts.clock, wake=delivery.wake,
             ),
             Mount("/", app=worker_app),
         ],

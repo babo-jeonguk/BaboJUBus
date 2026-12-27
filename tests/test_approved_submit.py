@@ -429,9 +429,10 @@ class ApprovedSubmitTests(unittest.TestCase):
             "--json-errors", "submit", "batch", "--channel", "none", "--cli", self.cli_path,
             "--work", self.work, "--approved-sha256", digest,
         )
-        for workers, code in (({"other": {}}, "UNKNOWN_WORKER"), ({"dot": {}, "other": {}}, None)):
+        renamed = {"dot": {"display_name": "Other"}, "other": {"display_name": "Dot"}}
+        for workers, code in (({"other": {}}, "UNKNOWN_WORKER"), (renamed, None)):
             with self.subTest(workers=workers):
-                self.write_config({"database": str(self.database), "workers": workers})
+                self.write_config({"database": str(self.database), "workers": workers, "default_worker": "other"})
                 preview = self.run_cli(*submit, "--dry-run")
                 self.assertEqual(json.loads(preview[1])["send_args"]["worker"], "dot")
                 exit_code, out, err = self.run_cli(*submit)

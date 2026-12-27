@@ -154,8 +154,19 @@ class CliConfigTests(unittest.TestCase):
                     self.assertNotIn("Traceback", err)
                     store.assert_not_called()
 
-    def test_remote_default_worker_follows_worker_id_rules(self):
+    def test_default_worker_follows_worker_id_rules_in_the_mode_that_owns_it(self):
         remote = {"origin": "https://hub.example.test", "credential_file": "credential.json"}
+        hub = {
+            "origin": "https://hub.example.test", "key_file": "hub.key",
+            "listen": {"mode": "ingress", "trusted_upstream": True},
+        }
+
+        def remote_settings(**fields):
+            return {"mode": "remote", "remote": {**remote, **fields}}
+
+        def standalone_settings(**fields):
+            return {"workers": {"dot": {}}, **fields}
+
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp).resolve() / "config.json"
 
@@ -164,27 +175,34 @@ class CliConfigTests(unittest.TestCase):
                 path.chmod(0o600)
 
             loaders = (Config.load, Config.load_verified)
-            write({"mode": "remote", "remote": remote})
-            for load in loaders:
-                self.assertIsNone(load(path).remote.default_worker)
-            for value in (None, "a", "9", "Personal-Dot_1.b", "a" * 80):
-                write({"mode": "remote", "remote": {**remote, "default_worker": value}})
-                for load in loaders:
-                    with self.subTest(value=value, load=load.__name__):
-                        self.assertEqual(load(path).remote.default_worker, value)
+            owners = (
+                (remote_settings, lambda config: config.remote.default_worker),
+                (standalone_settings, lambda config: config.default_worker),
+            )
+            for settings, default in owners:
+                # An unregistered ID stays readable, so a stale default can be found and repaired.
+                for fields, expected in (({}, None), *(
+                    ({"default_worker": value}, value) for value in (None, "a", "9", "Personal-Dot_1.b", "a" * 80)
+                )):
+                    write(settings(**fields))
+                    for load in loaders:
+                        with self.subTest(owner=settings.__name__, fields=fields, load=load.__name__):
+                            self.assertEqual(default(load(path)), expected)
 
-            settings = [{"mode": "remote", "remote": {**remote, "default_worker": value}} for value in (
+            invalid = [settings(default_worker=value) for settings, _ in owners for value in (
                 "", " ", "secret worker", " secret", "secret\n", ".secret", "-secret", "_secret", "secret/a",
                 "비밀", "a" * 81, "a" * 129, True, 7, ["secret"], {"id": "secret"},
             )]
-            worker_settings = {"default_worker": "secret"}
-            settings += [
-                {"mode": "remote", "remote": remote, **worker_settings},
-                {"workers": {"dot": {}}, **worker_settings},
-                {"mode": "remote", "remote": {**remote, **worker_settings}, "workers": {}},
-                {"workers": {"dot": {}}, "remote": {**remote, **worker_settings}},
+            for value in ("secret", None):
+                invalid += [
+                    {**remote_settings(), "default_worker": value},
+                    {"mode": "hub", "workers": {"dot": {}}, "hub": hub, "default_worker": value},
+                ]
+            invalid += [
+                {**remote_settings(default_worker="secret"), "workers": {}},
+                {"workers": {"dot": {}}, **remote_settings(default_worker="secret"), "mode": "standalone"},
             ]
-            for fields in settings:
+            for fields in invalid:
                 write(fields)
                 for load in loaders:
                     with self.subTest(fields=fields, load=load.__name__):
@@ -193,6 +211,33 @@ class CliConfigTests(unittest.TestCase):
                         self.assertEqual(error.exception.code, "CONFIG_INVALID")
                         for leaked in ("secret", "비밀", "a" * 81):
                             self.assertNotIn(leaked, str(error.exception))
+
+    def test_display_names_are_optional_plain_labels(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp).resolve() / "config.json"
+
+            def load(value):
+                path.write_text(json.dumps({
+                    "workers": {"dot": {"display_name": value}, "other": {"display_name": value}},
+                }), encoding="utf-8")
+                return Config.load_verified(path).workers
+
+            # Labels may repeat. U+0378 is unassigned here, but a peer with newer tables may know it.
+            for value in (None, "a", "업무  Dot", "שלום", "e\u0301", "🙂", "\u0378", "가" * 80):
+                with self.subTest(value=value):
+                    self.assertEqual({worker.display_name for worker in load(value).values()}, {value})
+            for value in (
+                "", " ", " secret", "secret ", "secret@example.com", "a" * 81, 7, True, ["secret"],
+                *(f"secret{char}name" for char in (
+                    "\n", "\t", "\x1b", "\x7f", "\x85", "\xa0", "\u200b", "\u200d", "\u202e", "\u2028", "\u2029",
+                    "\u2066", "\u3000", "\ue000", "\ud800",
+                )),
+            ):
+                with self.subTest(value=value), self.assertRaises(BridgeError) as error:
+                    load(value)
+                self.assertEqual(error.exception.code, "CONFIG_INVALID")
+                self.assertIn("workers.<worker>.display_name", str(error.exception))
+                self.assertNotIn("secret", str(error.exception))
 
     def test_config_commands_use_shared_resolver_before_opening_storage(self):
         previous_cwd = os.getcwd()

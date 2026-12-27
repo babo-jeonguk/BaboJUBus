@@ -38,6 +38,7 @@ If the database format is unsupported, pause submissions and reconcile outstandi
 | `completed_retention` | No | 7 days (`604800`) | Hub completed-task retention in positive whole seconds, or `null` to disable automatic content expiry. Booleans, non-integers and non-positive values are rejected. |
 | `residual_reminder` | No | `true` | [Remind a Worker about remaining tasks](#residual-work-reminders) on a Hub. Omit in remote mode. |
 | `workers` | Standalone or Hub | — | Map of worker IDs (`1`–`80` chars: `[A-Za-z0-9][A-Za-z0-9_.-]*`) to worker definitions. At least one worker is required. |
+| `default_worker` | No | `null` | Standalone only. ID of the Worker for new work that [names no Worker](#worker-selection), under the `workers` key rules. Omit or set to `null` for no default. An ID that is not registered can still be read, but new work for it is refused. Hub and remote configs reject the key, even as `null`. |
 | `oauth` | For `--oauth` | `null` | OAuth 2.1 verifier settings (`issuer`, `jwks_url`, `resource_url`, optional `scope` defaulting to `"bridge:worker"`). All URLs must use HTTPS without credentials, queries, or fragments; `resource_url` path must be `/mcp`. |
 | `smtp` | For Dot Mail | `null` | Outbound SMTP settings (`host`, `port` default `465`, `implicit_tls` default `true`, `password_env_by_sender` map of sender email → env var name). |
 | `mode` | No | `"standalone"` | Explicit `"standalone"`, `"hub"` or `"remote"`. Contradictory combinations of `hub`, `remote`, local storage or Worker/notification settings are rejected. |
@@ -54,6 +55,11 @@ Each entry under `workers.<worker_id>` accepts:
 | `oauth_subject` | Stable JWT `sub` claim for that worker in `--oauth` mode. Must be unique per worker. |
 | `dot_email` | Dot Mail inbox address (`dotmail.com` or `*.dotmail.com`). Must be paired with `owner_email` and unique per worker. |
 | `owner_email` | ChatGPT account email that owns the Dot and authenticates to SMTP. Must be paired with `dot_email`. |
+| `display_name` | Optional label shown beside the Worker ID, 1–80 characters. Labels may repeat and never select a Worker. Every enrolled node can read them, so use an alias such as `Work` instead of personal data. Leading or trailing spaces, `@`, control and invisible characters, and any space other than the plain one are rejected. |
+
+A release without `display_name` or the standalone `default_worker` rejects a config that contains the key, even as `null`. Upgrade every program that reads the config before adding one. Remove them before a rollback.
+
+A standalone Dispatcher, a Worker service and a Hub read their config when they start. Restart them after changing `workers`, a label or the standalone default. A remote Dispatcher reads `remote.default_worker` again for each lookup.
 
 ### Local bearer-token mode (without OAuth / Dot)
 
@@ -164,7 +170,7 @@ Custom profiles can request hidden models. Known models require supported effort
 
 Place global options before the subcommand. Use `--config PATH` (overrides `BABOJUBUS_CONFIG` and the platform per-user default) and `--profiles-file PATH` (explicit absolute profiles catalog path; defaults to `profiles.json` beside the selected config path).
 
-Use the global `--json-errors` flag before the subcommand for machine-readable argument and command errors on stderr (exit 2). The envelope is `{"error":{"code":"UNKNOWN_BATCH","retryable":false}}`. A submission that ends in `REMOTE_OUTCOME_UNKNOWN` adds `worker`, the ID it was sent to. Codes include `INVALID_ARGUMENTS`, `CONFIG_INVALID`, `INVALID_INPUT`, `INVALID_SUBMISSION`, `WORKER_REQUIRED`, `WORKER_RESOLUTION_UNSUPPORTED`, `UNKNOWN_WORKER`, `WORKER_SUSPENDED`, `UNKNOWN_BATCH`, `BATCH_CONFLICT`, `DATABASE_ERROR`, `IO_ERROR` and `GIT_TIMEOUT`. Stop on these errors. A lost response needs separate recovery. Delivery outcomes remain part of successful submission responses.
+Use the global `--json-errors` flag before the subcommand for machine-readable argument and command errors on stderr (exit 2). The envelope is `{"error":{"code":"UNKNOWN_BATCH","retryable":false}}`. A submission that ends in `REMOTE_OUTCOME_UNKNOWN` adds `worker`, the ID it was sent to. Codes include `INVALID_ARGUMENTS`, `CONFIG_INVALID`, `INVALID_INPUT`, `INVALID_SUBMISSION`, `WORKER_REQUIRED`, `WORKER_RESOLUTION_UNSUPPORTED`, `WORKER_DISCOVERY_UNSUPPORTED`, `UNKNOWN_WORKER`, `WORKER_SUSPENDED`, `UNKNOWN_BATCH`, `BATCH_CONFLICT`, `DATABASE_ERROR`, `IO_ERROR` and `GIT_TIMEOUT`. Stop on these errors. A lost response needs separate recovery. Delivery outcomes remain part of successful submission responses.
 
 ### `doctor`
 
@@ -176,7 +182,7 @@ The command checks the config path, POSIX ownership and permissions before loadi
 
 Add `--profiles` to also validate the profiles catalog locally. It reports `PROFILES_VALID` with a profile count, `PROFILES_INVALID` on a malformed, legacy-version, or unsafe catalog, or `PROFILES` skipped when the optional default catalog is absent. Values and raw validation errors are not printed; an explicit `--profiles-file PATH` must exist and be valid.
 
-Only a valid remote config adds `remote_default_worker` to the JSON report. It shows the configured ID or `null`. Worker registration is checked by the Hub.
+A valid remote config adds `remote_default_worker` to the JSON report, and a valid standalone config adds `standalone_default_worker`. Each shows the configured ID or `null`. In standalone mode an ID that is not registered fails with `DEFAULT_WORKER_NOT_REGISTERED`. In remote mode only the Hub knows its registrations, so check them with [`workers list`](#list-workers).
 
 The check opens no database and makes no network requests. Service health, HTTPS and delivery remain unverified. Windows ACLs require separate inspection. A missing SMTP password in the current shell does not establish what a running dispatcher inherited.
 
@@ -215,7 +221,7 @@ babojubus --config /absolute/private/hub.json hub workers suspend WORKER_ID
 babojubus --config /absolute/private/hub.json hub workers list
 ```
 
-`list` returns a JSON array ordered by Worker ID. It includes suspended Workers that are no longer in the configuration.
+`hub workers list` is for the operator and returns a JSON array ordered by Worker ID. It includes suspended Workers that are no longer in the configuration. Dispatchers use [`workers list`](#list-workers) instead.
 
 ```json
 [{"worker_id": "personal-dot", "configured": true, "state": "suspended"}]
@@ -455,6 +461,7 @@ The approved scope stays fixed across instructions and updates. Review is read-o
 | --- | --- |
 | The ID you pass | `explicit` |
 | [`remote.default_worker`](#fields), in remote mode | `remote_default` |
+| [`default_worker`](#fields), in standalone mode | `standalone_default` |
 | The only registered Worker, in the standalone config or on the enrolled Hub | `sole_registered` |
 
 `workers resolve`, or `bridge_resolve_worker` over MCP, shows the choice without `--worker` before you share anything. It stores and sends no work.
@@ -467,18 +474,75 @@ babojubus --config "$config" workers resolve
 {"worker": "personal-dot", "reason": "sole_registered"}
 ```
 
-An offline or suspended Worker still counts as registered. The choice never moves to another Worker because one is unavailable. It does not use earlier batches or task content.
+This shows which ID would be used, not whether the Worker is available. An offline or suspended Worker still counts as registered, and a default is returned even if it is not registered. The choice never moves to another Worker because one is unavailable. It does not use earlier batches or task content.
 
 | Error | What to do |
 | --- | --- |
-| `WORKER_REQUIRED` | Several Workers are registered and nothing selects one. Pass the exact ID. |
+| `WORKER_REQUIRED` | Several Workers are registered and nothing selects one. [List them](#list-workers) and pass the exact ID of one. |
 | `WORKER_RESOLUTION_UNSUPPORTED` | The Hub is an earlier release without this lookup. Pass an explicit ID, set `remote.default_worker` or upgrade the Hub. |
-| `UNKNOWN_WORKER` | The selected ID is not registered. The queue accepted no work. |
+| `WORKER_DISCOVERY_UNSUPPORTED` | The Hub does not offer the Worker list. Ask its operator for the exact ID or upgrade the Hub. Work with an explicit ID, a default or a single registered Worker does not need the list. |
+| `UNKNOWN_WORKER` | The selected ID is not registered. The queue accepted no work. If it is the default, correct or clear the default. |
 | `WORKER_SUSPENDED` | The Hub operator [suspended](#suspend-a-worker) the selected Worker. The queue accepted no work. Wait for the operator or approve another Worker. A Hub from an earlier release accepts and holds the work instead. |
 
 A submission returns the `worker` it was sent to with the batch ID and notice.
 
-Only the `sole_registered` choice of a remote node contacts the Hub. Connection, credential and destination errors keep their own codes, and none of them switches queues. Reminders and reassignments always need an explicit ID.
+Of these choices only `sole_registered` on a remote node contacts the Hub. Connection, credential and destination errors keep their own codes, and none of them switches queues. Reminders and reassignments always need an explicit ID.
+
+#### List Workers
+
+`workers list`, or `bridge_list_workers` over MCP, shows the Workers you can choose from. It opens no queue, sends no work and changes nothing.
+
+```sh
+babojubus --config "$config" workers list
+```
+
+```text
+Configured default: personal-dot
+personal-dot [registered, not suspended] [default]
+  Display name: "Personal"
+work-dot [suspended, unavailable]
+  Display name: "Work"
+```
+
+`workers list --json` and the MCP tool return the same document:
+
+```json
+{
+  "workers": [
+    {"worker_id": "personal-dot", "display_name": "Personal", "suspended": false, "is_default": true},
+    {"worker_id": "work-dot", "display_name": "Work", "suspended": true, "is_default": false}
+  ],
+  "default_worker": "personal-dot",
+  "default_missing": false
+}
+```
+
+- The list holds the Workers in the running configuration of the standalone queue or the enrolled Hub, sorted by ID. The order carries no preference. A Worker that is not suspended can still be offline.
+- Choose by `worker_id`. A `display_name` is text from the registry owner. It can be missing or repeated.
+- `default_worker` and `is_default` come from your own config, never from the Hub. A single registered Worker is not marked as default unless you configured it.
+- `default_missing: true` means that the default is not registered. Correct it or pass an explicit ID.
+- A Worker can be suspended or removed after you list it. The queue checks again at submission.
+
+A Hub reply with missing, unexpected or invalid list fields fails with `REMOTE_HUB_ERROR`. An interrupted lookup or a reply that cannot be read as a JSON object fails with `REMOTE_UNAVAILABLE`, and you can repeat it.
+
+#### Set a default
+
+Each config keeps its own default, and no command changes it. `--worker` and the `worker` parameter apply to one submission and leave the default as it is.
+
+1. Edit the config. In standalone mode set the top-level `default_worker`. On a remote node set `remote.default_worker`. To clear it, remove the key or set it to `null`.
+2. Restart a running standalone Dispatcher.
+3. Run `doctor --json`, then `workers list`. A default you set must be registered and not suspended. After clearing it, the list shows `Configured default: (none)`.
+4. Run `workers resolve`. With a default, compare the ID and `reason`. Without one, expect `sole_registered` for a single registered Worker and `WORKER_REQUIRED` for several.
+
+```json
+{
+  "default_worker": "personal-dot",
+  "workers": {
+    "personal-dot": {"display_name": "Personal", "token_env": "PERSONAL_DOT_TOKEN"},
+    "work-dot": {"display_name": "Work", "token_env": "WORK_DOT_TOKEN"}
+  }
+}
+```
 
 ### `dispatch`, `manifest`, and `submit`
 
@@ -737,6 +801,7 @@ An error with a stable code starts its message with that code, as in `WORKER_REQ
 | Tool | Purpose |
 | --- | --- |
 | `bridge_resolve_worker` | Name the Worker for new work without an explicit ID, and the reason. Takes no parameters and sends nothing. See [Worker selection](#worker-selection). |
+| `bridge_list_workers` | List the registered Workers with label, suspension and this Dispatcher's default. Takes no parameters and sends nothing. See [List Workers](#list-workers). |
 | `bridge_batch_send` | Queue ordered tasks for a worker and request a notice (default `auto`). `worker` is optional for raw submissions and required with `destination`. Standalone and remote stdio accept an optional approved `destination` (remote tuple or SHA-256-bound standalone identity) and reject a mismatch with the selected Dispatcher before opening or storing work. |
 | `bridge_ring_doorbell` | Notify a worker about active tasks without creating work. |
 | `bridge_add_instruction` | Append in-scope guidance to an active task and increment its revision. Expanded scope requires a new task. |

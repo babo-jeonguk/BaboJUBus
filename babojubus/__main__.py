@@ -21,8 +21,8 @@ from .core._batch_admission import (
     validate_batch_identity,
 )
 from .core._delivery import Channel
-from .dispatch._dispatch_target import cli_expected_destination, resolve_worker
-from .dispatch._dispatcher_contract import DispatcherOperations
+from .dispatch._dispatch_target import cli_expected_destination, list_workers, resolve_worker
+from .dispatch._dispatcher_contract import DispatcherOperations, WorkerDirectory
 from .core._encoding import MAX_TASK_BYTES
 from .core._incident_review import DEFAULT_PAGE_LIMIT
 from .core.config import Config, resolve_config_path
@@ -119,6 +119,20 @@ async def dispatch(args, dispatcher: DispatcherOperations, tasks: list[Task] | N
         batch = _load_dispatch_batch(args)
         return await dispatcher.send_admitted(batch, args.worker, channel=args.channel)
     return await dispatcher.batch_send(args.batch_id, args.worker, tasks, channel=args.channel)
+
+
+def _render_workers(directory: WorkerDirectory) -> str:
+    default = directory["default_worker"] or "(none)"
+    if directory["default_missing"]:
+        default += " (not registered; fix the configuration or pass an explicit ID)"
+    lines = [f"Configured default: {default}"]
+    for worker in directory["workers"]:
+        state = "suspended, unavailable" if worker["suspended"] else "registered, not suspended"
+        lines.append(f"{worker['worker_id']} [{state}]" + (" [default]" if worker["is_default"] else ""))
+        # A label gets its own quoted line, so right-to-left text cannot move the ID or its state.
+        label = worker["display_name"]
+        lines.append("  Display name: " + ("(none)" if label is None else json.dumps(label, ensure_ascii=False)))
+    return "\n".join(lines)
 
 
 def error_json(code: str, **details: str) -> str:
@@ -326,11 +340,16 @@ def main():
     )
     remote_commands.add_parser("status", help="Show local remote settings and fresh server-confirmed node identity")
     remote_commands.add_parser("disconnect", help="Remove local remote connection credentials only")
-    workers = commands.add_parser("workers", help="Select the Worker for new work")
-    workers.add_subparsers(dest="workers_command", required=True).add_parser(
+    workers = commands.add_parser("workers", help="List Workers or select one for new work")
+    workers_commands = workers.add_subparsers(dest="workers_command", required=True)
+    workers_list = workers_commands.add_parser(
+        "list", help="List the Workers registered at this destination and mark the configured default",
+    )
+    workers_list.add_argument("--json", action="store_true", help="Print machine-readable Workers")
+    workers_commands.add_parser(
         "resolve", help="Print the Worker a submission without --worker would use, and why, without sending anything",
     )
-    worker_help = "Destination Worker ID; omit to use remote.default_worker or the only registered Worker"
+    worker_help = "Destination Worker ID; omit to use the configured default or the only registered Worker"
     submit = commands.add_parser("dispatch", help="Register task JSON and request a worker notification.")
     submit.add_argument("batch_id", help="Unique batch ID; reuse it if retrying the same submission")
     submit.add_argument("--worker", metavar="ID", help=worker_help)
@@ -399,6 +418,7 @@ def main():
     try:
         if args.command in (
             "doctor", "models", "prepare", "dispatch", "status", "results", "manifest", "submit", "hub", "remote",
+            "workers",
         ) and hasattr(sys.stdout, "reconfigure"):
             sys.stdout.reconfigure(encoding="utf-8")
         if args.command == "hub":
@@ -657,6 +677,10 @@ def main():
             runtime.build_worker_server(config, args.port, oauth=args.oauth, host=args.host).run(transport="streamable-http")
             return
         expected_destination = cli_expected_destination(config, config_path, None)
+        if args.command == "workers" and args.workers_command == "list":
+            directory = list_workers(config, config_path, expected_destination)
+            print(json.dumps(directory, ensure_ascii=False, indent=2) if args.json else _render_workers(directory))
+            return
         if args.command == "workers":
             print(json.dumps(resolve_worker(config, config_path, expected_destination), indent=2))
             return

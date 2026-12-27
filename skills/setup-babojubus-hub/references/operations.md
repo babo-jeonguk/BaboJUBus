@@ -33,7 +33,7 @@ For an operator-owned Hub that runs under the operator's own account only, not t
 ```
 
 - **Join**
-  - Invite once per environment. Give the developer the HTTPS origin, CA trust information, recorded Hub ID and Worker ID. A node needs the Worker ID when several Workers are registered. With only one, the Hub names it.
+  - Invite once per environment. Give the developer the HTTPS origin, CA trust information, recorded Hub ID and Worker ID. With several registered Workers, a node can also list them. With only one, the Hub names it.
   - Transfer the expiring single-use file privately.
   - After redemption, compare the entry in `hub nodes` with the node ID confirmed by the node.
   - On the node, use `/setup-babojubus` (install with `npx skills add babo-jeonguk/BaboJUBus --skill setup-babojubus`).
@@ -65,6 +65,29 @@ For an operator-owned Hub that runs under the operator's own account only, not t
   - Do not run manual Hub changes and do not start `bb-hub-window.service` directly during that time.
   - The guarded procedure above refuses both `/var/lib/bb-release/hold` and `/var/lib/bb-release/transition`.
   - Use the [release switch procedure](releases.md#operator-procedure) and keep the guard and drop-ins in place.
+
+## Worker registrations and labels
+
+Enrolled nodes can list the Workers in the running Hub configuration with `workers list`. They see each ID, its label and whether it is suspended. They see no contacts, sign-in subjects or removed Workers.
+
+To add a label, set `display_name` on the Worker in the Hub config:
+
+```json
+{
+  "workers": {
+    "personal-dot": {"display_name": "Personal", "oauth_subject": "personal-subject-id"},
+    "work-dot": {"display_name": "Work", "oauth_subject": "work-subject-id"}
+  }
+}
+```
+
+- Every enrolled node can read a label. Use an alias, never an email address or other personal data. Labels may repeat and never select a Worker.
+- The Hub rejects a top-level `default_worker`. Each node sets its own `remote.default_worker`.
+- Upgrade every program that reads this config before adding the first label, including the launcher used for backups, restores and timers. Earlier releases reject the key, even as `null`. Remove all labels before a rollback.
+- A label does not affect backups. Adding, changing or removing one keeps earlier backups restorable.
+- Registrations and labels take effect when the Hub restarts. Editing the file alone does not remove a Worker from the running Hub. To stop a Worker at once, [suspend it](operations.md#worker-access).
+
+After an approved restart, compare `workers list` on a node with the config.
 
 ## Worker access
 
@@ -210,7 +233,7 @@ For a local or development Hub, follow this check sequence:
 
 1. Verify the configured database exists at the recorded absolute path. Capture node IDs, states and generations with `hub nodes`. [Back up the stopped Hub](recovery.md#back-up) and match its Hub ID and origin to operator records.
 2. Keep the prior environment. Install the reviewed revision separately. If it keeps the storage version, [check the backup](recovery.md#restore) and stage a disposable copy with the new launcher. If it changes the storage version, the new launcher refuses this backup: check and stage it with the prior release, then follow [backups from an earlier storage version](recovery.md#backups-from-an-earlier-storage-version). Point a private test config at the disposable database and compare `hub nodes` with the captured list. Keep production access and outbound delivery blocked during testing. Opening a database with a newer release can upgrade its storage version, and earlier releases then refuse it. Never open the original until every process of the earlier release has stopped.
-3. Resolve any discrepancies before switching launchers. With the original config, key and database path, run `doctor --json` and confirm the Worker in `oauth_workers`. [Start and verify the service](deploy.md#start-and-verify-the-service), then compare the production node list with the original. Run `hub credential-health` to verify expiries and certificate dates. Coordinate node, skill and Dot instruction updates. After the node upgrades, confirm its first successful exchange and finite lease before enabling the daily timers.
+3. Resolve any discrepancies before switching launchers. With the original config, key and database path, run `doctor --json` and confirm the Worker in `oauth_workers`. [Start and verify the service](deploy.md#start-and-verify-the-service), then compare the production node list with the original. Run `hub credential-health` to verify expiries and certificate dates. Coordinate node, skill and Dot instruction updates. Add [Worker labels](operations.md#worker-registrations-and-labels) only after every program that reads the config is upgraded. After the node upgrades, confirm its first successful exchange and finite lease before enabling the daily timers.
 
 ## Diagnostics
 

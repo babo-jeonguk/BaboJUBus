@@ -221,7 +221,7 @@ class CliScenarios(unittest.TestCase):
                 self.assertIn("OAuth workers: " + (", ".join(ids) or "none confirmed"), text.getvalue())
                 self.assertIn("Workers: " + ", ".join(report["workers"]), text.getvalue())
                 self.assertEqual(text.getvalue().splitlines()[3:],
-                                 [f"{check['status']} {check['code']}" for check in report["checks"]])
+                                 ["Configured default: (none)"] + [f"{check['status']} {check['code']}" for check in report["checks"]])
                 self.assertNotIn("hidden", text.getvalue())
                 config = Config.model_validate_json(fixture)
                 if ids:
@@ -1363,18 +1363,30 @@ class CliScenarios(unittest.TestCase):
                     self.cli(*command, exit_code=2), {"error": {"code": "WORKER_REQUIRED", "retryable": False}},
                 )
                 self.config.unlink()
+            listing = ("workers", "list", "--json")
+            self.assertEqual(self.cli(*listing, exit_code=2)["error"]["code"], "CONFIG_INVALID")
             self.write_config(workers={"dot": {}})
             self.assertEqual(self.cli(*lookup), {"worker": "dot", "reason": "sole_registered"})
+            # The only registration is a choice, not a configured default.
+            self.assertEqual(self.cli(*listing), {
+                "workers": [{"worker_id": "dot", "display_name": None, "suspended": False, "is_default": False}],
+                "default_worker": None, "default_missing": False,
+            })
             self.assertEqual(self.cli(*raw, exit_code=2, json_errors=False), "Read at most one task from stdin.\n")
+            # A stale default is reported as it is. The only registered Worker never replaces it.
+            for default, workers in (("other", ("dot", "other")), ("ghost", ("dot",))):
+                self.write_config(workers={worker: {} for worker in workers}, default_worker=default)
+                self.assertEqual(self.cli(*lookup), {"worker": default, "reason": "standalone_default"})
+                self.assertEqual(self.cli(*raw, exit_code=2, json_errors=False), "Read at most one task from stdin.\n")
 
             self.write_config(mode="hub", workers={"dot": {}}, hub={
                 "origin": "https://hub.example.test", "key_file": "hub.key",
                 "listen": {"mode": "ingress", "trusted_upstream": True},
             })
-            for command in (raw, lookup):
+            for command in (raw, lookup, listing):
                 self.assertEqual(self.cli(*command, exit_code=2)["error"]["code"], "HUB_LOCAL_UNAVAILABLE")
             self.write_remote(enrolled=False)
-            for command in (raw, lookup):
+            for command in (raw, lookup, listing):
                 self.assertEqual(self.cli(*command, exit_code=2)["error"]["code"], "REMOTE_DISPATCH_UNAVAILABLE")
 
             # A configured default lets input checks proceed. An invalid explicit ID never falls back to it.
@@ -1385,8 +1397,38 @@ class CliScenarios(unittest.TestCase):
                 self.assertIn("for IDs", self.cli(*raw, "--worker", invalid, exit_code=2, json_errors=False))
         self.assertFalse(self.database.exists())
 
+    @unittest.skipUnless(os.name == "posix", "POSIX remote credentials")
+    def test_worker_list_text_keeps_ids_and_states_apart_from_labels(self):
+        def text():
+            out = io.StringIO()
+            with patch.object(sys, "argv", ["babojubus", "--config", str(self.config), "workers", "list"]), \
+                    redirect_stdout(out):
+                main()
+            return out.getvalue().splitlines()
+
+        self.write_remote(default_worker="work")
+        reply = {"workers": [
+            {"worker_id": "personal", "display_name": 'שלום "work" [default]', "suspended": False},
+            {"worker_id": "work", "display_name": None, "suspended": True},
+        ]}
+        with patch("babojubus.dispatch.remote.work_call", return_value=reply):
+            self.assertEqual(text(), [
+                "Configured default: work",
+                "personal [registered, not suspended]",
+                '  Display name: "שלום \\"work\\" [default]"',
+                "work [suspended, unavailable] [default]",
+                "  Display name: (none)",
+            ])
+        self.write_config(workers={"dot": {}}, default_worker="ghost")
+        self.assertEqual(text()[:2], [
+            "Configured default: ghost (not registered; fix the configuration or pass an explicit ID)",
+            "dot [registered, not suspended]",
+        ])
+        self.write_config(workers={"dot": {}})
+        self.assertEqual(text()[0], "Configured default: (none)")
+
     @unittest.skipUnless(os.name == "posix", "POSIX permissions")
-    def test_doctor_reports_only_a_valid_remote_default_worker_offline(self):
+    def test_doctor_reports_only_a_valid_configured_default_offline(self):
         os.chmod(self.root, 0o700)
         with patch("babojubus.runtime._Store", side_effect=AssertionError), \
                 patch("socket.socket.connect", side_effect=AssertionError), \
@@ -1418,8 +1460,21 @@ class CliScenarios(unittest.TestCase):
                     report = self.cli("doctor", "--json", exit_code=1)
                     self.assertIn({"code": "CONFIG_INVALID", "status": "failed"}, report["checks"])
                     self.assertNotIn("remote_default_worker", report)
-            self.write_config(workers={"dot": {}})
-            self.assertNotIn("remote_default_worker", self.cli("doctor", "--json"))
+
+            # Standalone mode owns its registry, so doctor can also tell a stale default from a usable one.
+            stale = {"code": "DEFAULT_WORKER_NOT_REGISTERED", "status": "failed"}
+            for settings, expected in (({}, None), ({"default_worker": "dot"}, "dot"), ({"default_worker": "ghost"}, "ghost")):
+                with self.subTest(standalone=settings):
+                    self.write_config(workers={"dot": {}}, **settings)
+                    report = self.cli("doctor", "--json", exit_code=1 if expected == "ghost" else 0)
+                    self.assertNotIn("remote_default_worker", report)
+                    self.assertEqual(report["standalone_default_worker"], expected)
+                    self.assertEqual(stale in report["checks"], expected == "ghost")
+            self.write_config(mode="hub", workers={"dot": {}}, hub={
+                "origin": "https://hub.example.test", "key_file": "hub.key",
+                "listen": {"mode": "ingress", "trusted_upstream": True},
+            })
+            self.assertFalse([field for field in self.cli("doctor", "--json") if "default" in field])
 
     def test_dispatch_accepts_explicit_tasks_after_file_removal(self):
         self.write_config(workers={"dot": {}})
