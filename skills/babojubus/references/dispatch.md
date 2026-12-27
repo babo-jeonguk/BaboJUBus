@@ -43,4 +43,4 @@ Pass the full returned `send_args` unchanged to `bridge_batch_send`, including `
   --approved-sha256 "$manifest_sha256"
 ```
 
-Check the batch ID and notice separately. For errors or uncertain responses use [recovery](recovery.md).
+Check the batch ID, `worker` and notice separately. For errors or uncertain responses use [recovery](recovery.md).

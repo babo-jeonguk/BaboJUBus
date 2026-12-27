@@ -164,7 +164,7 @@ Custom profiles can request hidden models. Known models require supported effort
 
 Place global options before the subcommand. Use `--config PATH` (overrides `BABOJUBUS_CONFIG` and the platform per-user default) and `--profiles-file PATH` (explicit absolute profiles catalog path; defaults to `profiles.json` beside the selected config path).
 
-Use the global `--json-errors` flag before the subcommand for machine-readable argument and command errors on stderr (exit 2). The envelope is `{"error":{"code":"UNKNOWN_BATCH","retryable":false}}`. Codes include `INVALID_ARGUMENTS`, `CONFIG_INVALID`, `INVALID_INPUT`, `INVALID_SUBMISSION`, `WORKER_REQUIRED`, `WORKER_RESOLUTION_UNSUPPORTED`, `UNKNOWN_WORKER`, `WORKER_SUSPENDED`, `UNKNOWN_BATCH`, `BATCH_CONFLICT`, `DATABASE_ERROR`, `IO_ERROR` and `GIT_TIMEOUT`. Stop on these errors. A lost response needs separate recovery. Delivery outcomes remain part of successful submission responses.
+Use the global `--json-errors` flag before the subcommand for machine-readable argument and command errors on stderr (exit 2). The envelope is `{"error":{"code":"UNKNOWN_BATCH","retryable":false}}`. A submission that ends in `REMOTE_OUTCOME_UNKNOWN` adds `worker`, the ID it was sent to. Codes include `INVALID_ARGUMENTS`, `CONFIG_INVALID`, `INVALID_INPUT`, `INVALID_SUBMISSION`, `WORKER_REQUIRED`, `WORKER_RESOLUTION_UNSUPPORTED`, `UNKNOWN_WORKER`, `WORKER_SUSPENDED`, `UNKNOWN_BATCH`, `BATCH_CONFLICT`, `DATABASE_ERROR`, `IO_ERROR` and `GIT_TIMEOUT`. Stop on these errors. A lost response needs separate recovery. Delivery outcomes remain part of successful submission responses.
 
 ### `doctor`
 
@@ -475,6 +475,8 @@ An offline or suspended Worker still counts as registered. The choice never move
 | `WORKER_RESOLUTION_UNSUPPORTED` | The Hub is an earlier release without this lookup. Pass an explicit ID, set `remote.default_worker` or upgrade the Hub. |
 | `UNKNOWN_WORKER` | The selected ID is not registered. The queue accepted no work. |
 | `WORKER_SUSPENDED` | The Hub operator [suspended](#suspend-a-worker) the selected Worker. The queue accepted no work. Wait for the operator or approve another Worker. A Hub from an earlier release accepts and holds the work instead. |
+
+A submission returns the `worker` it was sent to with the batch ID and notice.
 
 Only the `sole_registered` choice of a remote node contacts the Hub. Connection, credential and destination errors keep their own codes, and none of them switches queues. Reminders and reassignments always need an explicit ID.
 
@@ -827,7 +829,7 @@ The Hub rechecks before sending, including after restart. Disabling the setting 
 
 If submission may have succeeded, check status on the original queue first. Never switch queues or issue a new ID to resolve uncertainty.
 
-Retry with the explicit ID of the original Worker. The manifest and `send_args` record it. An uncertain remote submission names it in the error message, which `--json-errors` omits. Status shows it too, unless the task was reassigned. If you cannot establish the original Worker, stop and report the outcome as unknown.
+Retry with the explicit ID of the original Worker. The manifest, `send_args` and every submission receipt record it. An uncertain remote submission names it in the error, also with `--json-errors`. Status shows it too, unless the task was reassigned. If you cannot establish the original Worker, stop and report the outcome as unknown.
 
 Never omit the ID on a retry, because the automatic choice can differ by then. If the queue accepted the first request, the retry returns `BATCH_CONFLICT` or a [selection error](#worker-selection) and creates no second assignment or notice. If the first request never arrived, the retry is new work and goes to the Worker selected now.
 

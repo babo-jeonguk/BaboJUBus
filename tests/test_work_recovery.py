@@ -413,7 +413,7 @@ class WorkRecoveryTests(unittest.IsolatedAsyncioTestCase):
         async def cli_send(batch, worker=None):
             output, errors = io.StringIO(), io.StringIO()
             argv = [
-                "babojubus", "--config", str(self.config_path), "dispatch", batch, "--channel", "events",
+                "babojubus", "--json-errors", "--config", str(self.config_path), "dispatch", batch, "--channel", "events",
                 "--task", str(path), *(("--worker", worker) if worker else ()),
             ]
 
@@ -435,21 +435,27 @@ class WorkRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 })
             return (None, reply.content[0].text) if reply.is_error else (reply.structured_content, None)
 
+        lost = {
+            "lost-cli": '{"error": {"code": "REMOTE_OUTCOME_UNKNOWN", "retryable": false, "worker": "dot"}}',
+            "lost-mcp": "REMOTE_OUTCOME_UNKNOWN: Outcome is unknown for batch lost-mcp to Worker dot",
+        }
         for batch, send in (("lost-cli", cli_send), ("lost-mcp", mcp_send)):
             with self.subTest(batch=batch), self._remote_client():
                 self._register_workers("dot")
                 self.loss.lose_next("/hub/v1/work/submit")
                 _, failure = await send(batch)
-                self.assertIn(f"Outcome is unknown for batch {batch} to Worker dot", failure)
+                self.assertIn(lost[batch], failure)
                 committed = self.dispatcher.batch_status(batch)
 
                 self._register_workers("dot", "other")
-                self.assertIn("Several Workers are registered", (await send(batch))[1])
+                self.assertIn("WORKER_REQUIRED", (await send(batch))[1])
                 self._register_workers("other")
-                self.assertIn("batch ID", (await send(batch))[1])
+                self.assertIn("BATCH_CONFLICT", (await send(batch))[1])
                 receipt, _ = await send(batch, "dot")
                 notice, = committed["notifications"]
-                self.assertEqual((receipt["batch_id"], receipt["notification"]["id"]), (batch, notice["id"]))
+                self.assertEqual(
+                    (receipt["batch_id"], receipt["worker"], receipt["notification"]["id"]), (batch, "dot", notice["id"]),
+                )
                 self.assertEqual(self.dispatcher.batch_status(batch), committed)
                 self.assertEqual([entry["worker"] for entry in committed["tasks"]], ["dot"])
 

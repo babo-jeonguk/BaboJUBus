@@ -68,7 +68,7 @@ class Dispatcher:
             self.queue.enqueue_admitted, batch, worker, channel, validate_worker=self.config.worker,
         )
         notification = await self.doorbell.deliver(notification_id)
-        return {"batch_id": batch.batch_id, "notification": notification}
+        return {"batch_id": batch.batch_id, "worker": worker, "notification": notification}
 
     async def ring_doorbell(self, batch_id: str, worker: str, request_id: str, *, channel: Channel) -> DeliveryReceipt:
         self._validate_destination(channel)

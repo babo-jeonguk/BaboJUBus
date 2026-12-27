@@ -106,11 +106,12 @@ class RemoteDispatcher:
         }
         document = await asyncio.to_thread(self._work_call, "submit", body)
         try:
-            return _work_protocol.decode_mutation_reply(
+            reply = _work_protocol.decode_mutation_reply(
                 "submit", document, batch_id=batch.batch_id,
             )
         except (ValueError, TypeError):
             raise unknown_work_outcome("submit", body) from None
+        return {"batch_id": reply["batch_id"], "worker": worker, "notification": reply["notification"]}
 
     async def ring_doorbell(
         self, batch_id: str, worker: str, request_id: str, *, channel: Channel,

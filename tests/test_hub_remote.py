@@ -2380,7 +2380,7 @@ class RemoteWorkClientTests(unittest.TestCase):
                 lambda: asyncio.run(dispatcher.batch_send(
                     "b", "dot", [task], channel="none",
                 )),
-                {"batch_id": "b", "notification": {
+                {"batch_id": "b", "worker": "dot", "notification": {
                     "id": "submit-notice", "state": "pending", "detail": None,
                 }},
             ),

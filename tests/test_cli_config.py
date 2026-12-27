@@ -245,7 +245,7 @@ class CliConfigTests(unittest.TestCase):
                     self.assertEqual(out, "")
                 elif command[0] == "dispatch":
                     deliver.assert_awaited_once()
-                    self.assertEqual(json.loads(out), {"batch_id": "batch", "notification": {"state": "disabled"}})
+                    self.assertEqual(json.loads(out), {"batch_id": "batch", "worker": "dot", "notification": {"state": "disabled"}})
                 else:
                     self.assertEqual(json.loads(out), {"batch_id": "batch"})
 
@@ -271,7 +271,7 @@ class CliConfigTests(unittest.TestCase):
                 self.assertEqual(json.loads(prepared), task.model_dump(mode="json"))
 
                 detail = "알림을 보냈습니다."
-                receipt = {"batch_id": "batch", "notification": {"detail": detail}}
+                receipt = {"batch_id": "batch", "worker": "dot", "notification": {"detail": detail}}
                 with patch.object(
                     runtime.Doorbell, "deliver", new_callable=AsyncMock, return_value=receipt["notification"],
                 ) as deliver:

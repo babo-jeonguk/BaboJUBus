@@ -13,7 +13,7 @@ from ..core._task_outcome import Instruction
 from ..core.task_snapshot import Task
 
 
-BatchSubmission = TypedDict("BatchSubmission", {"batch_id": str, "notification": DeliveryReceipt})
+BatchSubmission = TypedDict("BatchSubmission", {"batch_id": str, "worker": str, "notification": DeliveryReceipt})
 ChangeDelivery = TypedDict("ChangeDelivery", {"notifications": list[DeliveryReceipt]})
 
 

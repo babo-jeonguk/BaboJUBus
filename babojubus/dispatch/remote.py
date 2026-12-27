@@ -531,9 +531,13 @@ def _read_credential(config: Config, config_path: str | os.PathLike[str]) -> _Re
 
 
 class RemoteOutcomeUnknown(PublicBridgeError):
-    """The Hub may have committed the operation, but no valid response arrived."""
+    """The Hub may have committed the operation, but no valid response arrived.
 
-    def __init__(self, message: str):
+    A submission also carries the Worker it was sent to, which an identical retry must name.
+    """
+
+    def __init__(self, message: str, *, worker: str | None = None):
+        self.worker = worker
         super().__init__("REMOTE_OUTCOME_UNKNOWN", message)
 
 
@@ -1216,7 +1220,9 @@ def _guidance_for(operation: str, body: dict[str, Any]) -> str:
 
 def unknown_work_outcome(operation: str, body: dict[str, Any]) -> RemoteOutcomeUnknown:
     """Describe a request the Hub may have committed, with the safe way to retry it."""
-    return RemoteOutcomeUnknown(_guidance_for(operation, body))
+    return RemoteOutcomeUnknown(
+        _guidance_for(operation, body), worker=body["worker"] if operation == "submit" else None,
+    )
 
 
 def _raise_work_rejection(operation: str, status: int, code: Any) -> None:
@@ -1304,17 +1310,17 @@ def work_call(
                             limit = MAX_PROFILES_BYTES if operation == "profiles" else MAX_WORK_RESPONSE_BYTES
                             raw = _bounded_work_body(response, limit)
                         except (httpx.HTTPError, _RemoteBodyError, OSError, ValueError, TypeError):
-                            raise RemoteOutcomeUnknown(guidance) from None
+                            raise unknown_work_outcome(operation, body) from None
                         try:
                             document = load_unique_json(
                                 raw.decode("utf-8"), document="Hub response",
                             )
                         except (UnicodeError, ValueError, RecursionError):
-                            raise RemoteOutcomeUnknown(guidance) from None
+                            raise unknown_work_outcome(operation, body) from None
                         if not isinstance(document, dict):
                             if operation == "profiles":
                                 raise PublicBridgeError("REMOTE_HUB_ERROR", "Invalid Hub profiles response.")
-                            raise RemoteOutcomeUnknown(guidance)
+                            raise unknown_work_outcome(operation, body)
                         if operation == "status":
                             # A Hub that announces review must send it, and only such a Hub may.
                             announced = _work_protocol.announced_status_representation(
@@ -1349,11 +1355,11 @@ def work_call(
                                 )
                             raise PublicBridgeError("REMOTE_UNAVAILABLE", guidance)
                         _raise_work_rejection(operation, status, code)
-                    raise RemoteOutcomeUnknown(guidance)
+                    raise unknown_work_outcome(operation, body)
             except (BridgeError, PublicBridgeError):
                 raise
             except (httpx.HTTPError, OSError, UnicodeError, ValueError, TypeError):
-                raise RemoteOutcomeUnknown(guidance) from None
+                raise unknown_work_outcome(operation, body) from None
     except RemoteOutcomeUnknown:
         if operation in _READ_ONLY_OPERATIONS:
             raise PublicBridgeError("REMOTE_UNAVAILABLE", guidance) from None

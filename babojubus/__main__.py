@@ -121,8 +121,8 @@ async def dispatch(args, dispatcher: DispatcherOperations, tasks: list[Task] | N
     return await dispatcher.batch_send(args.batch_id, args.worker, tasks, channel=args.channel)
 
 
-def error_json(code: str) -> str:
-    return json.dumps({"error": {"code": code, "retryable": False}})
+def error_json(code: str, **details: str) -> str:
+    return json.dumps({"error": {"code": code, "retryable": False, **details}})
 
 
 def _print_diagnostic(
@@ -706,7 +706,8 @@ def main():
                 code = "INVALID_SUBMISSION"
             else:
                 code = "INVALID_INPUT"
-            parser.exit(2, error_json(code) + "\n")
+            sent_to = error.worker if isinstance(error, remote_client.RemoteOutcomeUnknown) else None
+            parser.exit(2, error_json(code, **({"worker": sent_to} if sent_to else {})) + "\n")
         parser.exit(2, f"{error}\n")
 
 

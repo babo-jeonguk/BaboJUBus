@@ -83,7 +83,7 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
         second = TASK.model_copy(update={"project": "Second", "instruction": "Second instruction"})
         result = await self.submit(tasks=[TASK, second])
         self.assertEqual(result, {
-            "batch_id": "batch", "notification": {
+            "batch_id": "batch", "worker": "dot", "notification": {
                 "id": result["notification"]["id"], "state": "disabled",
                 "detail": "Notification suppressed by channel=none.",
             },
