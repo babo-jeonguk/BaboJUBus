@@ -11,6 +11,7 @@ rules on who may be notified. A caller that prunes expired work does so first.
 from __future__ import annotations
 
 import sqlite3
+import uuid
 from typing import Final
 
 from ..core._delivery import (
@@ -34,6 +35,24 @@ def expired_receipt(notification_id: str) -> DeliveryReceipt:
         "id": notification_id, "state": "disabled",
         "detail": "Notification suppressed because the work expired.",
     }
+
+
+def reserve_in(
+    db: sqlite3.Connection, *, now: int, event: str, batch: str, worker: str, kind: str, channel: str,
+    task: str | None = None, disabled_detail: str | None = None,
+) -> str:
+    """Reserve one notice per event and Worker, already closed if a disabled detail is given."""
+    db.execute(
+        """INSERT INTO notifications(id, event, batch, worker, kind, channel, task, state, detail, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(event, worker) DO NOTHING""",
+        (
+            str(uuid.uuid4()), event, batch, worker, kind, channel, task,
+            "pending" if disabled_detail is None else "disabled", disabled_detail, now,
+        ),
+    )
+    return db.execute(
+        "SELECT id FROM notifications WHERE event = ? AND worker = ?", (event, worker),
+    ).fetchone()["id"]
 
 
 def finalize_in(

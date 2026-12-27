@@ -1,7 +1,6 @@
 import asyncio
 import hmac
 import sqlite3
-import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Literal, Protocol, TypeVar
@@ -290,17 +289,11 @@ def reserve(
     kind: str, channel: str, task: str | None = None,
 ) -> str:
     """Reserve one notice per event and Worker, already closed if the Worker is suspended."""
-    state, detail = "pending", None
-    if is_suspended_in(db, worker, hub=store.is_hub):
-        state, detail = "disabled", SUSPENDED_NOTICE_DETAIL
-    db.execute(
-        """INSERT INTO notifications(id, event, batch, worker, kind, channel, task, state, detail, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(event, worker) DO NOTHING""",
-        (str(uuid.uuid4()), event, batch, worker, kind, channel, task, state, detail, now),
+    suspended = is_suspended_in(db, worker, hub=store.is_hub)
+    return _notice_settlement.reserve_in(
+        db, now=now, event=event, batch=batch, worker=worker, kind=kind, channel=channel, task=task,
+        disabled_detail=SUSPENDED_NOTICE_DETAIL if suspended else None,
     )
-    return db.execute(
-        "SELECT id FROM notifications WHERE event = ? AND worker = ?", (event, worker),
-    ).fetchone()["id"]
 
 
 def project(
