@@ -320,6 +320,37 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await self.dispatcher.reassign_task(task, f"{batch}-move", "other"), move)
                 self.assertEqual(self.dispatcher.batch_status(batch), snapshot)
 
+    async def test_refused_follow_ups_name_a_code_and_leave_the_batch_unchanged(self):
+        await self.submit(tasks=[TASK, TASK])
+        claim, = self.queue.claim("dot", 1, "batch")
+        self.queue.submit("dot", claim["task_id"], claim["claim_token"], 1, BLOCKED)
+        await self.dispatcher.ring_doorbell("batch", "dot", "ring", channel="none")
+        await self.dispatcher.add_instruction("batch:2", "change", "Check the boundary.")
+        before = self.dispatcher.batch_status("batch")
+        ring = {"batch_id": "batch", "worker": "dot", "request_id": "ring", "channel": "none"}
+        move = {"task_id": "batch:2", "worker": "other", "request_id": "move"}
+        async with Client(dispatcher_server(self.dispatcher), mode="legacy") as client:
+            for tool, arguments, message in (
+                ("bridge_ring_doorbell", {**ring, "channel": "events"},
+                 "REQUEST_CONFLICT: This ring request ID was already used."),
+                ("bridge_ring_doorbell", {**ring, "worker": "other", "request_id": "idle"},
+                 "NO_ACTIVE_TASKS: No active tasks in this batch for the specified worker."),
+                ("bridge_reassign_task", {**move, "request_id": "change"},
+                 "REQUEST_CONFLICT: This change request ID was already used."),
+                ("bridge_reassign_task", {**move, "task_id": "batch:1"},
+                 "TASK_UNAVAILABLE: Expected an active task."),
+                ("bridge_reassign_task", {**move, "worker": "dot"},
+                 "REQUEST_REJECTED: The task is already assigned to that worker."),
+                # An argument error decides nothing about queued work and keeps its plain text.
+                ("bridge_reassign_task", {**move, "request_id": "bad id"},
+                 "Use 1–80 letters, digits, dots, underscores or hyphens for IDs."),
+            ):
+                with self.subTest(tool=tool, arguments=arguments):
+                    refused = await client.call_tool(tool, arguments)
+                    self.assertTrue(refused.is_error)
+                    self.assertEqual(refused.content[0].text.removeprefix(f"Error executing tool {tool}: "), message)
+        self.assertEqual(self.dispatcher.batch_status("batch"), before)
+
     async def test_ring_allows_active_task_in_mixed_batch(self):
         await self.submit(tasks=[TASK] * 4)
         for claim, result in zip(self.queue.claim("dot", 3, "batch"), (COMPLETED, UNVERIFIED, BLOCKED)):

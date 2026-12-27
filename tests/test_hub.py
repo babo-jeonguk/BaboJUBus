@@ -261,11 +261,13 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         ring_errors = []
         for request_id in ("used", "used-ring"):
             for batch in ("only-a", ref_a, "missing"):
-                with self.assertRaises(BridgeRejection) as caught:
+                with self.assertRaises(PublicBridgeError) as caught:
                     await self.b.ring_doorbell(batch, "dot", request_id, channel="none")
-                ring_errors.append((type(caught.exception), str(caught.exception)))
+                ring_errors.append((caught.exception.code, str(caught.exception)))
             self.assertEqual(self.state_snapshot(), before_state)
-        self.assertEqual(len(set(ring_errors)), 1)
+        self.assertEqual(set(ring_errors), {
+            ("NO_ACTIVE_TASKS", "No active tasks in this batch for the specified worker."),
+        })
         # The owner's persisted reminder receipt still replays without side effects.
         self.assertEqual(
             await self.b.ring_doorbell("only-b", "dot", "used-ring", channel="none"), reminder_b,
@@ -275,13 +277,13 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         change_errors = []
         for task_id in (task_a, "missing-task"):
             for operation in ("instruction", "reassign"):
-                with self.assertRaises(BridgeRejection) as caught:
+                with self.assertRaises(PublicBridgeError) as caught:
                     if operation == "instruction":
                         await self.b.add_instruction(task_id, "used", "B update.")
                     else:
                         await self.b.reassign_task(task_id, "used", "other")
-                change_errors.append((type(caught.exception), str(caught.exception)))
-        self.assertEqual(len(set(change_errors)), 1)
+                change_errors.append((caught.exception.code, str(caught.exception)))
+        self.assertEqual(set(change_errors), {("TASK_UNAVAILABLE", "Expected an active task.")})
         self.assertEqual(self.a.batch_status("only-a"), before_a_status)
         self.assertEqual(self.b.batch_status("only-b"), before_status)
         self.assertEqual(self.state_snapshot(), before_state)

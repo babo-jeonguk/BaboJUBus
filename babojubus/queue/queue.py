@@ -352,7 +352,7 @@ class _DispatcherCore:
 
     def _require_dispatcher(self) -> None:
         if self._store.is_hub and self._owner is None:
-            raise BridgeRejection("A Hub dispatcher queue requires a bound node identity.")
+            raise PublicBridgeError("REQUEST_REJECTED", "A Hub dispatcher queue requires a bound node identity.")
 
     def _prune_in(self, db: sqlite3.Connection, now: int, local_id: str) -> None:
         if self._store.is_hub:

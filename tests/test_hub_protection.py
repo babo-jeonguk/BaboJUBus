@@ -451,8 +451,10 @@ class HubProtectionTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(replay["notification"]["id"], status["notifications"][0]["id"])
         self.assertEqual(len(self.callback.calls), calls_before)
-        with self.assertRaisesRegex(BridgeRejection, "[eE]xpired"):
-            await disp_a.add_instruction(done_id, "retention-update", UPDATE_MARKER)
+        for request_id in ("retention-update", "after-expiry"):
+            with self.subTest(request_id=request_id), self.assertRaises(PublicBridgeError) as refused:
+                await disp_a.add_instruction(done_id, request_id, UPDATE_MARKER)
+            self.assertEqual(refused.exception.code, "REQUEST_EXPIRED")
         with self.assertRaisesRegex(BridgeRejection, "[eE]xpired"):
             worker.submit("dot", done_id, claim["claim_token"], view["revision"], completed())
         with self.assertRaisesRegex(BridgeRejection, "[eE]xpired"):

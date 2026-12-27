@@ -794,7 +794,18 @@ Expired tasks show `expired` without a result. Unfinished tasks remain available
 
 ## MCP tools
 
-An error with a stable code starts its message with that code, as in `WORKER_REQUIRED: ...`. The codes match those of the CLI. Decide on the code, not the wording.
+An error with a stable code starts its message with that code, as in `WORKER_REQUIRED: ...`. The codes match those of the CLI. Decide on the code, not the wording, which can differ between a standalone queue and a Hub.
+
+These codes refuse a reminder, instruction or reassignment before anything changes. For `UNKNOWN_WORKER` see [retries](#retries), because a pending notice can also cause it.
+
+| Code | Meaning |
+| --- | --- |
+| `REQUEST_CONFLICT` | The `request_id` was already used with other arguments. |
+| `REQUEST_EXPIRED` | The request or its task has expired. |
+| `BATCH_EXPIRED` | The batch of a reminder has expired. |
+| `NO_ACTIVE_TASKS` | The Worker has no queued or claimed task in this batch. |
+| `TASK_UNAVAILABLE` | The task is unknown, finished or not yours. |
+| `REQUEST_REJECTED` | Any other refusal, such as reassigning to the current Worker. |
 
 ### Dispatcher (`babojubus dispatcher`, stdio)
 

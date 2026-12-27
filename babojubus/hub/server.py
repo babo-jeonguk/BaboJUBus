@@ -372,24 +372,8 @@ class _WorkRequestError(Exception):
         super().__init__(message)
 
 
-_WORK_REJECTION_CODES = (
-    ("already used", "REQUEST_CONFLICT"),
-    ("No active tasks in this batch for the specified worker.", "NO_ACTIVE_TASKS"),
-    ("Expected an active task.", "TASK_UNAVAILABLE"),
-    ("Task claim is invalid", "TASK_UNAVAILABLE"),
-    ("has expired", "REQUEST_EXPIRED"),
-    ("Task result has expired.", "REQUEST_EXPIRED"),
-)
-
-
-def _work_rejection_code(error: BaseException) -> str:
-    if isinstance(error, PublicBridgeError):
-        return error.code
-    message = str(error)
-    for needle, code in _WORK_REJECTION_CODES:
-        if needle in message:
-            return code
-    return "REQUEST_REJECTED"
+def _work_rejection_code(error: BridgeRejection) -> str:
+    return error.code if isinstance(error, PublicBridgeError) else "REQUEST_REJECTED"
 
 
 def _work_json_error(status: int, code: str, message: str) -> JSONResponse:

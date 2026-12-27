@@ -1,4 +1,7 @@
-"""Replay or apply Dispatcher mutations inside the queue's authorized transaction."""
+"""Replay or apply Dispatcher mutations inside the queue's authorized transaction.
+
+Each refusal names its stable code here, so no caller has to read the message.
+"""
 
 from __future__ import annotations
 
@@ -13,7 +16,7 @@ from ..core._batch_admission import AdmittedBatch
 from ..storage._claim_leases import ClaimLeases
 from ..storage._storage import _Store
 from ..storage._worker_access import require_worker_in
-from ..core.errors import BridgeRejection, PublicBridgeError
+from ..core.errors import PublicBridgeError
 
 
 _Receipt = TypeVar("_Receipt", str, list[str])
@@ -55,7 +58,7 @@ class DispatcherReplay:
         self._records = store.accessor(db)
 
     def _reject_expired(
-        self, kind: Literal["batch", "ring", "change"], key: str, error: BridgeRejection,
+        self, kind: Literal["batch", "ring", "change"], key: str, error: PublicBridgeError,
     ) -> None:
         if self._records.is_hub:
             lookup = self._records.tombstone_lookup(kind, self._owner, key)
@@ -89,7 +92,7 @@ class DispatcherReplay:
             return None
         receipt_id, previous_batch, previous_worker, previous_channel = binding
         if (previous_batch, previous_worker, previous_channel) != (batch, worker, channel):
-            raise BridgeRejection("This ring request ID was already used.")
+            raise PublicBridgeError("REQUEST_CONFLICT", "This ring request ID was already used.")
         return receipt_id
 
     def submit(
@@ -142,10 +145,10 @@ class DispatcherReplay:
     ) -> str:
         event = self._event("ring", request_id)
         self._require_live_batch(batch)
-        self._reject_expired("ring", event, BridgeRejection("This ring request has expired."))
+        self._reject_expired("ring", event, PublicBridgeError("REQUEST_EXPIRED", "This ring request has expired."))
         ref = batch_ref(self._db, self._owner, batch) if self._records.is_hub else batch
         if ref is None:
-            raise BridgeRejection("No active tasks in this batch for the specified worker.")
+            raise PublicBridgeError("NO_ACTIVE_TASKS", "No active tasks in this batch for the specified worker.")
         previous = self._replay_ring(event=event, batch=ref, worker=worker, channel=channel)
 
         def apply() -> str:
@@ -155,7 +158,7 @@ class DispatcherReplay:
                 "SELECT 1 FROM tasks WHERE batch = ? AND worker = ? AND state IN ('queued', 'claimed')",
                 (ref, worker),
             ).fetchone():
-                raise BridgeRejection("No active tasks in this batch for the specified worker.")
+                raise PublicBridgeError("NO_ACTIVE_TASKS", "No active tasks in this batch for the specified worker.")
             return _notifications.reserve(
                 self._db, store=self._store, now=self._now, event=event, batch=ref, worker=worker, kind="manual", channel=channel,
             )
@@ -167,9 +170,9 @@ class DispatcherReplay:
         *, validate_worker: Callable[[str], None] | None = None,
     ) -> list[str]:
         request_id, event = self._change_keys(request_id)
-        self._reject_expired("change", request_id, BridgeRejection("This change request has expired."))
+        self._reject_expired("change", request_id, PublicBridgeError("REQUEST_EXPIRED", "This change request has expired."))
         if operation not in ("instruction", "reassign"):
-            raise BridgeRejection("Unknown task change operation.")
+            raise PublicBridgeError("REQUEST_REJECTED", "Unknown task change operation.")
         task = None
         if self._owner is not None:
             # Authorize task existence by owning node before replaying a completed task's request,
@@ -181,13 +184,13 @@ class DispatcherReplay:
                 (task_id, self._owner),
             ).fetchone()
             if task is None:
-                raise BridgeRejection("Expected an active task.")
+                raise PublicBridgeError("TASK_UNAVAILABLE", "Expected an active task.")
         previous = self._db.execute("SELECT * FROM changes WHERE request_id = ?", (request_id,)).fetchone()
         receipt = None
         if previous:
             previous_value = self._records.open_change_value(previous["request_id"], previous["value"])
             if (previous["task"], previous["operation"], previous_value) != (task_id, operation, value):
-                raise BridgeRejection("This change request ID was already used.")
+                raise PublicBridgeError("REQUEST_CONFLICT", "This change request ID was already used.")
             receipt = _notifications.ids_for_event(self._db, event)
 
         def apply() -> list[str]:
@@ -195,14 +198,14 @@ class DispatcherReplay:
             if self._owner is None:
                 target = self._db.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
             if target and target["state"] == "expired":
-                raise BridgeRejection("This task has expired.")
+                raise PublicBridgeError("REQUEST_EXPIRED", "This task has expired.")
             if operation == "reassign" and validate_worker is not None:
                 validate_worker(value)
             if not target or target["state"] not in ("queued", "claimed"):
-                raise BridgeRejection("Expected an active task.")
+                raise PublicBridgeError("TASK_UNAVAILABLE", "Expected an active task.")
             revision = target["revision"] + 1
             if operation == "reassign" and target["worker"] == value:
-                raise BridgeRejection("The task is already assigned to that worker.")
+                raise PublicBridgeError("REQUEST_REJECTED", "The task is already assigned to that worker.")
             stored_value = self._records.seal_change_value(request_id, value)
             self._db.execute(
                 "INSERT INTO changes VALUES (?, ?, ?, ?, ?, ?)",
