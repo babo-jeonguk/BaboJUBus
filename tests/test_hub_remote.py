@@ -2673,7 +2673,9 @@ class RemoteWorkClientTests(unittest.TestCase):
                 with self.assertRaises(remote.RemoteOutcomeUnknown) as caught:
                     dispatcher.batch_status("b")
                 self.assertEqual(caught.exception.code, "REMOTE_OUTCOME_UNKNOWN")
-                self.assertIn("Status outcome is unknown", str(caught.exception))
+                self.assertEqual(
+                    str(caught.exception), "Status outcome is unknown; retry status, which does not change work.",
+                )
         self.server.mode = "invalid_json"
         with self.assertRaises(remote.RemoteOutcomeUnknown) as caught:
             dispatcher.batch_status("b")
@@ -2837,6 +2839,36 @@ class RemoteWorkClientTests(unittest.TestCase):
                 with self.assertRaises(remote.RemoteOutcomeUnknown):
                     mark()
 
+    def test_a_failed_work_connection_is_a_missing_answer_not_an_unreachable_hub(self):
+        dispatcher = RemoteDispatcher(self.config, self.config_path, self.destination)
+        stream = remote.httpx.Client.stream
+        failing = None
+
+        def fail_verification(client, method, url, **kwargs):
+            if method == failing:
+                raise remote.httpx.ConnectError("peer-marker") from ssl.SSLCertVerificationError("peer-marker")
+            return stream(client, method, url, **kwargs)
+
+        lookups = (dispatcher.resolve_worker, dispatcher.list_workers, self._review_calls(dispatcher)[0][1])
+        uncertain = (
+            lambda: asyncio.run(dispatcher.batch_send("b", "dot", [make_task("client")], channel="none")),
+            lambda: dispatcher.batch_status("b"),
+        )
+        with patch.object(remote.httpx.Client, "stream", new=fail_verification):
+            for failing, sent, lookup_code, uncertain_code in (
+                ("GET", [], "REMOTE_TLS_UNVERIFIED", "REMOTE_TLS_UNVERIFIED"),
+                ("POST", ["GET"], "REMOTE_UNAVAILABLE", "REMOTE_OUTCOME_UNKNOWN"),
+            ):
+                calls = [(call, lookup_code) for call in lookups] + [(call, uncertain_code) for call in uncertain]
+                for index, (call, expected) in enumerate(calls):
+                    with self.subTest(failing=failing, call=index):
+                        self.server.requests.clear()
+                        with self.assertRaises(PublicBridgeError) as caught:
+                            call()
+                        self.assertEqual(caught.exception.code, expected)
+                        self.assertNotIn("peer-marker", str(caught.exception))
+                        self.assertEqual([request[0] for request in self.server.requests], sent)
+
     def test_submit_acknowledgment_for_another_batch_is_unknown(self):
         document = {
             "batch_id": "other",
@@ -2845,10 +2877,15 @@ class RemoteWorkClientTests(unittest.TestCase):
         dispatcher = self._answering("submit", document)
         with self.assertRaises(remote.RemoteOutcomeUnknown) as caught:
             asyncio.run(dispatcher.batch_send(
-                "b", "dot", [make_task("client")], channel="none",
+                "b", "other", [make_task("client")], channel="none",
             ))
-        self.assertEqual(caught.exception.code, "REMOTE_OUTCOME_UNKNOWN")
-        self.assertIn("batch b", str(caught.exception))
+        self.assertEqual((caught.exception.code, caught.exception.worker), ("REMOTE_OUTCOME_UNKNOWN", "other"))
+        self.assertEqual(
+            str(caught.exception),
+            "Outcome is unknown for batch b to Worker other: the Hub may have accepted it. "
+            "Check status for this batch first. To retry, repeat the identical submission with the same batch ID "
+            "and this explicit Worker ID; do not create a new batch ID.",
+        )
 
     def test_empty_status_projection_is_rejected(self):
         dispatcher = RemoteDispatcher(self.config, self.config_path, self.destination)
@@ -2893,6 +2930,9 @@ class RemoteWorkClientTests(unittest.TestCase):
         for status, payload, expected in (
             (409, {"error": {"code": "WORKER_REQUIRED", "message": "peer-marker"}}, "WORKER_REQUIRED"),
             (404, None, "WORKER_RESOLUTION_UNSUPPORTED"), (405, None, "WORKER_RESOLUTION_UNSUPPORTED"),
+            # A stable code explains more than the status that also marks a missing route.
+            (404, {"error": {"code": "WORKER_REQUIRED"}}, "WORKER_REQUIRED"),
+            (404, {"error": {"code": "DESTINATION_MISMATCH"}}, "REMOTE_DESTINATION_MISMATCH"),
             (401, {"error": {"code": "WORKER_REQUIRED"}}, "REMOTE_AUTH_REJECTED"),
             (409, {"error": {"code": "DESTINATION_MISMATCH"}}, "REMOTE_DESTINATION_MISMATCH"),
             (500, {"error": {"code": "WORKER_REQUIRED"}}, "REMOTE_UNAVAILABLE"), (503, None, "REMOTE_UNAVAILABLE"),
