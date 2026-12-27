@@ -249,6 +249,18 @@ class ClaimLeases:
             (worker, revision, task_id),
         )
 
+    def revoke_worker(self, worker: str) -> None:
+        # Progress and claimed_at stay as the owner's record of what was last reported.
+        self._db.execute(
+            """UPDATE tasks SET state = 'queued', claim_token = NULL, lease_until = NULL
+               WHERE worker = ? AND state = 'claimed'""",
+            (worker,),
+        )
+        # A finished task keeps its verifier for identical retries. That replay is authority too.
+        self._db.execute(
+            "UPDATE tasks SET claim_token = NULL WHERE worker = ? AND claim_token IS NOT NULL", (worker,),
+        )
+
     def is_live(self, row: sqlite3.Row) -> bool:
         lease_until = row["lease_until"]
         return (

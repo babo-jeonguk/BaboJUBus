@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import sqlite3
 
+from ._claim_leases import ClaimLeases
 from ._incident_audit import AuditInput, append_events_in
 from ..core._delivery import ATTEMPT_STATES_STRONGEST_FIRST, SUSPENDED_ATTEMPT_DETAIL, SUSPENDED_NOTICE_DETAIL
 from ..core.errors import PublicBridgeError
@@ -45,23 +46,12 @@ def set_suspended_in(db: sqlite3.Connection, worker: str, suspended: bool, now: 
         "INSERT INTO hub_worker_suspensions(worker) VALUES (?) ON CONFLICT(worker) DO NOTHING", (worker,),
     ).rowcount == 1
     if added:
-        _revoke_grants(db, worker)
+        ClaimLeases(db, now).revoke_worker(worker)
+        db.execute("DELETE FROM event_verifications WHERE worker = ?", (worker,))
+        db.execute("DELETE FROM event_subscriptions WHERE worker = ?", (worker,))
         _settle_notices(db, worker, now)
         append_events_in(db, now, [AuditInput("worker_suspended", worker)])
     return added
-
-
-def _revoke_grants(db: sqlite3.Connection, worker: str) -> None:
-    # Progress and claimed_at stay as the owner's record of what was last reported.
-    db.execute(
-        """UPDATE tasks SET state = 'queued', claim_token = NULL, lease_until = NULL
-           WHERE worker = ? AND state = 'claimed'""",
-        (worker,),
-    )
-    # A finished task keeps its verifier for identical retries. That replay is authority too.
-    db.execute("UPDATE tasks SET claim_token = NULL WHERE worker = ? AND claim_token IS NOT NULL", (worker,))
-    db.execute("DELETE FROM event_verifications WHERE worker = ?", (worker,))
-    db.execute("DELETE FROM event_subscriptions WHERE worker = ?", (worker,))
 
 
 def _settle_notices(db: sqlite3.Connection, worker: str, now: int) -> None:
