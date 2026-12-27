@@ -17,6 +17,9 @@ from dataclasses import dataclass
 from typing import Final, Literal, TypeVar
 
 from ..core._delivery import (
+    ATTEMPT_STATES_STRONGEST_FIRST,
+    SUSPENDED_ATTEMPT_DETAIL,
+    SUSPENDED_NOTICE_DETAIL,
     DeliveryReceipt,
     Notice,
     Outcome,
@@ -174,6 +177,42 @@ def finalize_in(
     if hub and _is_expired_in(db, row["batch"], row["task"]):
         _forget_in(db, row["batch"], row["task"], notification_id=notification_id)
     return receipt
+
+
+def settle_worker_in(db: sqlite3.Connection, worker: str, now: int) -> None:
+    """Close every open notice of a Worker that is being suspended, keeping what may have been sent."""
+    db.execute(
+        """UPDATE deliveries SET state = 'uncertain', detail = ?, updated_at = ?
+           WHERE state = 'sending' AND notification IN (SELECT id FROM notifications WHERE worker = ?)""",
+        (SUSPENDED_ATTEMPT_DETAIL, now, worker),
+    )
+    db.execute(
+        """UPDATE notifications SET state = 'disabled', detail = ?, updated_at = ?
+           WHERE worker = ? AND state = 'pending'""",
+        (SUSPENDED_NOTICE_DETAIL, now, worker),
+    )
+    sending = db.execute(
+        "SELECT id FROM notifications WHERE worker = ? AND state = 'sending'", (worker,),
+    ).fetchall()
+    for notice in sending:
+        best = db.execute(
+            """SELECT state, detail FROM deliveries WHERE notification = ?
+               ORDER BY CASE state WHEN ? THEN 0 WHEN ? THEN 1
+                                   WHEN ? THEN 2 ELSE 3 END, sequence DESC LIMIT 1""",
+            (notice["id"], *ATTEMPT_STATES_STRONGEST_FIRST),
+        ).fetchone()
+        if best is not None and best["state"] in ("accepted", "failed"):
+            state, detail = best["state"], best["detail"]
+        elif best is not None and best["state"] == "uncertain":
+            state, detail = "uncertain", SUSPENDED_ATTEMPT_DETAIL
+        else:
+            # The attempt row is written before any transport call, so nothing was sent.
+            state, detail = "disabled", SUSPENDED_NOTICE_DETAIL
+        db.execute(
+            """UPDATE notifications SET state = ?, detail = ?, updated_at = ?
+               WHERE id = ? AND worker = ? AND state = 'sending'""",
+            (state, detail, now, notice["id"], worker),
+        )
 
 
 def forget_expiring_in(db: sqlite3.Connection, batch: str, task: str | None = None) -> None:
