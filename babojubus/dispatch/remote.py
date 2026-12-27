@@ -19,13 +19,7 @@ import httpx
 
 from ..core import _expiry, _work_protocol
 from ._destination import Remote as RemoteDestination
-from ..core._encoding import (
-    MAX_WORK_ERROR_BYTES,
-    MAX_WORK_REQUEST_BYTES,
-    MAX_WORK_RESPONSE_BYTES,
-    load_unique_json,
-)
-from ..core._incident_review import INCIDENT_ERRORS, REVIEW_UNAVAILABLE, incident_error
+from ..core._encoding import MAX_WORK_REQUEST_BYTES, load_unique_json
 from ..core._node_protocol import (
     CREDENTIAL_PATTERN,
     ENROLL_PATH,
@@ -38,7 +32,6 @@ from ..core._node_protocol import (
     SERVER_TIME_HEADER,
     WHOAMI_PATH,
 )
-from ..core._profile_contract import MAX_PROFILES_BYTES
 from ..core.config import Config, canonical_https_origin
 from ..core.errors import BridgeError, PublicBridgeError
 from ._renewal_state import (
@@ -64,23 +57,6 @@ from ._renewal_state import (
 
 # Compatibility alias; the shared v1 contract owns the path table.
 WORK_PATHS = _work_protocol.WORK_PATHS
-_WORK_BODY_KEYS = _work_protocol.WORK_BODY_KEYS
-_CLIENT_REJECTIONS = {
-    "BATCH_CONFLICT": "This batch ID was already used for a different submission.",
-    "BATCH_EXPIRED": "This batch has expired.",
-    "UNKNOWN_BATCH": "Unknown batch.",
-    "UNKNOWN_WORKER": "Unknown worker.",
-    "WORKER_SUSPENDED": "Worker access is suspended.",
-    "WORKER_REQUIRED": "Several Workers are registered on the Hub; pass the exact ID of one or set remote.default_worker.",
-    "REQUEST_CONFLICT": "This request ID was already used for a different request.",
-    "REQUEST_EXPIRED": "This request has expired.",
-    "TASK_UNAVAILABLE": "Expected an active task.",
-    "NO_ACTIVE_TASKS": "No active tasks in this batch for the specified worker.",
-    "REQUEST_REJECTED": "Hub rejected the request.",
-    "INVALID_TASK": "Hub rejected an invalid task payload.",
-    **{code: message for code, (_status, message) in INCIDENT_ERRORS.items()},
-}
-_REVIEW_OPERATIONS = frozenset({"find_results", "set_result_review"})
 _MAX_RESPONSE_BYTES = 16 * 1024
 _MAX_INVITATION_CHARS = 1024
 _REDIRECTED_READ_LIMIT = _MAX_INVITATION_CHARS + 2 + 1
@@ -1166,36 +1142,13 @@ def _bounded_work_body(response: httpx.Response, limit: int) -> bytes:
     return b"".join(chunks)
 
 
-def _raise_work_rejection(operation: str, status: int, code: Any) -> None:
-    if isinstance(code, str) and code in _CLIENT_REJECTIONS:
-        raise PublicBridgeError(code, _CLIENT_REJECTIONS[code])
-    if code == "DESTINATION_MISMATCH":
-        raise PublicBridgeError(
-            "REMOTE_DESTINATION_MISMATCH", "The Hub reports that this node does not match the request destination.",
-        )
-    if operation in _REVIEW_OPERATIONS and status in (404, 405):
-        raise incident_error(REVIEW_UNAVAILABLE)
-    if operation == "resolve_worker" and status in (404, 405):
-        raise PublicBridgeError(
-            "WORKER_RESOLUTION_UNSUPPORTED",
-            "This Hub cannot select a Worker; pass an explicit Worker ID or upgrade the Hub.",
-        )
-    if operation == "list_workers" and status in (404, 405):
-        raise PublicBridgeError(
-            "WORKER_DISCOVERY_UNSUPPORTED",
-            "This Hub cannot list its Workers; ask its operator for the exact Worker ID or upgrade the Hub.",
-        )
-    raise PublicBridgeError("REMOTE_REJECTED", "Hub rejected the request.")
-
-
 def work_call(
     config: Config, config_path: str | os.PathLike[str],
     expected_destination: RemoteDestination, operation: str, body: dict[str, Any], *, pinned: bool = False,
 ) -> dict[str, Any]:
     """Send one bounded Dispatcher work request after local binding and live identity checks."""
     remote = _require_remote(config, public=pinned)
-    if operation not in _work_protocol.WORK_PATHS:
-        raise PublicBridgeError("REMOTE_BODY_INVALID", "Remote work operation is invalid.")
+    path, protocol_headers = _work_protocol.request_metadata(operation)
     try:
         _work_protocol.check_fields(operation, body, enveloped=False)
     except ValueError:
@@ -1233,77 +1186,22 @@ def work_call(
             verify=context, follow_redirects=False, trust_env=False,
             timeout=httpx.Timeout(30.0, connect=5.0),
         ) as client:
-            url = origin + _work_protocol.WORK_PATHS[operation]
             headers = {
                 "Authorization": f"Bearer {credential_secret}",
                 "Content-Type": "application/json",
                 "Accept": "application/json",
                 "Cache-Control": "no-store",
+                **protocol_headers,
             }
-            if operation == "status":
-                headers[_work_protocol.REVIEW_HEADER] = _work_protocol.REVIEW_VERSION
             try:
-                with client.stream("POST", url, content=payload, headers=headers) as response:
-                    status = response.status_code
-                    if 300 <= status < 400:
-                        raise PublicBridgeError(
-                            "REMOTE_REDIRECTED",
-                            "Hub redirects are not accepted; use the canonical HTTPS origin.",
-                        )
-                    if status == 200:
-                        try:
-                            limit = MAX_PROFILES_BYTES if operation == "profiles" else MAX_WORK_RESPONSE_BYTES
-                            raw = _bounded_work_body(response, limit)
-                        except (httpx.HTTPError, _RemoteBodyError, OSError, ValueError, TypeError):
-                            raise _work_protocol.missing_reply_error(operation, body) from None
-                        try:
-                            document = load_unique_json(
-                                raw.decode("utf-8"), document="Hub response",
-                            )
-                        except (UnicodeError, ValueError, RecursionError):
-                            raise _work_protocol.missing_reply_error(operation, body) from None
-                        if not isinstance(document, dict):
-                            if operation == "profiles":
-                                raise PublicBridgeError("REMOTE_HUB_ERROR", "Invalid Hub profiles response.")
-                            raise _work_protocol.missing_reply_error(operation, body)
-                        if operation == "status":
-                            # A Hub that announces review must send it, and only such a Hub may.
-                            announced = _work_protocol.announced_status_representation(
-                                response.headers.get_list(_work_protocol.REVIEW_HEADER),
-                            )
-                            if announced != _work_protocol.document_status_representation(document):
-                                raise PublicBridgeError(
-                                    "REMOTE_HUB_ERROR", "Hub returned an invalid status response.",
-                                )
-                        return document
-                    if 400 <= status < 500 or (operation == "profiles" and status == 503):
-                        if status in (401, 403):
-                            raise PublicBridgeError(
-                                "REMOTE_AUTH_REJECTED", "Hub rejected this node credential.",
-                            )
-                        code = None
-                        try:
-                            raw = _bounded_work_body(response, MAX_WORK_ERROR_BYTES)
-                            error_document = load_unique_json(
-                                raw.decode("utf-8"), document="Hub error response",
-                            )
-                            if isinstance(error_document, dict):
-                                error = error_document.get("error")
-                                if isinstance(error, dict):
-                                    code = error.get("code")
-                        except Exception:
-                            code = None
-                        if status == 503:
-                            if code == "PROFILES_UNAVAILABLE":
-                                raise PublicBridgeError(
-                                    code, "Hub shared profiles are unavailable. Check the Hub catalog.",
-                                )
-                            raise _work_protocol.missing_reply_error(operation, body)
-                        _raise_work_rejection(operation, status, code)
-                    raise _work_protocol.missing_reply_error(operation, body)
+                with client.stream("POST", origin + path, content=payload, headers=headers) as response:
+                    return _work_protocol.read_http_document(
+                        operation, body, response.status_code,
+                        lambda limit: _bounded_work_body(response, limit), response.headers.get_list,
+                    )
             except (BridgeError, PublicBridgeError):
                 raise
-            except (httpx.HTTPError, OSError, UnicodeError, ValueError, TypeError):
+            except (httpx.HTTPError, _RemoteBodyError, OSError, UnicodeError, ValueError, TypeError):
                 raise _work_protocol.missing_reply_error(operation, body) from None
     except PublicBridgeError:
         raise

@@ -15,16 +15,16 @@ from ._wire_rules import (
     valid_notice_detail,
     valid_text,
 )
-from ._work_protocol import (
-    REVIEW_HEADER,
-    REVIEW_VERSION,
-    StatusRepresentation,
-    document_status_representation,
-)
 
 
 HUB_STATUS_NOTIFICATION_LIMIT: Final = 100
 HUB_STATUS_ATTEMPT_LIMIT: Final = 20
+
+# Status alone negotiates: a node that sends this header gets review fields and the same header back.
+REVIEW_HEADER: Final = "BB-Result-Review"
+REVIEW_VERSION: Final = "1"
+# A legacy document is the exact v1 shape without review fields; a modern one always carries them.
+StatusRepresentation = Literal["legacy", "modern"]
 
 
 class TaskStatus(TypedDict):
@@ -48,6 +48,20 @@ class BatchStatus(TypedDict):
 
 
 _instruction_adapter = TypeAdapter(Instruction)
+
+
+def announced_status_representation(values: list[str]) -> StatusRepresentation | None:
+    """Read all review-header values: absent is legacy, one supported version is modern, anything else is invalid."""
+    if not values:
+        return "legacy"
+    if values == [REVIEW_VERSION]:
+        return "modern"
+    return None
+
+
+def document_status_representation(document: dict[str, Any]) -> StatusRepresentation:
+    """Name the schema the status document claims, without validating its fields."""
+    return "modern" if "review_support" in document else "legacy"
 
 
 def _valid_progress(value: Any) -> bool:

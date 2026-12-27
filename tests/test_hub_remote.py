@@ -2642,13 +2642,13 @@ class RemoteWorkClientTests(unittest.TestCase):
                 self.assertEqual(self.server.requests, [])
 
         self.server.mode = "oversized_body"
-        with patch("babojubus.dispatch.remote.MAX_WORK_RESPONSE_BYTES", 64):
+        with patch("babojubus.core._work_protocol.MAX_WORK_RESPONSE_BYTES", 64):
             with self.assertRaises(RemoteOutcomeUnknown) as caught:
                 remote.work_call(
                     self.config, self.config_path, self.destination, "submit", self.body,
                 )
         self.assertEqual(caught.exception.code, "REMOTE_OUTCOME_UNKNOWN")
-        with patch("babojubus.dispatch.remote.MAX_PROFILES_BYTES", 64):
+        with patch("babojubus.core._work_protocol.MAX_PROFILES_BYTES", 64):
             self.server.mode = "oversized_body"
             with self.assertRaises(PublicBridgeError) as caught:
                 remote.work_call(
@@ -2657,7 +2657,7 @@ class RemoteWorkClientTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "REMOTE_UNAVAILABLE")
 
         self.server.mode = "oversized_error"
-        with patch("babojubus.dispatch.remote.MAX_WORK_ERROR_BYTES", 64):
+        with patch("babojubus.core._work_protocol.MAX_WORK_ERROR_BYTES", 64):
             with self.assertRaises(PublicBridgeError) as caught:
                 remote.work_call(
                     self.config, self.config_path, self.destination, "submit", self.body,
