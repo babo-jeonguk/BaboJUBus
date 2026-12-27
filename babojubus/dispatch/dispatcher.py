@@ -24,6 +24,11 @@ _instruction_adapter = TypeAdapter(Instruction)
 
 
 class Dispatcher:
+    """DispatcherOperations over one local queue.
+
+    The queue decides when a recipient must be registered. An identical retry returns its receipt without the check.
+    """
+
     def __init__(
         self, queue: DispatcherQueue, config: Config, *, doorbell: Doorbell,
         config_path: str | os.PathLike[str] | None = None,
@@ -66,7 +71,6 @@ class Dispatcher:
         return await self._store_and_deliver(batch, worker, channel)
 
     async def _store_and_deliver(self, batch: AdmittedBatch, worker: str, channel: Channel) -> BatchSubmission:
-        # Only a new batch needs a registered Worker; an identical retry returns the original receipt.
         notification_id = await asyncio.to_thread(
             self.queue.enqueue_admitted, batch, worker, channel, validate_worker=self.config.worker,
         )
@@ -75,8 +79,9 @@ class Dispatcher:
 
     async def ring_doorbell(self, batch_id: str, worker: str, request_id: str, *, channel: Channel) -> DeliveryReceipt:
         self._validate_destination(channel)
-        self.config.worker(worker)
-        notification_id = await asyncio.to_thread(self.queue.ring, batch_id, worker, request_id, channel)
+        notification_id = await asyncio.to_thread(
+            self.queue.ring, batch_id, worker, request_id, channel, validate_worker=self.config.worker,
+        )
         return await self.doorbell.deliver(notification_id)
 
     async def add_instruction(self, task_id: str, request_id: str, instruction: Instruction) -> ChangeDelivery:
@@ -85,8 +90,9 @@ class Dispatcher:
         return {"notifications": await self._deliver_changes(notification_ids)}
 
     async def reassign_task(self, task_id: str, request_id: str, worker: str) -> ChangeDelivery:
-        self.config.worker(worker)
-        notification_ids = await asyncio.to_thread(self.queue.change, task_id, request_id, "reassign", worker)
+        notification_ids = await asyncio.to_thread(
+            self.queue.change, task_id, request_id, "reassign", worker, validate_worker=self.config.worker,
+        )
         return {"notifications": await self._deliver_changes(notification_ids)}
 
     async def _deliver_changes(self, notification_ids: list[str]) -> list[DeliveryReceipt]:

@@ -9,7 +9,7 @@
 | Listing Workers failed | Nothing was sent. `WORKER_DISCOVERY_UNSUPPORTED` needs an [exact ID](bindings.md#choose-a-worker) from the user or operator. Repeat the lookup after `REMOTE_UNAVAILABLE`. Report `REMOTE_HUB_ERROR` to the operator. Fix credential or destination errors on the same queue. |
 | `WORKER_SUSPENDED` for a new submission | The Hub operator suspended the approved Worker and nothing was queued. Report it. Wait for the operator, or approve another Worker with a fresh batch ID if the user asks for one. |
 | Unsupported database | Stop and hand off to the operator. Preserve the database and sidecars. Do not initialize or select another queue on the operator’s behalf. |
-| `Unknown worker.` after an update or reassignment committed | Have the operator restore the original worker binding and reload the standalone Dispatcher or Hub. Replay the same request ID and arguments. |
+| `Unknown worker.` after a reminder, update or reassignment committed | Have the operator restore the original worker binding and reload the standalone Dispatcher or Hub. Replay the same request ID and arguments. |
 
 ## Registered batch
 

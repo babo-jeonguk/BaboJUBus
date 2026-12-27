@@ -901,7 +901,7 @@ Never omit the ID on a retry, because the automatic choice can differ by then. I
 - **Approved submission** — replay only through the original interface with the same destination, manifest, approved digest and exact task files. Preserve the batch ID, worker, channel and task order.
 - **Raw CLI or MCP submission** — direct `dispatch` and raw `bridge_batch_send` require no approval digest. Replay only on the same queue and interface with the original batch ID, worker, channel and identical ordered payloads. Preserve any supplied destination.
 - **Accepted work** — delivery is separate. The Hub drains pending notices, including after restart. It does not automatically resend sending, uncertain or failed attempts. Reconcile delivery before a fresh reminder. Never resubmit for a failed notice.
-- Retry a reminder or change with the same `request_id` and arguments. Instructions and reassignments share an ID namespace. If a pending recipient was removed, restore its configuration before replaying.
+- Retry a reminder or change with the same `request_id` and arguments. It returns the original receipt, even if the named Worker is no longer registered. Other arguments under that ID are refused. Instructions and reassignments share an ID namespace. If a pending recipient was removed, restore its configuration before replaying.
 - A repeated claim can reserve additional work. A repeated identical result with the same token and revision returns its receipt even after lease expiry. A different terminal result conflicts. Suspending the Worker invalidates its old tokens, so repeating a result then fails too.
 
 ## Running in the background

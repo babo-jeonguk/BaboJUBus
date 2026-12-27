@@ -163,11 +163,14 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
         ):
             with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
                 await self.submit(batch, worker=worker, tasks=tasks, channel=channel)
-        for worker, channel, error in (("bad", "unsupported", "channel"), ("bad", "auto", "Unknown worker")):
+        for request, channel, error in (
+            ("bad id", "unsupported", "channel"), ("bad id", "auto", "80 letters"), ("ring", "auto", "Unknown worker"),
+        ):
             with self.assertRaisesRegex(ValueError, error):
-                await self.dispatcher.ring_doorbell("missing", worker, "bad id", channel=channel)
-        with self.assertRaisesRegex(ValueError, "Unknown worker"):
-            await self.dispatcher.reassign_task("missing", "bad id", "bad")
+                await self.dispatcher.ring_doorbell("missing", "bad", request, channel=channel)
+        for request, error in (("bad id", "80 letters"), ("move", "Unknown worker")):
+            with self.assertRaisesRegex(ValueError, error):
+                await self.dispatcher.reassign_task("missing", request, "bad")
         with self.assertRaisesRegex(ValueError, "at least 1 character"):
             await self.dispatcher.add_instruction("missing", "bad id", "  ")
         for batch in ("empty", "too-many", "bad-task"):
@@ -178,24 +181,35 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(TypeError, "channel"):
             await self.dispatcher.ring_doorbell("batch", "dot", "ring")
 
-    async def test_retry_returns_the_first_receipt_after_the_worker_is_removed(self):
+    async def test_retries_return_the_first_receipt_after_the_worker_is_removed(self):
         callback = ScriptedCallback()
         events = EventSubscriptions(self.store, clock=self.clock, callback=callback)
         await events.subscribe("dot", url=URL, secret=signing_secret())
         dispatcher = self.open_dispatcher(self.store, self.queue, self.config, events=events)
         sent = await dispatcher.batch_send("batch", "dot", [TASK], channel="events")
-        before, calls = dispatcher.batch_status("batch"), len(callback.calls)
+        rung = await dispatcher.ring_doorbell("batch", "dot", "ring", channel="events")
+        await dispatcher.batch_send("moved", "other", [TASK], channel="none")
+        moved = await dispatcher.reassign_task("moved:1", "move", "dot")
+        before, calls = [dispatcher.batch_status(batch) for batch in ("batch", "moved")], len(callback.calls)
 
         remaining = self.config.model_copy(update={"workers": {"other": {}}})
         reopened = self.open_dispatcher(self.store, self.queue, remaining, events=events)
         self.assertEqual(await reopened.batch_send("batch", "dot", [TASK], channel="events"), sent)
+        self.assertEqual(await reopened.ring_doorbell("batch", "dot", "ring", channel="events"), rung)
+        self.assertEqual(await reopened.reassign_task("moved:1", "move", "dot"), moved)
         for batch, worker, code in (("batch", "other", "BATCH_CONFLICT"), ("fresh", "dot", "UNKNOWN_WORKER")):
             with self.subTest(batch=batch), self.assertRaises(BridgeError) as refused:
                 await reopened.batch_send(batch, worker, [TASK], channel="events")
             self.assertEqual(refused.exception.code, code)
-        with self.assertRaisesRegex(ValueError, "Unknown worker"):
-            await reopened.ring_doorbell("batch", "dot", "ring", channel="events")
-        self.assertEqual((reopened.batch_status("batch"), len(callback.calls)), (before, calls))
+        for request, error in (("ring", "already used"), ("fresh-ring", "Unknown worker")):
+            with self.subTest(request=request), self.assertRaisesRegex(ValueError, error):
+                await reopened.ring_doorbell("batch", "dot", request, channel="none")
+        for request, error in (("move", "already used"), ("fresh-move", "Unknown worker")):
+            with self.subTest(request=request), self.assertRaisesRegex(ValueError, error):
+                await reopened.reassign_task("batch:1", request, "dot")
+        self.assertEqual(
+            ([reopened.batch_status(batch) for batch in ("batch", "moved")], len(callback.calls)), (before, calls),
+        )
         with self.assertRaisesRegex(ValueError, "Unknown batch"):
             reopened.batch_status("fresh")
 
