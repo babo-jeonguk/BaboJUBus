@@ -125,7 +125,7 @@ Put each module in the folder that owns its job. From the bottom up they are `co
 
 Imports inside `babojubus` form no cycles, and lower modules never reach the ones that assemble them. `tests/test_import_boundaries.py` checks imports in every scope, including local and type-only ones, and rejects dynamic imports. From `importlib` take only `resources` or `metadata`, as in `from importlib import resources` or `from importlib.resources import files`. Keep `__init__.py` empty apart from comments and a docstring, and import each name from the module that owns it. When it fails, move the shared rule to the module that owns it. Change a listed rule only for a real second user, and say why in the commit.
 
-For [test design](../CODING_STANDARDS.md#tests-that-catch-regressions), pass a scripted work call to `RemoteDispatcher` for decoded Hub replies, and keep the HTTPS tests for identity, TLS and transport failures.
+For [test design](../CODING_STANDARDS.md#tests-that-catch-regressions), pass a scripted work call to `RemoteDispatcher` for decoded Hub replies. It supplies the JSON document as a Hub would send it, because `core/_work_protocol.py` checks each reply and decides what an invalid or missing one means. Keep the HTTPS tests for identity, TLS and transport failures.
 
 ## Commit convention
 
