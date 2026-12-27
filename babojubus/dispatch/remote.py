@@ -9,6 +9,8 @@ import re
 import secrets
 import ssl
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -68,6 +70,8 @@ _CLIENT_REJECTIONS = {
     "BATCH_EXPIRED": "This batch has expired.",
     "UNKNOWN_BATCH": "Unknown batch.",
     "UNKNOWN_WORKER": "Unknown worker.",
+    "WORKER_SUSPENDED": "Worker access is suspended.",
+    "WORKER_REQUIRED": "Several Workers are registered on the Hub; pass the exact ID of one or set remote.default_worker.",
     "REQUEST_CONFLICT": "This request ID was already used for a different request.",
     "REQUEST_EXPIRED": "This request has expired.",
     "TASK_UNAVAILABLE": "Expected an active task.",
@@ -77,7 +81,7 @@ _CLIENT_REJECTIONS = {
     **{code: message for code, (_status, message) in INCIDENT_ERRORS.items()},
 }
 # These lookups change nothing, so a lost answer never leaves an uncertain write.
-_READ_ONLY_OPERATIONS = frozenset({"profiles", "find_results"})
+_READ_ONLY_OPERATIONS = frozenset({"profiles", "resolve_worker", "find_results"})
 _REVIEW_OPERATIONS = frozenset({"find_results", "set_result_review"})
 _MAX_RESPONSE_BYTES = 16 * 1024
 _MAX_INVITATION_CHARS = 1024
@@ -529,9 +533,13 @@ def _read_credential(config: Config, config_path: str | os.PathLike[str]) -> _Re
 
 
 class RemoteOutcomeUnknown(PublicBridgeError):
-    """The Hub may have committed the operation, but no valid response arrived."""
+    """The Hub may have committed the operation, but no valid response arrived.
 
-    def __init__(self, message: str):
+    A submission also carries the Worker it was sent to, which an identical retry must name.
+    """
+
+    def __init__(self, message: str, *, worker: str | None = None):
+        self.worker = worker
         super().__init__("REMOTE_OUTCOME_UNKNOWN", message)
 
 
@@ -1183,6 +1191,8 @@ def _safe_label(value: Any) -> str:
 def _guidance_for(operation: str, body: dict[str, Any]) -> str:
     if operation == "profiles":
         return "Could not read Hub profiles. Retry the profile lookup."
+    if operation == "resolve_worker":
+        return "Could not read the Worker selection from the Hub. Retry the lookup or pass an explicit Worker ID."
     if operation == "find_results":
         return "Could not read results from the Hub. Retry the same lookup."
     if operation == "set_result_review":
@@ -1192,9 +1202,10 @@ def _guidance_for(operation: str, body: dict[str, Any]) -> str:
         )
     if operation == "submit":
         return (
-            f"Outcome is unknown for batch {_safe_label(body.get('batch_id'))}: the Hub may have accepted it. "
-            "Check status for this batch or retry the identical submission with the same batch ID; "
-            "do not create a new batch ID."
+            f"Outcome is unknown for batch {_safe_label(body.get('batch_id'))} "
+            f"to Worker {_safe_label(body.get('worker'))}: the Hub may have accepted it. "
+            "Check status for this batch first. To retry, repeat the identical submission with the same batch ID "
+            "and this explicit Worker ID; do not create a new batch ID."
         )
     if operation == "ring":
         return (
@@ -1211,14 +1222,25 @@ def _guidance_for(operation: str, body: dict[str, Any]) -> str:
 
 def unknown_work_outcome(operation: str, body: dict[str, Any]) -> RemoteOutcomeUnknown:
     """Describe a request the Hub may have committed, with the safe way to retry it."""
-    return RemoteOutcomeUnknown(_guidance_for(operation, body))
+    return RemoteOutcomeUnknown(
+        _guidance_for(operation, body), worker=body["worker"] if operation == "submit" else None,
+    )
 
 
 def _raise_work_rejection(operation: str, status: int, code: Any) -> None:
     if isinstance(code, str) and code in _CLIENT_REJECTIONS:
         raise PublicBridgeError(code, _CLIENT_REJECTIONS[code])
+    if code == "DESTINATION_MISMATCH":
+        raise PublicBridgeError(
+            "REMOTE_DESTINATION_MISMATCH", "The Hub reports that this node does not match the request destination.",
+        )
     if operation in _REVIEW_OPERATIONS and status in (404, 405):
         raise incident_error(REVIEW_UNAVAILABLE)
+    if operation == "resolve_worker" and status in (404, 405):
+        raise PublicBridgeError(
+            "WORKER_RESOLUTION_UNSUPPORTED",
+            "This Hub cannot select a Worker; pass an explicit Worker ID or upgrade the Hub.",
+        )
     raise PublicBridgeError("REMOTE_REJECTED", "Hub rejected the request.")
 
 
@@ -1290,17 +1312,17 @@ def work_call(
                             limit = MAX_PROFILES_BYTES if operation == "profiles" else MAX_WORK_RESPONSE_BYTES
                             raw = _bounded_work_body(response, limit)
                         except (httpx.HTTPError, _RemoteBodyError, OSError, ValueError, TypeError):
-                            raise RemoteOutcomeUnknown(guidance) from None
+                            raise unknown_work_outcome(operation, body) from None
                         try:
                             document = load_unique_json(
                                 raw.decode("utf-8"), document="Hub response",
                             )
                         except (UnicodeError, ValueError, RecursionError):
-                            raise RemoteOutcomeUnknown(guidance) from None
+                            raise unknown_work_outcome(operation, body) from None
                         if not isinstance(document, dict):
                             if operation == "profiles":
                                 raise PublicBridgeError("REMOTE_HUB_ERROR", "Invalid Hub profiles response.")
-                            raise RemoteOutcomeUnknown(guidance)
+                            raise unknown_work_outcome(operation, body)
                         if operation == "status":
                             # A Hub that announces review must send it, and only such a Hub may.
                             announced = _work_protocol.announced_status_representation(
@@ -1335,11 +1357,11 @@ def work_call(
                                 )
                             raise PublicBridgeError("REMOTE_UNAVAILABLE", guidance)
                         _raise_work_rejection(operation, status, code)
-                    raise RemoteOutcomeUnknown(guidance)
+                    raise unknown_work_outcome(operation, body)
             except (BridgeError, PublicBridgeError):
                 raise
             except (httpx.HTTPError, OSError, UnicodeError, ValueError, TypeError):
-                raise RemoteOutcomeUnknown(guidance) from None
+                raise unknown_work_outcome(operation, body) from None
     except RemoteOutcomeUnknown:
         if operation in _READ_ONLY_OPERATIONS:
             raise PublicBridgeError("REMOTE_UNAVAILABLE", guidance) from None
@@ -1358,6 +1380,19 @@ def work_call(
         raise PublicBridgeError("REMOTE_UNREACHABLE", "Could not complete the request to the Hub.") from None
 
 
+@contextmanager
+def public_config_errors() -> Iterator[None]:
+    """Report a config that became unusable without the local path its original error names."""
+    try:
+        yield
+    except BridgeError as error:
+        if error.code != "CONFIG_INVALID":
+            raise
+        raise PublicBridgeError(
+            error.code, "The Dispatcher configuration is missing or invalid; no work was sent.",
+        ) from error
+
+
 class PinnedWorkCall:
     """Work calls bound to one configuration path and destination, rechecked on every call."""
 
@@ -1366,10 +1401,12 @@ class PinnedWorkCall:
         self._destination = destination
 
     def __call__(self, operation: str, body: dict[str, Any]) -> dict[str, Any]:
-        current = Config.load_verified(Path(self._config_path))
-        return work_call(
-            current, self._config_path, self._destination, operation, body, pinned=True,
-        )
+        # The config is read again until the identity is confirmed, always before the request is sent.
+        with public_config_errors():
+            current = Config.load_verified(Path(self._config_path))
+            return work_call(
+                current, self._config_path, self._destination, operation, body, pinned=True,
+            )
 
 
 def _same_path(first: str | os.PathLike[str], second: str | os.PathLike[str]) -> bool:

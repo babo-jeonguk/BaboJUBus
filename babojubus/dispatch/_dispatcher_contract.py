@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Protocol, TypedDict
+from typing import Literal, Protocol, TypedDict
 
 from ..core._batch_admission import AdmittedBatch
 from ..core._delivery import Channel, DeliveryReceipt
@@ -13,13 +13,22 @@ from ..core._task_outcome import Instruction
 from ..core.task_snapshot import Task
 
 
-BatchSubmission = TypedDict("BatchSubmission", {"batch_id": str, "notification": DeliveryReceipt})
+BatchSubmission = TypedDict("BatchSubmission", {"batch_id": str, "worker": str, "notification": DeliveryReceipt})
 ChangeDelivery = TypedDict("ChangeDelivery", {"notifications": list[DeliveryReceipt]})
 
 
+class WorkerSelection(TypedDict):
+    worker: str
+    reason: Literal["explicit", "remote_default", "sole_registered"]
+
+
 class DispatcherOperations(Protocol):
+    def resolve_worker(self) -> WorkerSelection:
+        """Select the Worker for new work that names none, without sending or storing anything."""
+        ...
+
     async def batch_send(
-        self, batch_id: str, worker: str, tasks: list[Task], *, channel: Channel,
+        self, batch_id: str, worker: str | None, tasks: list[Task], *, channel: Channel,
         destination: Destination | None = None,
     ) -> BatchSubmission: ...
 

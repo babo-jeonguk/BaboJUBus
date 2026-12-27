@@ -9,7 +9,7 @@ from pydantic import TypeAdapter
 
 from babojubus.core._incident_review import AuditPage, validate_result_page
 from babojubus.core.config import Config
-from babojubus.prepare.manifest import DESTINATION_MANIFEST_VERSION, MANIFEST_VERSION
+from babojubus.prepare.manifest import DESTINATION_MANIFEST_VERSION
 from babojubus.dispatch.profiles import Catalog
 
 
@@ -77,7 +77,7 @@ class PublicDocsTests(unittest.TestCase):
     def test_approval_versions(self):
         rows = decision_rows(prose(REFERENCE), "| Dispatcher mode | Task | Manifest | Destination check |")
         self.assertCountEqual([row[:3] for row in rows], [
-            ("Standalone", "v2", f"v{MANIFEST_VERSION}"),
+            ("Standalone", "v2", f"v{DESTINATION_MANIFEST_VERSION}"),
             ("Remote", "v2", f"v{DESTINATION_MANIFEST_VERSION}"),
         ])
 

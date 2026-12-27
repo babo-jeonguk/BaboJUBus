@@ -6,6 +6,7 @@ import asyncio
 import os
 import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any, get_args
 
 from pydantic import TypeAdapter
@@ -14,7 +15,8 @@ from ..core import _work_protocol
 from ..core._batch_admission import AdmittedBatch, admit_submitted_tasks
 from ..core._delivery import Channel, DeliveryReceipt
 from ._destination import Destination, Remote as RemoteDestination, require_supplied_destination
-from ._dispatcher_contract import BatchSubmission, ChangeDelivery
+from ._dispatch_target import bind_dispatch_target, resolve_worker
+from ._dispatcher_contract import BatchSubmission, ChangeDelivery, WorkerSelection
 from ..core._hub_status import BatchStatus, decode_status_reply
 from ..core._incident_review import (
     DEFAULT_PAGE_LIMIT,
@@ -30,7 +32,7 @@ from ..core._task_outcome import Instruction, TERMINAL_STATES
 from ..core._wire_rules import valid_text
 from ..core.config import Config, identifier
 from ..core.errors import BridgeError, BridgeRejection, PublicBridgeError
-from .remote import PinnedWorkCall, unknown_work_outcome
+from .remote import PinnedWorkCall, public_config_errors, unknown_work_outcome
 from ..core.task_snapshot import Task
 
 
@@ -49,6 +51,7 @@ class RemoteDispatcher:
             raise BridgeError("REMOTE_MODE_REQUIRED", "Remote mode configuration is required.")
         if not isinstance(expected_destination, RemoteDestination):
             raise BridgeError("REMOTE_DESTINATION_REQUIRED", "A verified remote destination is required.")
+        self._config_path = config_path
         self._destination = expected_destination
         self._work_call = (
             PinnedWorkCall(config_path, expected_destination) if work_call is None else work_call
@@ -72,12 +75,21 @@ class RemoteDispatcher:
             raise BridgeRejection("Expected a bounded task ID.")
         return value
 
+    def resolve_worker(self) -> WorkerSelection:
+        # Honor a default edited since this Dispatcher started, but only for the same enrolled node.
+        with public_config_errors():
+            config = Config.load_verified(Path(self._config_path))
+        bind_dispatch_target(config, self._config_path, self._destination)
+        return resolve_worker(config, self._config_path, self._destination, work_call=self._work_call)
+
     async def batch_send(
-        self, batch_id: str, worker: str, tasks: list[Task], *, channel: Channel,
+        self, batch_id: str, worker: str | None, tasks: list[Task], *, channel: Channel,
         destination: Destination | None = None,
     ) -> BatchSubmission:
         require_supplied_destination(self._destination, destination)
         self._channel(channel)
+        if worker is None:
+            worker = (await asyncio.to_thread(self.resolve_worker))["worker"]
         admitted = admit_submitted_tasks(batch_id, tasks)
         return await self.send_admitted(admitted, worker, channel=channel)
 
@@ -95,11 +107,12 @@ class RemoteDispatcher:
         }
         document = await asyncio.to_thread(self._work_call, "submit", body)
         try:
-            return _work_protocol.decode_mutation_reply(
+            reply = _work_protocol.decode_mutation_reply(
                 "submit", document, batch_id=batch.batch_id,
             )
         except (ValueError, TypeError):
             raise unknown_work_outcome("submit", body) from None
+        return {"batch_id": reply["batch_id"], "worker": worker, "notification": reply["notification"]}
 
     async def ring_doorbell(
         self, batch_id: str, worker: str, request_id: str, *, channel: Channel,

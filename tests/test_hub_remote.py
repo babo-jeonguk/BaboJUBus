@@ -326,7 +326,7 @@ class HubWorkRequestTests(unittest.TestCase):
             "client": ("127.0.0.1", 1234), "server": ("127.0.0.1", 8743),
         }, receive)
 
-    def _routes(self, nodes):
+    def _routes(self, nodes, workers=("dot",)):
         from babojubus.hub.server import hub_work_routes
 
         def unexpected_receipt(notification_id):
@@ -334,23 +334,41 @@ class HubWorkRequestTests(unittest.TestCase):
 
         return {
             route.path: route.endpoint for route in hub_work_routes(
-                nodes, Config(workers={"dot": {}}),
+                nodes, Config(workers={worker: {} for worker in workers}),
                 read_receipt=unexpected_receipt, clock=time.time,
             )
         }
 
-    def test_profiles_require_auth_destination_and_no_path_input(self):
+    def test_lookups_require_auth_destination_and_no_other_input(self):
         nodes = self.Nodes()
-        route = self._routes(nodes)[remote.WORK_PATHS["profiles"]]
-        request = self._request("profiles", {"destination": self.destination})
-        request.scope["headers"].pop()
-        self.assertEqual(asyncio.run(route(request)).status_code, 401)
-        for body, status in (
-            ({"destination": dict(self.destination, node_id="other")}, 409),
-            ({"destination": self.destination, "path": "profiles.json"}, 400),
-        ):
-            self.assertEqual(asyncio.run(route(self._request("profiles", body))).status_code, status)
+        for operation in ("profiles", "resolve_worker"):
+            route = self._routes(nodes)[remote.WORK_PATHS[operation]]
+            request = self._request(operation, {"destination": self.destination})
+            request.scope["headers"].pop()
+            self.assertEqual(asyncio.run(route(request)).status_code, 401)
+            for body, status in (
+                ({"destination": dict(self.destination, node_id="other")}, 409),
+                ({"destination": self.destination, "path": "profiles.json"}, 400),
+                ({"destination": self.destination, "worker": "dot"}, 400),
+            ):
+                with self.subTest(operation=operation, status=status):
+                    self.assertEqual(asyncio.run(route(self._request(operation, body))).status_code, status)
         self.assertFalse(nodes.writes)
+
+    def test_worker_lookup_names_the_only_registration_and_never_the_directory(self):
+        nodes = self.Nodes()
+        nodes.queue_for = None  # The lookup must answer before any queue is opened.
+        for workers, status, expected in (
+            (("dot",), 200, {"worker": "dot", "reason": "sole_registered"}),
+            (("dot", "private-other"), 409, "WORKER_REQUIRED"),
+        ):
+            with self.subTest(workers=workers):
+                route = self._routes(nodes, workers)[remote.WORK_PATHS["resolve_worker"]]
+                reply = asyncio.run(route(self._request("resolve_worker", {"destination": self.destination})))
+                self.assertEqual((reply.status_code, reply.headers["cache-control"]), (status, "no-store"))
+                document = json.loads(reply.body)
+                self.assertEqual(document if status == 200 else document["error"]["code"], expected)
+                self.assertNotIn(b"private-other", reply.body)
 
     def test_deeply_nested_malformed_work_request_is_rejected_before_queue(self):
         nodes = self.Nodes()
@@ -461,7 +479,7 @@ class WorkProtocolFixtureTests(unittest.TestCase):
         "node_id": "node_one", "protocol_version": 1,
     }
     paths = {
-        "/hub/v1/work/profiles", "/hub/v1/work/submit", "/hub/v1/work/status",
+        "/hub/v1/work/profiles", "/hub/v1/work/resolve-worker", "/hub/v1/work/submit", "/hub/v1/work/status",
         "/hub/v1/work/ring", "/hub/v1/work/instruction", "/hub/v1/work/reassign",
         "/hub/v1/work/find-results", "/hub/v1/work/set-result-review",
     }
@@ -978,9 +996,16 @@ class RemoteHubIntegrationTests(unittest.IsolatedAsyncioTestCase):
     def tearDown(self):
         self._stop_hub()
 
-    def _start_hub(self):
+    def _start_hub(self, *, without: str | None = None):
+        """Start the Hub, optionally as an earlier release that lacks one work operation."""
+        program = ["-m", "babojubus"] if without is None else ["-c", (
+            "from babojubus.core._work_protocol import WORK_PATHS\n"
+            f"del WORK_PATHS[{without!r}]\n"
+            "from babojubus.__main__ import main\n"
+            "main()\n"
+        )]
         self.process = subprocess.Popen(
-            [sys.executable, "-m", "babojubus", "--config", str(self.hub_config_path), "hub", "start"],
+            [sys.executable, *program, "--config", str(self.hub_config_path), "hub", "start"],
             cwd=ROOT, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
         deadline = time.monotonic() + 15
@@ -1016,6 +1041,19 @@ class RemoteHubIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 process.communicate()
         else:
             process.communicate()
+
+    def _register_workers(self, *workers: str, **start):
+        """Restart the Hub with exactly these registrations."""
+        self._stop_hub()
+        hub = json.loads(self.hub_config_path.read_text(encoding="utf-8"))
+        hub["workers"] = {worker: {"token_env": f"HUB_TEST_{worker.upper()}_TOKEN"} for worker in workers}
+        _write_config(self.hub_config_path, hub)
+        self._start_hub(**start)
+
+    def _set_default_worker(self, config: Path, worker: str | None):
+        document = json.loads(config.read_text(encoding="utf-8"))
+        document["remote"]["default_worker"] = worker
+        _write_config(config, document)
 
     def _remote_config(self, name: str):
         directory = self.root / name
@@ -1507,6 +1545,160 @@ class RemoteHubIntegrationTests(unittest.IsolatedAsyncioTestCase):
         })
         self.assertEqual(cli(config_b, "status", "shared"), flag_b)
 
+    async def test_omitted_worker_follows_the_registry_and_an_approval_never_moves(self):
+        self._register_workers("dot")
+        config_a, _ = self._remote_config("node-a")
+        config_b, _ = self._remote_config("node-b")
+        self._connect(config_a, self._invite("invite-a.txt"))
+        self._connect(config_b, self._invite("invite-b.txt"))
+        profiled = {"model": "example-model-v2", "effort": "medium", "profile_id": "paper-compare"}
+        task_a, task_b, approved, stale, chosen = (
+            make_task(marker).model_copy(update=profiled) for marker in ("A", "B", "approved", "stale", "chosen")
+        )
+        task_b = make_task("B")
+
+        async def send(client, batch, task, **worker):
+            return await client.call_tool("bridge_batch_send", {
+                "batch_id": batch, "tasks": [task.model_dump(mode="json")], "channel": "none", **worker,
+            })
+
+        def manifest(batch, work, path, *worker):
+            return _run_cli_data(
+                config_a, "manifest", "--work", str(work), "--cli", sys.executable, "--batch-id", batch,
+                *worker, "--channel", "none", "--task", str(path),
+            )["sha256"]
+
+        def submit(batch, work, sha256, *extra):
+            return (
+                "submit", batch, "--channel", "none", "--cli", sys.executable,
+                "--work", str(work), "--approved-sha256", sha256, *extra,
+            )
+
+        def dispatch(config, batch, task, *worker):
+            path = self.root / f"{batch}.json"
+            _write_private(path, task.model_dump_json())
+            return "dispatch", batch, *worker, "--channel", "none", "--task", str(path)
+
+        async def assert_refused(code, client, config, *worker):
+            """Neither interface may leave a batch behind."""
+            reply = await send(client, "refused", chosen, **({"worker": worker[0]} if worker else {}))
+            self.assertTrue(reply.is_error)
+            self.assertIn(f"{code}: ", reply.content[0].text)
+            arguments = dispatch(config, "refused", chosen, *(("--worker", worker[0]) if worker else ()))
+            self.assertEqual(_run_cli_error(config, *arguments)["error"]["code"], code)
+            self.assertEqual(_run_cli_error(config, "status", "refused")["error"]["code"], "UNKNOWN_BATCH")
+
+        sole = {"worker": "dot", "reason": "sole_registered"}
+        async with Client(self._stdio_params(config_b), mode="legacy") as client_b:
+            # Both nodes reuse one batch ID and name no Worker.
+            self.assertEqual(_run_cli_data(config_a, "workers", "resolve"), sole)
+            self.assertEqual((await client_b.call_tool("bridge_resolve_worker", {})).structured_content, sole)
+            _run_cli_data(config_a, *dispatch(config_a, "shared", task_a))
+            sent_b = await send(client_b, "shared", task_b)
+            self.assertFalse(sent_b.is_error, sent_b.content)
+            work, path = make_work(self.root, "approved", approved)
+            sha256 = manifest("approved", work, path)
+            document = json.loads((work / MANIFEST_NAME).read_text(encoding="utf-8"))
+            self.assertEqual((document["worker"], document["destination"]["kind"]), ("dot", "remote"))
+
+            self._stop_hub()
+            stale_work, stale_path = make_work(self.root, "stale", stale)
+            stale_sha256 = manifest("stale", stale_work, stale_path, "--worker", "dot")
+            dry = _run_cli_data(config_a, *submit("approved", work, sha256, "--dry-run"))
+            self.assertEqual(dry["send_args"]["worker"], "dot")
+
+            # A second registration ends the automatic choice but not the approved or repeated one.
+            self._register_workers("dot", "other")
+            await assert_refused("WORKER_REQUIRED", client_b, config_b)
+            replay = await send(client_b, "shared", task_b, worker="dot")
+            self.assertEqual(
+                replay.structured_content["notification"]["id"], sent_b.structured_content["notification"]["id"],
+            )
+            self._set_default_worker(config_a, "other")
+            _run_cli_data(config_a, *submit("approved", work, sha256))
+            # The session started before this edit and must still honor it.
+            self._set_default_worker(config_b, "other")
+            selected = {"worker": "other", "reason": "remote_default"}
+            self.assertEqual((await client_b.call_tool("bridge_resolve_worker", {})).structured_content, selected)
+            self.assertEqual(_run_cli_data(config_b, "workers", "resolve"), selected)
+            self.assertFalse((await send(client_b, "chosen", chosen)).is_error)
+
+            received = {}
+            async with self.worker_client() as dot, self.worker_client(OTHER_WORKER_TOKEN) as other:
+                for worker, expected in ((dot, (task_a, task_b, approved)), (other, (chosen,))):
+                    claims = (await worker.call_tool("bridge_claim_tasks", {})).structured_content["tasks"]
+                    fetched = {
+                        claim["task_id"]: (await worker.call_tool("bridge_get_task", {
+                            key: claim[key] for key in ("task_id", "claim_token")
+                        })).structured_content
+                        for claim in claims
+                    }
+                    self.assertCountEqual(
+                        [(task["instruction"], *(task.get(key) for key in profiled)) for task in fetched.values()],
+                        [(task.instruction, *(getattr(task, key) for key in profiled)) for task in expected],
+                    )
+                    received.update(fetched)
+            for config, sent in ((config_a, task_a), (config_b, task_b)):
+                task, = _run_cli_data(config, "status", "shared")["tasks"]
+                self.assertEqual(received[task["task_id"]]["instruction"], sent.instruction)
+
+            # Admission rechecks the approved and the default Worker without substituting the one left.
+            self._register_workers("other")
+            self._set_default_worker(config_b, "dot")
+            await assert_refused("UNKNOWN_WORKER", client_b, config_b)
+            self.assertEqual(
+                _run_cli_error(config_a, *submit("stale", stale_work, stale_sha256))["error"]["code"],
+                "UNKNOWN_WORKER",
+            )
+            self.assertEqual(_run_cli_error(config_a, "status", "stale")["error"]["code"], "UNKNOWN_BATCH")
+
+            # Suspension does not hide the only registration, and admission still refuses it.
+            _run_cli_data(self.hub_config_path, "hub", "workers", "suspend", "other")
+            self._set_default_worker(config_b, None)
+            self.assertEqual(
+                _run_cli_data(config_b, "workers", "resolve"), {"worker": "other", "reason": "sole_registered"},
+            )
+            await assert_refused("WORKER_SUSPENDED", client_b, config_b)
+
+    async def test_hub_without_worker_lookup_still_accepts_an_explicit_or_default_worker(self):
+        self._register_workers("dot", without="resolve_worker")
+        config, _ = self._remote_config("node")
+        self._connect(config, self._invite("invite.txt"))
+        work, path = make_work(self.root, "work", make_task("older"))
+        arguments = ("dispatch", "older", "--channel", "none", "--task", str(path))
+        tasks = [make_task("older").model_dump(mode="json")]
+        async with Client(self._stdio_params(config), mode="legacy") as client:
+            for command in (
+                ("workers", "resolve"), arguments,
+                ("manifest", "--work", str(work), "--cli", sys.executable, "--batch-id", "older", "--task", str(path)),
+            ):
+                self.assertEqual(
+                    _run_cli_error(config, *command)["error"]["code"], "WORKER_RESOLUTION_UNSUPPORTED",
+                )
+            for tool, body in (
+                ("bridge_resolve_worker", {}),
+                ("bridge_batch_send", {"batch_id": "older", "tasks": tasks, "channel": "none"}),
+            ):
+                reply = await client.call_tool(tool, body)
+                self.assertTrue(reply.is_error)
+                self.assertIn("WORKER_RESOLUTION_UNSUPPORTED: ", reply.content[0].text)
+            self.assertEqual(_run_cli_error(config, "status", "older")["error"]["code"], "UNKNOWN_BATCH")
+
+            sent = await client.call_tool("bridge_batch_send", {
+                "batch_id": "older", "tasks": tasks, "channel": "none", "worker": "dot",
+            })
+            self.assertFalse(sent.is_error, sent.content)
+            replay = _run_cli_data(config, *arguments, "--worker", "dot")
+            self.assertEqual(replay["notification"]["id"], sent.structured_content["notification"]["id"])
+            ring = await client.call_tool("bridge_ring_doorbell", {
+                "batch_id": "older", "worker": "dot", "request_id": "ring", "channel": "none",
+            })
+            self.assertFalse(ring.is_error, ring.content)
+        self._set_default_worker(config, "dot")
+        _run_cli_data(config, "dispatch", "defaulted", *arguments[2:])
+        task, = _run_cli_data(config, "status", "defaulted")["tasks"]
+        self.assertEqual(task["worker"], "dot")
+
     async def test_worker_suspend_cli_mcp_two_owners_restart_resume(self):
         self._start_hub()
         config_a, _ = self._remote_config("node-a")
@@ -1654,12 +1846,32 @@ class RemoteHubIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(tasks(config_a, "earlier"), before_a)
             self.assertEqual(tasks(config_b, "shared"), before_b)
             self.assertEqual(_run_cli_error(config_b, "status", "earlier")["error"]["code"], "UNKNOWN_BATCH")
-            later = _run_cli(
-                config_a, "dispatch", "later", "--worker", "dot", "--channel", "events",
-                stdin=make_task("later").model_dump_json(),
+            # New work for the held Worker is refused even though another Worker is active.
+            later = self.root / "later.json"
+            _write_private(later, make_task("later").model_dump_json())
+            self._set_default_worker(config_b, "dot")
+            for config, worker in ((config_a, ("--worker", "dot")), (config_b, ())):
+                attempt = _run_cli_error(
+                    config, "dispatch", "later", *worker, "--channel", "events", "--task", str(later),
+                )
+                self.assertEqual(attempt["error"]["code"], "WORKER_SUSPENDED")
+            async with Client(self._stdio_params(config_b), mode="legacy") as client_b:
+                reply = await client_b.call_tool("bridge_batch_send", {
+                    "batch_id": "later", "tasks": [make_task("later").model_dump(mode="json")], "channel": "events",
+                })
+                self.assertTrue(reply.is_error)
+                self.assertIn("WORKER_SUSPENDED: ", reply.content[0].text)
+            for config in (config_a, config_b):
+                self.assertEqual(_run_cli_error(config, "status", "later")["error"]["code"], "UNKNOWN_BATCH")
+            # A repeated submission still returns the receipt of the batch it created.
+            replay = _run_cli(
+                config_a, "dispatch", "earlier", "--worker", "dot", "--channel", "none",
+                stdin=make_task("earlier").model_dump_json(),
             )
-            self.assertEqual(later.returncode, 0, later.stderr)
-            self.assertEqual(json.loads(later.stdout)["notification"]["state"], "disabled")
+            self.assertEqual(replay.returncode, 0, replay.stderr)
+            self.assertEqual(
+                json.loads(replay.stdout)["notification"]["id"], json.loads(earlier.stdout)["notification"]["id"],
+            )
 
         # The hold needs no running service and survives a restart with unchanged credentials.
         self._stop_hub()
@@ -1694,7 +1906,9 @@ class RemoteHubIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([task["result"]["body"] for task in final_a], ["Findings: res-a."])
         self.assertEqual([task["result"]["body"] for task in final_b], ["Findings: res-b."])
         self.assertEqual(tasks(config_a, "earlier"), before_a)
-        self.assertEqual([task["state"] for task in tasks(config_a, "later")], ["queued"])
+        self.assertEqual(_run_cli_data(
+            config_a, "dispatch", "later", "--worker", "dot", "--channel", "none", "--task", str(later),
+        )["batch_id"], "later")
 
     async def test_cli_migrate_standalone_cutover_ownership_and_worker_completion(self):
         self._start_hub()
@@ -2114,8 +2328,8 @@ class RemoteWorkClientTests(unittest.TestCase):
                         self.config, self.config_path, self.destination, "submit", self.body,
                     )
                 self.assertEqual(caught.exception.code, "REMOTE_OUTCOME_UNKNOWN")
-                self.assertIn("batch b", str(caught.exception))
-                self.assertIn("same batch ID", str(caught.exception))
+                self.assertIn("batch b to Worker dot:", str(caught.exception))
+                self.assertIn("same batch ID and this explicit Worker ID", str(caught.exception))
                 self.assertNotIn("response-secret-marker", str(caught.exception))
                 self.assertEqual([request[0] for request in self.server.requests], ["GET", "POST"])
 
@@ -2166,7 +2380,7 @@ class RemoteWorkClientTests(unittest.TestCase):
                 lambda: asyncio.run(dispatcher.batch_send(
                     "b", "dot", [task], channel="none",
                 )),
-                {"batch_id": "b", "notification": {
+                {"batch_id": "b", "worker": "dot", "notification": {
                     "id": "submit-notice", "state": "pending", "detail": None,
                 }},
             ),
@@ -2502,6 +2716,68 @@ class RemoteWorkClientTests(unittest.TestCase):
         self.assertIn("invalid status response", str(caught.exception))
         self.assertEqual([request[0] for request in self.server.requests], ["GET", "POST"])
 
+    def test_worker_lookup_separates_ambiguity_from_every_other_failure(self):
+        dispatcher = RemoteDispatcher(self.config, self.config_path, self.destination)
+        selection = {"worker": "dot", "reason": "sole_registered"}
+        self.server.mode = "scripted"
+        self.server.reply = 200, selection, []
+        self.assertEqual(dispatcher.resolve_worker(), selection)
+        for status, payload, expected in (
+            (409, {"error": {"code": "WORKER_REQUIRED", "message": "peer-marker"}}, "WORKER_REQUIRED"),
+            (404, None, "WORKER_RESOLUTION_UNSUPPORTED"), (405, None, "WORKER_RESOLUTION_UNSUPPORTED"),
+            (401, {"error": {"code": "WORKER_REQUIRED"}}, "REMOTE_AUTH_REJECTED"),
+            (409, {"error": {"code": "DESTINATION_MISMATCH"}}, "REMOTE_DESTINATION_MISMATCH"),
+            (500, {"error": {"code": "WORKER_REQUIRED"}}, "REMOTE_UNAVAILABLE"), (503, None, "REMOTE_UNAVAILABLE"),
+            (200, [], "REMOTE_UNAVAILABLE"),
+            (200, {**selection, "workers": ["dot", "other"]}, "REMOTE_HUB_ERROR"),
+            (200, {**selection, "reason": "explicit"}, "REMOTE_HUB_ERROR"),
+            (200, {**selection, "worker": "not a worker"}, "REMOTE_HUB_ERROR"), (200, {}, "REMOTE_HUB_ERROR"),
+        ):
+            with self.subTest(status=status, payload=payload):
+                self.server.reply = status, payload, []
+                with self.assertRaises(PublicBridgeError) as caught:
+                    dispatcher.resolve_worker()
+                self.assertEqual(caught.exception.code, expected)
+                self.assertNotIn("peer-marker", str(caught.exception))
+        for mode, expected in (
+            ("drop", "REMOTE_UNAVAILABLE"), ("auth_reject", "REMOTE_AUTH_REJECTED"), ("redirect", "REMOTE_REDIRECTED"),
+        ):
+            with self.subTest(mode=mode):
+                self.server.mode = mode
+                with self.assertRaises(PublicBridgeError) as caught:
+                    dispatcher.resolve_worker()
+                self.assertEqual(caught.exception.code, expected)
+
+        # The credential names another node than the one this Dispatcher is pinned to.
+        self.server.requests.clear()
+        self._write_remote_config("ca.crt")
+        for node, default in (("node_two", None), ("node_two", "dot")):
+            remote._persist_credential(
+                self.config, self.config_path, origin=self.server.origin,
+                hub_id="hub_one", node_id=node, credential=_credential("X"), replacing=True,
+            )
+            _write_config(self.config_path, {"mode": "remote", "remote": {
+                "origin": self.server.origin, "ca_file": "ca.crt", "credential_file": "credential.json",
+                "default_worker": default,
+            }})
+            with self.subTest(default=default), self.assertRaises(PublicBridgeError) as caught:
+                dispatcher.resolve_worker()
+            self.assertEqual(caught.exception.code, "REMOTE_DESTINATION_MISMATCH")
+        self.assertEqual(self.server.requests, [])
+
+        remote._persist_credential(
+            self.config, self.config_path, origin=self.server.origin,
+            hub_id="hub_one", node_id="node_one", credential=_credential("W"), replacing=True,
+        )
+        for ca, expected in (("other-ca.crt", "REMOTE_TLS_UNVERIFIED"), ("ca.crt", "REMOTE_UNREACHABLE")):
+            self._write_remote_config(ca)
+            if expected == "REMOTE_UNREACHABLE":
+                self.server.shutdown()
+                self.server.server_close()
+            with self.subTest(expected=expected), self.assertRaises(PublicBridgeError) as caught:
+                dispatcher.resolve_worker()
+            self.assertEqual(caught.exception.code, expected)
+
     def test_raw_dispatch_sends_once_to_the_explicit_or_default_worker(self):
         settings = {"origin": self.server.origin, "ca_file": "ca.crt", "credential_file": "credential.json"}
         _, task_path = make_work(self.root, "raw", make_task("raw"))
@@ -2518,17 +2794,23 @@ class RemoteWorkClientTests(unittest.TestCase):
                     code = error.code or 0
             return code, out.getvalue(), err.getvalue()
 
-        for default, worker, expected in (
-            (None, (), None), ("dot", (), "dot"), ("dot", ("--worker", "other"), "other"),
-        ):
+        for default, worker, expected in ((None, (), None), ("dot", (), "dot"), ("dot", ("--worker", "other"), "other")):
             with self.subTest(default=default, worker=worker):
                 _write_config(self.config_path, {"mode": "remote", "remote": {**settings, "default_worker": default}})
                 self.server.requests.clear()
+                if expected is None:
+                    self.server.mode = "scripted"
+                    self.server.reply = 409, {"error": {"code": "WORKER_REQUIRED", "message": "peer-marker"}}, []
                 code, out, err = run(*raw, *worker)
+                self.server.mode = "ok"
                 if expected is None:
                     self.assertEqual((code, out), (2, ""))
                     self.assertEqual(json.loads(err)["error"]["code"], "WORKER_REQUIRED")
-                    self.assertEqual(self.server.requests, [])
+                    # Only the lookup reached the Hub, and it carried no batch or task.
+                    self.assertEqual([request[1] for request in self.server.requests], [
+                        "/hub/v1/nodes/whoami", remote.WORK_PATHS["resolve_worker"],
+                    ])
+                    self.assertEqual(json.loads(self.server.requests[-1][3]), {"destination": self.destination.public()})
                     continue
                 self.assertEqual(code, 0, err)
                 self.assertEqual([request[0] for request in self.server.requests], ["GET", "POST"])
@@ -2546,7 +2828,7 @@ class RemoteWorkClientTests(unittest.TestCase):
     def test_remote_mcp_batch_send_schema_and_destination_check(self):
         from babojubus.hub.server import dispatcher_server
 
-        # MCP tools stay explicit even when the config names a default worker.
+        # Follow-ups stay explicit even when the config names a default worker.
         _write_config(self.config_path, {"mode": "remote", "remote": {
             "origin": self.server.origin, "ca_file": "ca.crt", "credential_file": "credential.json",
             "default_worker": "dot",
@@ -2559,9 +2841,16 @@ class RemoteWorkClientTests(unittest.TestCase):
                 tools = {tool.name: tool for tool in (await client.list_tools()).tools}
                 schema = tools["bridge_batch_send"].input_schema
                 self.assertIn("destination", schema["properties"])
+                self.assertNotIn("worker", schema["required"])
                 self.server.requests.clear()
+                # An approved handoff that lost its worker must not be resolved again.
+                dropped = await client.call_tool("bridge_batch_send", {
+                    "batch_id": "b", "tasks": [task.model_dump(mode="json")], "channel": "none",
+                    "destination": self.destination.public(),
+                })
+                self.assertTrue(dropped.is_error)
+                self.assertIn("INVALID_SUBMISSION: ", dropped.content[0].text)
                 for name, arguments in (
-                    ("bridge_batch_send", {"batch_id": "b", "tasks": [task.model_dump(mode="json")], "channel": "none"}),
                     ("bridge_ring_doorbell", {"batch_id": "b", "request_id": "r", "channel": "none"}),
                     ("bridge_reassign_task", {"task_id": "b:1", "request_id": "r"}),
                 ):
@@ -2585,6 +2874,55 @@ class RemoteWorkClientTests(unittest.TestCase):
                 self.assertFalse(matched.is_error)
                 self.assertEqual(matched.structured_content["batch_id"], "b")
                 self.assertEqual([request[0] for request in self.server.requests], ["GET", "POST"])
+
+        asyncio.run(exercise())
+
+    def test_running_mcp_reports_an_unusable_config_without_its_path(self):
+        from babojubus.hub.server import dispatcher_server
+
+        dispatcher = RemoteDispatcher(Config.load(self.config_path), self.config_path, self.destination)
+        submission = {"batch_id": "b", "tasks": [make_task("client").model_dump(mode="json")], "channel": "none"}
+        valid = self.config_path.read_bytes()
+        load = Config.load_verified
+
+        async def codes_by_read(client, name, arguments, break_config):
+            """Break the config just before each successive read of one call, until a call outruns the break."""
+            codes = []
+            while True:
+                reads = 0
+
+                def load_after_edit(path):
+                    nonlocal reads
+                    reads += 1
+                    if reads == len(codes) + 1:
+                        break_config()
+                    return load(path)
+
+                self.config_path.write_bytes(valid)
+                self.server.requests.clear()
+                with patch.object(Config, "load_verified", side_effect=load_after_edit):
+                    reply = await client.call_tool(name, arguments)
+                if reads <= len(codes):
+                    return codes
+                text = reply.content[0].text
+                self.assertTrue(reply.is_error)
+                self.assertNotIn(str(self.root), text)
+                self.assertNotIn("POST", [request[0] for request in self.server.requests])
+                codes.append(text.removeprefix(f"Error executing tool {name}: ").partition(":")[0])
+
+        async def exercise():
+            async with Client(dispatcher_server(dispatcher), mode="legacy") as client:
+                for name, arguments in (
+                    ("bridge_resolve_worker", {}),
+                    ("bridge_batch_send", submission),
+                    ("bridge_batch_send", {**submission, "worker": "dot"}),
+                ):
+                    for break_config in (lambda: self.config_path.write_text("{"), self.config_path.unlink):
+                        with self.subTest(name=name, worker=arguments.get("worker"), how=break_config):
+                            *early, last = await codes_by_read(client, name, arguments, break_config)
+                            self.assertEqual(set(early), {"CONFIG_INVALID"})
+                            # The final check compares with the config the identity was confirmed for.
+                            self.assertEqual(last, "REMOTE_RENEWAL_CONFLICT")
 
         asyncio.run(exercise())
 
@@ -3068,7 +3406,7 @@ class RemoteWorkClientTests(unittest.TestCase):
         with self.assertRaises(BridgeError) as caught:
             asyncio.run(dispatcher.batch_send("b", "dot", [make_task("client")], channel="none"))
         self.assertEqual(caught.exception.code, "CONFIG_INVALID")
-        self.assertIn("duplicate keys", str(caught.exception))
+        self.assertIn("duplicate keys", str(caught.exception.__cause__))
         self.assertEqual(self.server.requests, [])
 
     def test_reloaded_config_reference_pins_destination_and_mode(self):

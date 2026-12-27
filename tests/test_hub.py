@@ -1347,7 +1347,7 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
                     ).fetchall(), attempts)
         inspect_hub_database(self.database, key_source=self.key, clock=self.clock)
 
-    async def test_held_worker_keeps_accepting_its_owners_work(self):
+    async def test_held_worker_gets_no_new_batch_but_keeps_its_owners_existing_work(self):
         await self.subscribe("dot")
         await self.subscribe("other")
         for batch in ("active", "leaving"):
@@ -1363,7 +1363,6 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         self.callback.calls.clear()
 
         operations = {
-            "new": lambda: self.a.batch_send("new", "dot", [TASK], channel="events"),
             "imported": lambda: self.a.batch_send("imported", "dot", [TASK], channel="events"),
             "ring": lambda: self.a.ring_doorbell("active", "dot", "ring", channel="events"),
             "quiet-ring": lambda: self.a.ring_doorbell("active", "dot", "quiet-ring", channel="none"),
@@ -1371,6 +1370,11 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
             "leave": lambda: self.a.reassign_task(task["leaving"], "leave", "other"),
             "arrive": lambda: self.a.reassign_task(arriving, "arrive", "dot"),
         }
+        before = self.state_snapshot()
+        with self.assertRaises(PublicBridgeError) as refused_new:
+            await self.a.batch_send("new", "dot", [TASK], channel="events")
+        self.assertEqual(refused_new.exception.code, "WORKER_SUSPENDED")
+        self.assertEqual(self.state_snapshot(), before)
         replies = {name: await operation() for name, operation in operations.items()}
         accepted = "MCP event acknowledged (HTTP 202)."
         receipts = {
@@ -1380,18 +1384,20 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             {name: [(r["state"], r["detail"]) for r in items] for name, items in receipts.items()},
             {
-                **dict.fromkeys(("new", "imported", "ring", "quiet-ring", "edit"), [("disabled", HELD_NOTICE)]),
+                **dict.fromkeys(("imported", "ring", "quiet-ring", "edit"), [("disabled", HELD_NOTICE)]),
                 "leave": [("accepted", accepted)],
                 # The held Worker gets no notice, but the Worker that lost a live claim still does.
                 "arrive": [("disabled", HELD_NOTICE), ("accepted", accepted)],
             },
         )
         self.assertEqual([call[3]["data"]["kind"] for call in self.callback.calls], ["new_assignment", "revoked"])
-        # Released clients validate replies with this decoder, which this change leaves alone.
-        kinds = {"new": "submit", "imported": "submit", "edit": "instruction", "leave": "reassign", "arrive": "reassign"}
+        # The Dispatcher adds the Worker to its receipt. Released clients validate the rest with this decoder.
+        self.assertEqual(replies["imported"]["worker"], "dot")
+        kinds = {"imported": "submit", "edit": "instruction", "leave": "reassign", "arrive": "reassign"}
         for name, reply in replies.items():
+            wire = {key: value for key, value in reply.items() if (name, key) != ("imported", "worker")}
             self.assertEqual(
-                _work_protocol.decode_mutation_reply(kinds.get(name, "ring"), reply, batch_id=name), reply,
+                _work_protocol.decode_mutation_reply(kinds.get(name, "ring"), wire, batch_id=name), wire,
             )
 
         status = self.a_queue.status("active")["tasks"][0]
@@ -1404,7 +1410,7 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
                 with self.subTest(replay=name):
                     self.assertEqual(await operation(), replies[name])
             for refused in (
-                lambda: self.a.batch_send("new", "dot", [changed_task("Different.")], channel="events"),
+                lambda: self.a.batch_send("imported", "dot", [changed_task("Different.")], channel="events"),
                 lambda: self.a.ring_doorbell("active", "dot", "ring", channel="none"),
                 lambda: self.a.add_instruction(task["active"], "edit", "Something else."),
                 lambda: self.a.reassign_task(arriving, "arrive", "other"),

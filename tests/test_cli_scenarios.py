@@ -20,6 +20,7 @@ from babojubus.__main__ import dispatch, main
 from babojubus.storage._storage import _Store
 from babojubus.notify._subscriptions import EventSubscriptions
 from babojubus.core.config import MAX_CONFIG_BYTES, Config
+from babojubus.dispatch._dispatch_target import standalone_destination
 from babojubus.dispatch.dispatcher import Dispatcher
 from babojubus.dispatch.remote import _persist_credential
 from babojubus.notify.doorbell import Doorbell
@@ -331,7 +332,7 @@ class CliScenarios(unittest.TestCase):
         common = ("--work", work, "--cli", sys.executable, "--worker", "dot", "--channel", "none")
         receipt = self.cli("manifest", "--batch-id", "b", *common, "--task", task)
         manifest = json.loads(Path(receipt["manifest"]).read_text())
-        self.assertEqual(manifest["version"], 2)
+        self.assertEqual(manifest["version"], 3)
         submit = ("submit", "b", *common, "--approved-sha256", receipt["sha256"])
         self.assertEqual(self.cli(*submit, "--dry-run")["tasks"], [expected])
         self.assertFalse(self.database.exists())
@@ -1347,34 +1348,38 @@ class CliScenarios(unittest.TestCase):
             )
 
     @unittest.skipUnless(os.name == "posix", "POSIX remote credentials")
-    def test_raw_dispatch_requires_a_worker_after_destination_and_before_input(self):
+    def test_worker_is_selected_offline_after_destination_and_before_input(self):
         raw = ("dispatch", "batch", "--task", "-", "--task", "-")
         with patch("babojubus.__main__._read_wire_source", side_effect=AssertionError("Read a task")), \
                 patch("babojubus.runtime.select_dispatcher", side_effect=AssertionError("Selected a dispatcher")), \
                 patch("babojubus.dispatch.remote.httpx.Client", side_effect=AssertionError("Opened HTTP client")):
-            self.assertEqual(self.cli(*raw, exit_code=2)["error"]["code"], "CONFIG_INVALID")
-            for workers in ({"dot": {}}, {"dot": {}, "other": {}}):
-                self.write_config(workers=workers)
-                self.assertEqual(self.cli(*raw, exit_code=2), {"error": {"code": "WORKER_REQUIRED", "retryable": False}})
-            self.assertEqual(
-                self.cli(*raw, exit_code=2, json_errors=False), "Pass --worker ID for this submission.\n",
-            )
+            lookup = ("workers", "resolve")
+            for command in (raw, lookup):
+                self.assertEqual(self.cli(*command, exit_code=2)["error"]["code"], "CONFIG_INVALID")
+                self.write_config(workers={})
+                self.assertEqual(self.cli(*command, exit_code=2)["error"]["code"], "CONFIG_INVALID")
+                self.write_config(workers={"dot": {}, "other": {}})
+                self.assertEqual(
+                    self.cli(*command, exit_code=2), {"error": {"code": "WORKER_REQUIRED", "retryable": False}},
+                )
+                self.config.unlink()
+            self.write_config(workers={"dot": {}})
+            self.assertEqual(self.cli(*lookup), {"worker": "dot", "reason": "sole_registered"})
+            self.assertEqual(self.cli(*raw, exit_code=2, json_errors=False), "Read at most one task from stdin.\n")
 
             self.write_config(mode="hub", workers={"dot": {}}, hub={
                 "origin": "https://hub.example.test", "key_file": "hub.key",
                 "listen": {"mode": "ingress", "trusted_upstream": True},
             })
-            self.assertEqual(self.cli(*raw, exit_code=2)["error"]["code"], "HUB_LOCAL_UNAVAILABLE")
+            for command in (raw, lookup):
+                self.assertEqual(self.cli(*command, exit_code=2)["error"]["code"], "HUB_LOCAL_UNAVAILABLE")
             self.write_remote(enrolled=False)
-            self.assertEqual(self.cli(*raw, exit_code=2)["error"]["code"], "REMOTE_DISPATCH_UNAVAILABLE")
-
-            for settings in ({}, {"default_worker": None}):
-                self.write_remote(**settings)
-                self.assertEqual(self.cli(*raw, exit_code=2)["error"]["code"], "WORKER_REQUIRED")
-                self.assertIn("remote.default_worker", self.cli(*raw, exit_code=2, json_errors=False))
+            for command in (raw, lookup):
+                self.assertEqual(self.cli(*command, exit_code=2)["error"]["code"], "REMOTE_DISPATCH_UNAVAILABLE")
 
             # A configured default lets input checks proceed. An invalid explicit ID never falls back to it.
             self.write_remote(default_worker="dot")
+            self.assertEqual(self.cli(*lookup), {"worker": "dot", "reason": "remote_default"})
             self.assertEqual(self.cli(*raw, exit_code=2, json_errors=False), "Read at most one task from stdin.\n")
             for invalid in ("", " dot", "a/b"):
                 self.assertIn("for IDs", self.cli(*raw, "--worker", invalid, exit_code=2, json_errors=False))
@@ -1453,7 +1458,8 @@ class CliScenarios(unittest.TestCase):
         cli_path.touch(mode=0o700)
         bindings = ("--cli", cli_path, "--work", work["work"], "--worker", "dot", "--channel", "none")
         expected_doc = {
-            "version": 2, "cli": str(cli_path), "config": str(self.config), "batch_id": "batch",
+            "version": 3, "cli": str(cli_path), "config": str(self.config), "batch_id": "batch",
+            "destination": standalone_destination(str(self.config), Config.load(self.config)).public(),
             "worker": "dot", "channel": "none", "work": str(Path(work["work"]).resolve()),
             "tasks": [{"path": str(path.resolve()), "sha256": hashlib.sha256(data).hexdigest()}
                       for path, data in zip(paths, originals)],

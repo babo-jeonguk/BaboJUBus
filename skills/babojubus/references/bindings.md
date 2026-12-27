@@ -17,20 +17,30 @@ For CLI discovery, omit the config option to check the environment or platform d
 "$cli" --json-errors --config "$config" doctor --json
 ```
 
-Resolve any failed static checks before proceeding. Resolve the worker for submissions by config mode.
+Resolve any failed static checks before proceeding. Check the config mode, then resolve the [Worker ID](bindings.md#worker-id) for submissions.
 
-- **Standalone** (default) — choose the requested or sole registered worker. For OAuth verify membership in `oauth_workers`.
-- **Remote** — resolve the Worker ID below. Match the approved origin, Hub and node to the manifest destination. For live identity checks use `remote status` and require `server_confirmed`.
-- **Hub** — select the submitting node's remote config.
+- **Standalone** (default) — for OAuth verify that the resolved Worker is in `oauth_workers`.
+- **Remote** — match the approved origin, Hub and node to the manifest destination. For live identity checks use `remote status` and require `server_confirmed`.
+- **Hub** — switch to the submitting node's remote config and repeat the check with it.
 
 Ask if the destination remains ambiguous.
 
-## Remote Worker ID
+## Worker ID
 
-1. Use the Worker ID the user specifies for this destination.
-2. Otherwise use `remote_default_worker` from the successful `doctor --json` check for the intended `$config`.
-3. If the value is `null`, ask the user for the Worker ID.
+If the user names a Worker ID, use it unchanged. Otherwise ask the bridge. This sends no work.
 
-If an older CLI omits the field, use an explicit ID from the operator or upgrade the CLI. Never guess from raw config, credentials, metadata or previous batches.
+```sh
+"$cli" --json-errors --config "$config" workers resolve
+```
+
+Set `$worker` to the returned `worker` and tell the user the `reason`. `remote_default` is the ID that `doctor --json` shows as `remote_default_worker`. `sole_registered` is the only registered Worker. A connected dispatcher returns the same answer from `bridge_resolve_worker`.
+
+| Error | Next action |
+| --- | --- |
+| `WORKER_REQUIRED` | Several Workers are registered. Ask the user for the exact ID. |
+| `WORKER_RESOLUTION_UNSUPPORTED`, or the CLI has no `workers` command | The Hub or CLI is an earlier release. Use an explicit ID from the user or operator, or have it upgraded. Submission with an explicit ID still works. |
+| Any other error | Resolve the reported configuration, credential or connection problem. Keep the queue. |
+
+Never guess from raw config, credentials, metadata, task content or previous batches.
 
 Clarify conflicting instructions or a Worker outside the delegation. Obtain explicit approval before switching Workers.

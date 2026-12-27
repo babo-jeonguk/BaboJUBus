@@ -218,21 +218,54 @@ class ManifestTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "only supported on POSIX"):
                 self.load(created["sha256"])
 
-    def test_omitted_worker_and_unapproved_worker_values_are_rejected(self):
+    def write_workers(self, *workers):
+        self.config.write_text(json.dumps({
+            "database": str(self.tmp / "state.sqlite3"), "workers": {worker: {} for worker in workers},
+        }), encoding="utf-8")
+
+    def test_omitted_worker_is_bound_once_and_malformed_approvals_are_rejected(self):
+        self.write_workers("personal-dot", "work-dot")
         with self.assertRaises(BridgeError) as error:
             self.create(worker=None)
         self.assertEqual(error.exception.code, "WORKER_REQUIRED")
         self.assertFalse((self.work / MANIFEST_NAME).exists())
 
-        created = self.create()
-        with self.assertRaises(BridgeError) as error:
-            self.load(created["sha256"], worker=None)
-        self.assertEqual(error.exception.code, "WORKER_REQUIRED")
-        for value in (None, 7, "", ["personal-dot"]):
-            with self.subTest(value=value):
-                digest = self.rewrite_manifest(lambda data: data.update(worker=value))
+        self.write_workers("personal-dot")
+        created = self.create(worker=None)
+        for workers in (("personal-dot",), ("personal-dot", "work-dot"), ("work-dot",)):
+            with self.subTest(workers=workers):
+                self.write_workers(*workers)
+                self.assertEqual(self.load(created["sha256"], worker=None).bindings.worker, "personal-dot")
                 with self.assertRaisesRegex(ValueError, "Approved worker does not match"):
-                    self.load(digest)
+                    self.load(created["sha256"], worker="work-dot")
+        for value in (None, 7, "", ["personal-dot"], "personal dot"):
+            digest = self.rewrite_manifest(lambda data: data.update(worker=value))
+            for supplied in (None, "personal-dot"):
+                with self.subTest(value=value, supplied=supplied), self.assertRaises(ValueError):
+                    self.load(digest, worker=supplied)
+
+    def test_standalone_approval_records_its_queue_and_earlier_manifests_still_verify(self):
+        created = self.create()
+        destination = standalone_destination(str(self.config), Config.load(self.config))
+        manifest = json.loads((self.work / MANIFEST_NAME).read_text(encoding="utf-8"))
+        self.assertEqual((manifest["version"], manifest["destination"]), (3, destination.public()))
+
+        original = self.config.read_text(encoding="utf-8")
+        self.config.write_text(original.replace("state.sqlite3", "moved.sqlite3"), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Approved standalone destination does not match"):
+            self.load(created["sha256"])
+        self.config.write_text(original, encoding="utf-8")
+
+        def as_earlier_release(data):
+            data["version"] = 2
+            del data["destination"]
+
+        approved = self.load(self.rewrite_manifest(as_earlier_release), worker=None)
+        self.assertEqual((approved.bindings.worker, approved.bindings.destination), ("personal-dot", destination))
+        for unbound in ({"kind": "standalone"}, {"kind": "standalone", "identity": None}):
+            digest = self.rewrite_manifest(lambda data: data.update(version=3, destination=unbound))
+            with self.subTest(destination=unbound), self.assertRaisesRegex(ValueError, "standalone destination"):
+                self.load(digest)
 
     def test_config_is_read_once_and_only_after_the_approval_matches(self):
         with patch.object(Config, "load_verified", wraps=Config.load_verified) as read:
@@ -255,7 +288,7 @@ class ManifestTests(unittest.TestCase):
             "missing-newline": original.rstrip("\n").encode("utf-8"),
             "nul-byte": original.encode("utf-8").replace(b"\n", b"\x00\n", 1),
             "carriage-return": original.replace("\n", "\r\n", 1).encode("utf-8"),
-            "duplicate-key": original.replace('"version": 2,', '"version": 2,\n  "version": 2,', 1).encode("utf-8"),
+            "duplicate-key": original.replace('"version": 3', '"version": 3,\n  "version": 3', 1).encode("utf-8"),
             "invalid-utf8": original.encode("utf-8") + b"\xff\n",
             "not-json": b"{not json}\n",
             "extra-key": (json.dumps({
@@ -265,7 +298,7 @@ class ManifestTests(unittest.TestCase):
         invalid_object = json.loads(original)
         invalid_object["version"] = 1
         cases["old-version"] = (json.dumps(invalid_object, indent=2, sort_keys=True) + "\n").encode("utf-8")
-        invalid_object["version"] = 3
+        invalid_object["version"] = 2
         cases["wrong-version"] = (json.dumps(invalid_object, indent=2, sort_keys=True) + "\n").encode("utf-8")
         invalid_object = json.loads(original)
         invalid_object["tasks"] = []

@@ -13,6 +13,8 @@ Dot connects to the Worker through authenticated HTTPS in both modes. A remote n
 
 The Hub authenticates a node separately from the Worker that claims tasks. Each node owns its submissions. Two nodes can use the same local batch ID without seeing or changing each other’s work. Reassigning a task changes the Worker and leaves ownership intact.
 
+New work can omit the Worker. The [selection rule](reference.md#worker-selection) then applies to the registry of the queue that receives the work. A node asks its enrolled Hub for the only registered Worker. The Hub answers with that ID or reports that a choice is needed, and shows no list of Workers. The approved manifest records the ID, so later registry changes cannot move the work.
+
 Use the local ID for Dispatcher calls. The Hub assigns a stable, unique batch reference for Worker claims, notifications and task IDs. Work owned by another node appears unknown.
 
 Each owner can find its own answers by the Worker that submitted them and [set them aside](reference.md#results). Another owner's answers, marks and gaps in history stay hidden. Only the operator can read the [access history](reference.md#audit-a-workers-access) across owners.
@@ -116,7 +118,7 @@ A Hub administrator can change the database, so these records support an investi
 
 ### Worker suspension
 
-A Hub operator can [suspend a Worker](reference.md#suspend-a-worker). The hold takes effect when its database transaction commits. The same transaction revokes the Worker's claims and result replays, deletes its webhook subscriptions and pending verifications, and closes its open notices. Every later Worker operation checks for the hold in its own transaction, even on a connection that authenticated earlier.
+A Hub operator can [suspend a Worker](reference.md#suspend-a-worker). The hold takes effect when its database transaction commits. The same transaction revokes the Worker's claims and result replays, deletes its webhook subscriptions and pending verifications, and closes its open notices. Every later Worker operation checks for the hold in its own transaction, even on a connection that authenticated earlier. A new submission that names the Worker makes the same check and is refused before anything is stored.
 
 A read, webhook check or send that was admitted before the commit can still finish. Suspension does not secure the Worker's account, stop its independent connectors or show that earlier answers are trustworthy. The owner keeps the tasks, their last progress and every accepted answer.
 

@@ -83,7 +83,7 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
         second = TASK.model_copy(update={"project": "Second", "instruction": "Second instruction"})
         result = await self.submit(tasks=[TASK, second])
         self.assertEqual(result, {
-            "batch_id": "batch", "notification": {
+            "batch_id": "batch", "worker": "dot", "notification": {
                 "id": result["notification"]["id"], "state": "disabled",
                 "detail": "Notification suppressed by channel=none.",
             },
@@ -154,7 +154,8 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
     async def test_invalid_inputs_and_worker_precedence(self):
         for batch, worker, tasks, channel, error in (
             ("bad id", "bad", [], "unsupported", "channel"),
-            ("bad id", "bad", [], "auto", "Unknown worker"),
+            ("bad id", "bad", [TASK], "auto", "80 letters"),
+            ("batch", "bad", [TASK], "auto", "Unknown worker"),
             ("bad id", "dot", [TASK], "auto", "80 letters"),
             ("empty", "dot", [], "auto", "1–6 tasks"),
             ("too-many", "dot", [TASK] * 7, "auto", "1–6 tasks"),
@@ -177,12 +178,50 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(TypeError, "channel"):
             await self.dispatcher.ring_doorbell("batch", "dot", "ring")
 
-    async def test_task_and_admitted_submission_reject_destination_before_storage(self):
+    async def test_retry_returns_the_first_receipt_after_the_worker_is_removed(self):
+        callback = ScriptedCallback()
+        events = EventSubscriptions(self.store, clock=self.clock, callback=callback)
+        await events.subscribe("dot", url=URL, secret=signing_secret())
+        dispatcher = self.open_dispatcher(self.store, self.queue, self.config, events=events)
+        sent = await dispatcher.batch_send("batch", "dot", [TASK], channel="events")
+        before, calls = dispatcher.batch_status("batch"), len(callback.calls)
+
+        remaining = self.config.model_copy(update={"workers": {"other": {}}})
+        reopened = self.open_dispatcher(self.store, self.queue, remaining, events=events)
+        self.assertEqual(await reopened.batch_send("batch", "dot", [TASK], channel="events"), sent)
+        for batch, worker, code in (("batch", "other", "BATCH_CONFLICT"), ("fresh", "dot", "UNKNOWN_WORKER")):
+            with self.subTest(batch=batch), self.assertRaises(BridgeError) as refused:
+                await reopened.batch_send(batch, worker, [TASK], channel="events")
+            self.assertEqual(refused.exception.code, code)
+        with self.assertRaisesRegex(ValueError, "Unknown worker"):
+            await reopened.ring_doorbell("batch", "dot", "ring", channel="events")
+        self.assertEqual((reopened.batch_status("batch"), len(callback.calls)), (before, calls))
+        with self.assertRaisesRegex(ValueError, "Unknown batch"):
+            reopened.batch_status("fresh")
+
+    async def test_ambiguous_omission_notifies_nobody_and_a_choice_notifies_only_that_worker(self):
+        callback = ScriptedCallback()
+        events = EventSubscriptions(self.store, clock=self.clock, callback=callback)
+        subscriptions = {
+            worker: (await events.subscribe(worker, url=URL, secret=signing_secret())).id
+            for worker in ("dot", "other")
+        }
+        callback.calls.clear()
+        dispatcher = self.open_dispatcher(self.store, self.queue, self.config, events=events)
+        with self.assertRaises(PublicBridgeError) as refused:
+            await dispatcher.batch_send("batch", None, [TASK], channel="events")
+        self.assertEqual((refused.exception.code, callback.calls), ("WORKER_REQUIRED", []))
+        with self.assertRaisesRegex(ValueError, "Unknown batch"):
+            dispatcher.batch_status("batch")
+
+        await dispatcher.batch_send("batch", "other", [TASK], channel="events")
+        self.assertEqual([call[1] for call in callback.calls], [subscriptions["other"]])
+
+    async def test_task_and_admitted_submission_reject_destination_before_delivery(self):
         from babojubus.core._batch_admission import admit_batch
 
         admitted = admit_batch("batch", [TASK])
-        with patch.object(self.store, "transaction", wraps=self.store.transaction) as transaction, \
-                patch.object(self.dispatcher.doorbell, "deliver", new_callable=AsyncMock) as deliver:
+        with patch.object(self.dispatcher.doorbell, "deliver", new_callable=AsyncMock) as deliver:
             for worker, channel, message in (
                 ("missing", "none", "Unknown worker"),
                 ("missing", "unsupported", "Expected notification channel"),
@@ -195,7 +234,6 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(str(prepared.exception), str(ordinary.exception))
                     if isinstance(ordinary.exception, BridgeError):
                         self.assertEqual(prepared.exception.code, ordinary.exception.code)
-            transaction.assert_not_called()
             deliver.assert_not_awaited()
         with closing(sqlite3.connect(self.config.database)) as db:
             for table in ("batches", "tasks", "notifications"):
@@ -758,7 +796,7 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
 
         for call, message in (
             (lambda: bridge_call(public_async), "Public async rejection."),
-            (lambda: bridge_call(public_sync), "Unknown worker."),
+            (lambda: bridge_call(public_sync), "UNKNOWN_WORKER: Unknown worker."),
             (lambda: bridge_call(asyncio.to_thread, public_thread), "Public thread rejection."),
         ):
             with self.subTest(message=message):

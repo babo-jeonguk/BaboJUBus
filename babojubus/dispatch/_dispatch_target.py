@@ -3,12 +3,16 @@
 import hashlib
 import json
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from ._destination import Destination, Remote, Standalone
+from ._dispatcher_contract import WorkerSelection
+from ..core import _work_protocol
 from ..core.config import Config, identifier
-from ..core.errors import BridgeError
+from ..core.errors import BridgeError, PublicBridgeError
 
 
 @dataclass(frozen=True)
@@ -55,7 +59,7 @@ def destination_for_manifest(config: Config, config_path: str) -> Destination:
         return _current_remote(config, config_path)
     if config.mode != "standalone":
         raise ValueError("Hub mode configuration cannot approve a local Dispatcher manifest.")
-    return Standalone()
+    return standalone_destination(config_path, config)
 
 
 def bind_approval(config: Config, config_path: str, expected: Destination | None) -> Destination:
@@ -81,18 +85,31 @@ def bind_approval(config: Config, config_path: str, expected: Destination | None
     return current
 
 
-def resolve_submission_worker(config: Config, requested: str | None) -> str:
-    """Choose a CLI submission's worker: an explicit ID, else the remote default. Never infer one."""
+def resolve_worker(
+    config: Config, config_path: str | os.PathLike[str] | None, destination: Destination | None,
+    requested: str | None = None, *,
+    work_call: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
+) -> WorkerSelection:
+    """Choose the Worker for new work: an explicit ID, the remote default, else the only registered one.
+
+    Admission checks that the chosen Worker is registered and not suspended. An approved
+    submission already names its Worker and must not be resolved again.
+    """
     if requested is not None:
-        return identifier(requested)
-    if config.mode == "remote" and config.remote is not None:
-        if config.remote.default_worker is not None:
-            return config.remote.default_worker
-        raise BridgeError(
-            "WORKER_REQUIRED",
-            "Pass --worker ID or set remote.default_worker for this remote configuration.",
-        )
-    raise BridgeError("WORKER_REQUIRED", "Pass --worker ID for this submission.")
+        return {"worker": identifier(requested), "reason": "explicit"}
+    if not isinstance(destination, Remote):
+        return {"worker": config.sole_worker(), "reason": "sole_registered"}
+    if config.remote is not None and config.remote.default_worker is not None:
+        return {"worker": config.remote.default_worker, "reason": "remote_default"}
+    if work_call is None:
+        from .remote import PinnedWorkCall
+        work_call = PinnedWorkCall(config_path, destination)
+    document = work_call("resolve_worker", {})
+    try:
+        worker = _work_protocol.decode_sole_worker_reply(document)
+    except ValueError:
+        raise PublicBridgeError("REMOTE_HUB_ERROR", "Hub returned an invalid Worker selection.") from None
+    return {"worker": worker, "reason": "sole_registered"}
 
 
 def require_standalone(config: Config, operation: str) -> None:
@@ -150,13 +167,13 @@ def bind_dispatch_target(
             )
         return _confirm_remote(
             config, config_path, expected_destination,
-            BridgeError(
+            PublicBridgeError(
                 "REMOTE_DESTINATION_MISMATCH",
                 "The enrolled node identity does not match the expected destination; no work was sent.",
             ),
         )
     if isinstance(expected_destination, Remote):
-        raise BridgeError(
+        raise PublicBridgeError(
             "REMOTE_DESTINATION_MISMATCH",
             "A remote destination cannot be used with a non-remote configuration.",
         )

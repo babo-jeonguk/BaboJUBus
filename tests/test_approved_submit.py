@@ -386,9 +386,8 @@ class ApprovedSubmitTests(unittest.TestCase):
         self.assertEqual(json.loads((self.work / "manifest.json").read_text(encoding="utf-8"))["worker"], "dot")
 
         mismatch = ("Approved worker does not match", "INVALID_SUBMISSION")
-        required = ("remote.default_worker", "WORKER_REQUIRED")
         for default, explicit, failure in (
-            ("dot", None, None), ("other", None, mismatch), (None, None, required),
+            ("dot", None, None), ("other", None, None), (None, None, None),
             ("other", "dot", None), (None, "dot", None), ("other", "other", mismatch), ("dot", "other", mismatch),
         ):
             self.write_remote(default_worker=default)
@@ -423,6 +422,28 @@ class ApprovedSubmitTests(unittest.TestCase):
                         batch_send.assert_awaited_once_with(
                             batch_id="batch", worker="dot", tasks=self.tasks, channel="none",
                         )
+
+    def test_registry_change_never_moves_a_standalone_approval(self):
+        digest = self.create(worker=None)["sha256"]
+        submit = (
+            "--json-errors", "submit", "batch", "--channel", "none", "--cli", self.cli_path,
+            "--work", self.work, "--approved-sha256", digest,
+        )
+        for workers, code in (({"other": {}}, "UNKNOWN_WORKER"), ({"dot": {}, "other": {}}, None)):
+            with self.subTest(workers=workers):
+                self.write_config({"database": str(self.database), "workers": workers})
+                preview = self.run_cli(*submit, "--dry-run")
+                self.assertEqual(json.loads(preview[1])["send_args"]["worker"], "dot")
+                exit_code, out, err = self.run_cli(*submit)
+                if code is not None:
+                    self.assertEqual((exit_code, json.loads(err)["error"]["code"]), (2, code))
+                    self.assertEqual(
+                        json.loads(self.run_cli("--json-errors", "status", "batch")[2])["error"]["code"], "UNKNOWN_BATCH",
+                    )
+                    continue
+                self.assertEqual((exit_code, json.loads(out)["batch_id"]), (0, "batch"))
+                tasks = json.loads(self.run_cli("status", "batch")[1])["tasks"]
+                self.assertEqual([task["worker"] for task in tasks], ["dot"] * len(self.tasks))
 
     def test_default_worker_change_after_verification_keeps_the_approved_worker(self):
         self.enroll()

@@ -12,6 +12,7 @@ from ..notify import _notifications
 from ..core._batch_admission import AdmittedBatch
 from ..storage._claim_leases import ClaimLeases
 from ..storage._storage import _Store
+from ..storage._worker_access import require_worker_in
 from ..core.errors import BridgeRejection, PublicBridgeError
 
 
@@ -118,6 +119,7 @@ class DispatcherReplay:
             if target is None:
                 if validate_worker is not None:
                     validate_worker(worker)
+                require_worker_in(self._db, worker, hub=self._records.is_hub)
                 target = _allocate_hub_ref(self._db) if self._records.is_hub else local_id
                 self._db.execute("INSERT INTO batches VALUES (?, ?, ?)", (target, fingerprint, self._now))
                 self._bind_batch(local_id, target)

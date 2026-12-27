@@ -472,7 +472,7 @@ class DoorbellTests(unittest.IsolatedAsyncioTestCase):
             batch = "pending-" + channel
             self.assertEqual(reopened.status(batch)["notifications"][0]["state"], "pending")
             receipts[batch] = await dispatcher.batch_send(batch, "dot", [TASK], channel=channel)
-            self.assertEqual(receipts[batch], {"batch_id": batch, "notification": {
+            self.assertEqual(receipts[batch], {"batch_id": batch, "worker": "dot", "notification": {
                 "id": notice, "state": "accepted", "detail": "MCP event acknowledged (HTTP 202).",
             }})
             attempt, = reopened.status(batch)["notifications"][0]["attempts"]
@@ -484,7 +484,7 @@ class DoorbellTests(unittest.IsolatedAsyncioTestCase):
         for batch, channel in (("pending-auto", "auto"), ("pending-events", "events")):
             self.assertEqual(await dispatcher.batch_send(batch, "dot", [TASK], channel=channel), receipts[batch])
         self.assertEqual(await dispatcher.batch_send("in-flight", "dot", [TASK], channel="auto"), {
-            "batch_id": "in-flight", "notification": {"id": in_flight, "state": "sending", "detail": None},
+            "batch_id": "in-flight", "worker": "dot", "notification": {"id": in_flight, "state": "sending", "detail": None},
         })
         self.assertEqual({batch: reopened.status(batch) for batch in snapshots}, snapshots)
         self.assertEqual([op for op, *_ in self.factory.calls].count("send_message"), 1)
