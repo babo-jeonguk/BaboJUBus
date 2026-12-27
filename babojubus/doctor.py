@@ -21,6 +21,7 @@ class DoctorReport(TypedDict):
     checks: list[_Check]
     profiles: NotRequired[int]
     remote_default_worker: NotRequired[str | None]
+    standalone_default_worker: NotRequired[str | None]
 
 
 def render_text(report: DoctorReport) -> str:
@@ -29,6 +30,9 @@ def render_text(report: DoctorReport) -> str:
         "Workers: " + (", ".join(report["workers"]) or "unknown"),
         "OAuth workers: " + (", ".join(report["oauth_workers"]) or "none confirmed"),
     ]
+    for field in ("remote_default_worker", "standalone_default_worker"):
+        if field in report:
+            lines.append(f"Configured default: {report[field] or '(none)'}")
     if "profiles" in report:
         lines.append(f"Profiles: {report['profiles']} configured")
     lines.extend(f"{check['status']} {check['code']}" for check in report["checks"])
@@ -76,7 +80,12 @@ def diagnose(explicit: str | None, *, include_profiles: bool = False, profiles_f
     check("CONFIG_VALID")
     report["workers"] = sorted(config.workers)
     if config.remote is not None:
+        # Only the Hub knows its registrations, so nothing here can tell whether this ID is one.
         report["remote_default_worker"] = config.remote.default_worker
+    elif config.mode == "standalone":
+        report["standalone_default_worker"] = config.default_worker
+        if config.default_worker is not None and config.default_worker not in config.workers:
+            check("DEFAULT_WORKER_NOT_REGISTERED", "failed")
     if include_profiles:
         try:
             path_to_profiles = resolve_profiles_path(profiles_file, config=report["config"])

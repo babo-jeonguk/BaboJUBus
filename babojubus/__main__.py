@@ -330,7 +330,7 @@ def main():
     workers.add_subparsers(dest="workers_command", required=True).add_parser(
         "resolve", help="Print the Worker a submission without --worker would use, and why, without sending anything",
     )
-    worker_help = "Destination Worker ID; omit to use remote.default_worker or the only registered Worker"
+    worker_help = "Destination Worker ID; omit to use the configured default or the only registered Worker"
     submit = commands.add_parser("dispatch", help="Register task JSON and request a worker notification.")
     submit.add_argument("batch_id", help="Unique batch ID; reuse it if retrying the same submission")
     submit.add_argument("--worker", metavar="ID", help=worker_help)

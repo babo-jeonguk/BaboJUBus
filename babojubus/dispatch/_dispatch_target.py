@@ -85,22 +85,29 @@ def bind_approval(config: Config, config_path: str, expected: Destination | None
     return current
 
 
+def configured_default_worker(config: Config) -> str | None:
+    """Return the default this Dispatcher's own configuration names, registered or not."""
+    return config.remote.default_worker if config.remote is not None else config.default_worker
+
+
 def resolve_worker(
     config: Config, config_path: str | os.PathLike[str] | None, destination: Destination | None,
     requested: str | None = None, *,
     work_call: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
 ) -> WorkerSelection:
-    """Choose the Worker for new work: an explicit ID, the remote default, else the only registered one.
+    """Choose the Worker for new work: an explicit ID, the configured default, else the only registered one.
 
     Admission checks that the chosen Worker is registered and not suspended. An approved
     submission already names its Worker and must not be resolved again.
     """
     if requested is not None:
         return {"worker": identifier(requested), "reason": "explicit"}
-    if not isinstance(destination, Remote):
+    is_remote = isinstance(destination, Remote)
+    default = configured_default_worker(config)
+    if default is not None:
+        return {"worker": default, "reason": "remote_default" if is_remote else "standalone_default"}
+    if not is_remote:
         return {"worker": config.sole_worker(), "reason": "sole_registered"}
-    if config.remote is not None and config.remote.default_worker is not None:
-        return {"worker": config.remote.default_worker, "reason": "remote_default"}
     if work_call is None:
         from .remote import PinnedWorkCall
         work_call = PinnedWorkCall(config_path, destination)

@@ -217,6 +217,19 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
         await dispatcher.batch_send("batch", "other", [TASK], channel="events")
         self.assertEqual([call[1] for call in callback.calls], [subscriptions["other"]])
 
+        # One override between two defaults: each batch notifies and reaches only its own Worker.
+        callback.calls.clear()
+        preferring = self.config.model_copy(update={"default_worker": "dot"})
+        dispatcher = self.open_dispatcher(self.store, self.queue, preferring, events=events)
+        sent = [
+            (await dispatcher.batch_send(batch, worker, [TASK], channel="events"))["worker"]
+            for batch, worker in (("default", None), ("override", "other"), ("again", None))
+        ]
+        self.assertEqual(sent, ["dot", "other", "dot"])
+        self.assertEqual([call[1] for call in callback.calls], [subscriptions[worker] for worker in sent])
+        for worker, batches in (("dot", ["again", "default"]), ("other", ["batch", "override"])):
+            self.assertCountEqual([task["batch_id"] for task in self.queue.claim(worker, 6, None)], batches)
+
     async def test_task_and_admitted_submission_reject_destination_before_delivery(self):
         from babojubus.core._batch_admission import admit_batch
 

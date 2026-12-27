@@ -19,7 +19,7 @@ ChangeDelivery = TypedDict("ChangeDelivery", {"notifications": list[DeliveryRece
 
 class WorkerSelection(TypedDict):
     worker: str
-    reason: Literal["explicit", "remote_default", "sole_registered"]
+    reason: Literal["explicit", "remote_default", "standalone_default", "sole_registered"]
 
 
 class DispatcherOperations(Protocol):
