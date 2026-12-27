@@ -6,6 +6,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Literal, Protocol, TypeVar
 
+from ..storage import _notice_settlement
 from ..storage._claim_leases import MAX_ACTIVE_CLAIMS, ClaimLeases
 from ..core._delivery import (
     SUSPENDED_NOTICE_DETAIL,
@@ -44,23 +45,11 @@ class Attempt(Protocol):
     async def __call__(self, transport: Transport, send_one: Callable[[], _OutcomeT]) -> _OutcomeT | None: ...
 
 
-def _receipt(row: sqlite3.Row) -> DeliveryReceipt:
-    state = safe_state(row["state"], delivery=False)
-    return {"id": row["id"], "state": state, "detail": safe_detail(state, row["detail"])}
-
-
 def receipt(db: sqlite3.Connection, notification_id: str) -> DeliveryReceipt | None:
     row = db.execute(
         "SELECT id, state, detail FROM notifications WHERE id = ?", (notification_id,),
     ).fetchone()
-    return None if row is None else _receipt(row)
-
-
-def expired_receipt(notification_id: str) -> DeliveryReceipt:
-    return {
-        "id": notification_id, "state": "disabled",
-        "detail": "Notification suppressed because the work expired.",
-    }
+    return None if row is None else _notice_settlement.receipt_from_row(row)
 
 
 def pending_ids(db: sqlite3.Connection, limit: int) -> list[str]:
@@ -161,9 +150,12 @@ def eligible_channel(
     existing = db.execute(
         """SELECT 1 FROM notifications
            WHERE batch = ? AND worker = ? AND (? IS NULL OR id != ?)
-             AND (kind = 'manual' OR state IN ('pending', 'sending', 'uncertain') OR channel = 'none')
+             AND (kind = 'manual' OR state IN ('pending', ?, ?) OR channel = 'none')
            LIMIT 1""",
-        (batch, worker, exclude_notification_id, exclude_notification_id),
+        (
+            batch, worker, exclude_notification_id, exclude_notification_id,
+            *_notice_settlement.UNRESOLVED_TRANSPORT_STATES,
+        ),
     ).fetchone()
     if existing is not None:
         return None
@@ -171,9 +163,12 @@ def eligible_channel(
         """SELECT 1 FROM deliveries d
            JOIN notifications n ON n.id = d.notification
            WHERE n.batch = ? AND n.worker = ? AND (? IS NULL OR n.id != ?)
-             AND d.state IN ('sending', 'uncertain')
+             AND d.state IN (?, ?)
            LIMIT 1""",
-        (batch, worker, exclude_notification_id, exclude_notification_id),
+        (
+            batch, worker, exclude_notification_id, exclude_notification_id,
+            *_notice_settlement.UNRESOLVED_TRANSPORT_STATES,
+        ),
     ).fetchone()
     if unresolved is not None:
         return None
@@ -328,7 +323,7 @@ def project(
         )
     notifications = []
     for row in rows:
-        receipt = _receipt(row)
+        receipt = _notice_settlement.receipt_from_row(row)
         if attempt_limit is None:
             attempt_rows = db.execute(
                 """SELECT transport, state, detail, updated_at FROM deliveries
@@ -418,11 +413,11 @@ class Delivery:
                 self._store.prune_completed_in(db, now, limit=20, priority=row["batch"])
                 row = db.execute("SELECT * FROM notifications WHERE id = ?", (notification_id,)).fetchone()
                 if row is None:
-                    return expired_receipt(notification_id)
+                    return _notice_settlement.expired_receipt(notification_id)
             if not lane.matches(self._store, row):
                 return None
             if row["state"] != "pending":
-                return _receipt(row)
+                return _notice_settlement.receipt_from_row(row)
             refusal = None
             if is_suspended_in(db, row["worker"], hub=self._store.is_hub):
                 refusal = SUSPENDED_NOTICE_DETAIL
@@ -439,7 +434,7 @@ class Delivery:
                 row = db.execute(
                     "SELECT id, state, detail FROM notifications WHERE id = ?", (notification_id,),
                 ).fetchone()
-                return _receipt(row)
+                return _notice_settlement.receipt_from_row(row)
             try:
                 worker = worker_for(row["worker"])
             except PublicBridgeError as error:
@@ -517,20 +512,6 @@ class Delivery:
         with self._store.transaction() as db:
             now = int(self._clock())
             self._store.prune_completed_in(db, now, limit=20)
-            state = safe_state(state, delivery=False)
-            detail = safe_detail(state, detail)
-            # A notice that was closed during the send keeps that earlier decision.
-            db.execute(
-                "UPDATE notifications SET state = ?, detail = ?, updated_at = ? WHERE id = ? AND state = 'sending'",
-                (state, detail, now, notification_id),
+            return _notice_settlement.finalize_in(
+                db, notification_id, state, detail, now, hub=self._store.is_hub,
             )
-            row = db.execute("SELECT id, state, detail FROM notifications WHERE id = ?", (notification_id,)).fetchone()
-            if row is None:
-                return expired_receipt(notification_id)
-            if row["state"] == "pending":
-                raise RuntimeError("Expected a sending notification.")
-            receipt = _receipt(row)
-            # Now that the receipt is finalized, remove this settled notice if
-            # its task or whole batch has already expired, within the same transaction.
-            self._store.forget_settled_notice(db, notification_id)
-            return receipt

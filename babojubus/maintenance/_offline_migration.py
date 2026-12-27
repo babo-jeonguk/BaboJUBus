@@ -26,6 +26,7 @@ from ..core._retention_policy import answer_due_through
 from ._image_inspection import open_sqlite_readonly
 from ._maintenance_errors import MaintenanceError, _fail
 from ..storage._incident_audit import record_history_loss_in
+from ..storage._notice_settlement import UNRESOLVED_TRANSPORT_STATES
 from ..storage._storage import STORAGE_VERSION, StoreMode, _Store
 from ..storage._hub_storage import RESULT_STATES_SQL
 from ..storage._worker_access import suspended_ids_in
@@ -494,9 +495,9 @@ class _PlanBuilder:
             notice_events_seen.add((new_event, row["worker"]))
             deliveries = deliveries_by_notice.get(notice_id, [])
             unresolved_attempt = any(
-                delivery["state"] in ("sending", "uncertain") for delivery in deliveries
+                delivery["state"] in UNRESOLVED_TRANSPORT_STATES for delivery in deliveries
             )
-            unresolved = row["state"] in ("sending", "uncertain") or unresolved_attempt
+            unresolved = row["state"] in UNRESOLVED_TRANSPORT_STATES or unresolved_attempt
             migrated_state = (
                 "uncertain" if row["state"] == "pending" and unresolved_attempt else row["state"]
             )

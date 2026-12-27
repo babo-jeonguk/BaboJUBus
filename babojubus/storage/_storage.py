@@ -18,7 +18,6 @@ from ._hub_storage import (
     RecordAccessor,
     authenticate_records,
     derive_keys,
-    forget_settled_notice as _forget_settled_notice,
     format_mac,
     keyed_tag,
     load_hub_key,
@@ -666,9 +665,6 @@ class _Store:
 
     def prune_completed_in(self, db: sqlite3.Connection, now: int, limit: int = 100, *, priority: str | None = None) -> int:
         return _prune_completed_in(self, db, now, limit, priority)
-
-    def forget_settled_notice(self, db: sqlite3.Connection, notification_id: str) -> None:
-        _forget_settled_notice(self, db, notification_id)
 
     def prune_completed(self, now: int | float | None = None, limit: int = 100) -> int:
         if not self.is_hub or self._completed_retention is None:

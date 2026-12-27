@@ -16,6 +16,7 @@ from ..core._delivery import CHANNELS, NOTICE_KINDS, TRANSPORTS, is_stored_detai
 from ..storage._hub_storage import FORMAT_VERSION, HubStorageError, RESULT_STATES_SQL
 from ..core._retention_policy import DEFAULT_COMPLETED_RETENTION, answer_due_through
 from ..storage._incident_audit import audit_due_count_in, validate_review_image_in
+from ..storage._notice_settlement import UNRESOLVED_TRANSPORT_STATES
 from ..storage._storage import (
     HUB_STORAGE_APPLICATION_ID,
     HUB_STORAGE_VERSION,
@@ -252,7 +253,7 @@ def _validate_hub_invariants(view: _Store, db: sqlite3.Connection) -> dict[str, 
             raise ValueError("Hub delivery record is invalid.")
         if isinstance(row["updated_at"], bool) or not isinstance(row["updated_at"], int):
             raise ValueError("Hub delivery record is invalid.")
-        if row["state"] in ("sending", "uncertain"):
+        if row["state"] in UNRESOLVED_TRANSPORT_STATES:
             unresolved_notices.add(row["notification"])
     if any(notices[notice_id]["state"] == "pending" for notice_id in unresolved_notices):
         raise ValueError("Hub notification record is invalid.")
@@ -347,8 +348,8 @@ def _validate_hub_invariants(view: _Store, db: sqlite3.Connection) -> dict[str, 
                 "SELECT state FROM deliveries WHERE notification = ? ORDER BY sequence", (notice_id,),
             )
         ]
-        if row["state"] in ("sending", "uncertain") or any(
-            state in ("sending", "uncertain") for state in attempt_states
+        if row["state"] in UNRESOLVED_TRANSPORT_STATES or any(
+            state in UNRESOLVED_TRANSPORT_STATES for state in attempt_states
         ):
             uncertain.append({
                 "notification_id": notice_id, "batch": row["batch"], "worker": row["worker"],
@@ -513,8 +514,8 @@ def inspect_standalone_database(
                     "SELECT state FROM deliveries WHERE notification = ? ORDER BY sequence", (row["id"],),
                 )
             ]
-            if row["state"] in ("sending", "uncertain") or any(
-                state in ("sending", "uncertain") for state in attempt_states
+            if row["state"] in UNRESOLVED_TRANSPORT_STATES or any(
+                state in UNRESOLVED_TRANSPORT_STATES for state in attempt_states
             ):
                 uncertain.append({
                     "notification_id": row["id"], "batch": row["batch"], "worker": row["worker"],
