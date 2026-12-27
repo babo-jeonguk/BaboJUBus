@@ -1213,6 +1213,7 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
                 "dot", finished[name]["task_id"], finished[name]["claim_token"], 1, result,
             )
         lapsed = self.claimed(self.a_queue, "lapsed")
+        self.worker_queue.progress("dot", lapsed["task_id"], lapsed["claim_token"], "Just started.")
         self.now += 1000
         active = self.claimed(self.a_queue, "active")
         self.worker_queue.progress("dot", active["task_id"], active["claim_token"], "Half done.")
@@ -1241,12 +1242,13 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         inventory = inspect_hub_database(self.database, key_source=self.key, clock=self.clock)
         self.assertEqual(inventory["suspended_workers"], ["dot"])
 
-        held = self.a_queue.status("active")["tasks"][0]
-        self.assertEqual(
-            (held["worker"], held["state"], held["revision"], held["progress"], held["lease_until"]),
-            ("dot", "queued", 1, "Half done.", None),
-        )
-        self.assertEqual(self.a_queue.status("lapsed")["tasks"][0]["state"], "queued")
+        for name, claimed_at, progress in (("active", 11_000, "Half done."), ("lapsed", 10_000, "Just started.")):
+            held = self.a_queue.status(name)["tasks"][0]
+            self.assertEqual(
+                (held["worker"], held["state"], held["revision"], held["claimed_at"], held["progress"],
+                 held["lease_until"]),
+                ("dot", "queued", 1, claimed_at, progress, None),
+            )
         self.assertEqual({name: self.a_queue.status(name)["tasks"] for name in results}, answers)
         # The other Worker keeps its live claim and may still repeat its accepted result.
         self.assertEqual(self.worker_calls("other", other, COMPLETED_B)["get"]()["revision"], 1)
