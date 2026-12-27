@@ -77,7 +77,13 @@ class RemoteDispatcher:
 
     def resolve_worker(self) -> WorkerSelection:
         # Honor a default edited since this Dispatcher started, but only for the same enrolled node.
-        config = Config.load_verified(Path(self._config_path))
+        try:
+            config = Config.load_verified(Path(self._config_path))
+        except BridgeError as error:
+            # The original message names a local path, which MCP callers must not see.
+            raise PublicBridgeError(
+                error.code, "The Dispatcher configuration is missing or invalid; no work was sent.",
+            ) from error
         bind_dispatch_target(config, self._config_path, self._destination)
         return resolve_worker(config, self._config_path, self._destination, work_call=self._work_call)
 

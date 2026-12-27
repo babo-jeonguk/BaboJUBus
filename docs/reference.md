@@ -831,7 +831,7 @@ If submission may have succeeded, check status on the original queue first. Neve
 
 Retry with the explicit ID of the original Worker. The manifest, `send_args` and every submission receipt record it. An uncertain remote submission names it in the error, also with `--json-errors`. Status shows it too, unless the task was reassigned. If you cannot establish the original Worker, stop and report the outcome as unknown.
 
-Never omit the ID on a retry, because the automatic choice can differ by then. If the queue accepted the first request, the retry returns `BATCH_CONFLICT` or a [selection error](#worker-selection) and creates no second assignment or notice. If the first request never arrived, the retry is new work and goes to the Worker selected now.
+Never omit the ID on a retry, because the automatic choice can differ by then. If the queue accepted the first request, the retry creates no second assignment or notice. It returns the original receipt when the choice is unchanged, `BATCH_CONFLICT` when it changed, or a [selection error](#worker-selection) when no Worker can be selected. If the first request never arrived, the retry is new work and goes to the Worker selected now.
 
 - **Approved submission** — replay only through the original interface with the same destination, manifest, approved digest and exact task files. Preserve the batch ID, worker, channel and task order.
 - **Raw CLI or MCP submission** — direct `dispatch` and raw `bridge_batch_send` require no approval digest. Replay only on the same queue and interface with the original batch ID, worker, channel and identical ordered payloads. Preserve any supplied destination.

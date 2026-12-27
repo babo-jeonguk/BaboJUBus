@@ -2877,6 +2877,27 @@ class RemoteWorkClientTests(unittest.TestCase):
 
         asyncio.run(exercise())
 
+    def test_running_mcp_reports_an_unusable_config_without_its_path(self):
+        from babojubus.hub.server import dispatcher_server
+
+        dispatcher = RemoteDispatcher(Config.load(self.config_path), self.config_path, self.destination)
+        submission = {"batch_id": "b", "tasks": [make_task("client").model_dump(mode="json")], "channel": "none"}
+
+        async def exercise():
+            async with Client(dispatcher_server(dispatcher), mode="legacy") as client:
+                self.server.requests.clear()
+                for break_config in (lambda: self.config_path.write_text("{"), self.config_path.unlink):
+                    break_config()
+                    for name, arguments in (("bridge_resolve_worker", {}), ("bridge_batch_send", submission)):
+                        with self.subTest(name=name, exists=self.config_path.exists()):
+                            failed = await client.call_tool(name, arguments)
+                            self.assertTrue(failed.is_error)
+                            self.assertIn("CONFIG_INVALID: ", failed.content[0].text)
+                            self.assertNotIn(str(self.root), failed.content[0].text)
+                self.assertEqual(self.server.requests, [])
+
+        asyncio.run(exercise())
+
     def test_standalone_approved_handoff_is_rejected_by_remote_tool_before_transport(self):
         from babojubus.hub.server import dispatcher_server
 

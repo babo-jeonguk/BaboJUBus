@@ -1391,11 +1391,13 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
             },
         )
         self.assertEqual([call[3]["data"]["kind"] for call in self.callback.calls], ["new_assignment", "revoked"])
-        # Released clients validate replies with this decoder, which this change leaves alone.
+        # The Dispatcher adds the Worker to its receipt. Released clients validate the rest with this decoder.
+        self.assertEqual(replies["imported"]["worker"], "dot")
         kinds = {"imported": "submit", "edit": "instruction", "leave": "reassign", "arrive": "reassign"}
         for name, reply in replies.items():
+            wire = {key: value for key, value in reply.items() if (name, key) != ("imported", "worker")}
             self.assertEqual(
-                _work_protocol.decode_mutation_reply(kinds.get(name, "ring"), reply, batch_id=name), reply,
+                _work_protocol.decode_mutation_reply(kinds.get(name, "ring"), wire, batch_id=name), wire,
             )
 
         status = self.a_queue.status("active")["tasks"][0]
