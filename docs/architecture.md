@@ -101,7 +101,7 @@ A profile selects requested settings. Instructions define the work within the ap
 4. A terminal answer releases capacity and remains immutable. The bridge checks reported evidence for consistency. Only independent runtime records can confirm the actual execution.
 5. [Hub retention](reference.md#protected-hub-storage-and-retention) can expire terminal content. Replay protection survives expiry. Historical backups follow their own retention policy.
 
-The queue looks for an earlier request with the same ID before it checks that the recipient is registered, in one transaction. A retried submission, reminder or change therefore returns its receipt after the Worker is removed, until Hub retention expires the batch or request. A new submission, reminder or reassignment needs a registered Worker. Delivery of a notice that is still pending is a separate step. If its recipient is gone, the [outcome depends on the mode](reference.md#retries).
+The queue looks for an earlier request with the same ID before it checks that the recipient is registered, in one transaction. A retried submission, reminder or change therefore creates no new notice and returns the same receipt ID with the current delivery state after the Worker is removed, until Hub retention expires the batch or request. A new submission, reminder or reassignment needs a registered Worker. Delivery of a notice that is still pending is a separate step. If its recipient is gone, the [outcome depends on the mode](reference.md#retries).
 
 ### Records for an incident
 
