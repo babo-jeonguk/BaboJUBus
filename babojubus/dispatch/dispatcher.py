@@ -31,7 +31,8 @@ _instruction_adapter = TypeAdapter(Instruction)
 class Dispatcher:
     """DispatcherOperations over one local queue.
 
-    The queue decides when a recipient must be registered. An identical retry returns its receipt without the check.
+    The queue decides when a recipient must be registered. An identical retry of a request it still retains skips
+    that check, but delivering a notice that is still pending needs the recipient.
     """
 
     def __init__(

@@ -132,6 +132,10 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
             "next_cursor": base64.urlsafe_b64encode(anchor.encode()).rstrip(b"=").decode(),
         })
         second = self.queue.find_results("dot", format_utc(1100), format_utc(1200), limit=1, cursor=first["next_cursor"])
+        self.assertEqual(second["results"], [{
+            "batch_id": "two", "task_id": "two:1", "worker": "dot", "state": "blocked",
+            "submitted_at": "1970-01-01T00:18:21Z", "review": {"flagged": True, "generation": 1, "epoch": epoch},
+        }])
         whole = self.queue.find_results("dot", format_utc(1100), format_utc(1200), limit=2)
         self.assertEqual(whole["results"], [*first["results"], *second["results"]])
         self.assertEqual((second["next_cursor"], whole["next_cursor"]), (None, None))
