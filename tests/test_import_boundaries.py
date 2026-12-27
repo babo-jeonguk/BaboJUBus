@@ -37,7 +37,7 @@ ALLOWED_IMPORTS = {
     "core._retention_policy": set(),
     "core._task_outcome": {"core.model_catalog"},
     "core._wire_rules": {"core._encoding"},
-    "core._work_protocol": {"core._wire_rules"},
+    "core._work_protocol": {"core._wire_rules", "core.errors"},
     "dispatch._destination": {"core._node_protocol", "core.errors"},
     "dispatch._dispatcher_contract": {
         "core._batch_admission", "core._delivery", "core._hub_status", "core._incident_review", "core._task_outcome",

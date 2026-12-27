@@ -12,3 +12,14 @@ class BridgeError(ValueError):
 
 class PublicBridgeError(BridgeError, BridgeRejection):
     """Stable CLI code whose message is also safe to expose to remote callers."""
+
+
+class RemoteOutcomeUnknown(PublicBridgeError):
+    """The Hub may have committed the operation, but no valid response arrived.
+
+    A submission also carries the Worker it was sent to, which an identical retry must name.
+    """
+
+    def __init__(self, message: str, *, worker: str | None = None):
+        self.worker = worker
+        super().__init__("REMOTE_OUTCOME_UNKNOWN", message)

@@ -13,6 +13,7 @@ from typing import Any, Final, Literal
 from typing_extensions import TypedDict
 
 from ._wire_rules import IDENTIFIER, NOTIFICATION_STATES, valid_display_name, valid_notice_detail, valid_text
+from .errors import PublicBridgeError, RemoteOutcomeUnknown
 
 
 WORK_PATHS: Final[dict[str, str]] = {
@@ -62,6 +63,9 @@ class WorkerDirectoryReply(TypedDict):
 
 _RECEIPT_KEYS = frozenset({"id", "state", "detail"})
 _MUTATION_OPERATIONS = frozenset({"submit", "ring", "instruction", "reassign"})
+# These lookups change nothing, so a lost answer never leaves an uncertain write.
+# Status is not listed although it changes nothing: its lost answer is reported as unknown.
+_LOOKUP_OPERATIONS = frozenset({"profiles", "resolve_worker", "list_workers", "find_results"})
 
 
 def check_fields(operation: str, document: Any, *, enveloped: bool) -> None:
@@ -79,6 +83,60 @@ def check_fields(operation: str, document: Any, *, enveloped: bool) -> None:
         expected.add("destination")
     if set(document) != expected:
         raise ValueError("Invalid work request fields.")
+
+
+def _safe_label(value: Any) -> str:
+    if (
+        isinstance(value, str) and 1 <= len(value) <= 128
+        and not any(ord(char) < 32 or ord(char) == 127 for char in value)
+    ):
+        return value
+    return "the original request"
+
+
+def _guidance_for(operation: str, body: dict[str, Any]) -> str:
+    if operation == "profiles":
+        return "Could not read Hub profiles. Retry the profile lookup."
+    if operation == "resolve_worker":
+        return "Could not read the Worker selection from the Hub. Retry the lookup or pass an explicit Worker ID."
+    if operation == "list_workers":
+        return "Could not read the Worker directory from the Hub. Retry the lookup."
+    if operation == "find_results":
+        return "Could not read results from the Hub. Retry the same lookup."
+    if operation == "set_result_review":
+        return (
+            "Outcome is unknown for this result review. Read status at the same destination. "
+            "Retry only the same task, desired state, epoch and generation."
+        )
+    if operation == "submit":
+        return (
+            f"Outcome is unknown for batch {_safe_label(body.get('batch_id'))} "
+            f"to Worker {_safe_label(body.get('worker'))}: the Hub may have accepted it. "
+            "Check status for this batch first. To retry, repeat the identical submission with the same batch ID "
+            "and this explicit Worker ID; do not create a new batch ID."
+        )
+    if operation == "ring":
+        return (
+            f"Outcome is unknown for reminder request {_safe_label(body.get('request_id'))}: "
+            "check batch status or retry the identical ring request with the same request_id."
+        )
+    if operation in ("instruction", "reassign"):
+        return (
+            f"Outcome is unknown for change request {_safe_label(body.get('request_id'))}: "
+            "check batch status or retry the identical request with the same request_id."
+        )
+    return "Status outcome is unknown; retry status, which does not change work."
+
+
+def missing_reply_error(operation: str, body: dict[str, Any]) -> PublicBridgeError:
+    """Describe a request that got no usable answer, with the safe way to retry it.
+
+    The Hub may have committed anything but a lookup.
+    """
+    guidance = _guidance_for(operation, body)
+    if operation in _LOOKUP_OPERATIONS:
+        return PublicBridgeError("REMOTE_UNAVAILABLE", guidance)
+    return RemoteOutcomeUnknown(guidance, worker=body["worker"] if operation == "submit" else None)
 
 
 def announced_status_representation(values: list[str]) -> StatusRepresentation | None:

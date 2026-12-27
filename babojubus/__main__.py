@@ -27,7 +27,7 @@ from .core._encoding import MAX_TASK_BYTES
 from .core._incident_review import DEFAULT_PAGE_LIMIT
 from .core.config import Config, resolve_config_path
 from .doctor import diagnose, render_text
-from .core.errors import BridgeError
+from .core.errors import BridgeError, RemoteOutcomeUnknown
 from .prepare.manifest import create_manifest
 from .core.model_catalog import load_bundled_catalog, visible_models
 from .prepare.prepare import prepare_tasks, require_private_workspace, save_workspace
@@ -730,7 +730,7 @@ def main():
                 code = "INVALID_SUBMISSION"
             else:
                 code = "INVALID_INPUT"
-            sent_to = error.worker if isinstance(error, remote_client.RemoteOutcomeUnknown) else None
+            sent_to = error.worker if isinstance(error, RemoteOutcomeUnknown) else None
             parser.exit(2, error_json(code, **({"worker": sent_to} if sent_to else {})) + "\n")
         parser.exit(2, f"{error}\n")
 

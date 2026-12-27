@@ -38,7 +38,7 @@ from ..core._task_outcome import Instruction, TERMINAL_STATES
 from ..core._wire_rules import valid_text
 from ..core.config import Config, identifier
 from ..core.errors import BridgeError, BridgeRejection, PublicBridgeError
-from .remote import PinnedWorkCall, public_config_errors, unknown_work_outcome
+from .remote import PinnedWorkCall, public_config_errors
 from ..core.task_snapshot import Task
 
 
@@ -122,7 +122,7 @@ class RemoteDispatcher:
                 "submit", document, batch_id=batch.batch_id,
             )
         except (ValueError, TypeError):
-            raise unknown_work_outcome("submit", body) from None
+            raise _work_protocol.missing_reply_error("submit", body) from None
         return {"batch_id": reply["batch_id"], "worker": worker, "notification": reply["notification"]}
 
     async def ring_doorbell(
@@ -141,7 +141,7 @@ class RemoteDispatcher:
         try:
             return _work_protocol.decode_mutation_reply("ring", document)
         except (ValueError, TypeError):
-            raise unknown_work_outcome("ring", body) from None
+            raise _work_protocol.missing_reply_error("ring", body) from None
 
     async def add_instruction(self, task_id: str, request_id: str, instruction: Instruction) -> ChangeDelivery:
         normalized = _instruction_adapter.validate_python(instruction)
@@ -152,7 +152,7 @@ class RemoteDispatcher:
         try:
             return _work_protocol.decode_mutation_reply("instruction", document)
         except (ValueError, TypeError):
-            raise unknown_work_outcome("instruction", body) from None
+            raise _work_protocol.missing_reply_error("instruction", body) from None
 
     async def reassign_task(self, task_id: str, request_id: str, worker: str) -> ChangeDelivery:
         self._bounded_task_id(task_id)
@@ -164,7 +164,7 @@ class RemoteDispatcher:
         try:
             return _work_protocol.decode_mutation_reply("reassign", document)
         except (ValueError, TypeError):
-            raise unknown_work_outcome("reassign", body) from None
+            raise _work_protocol.missing_reply_error("reassign", body) from None
 
     def batch_status(self, batch_id: str, *, wait: int = 0) -> BatchStatus:
         if not isinstance(wait, int) or isinstance(wait, bool) or wait < 0:
@@ -212,4 +212,4 @@ class RemoteDispatcher:
         try:
             return validate_review_receipt(document, task_id, flagged, expected_generation, expected_epoch)
         except (ValueError, TypeError):
-            raise unknown_work_outcome("set_result_review", body) from None
+            raise _work_protocol.missing_reply_error("set_result_review", body) from None
