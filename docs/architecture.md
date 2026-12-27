@@ -118,6 +118,8 @@ The queue records the submission time with the first accepted answer. Later retr
 
 A Hub also records each claim, subscription change and suspension in the transaction that makes it. The entry holds IDs and times only. It shows that access was given, not that content was read. The history is limited in age and size, and it can be missing after an upgrade, import or restore. Each lookup reports such gaps instead of presenting a partial list as complete. Standalone queues keep no access history.
 
+The queue decides which of the owner's answers and gaps a results lookup reports. A remote node checks every page it receives against its own request.
+
 A Hub administrator can change the database, so these records support an investigation but are not tamper-proof.
 
 ### Worker suspension

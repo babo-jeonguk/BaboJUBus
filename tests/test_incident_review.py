@@ -108,17 +108,19 @@ class IncidentReviewContractTests(unittest.TestCase):
                          {**good, "results": [], "next_cursor": None}):
             self.assertEqual(validate(document), document)
         late = review.encode_cursor(1, EPOCH, "dot", 100, 200, 151, "b:1")
+        other_row = review.encode_cursor(1, EPOCH, "dot", 100, 200, 150, "a:1")
         for name, change in {
             "extra": {"owner": "x"}, "worker": {"worker": "other"}, "echo": {"until_utc": start},
             "count": {"results": [*rows, row(160, "b:3")], "next_cursor": None}, "order": {"results": rows[::-1]},
             "repeat": {"results": [rows[0], rows[0]], "next_cursor": None},
             "repeat-later": {"results": [rows[0], row(150, "b:2")], "next_cursor": None}, "short": {"results": rows[:2]},
-            "cursor": {"next_cursor": late}, "cursor-type": {"next_cursor": 5}, "empty": {"results": []},
+            "cursor": {"next_cursor": late}, "cursor-row": {"next_cursor": other_row}, "cursor-type": {"next_cursor": 5}, "empty": {"results": []},
             "complete": {"coverage": {**covered, "complete": 1}},
             "agreement": {"coverage": {**covered, "reasons": ["result_expired"]}},
             "reason": {"coverage": {**covered, "complete": False, "reasons": ["other"]}},
             "reason-type": {"coverage": {**covered, "complete": False, "reasons": [["result_expired"]]}},
             "reason-order": {"coverage": {**good["coverage"], "reasons": ["result_expired", "before_tracking"]}},
+            "reason-repeat": {"coverage": {**good["coverage"], "reasons": ["result_expired", "result_expired"]}},
             "retention": {"coverage": {**covered, "completed_retention_seconds": 0}},
             **{f"row-{index}": {"results": [changed], "next_cursor": None} for index, changed in enumerate((
                 row(99, "b:1"), row(200, "b:1"), row(150, ""), row(150, "b:1", worker="other"),

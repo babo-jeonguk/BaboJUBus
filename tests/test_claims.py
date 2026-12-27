@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import hashlib
 import json
 import re
@@ -118,10 +119,22 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
         )["review"]["flagged"])
         self.assertEqual(store.prune_completed(), 0)
         self.assertEqual(self.queue.status("one")["tasks"][0]["result"]["body"], BLOCKED.body)
+        # Spelled out here, so that a shared mistake in building and checking pages cannot hide.
+        anchor = json.dumps([1, epoch, "dot", 1100, 1200, 1100, "one:1"], separators=(",", ":"))
         first = self.queue.find_results("dot", format_utc(1100), format_utc(1200), limit=1)
+        self.assertEqual(first, {
+            "worker": "dot", "from_utc": "1970-01-01T00:18:20Z", "until_utc": "1970-01-01T00:20:00Z",
+            "results": [{
+                "batch_id": "one", "task_id": "one:1", "worker": "dot", "state": "blocked",
+                "submitted_at": "1970-01-01T00:18:20Z", "review": {"flagged": True, "generation": 1, "epoch": epoch},
+            }],
+            "coverage": {"complete": True, "reasons": [], "completed_retention_seconds": None},
+            "next_cursor": base64.urlsafe_b64encode(anchor.encode()).rstrip(b"=").decode(),
+        })
         second = self.queue.find_results("dot", format_utc(1100), format_utc(1200), limit=1, cursor=first["next_cursor"])
-        self.assertEqual([item["batch_id"] for item in second["results"]], ["two"])
-        self.assertIsNone(second["next_cursor"])
+        whole = self.queue.find_results("dot", format_utc(1100), format_utc(1200), limit=2)
+        self.assertEqual(whole["results"], [*first["results"], *second["results"]])
+        self.assertEqual((second["next_cursor"], whole["next_cursor"]), (None, None))
 
     def test_older_standalone_queue_upgrades_once_without_inventing_times(self):
         claims = [self.claim_one(batch) for batch in ("done", "open")]

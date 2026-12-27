@@ -10,6 +10,7 @@ import base64
 import calendar
 import json
 import re
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta
 from typing import Any, Final, Literal, get_args
 
@@ -243,15 +244,51 @@ def validate_review_receipt(
     return document
 
 
+def _coverage_value(reasons: Sequence[ResultReason], retention: int | None) -> ResultCoverage:
+    """Put the reasons in their published order. A window without a reason is complete."""
+    ordered = [reason for reason in get_args(ResultReason) if reason in reasons]
+    return {"complete": not ordered, "reasons": ordered, "completed_retention_seconds": retention}
+
+
+def _result_position(row: FoundResult) -> tuple[int, str]:
+    """Where a published row stands in its page order, and what a cursor names it by."""
+    return _parse_utc(row["submitted_at"]), row["task_id"]
+
+
+def build_result_page(
+    worker: str, window: tuple[int, int], epoch: str, rows: Sequence[Mapping[str, Any]], *,
+    limit: int, coverage_facts: Mapping[ResultReason, bool], completed_retention_seconds: int | None,
+) -> ResultPage:
+    """Publish the rows of one owner's query, which holds one more than the limit if another page follows.
+
+    The query orders the rows and decides which facts hold. validate_result_page checks the page
+    at a remote node without relying on this function having built it.
+    """
+    lo, hi = window
+    results: list[FoundResult] = [{
+        "batch_id": row["batch_id"], "task_id": row["task_id"], "worker": row["worker"],
+        "state": row["state"], "submitted_at": format_utc(row["terminal_at"]),
+        "review": review_value(epoch, row["review_generation"]),
+    } for row in rows[:limit]]
+    return {
+        "worker": worker, "from_utc": format_utc(lo), "until_utc": format_utc(hi), "results": results,
+        "coverage": _coverage_value(
+            [reason for reason, holds in coverage_facts.items() if holds], completed_retention_seconds,
+        ),
+        "next_cursor": None if len(rows) <= limit else encode_cursor(
+            RESULT_CURSOR, epoch, worker, lo, hi, *_result_position(results[-1]),
+        ),
+    }
+
+
 def _validate_coverage(coverage: Any) -> None:
-    if not isinstance(coverage, dict) or set(coverage) != {"complete", "reasons", "completed_retention_seconds"}:
+    if not isinstance(coverage, dict) or set(coverage) != ResultCoverage.__required_keys__:
         raise ValueError("Invalid result page.")
-    reasons = coverage["reasons"]
-    if (
-        not isinstance(reasons, list) or reasons != [reason for reason in get_args(ResultReason) if reason in reasons]
-        or coverage["complete"] is not (not reasons)
-        or not valid_completed_retention(coverage["completed_retention_seconds"])
-    ):
+    reasons, retention = coverage["reasons"], coverage["completed_retention_seconds"]
+    if not isinstance(reasons, list) or not valid_completed_retention(retention):
+        raise ValueError("Invalid result page.")
+    expected = _coverage_value(reasons, retention)
+    if reasons != expected["reasons"] or coverage["complete"] is not expected["complete"]:
         raise ValueError("Invalid result page.")
 
 
@@ -262,7 +299,7 @@ def validate_result_page(
     invalid = ValueError("Invalid result page.")
     if (
         not isinstance(document, dict)
-        or set(document) != {"worker", "from_utc", "until_utc", "results", "coverage", "next_cursor"}
+        or set(document) != ResultPage.__required_keys__
         or (document["worker"], document["from_utc"], document["until_utc"]) != (worker, start, until)
         or not isinstance(document["results"], list) or len(document["results"]) > limit
     ):
@@ -273,14 +310,13 @@ def validate_result_page(
     seen: set[str] = set()
     for row in document["results"]:
         if (
-            not isinstance(row, dict)
-            or set(row) != {"batch_id", "task_id", "worker", "state", "submitted_at", "review"}
+            not isinstance(row, dict) or set(row) != FoundResult.__required_keys__
             or not isinstance(row["batch_id"], str) or not IDENTIFIER.fullmatch(row["batch_id"])
             or not valid_text(row["task_id"], limit=_TASK_ID_LIMIT) or row["worker"] != worker
             or not isinstance(row["state"], str) or row["state"] not in RESULT_STATES
         ):
             raise invalid
-        position = _parse_utc(row["submitted_at"]), row["task_id"]
+        position = _result_position(row)
         review = validate_review(row["review"])
         if epoch is None:
             epoch = review["epoch"]

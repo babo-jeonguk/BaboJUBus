@@ -765,6 +765,9 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         with self.store.transaction() as db:
             mark_restored_in(db)
         self.assertEqual(reasons(self.b_queue, 11_350, 11_400), ["restored_history"])
+        self.assertEqual(reasons(self.a_queue, 9_999, 11_400), [
+            "before_tracking", "restored_history", "unknown_submission_time", "result_expired",
+        ])
         with self.store.transaction() as db:
             resume_review_lineage_in(db, 11_360)
         self.assertEqual(reasons(self.b_queue, 11_360, 11_400), ["restored_history"])
