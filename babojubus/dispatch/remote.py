@@ -81,7 +81,7 @@ _CLIENT_REJECTIONS = {
     **{code: message for code, (_status, message) in INCIDENT_ERRORS.items()},
 }
 # These lookups change nothing, so a lost answer never leaves an uncertain write.
-_READ_ONLY_OPERATIONS = frozenset({"profiles", "resolve_worker", "find_results"})
+_READ_ONLY_OPERATIONS = frozenset({"profiles", "resolve_worker", "list_workers", "find_results"})
 _REVIEW_OPERATIONS = frozenset({"find_results", "set_result_review"})
 _MAX_RESPONSE_BYTES = 16 * 1024
 _MAX_INVITATION_CHARS = 1024
@@ -1193,6 +1193,8 @@ def _guidance_for(operation: str, body: dict[str, Any]) -> str:
         return "Could not read Hub profiles. Retry the profile lookup."
     if operation == "resolve_worker":
         return "Could not read the Worker selection from the Hub. Retry the lookup or pass an explicit Worker ID."
+    if operation == "list_workers":
+        return "Could not read the Worker directory from the Hub. Retry the lookup."
     if operation == "find_results":
         return "Could not read results from the Hub. Retry the same lookup."
     if operation == "set_result_review":
@@ -1240,6 +1242,11 @@ def _raise_work_rejection(operation: str, status: int, code: Any) -> None:
         raise PublicBridgeError(
             "WORKER_RESOLUTION_UNSUPPORTED",
             "This Hub cannot select a Worker; pass an explicit Worker ID or upgrade the Hub.",
+        )
+    if operation == "list_workers" and status in (404, 405):
+        raise PublicBridgeError(
+            "WORKER_DISCOVERY_UNSUPPORTED",
+            "This Hub cannot list its Workers; ask its operator for the exact Worker ID or upgrade the Hub.",
         )
     raise PublicBridgeError("REMOTE_REJECTED", "Hub rejected the request.")
 

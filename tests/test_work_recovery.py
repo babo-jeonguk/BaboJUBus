@@ -721,7 +721,7 @@ class WorkRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 route.path: route.endpoint
                 for route in hub_work_routes(
                     self.parts.nodes, self.hub_config,
-                    read_receipt=read_receipt, clock=self.parts.clock, wake=wake,
+                    read_receipt=read_receipt, read_suspended=set, clock=self.parts.clock, wake=wake,
                 )
             }
 

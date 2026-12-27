@@ -8,8 +8,8 @@ from pydantic import TypeAdapter
 from ..core._batch_admission import AdmittedBatch, admit_submitted_tasks
 from ..core._delivery import Channel, DeliveryReceipt
 from ._destination import Destination, Standalone, require_supplied_destination
-from ._dispatch_target import resolve_worker, standalone_destination
-from ._dispatcher_contract import BatchSubmission, ChangeDelivery, WorkerSelection
+from ._dispatch_target import list_workers, resolve_worker, standalone_destination
+from ._dispatcher_contract import BatchSubmission, ChangeDelivery, WorkerDirectory, WorkerSelection
 from ..core._hub_status import BatchStatus
 from ..core._incident_review import DEFAULT_PAGE_LIMIT, ResultPage, ReviewReceipt
 from ..core._task_outcome import Instruction, TERMINAL_STATES
@@ -43,6 +43,9 @@ class Dispatcher:
         if channel not in get_args(Channel):
             raise BridgeRejection("Expected notification channel auto, events, smtp, or none.")
         require_supplied_destination(self._standalone_destination, destination)
+
+    def list_workers(self) -> WorkerDirectory:
+        return list_workers(self.config, None, self._standalone_destination)
 
     def resolve_worker(self) -> WorkerSelection:
         return resolve_worker(self.config, None, self._standalone_destination)

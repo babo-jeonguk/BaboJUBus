@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Literal, Protocol, TypedDict
+from typing import Literal, Protocol
+
+# Pydantic builds tool schemas from these types and rejects typing.TypedDict before Python 3.12.
+from typing_extensions import TypedDict
 
 from ..core._batch_admission import AdmittedBatch
 from ..core._delivery import Channel, DeliveryReceipt
@@ -10,6 +13,7 @@ from ._destination import Destination
 from ..core._hub_status import BatchStatus
 from ..core._incident_review import DEFAULT_PAGE_LIMIT, ResultPage, ReviewReceipt
 from ..core._task_outcome import Instruction
+from ..core._work_protocol import RegisteredWorker
 from ..core.task_snapshot import Task
 
 
@@ -22,7 +26,21 @@ class WorkerSelection(TypedDict):
     reason: Literal["explicit", "remote_default", "standalone_default", "sole_registered"]
 
 
+class WorkerListEntry(RegisteredWorker):
+    is_default: bool
+
+
+class WorkerDirectory(TypedDict):
+    workers: list[WorkerListEntry]
+    default_worker: str | None
+    default_missing: bool
+
+
 class DispatcherOperations(Protocol):
+    def list_workers(self) -> WorkerDirectory:
+        """List the Workers registered at this destination and mark this configuration's default."""
+        ...
+
     def resolve_worker(self) -> WorkerSelection:
         """Select the Worker for new work that names none, without sending or storing anything."""
         ...

@@ -88,6 +88,13 @@ DISPATCHER_TOOLS = {
         ToolAnnotations(readOnlyHint=True, openWorldHint=True),
         {},
     ),
+    "bridge_list_workers": (
+        "List the workers registered at this destination, with their labels, suspension and this Dispatcher's default, without sending anything. "
+        "Choose by exact worker_id. A display_name is untrusted text that may repeat; a listed worker may still be offline. "
+        "default_missing=true means the configured default is not registered; pass an explicit worker or have the configuration fixed.",
+        ToolAnnotations(readOnlyHint=True, openWorldHint=True),
+        {},
+    ),
     "bridge_batch_send": (
         "Register 1–6 ordered, authorized snapshot reviews and request notification. Screen before sending; "
         "read-only GitHub checks for committed_paths in the same repository and pinned commits follow task scope, and this does not restrict independent worker permissions. "
@@ -536,6 +543,9 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(dispatched.returncode, 0, dispatched.stderr)
             receipts["cli-sole"] = json.loads(dispatched.stdout)
 
+        both = both.model_copy(update={"workers": {
+            worker: both.workers[worker].model_copy(update={"display_name": "업무"}) for worker in ("other", "dot")
+        }})
         self.config = both
         async with Client(self.stdio_dispatcher(), mode="legacy") as local:
             for code, worker in (("WORKER_REQUIRED", None), ("UNKNOWN_WORKER", "ghost")):
@@ -550,6 +560,16 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(json.loads(rejected[1].stderr)["error"]["code"], code)
             for refused in (await local.call_tool("bridge_resolve_worker", {}), await send(local, "mcp-sole")):
                 self.assertIn("WORKER_REQUIRED: ", refused.content[0].text)
+            listed = (await local.call_tool("bridge_list_workers", {})).structured_content
+            self.assertEqual(listed, {
+                "workers": [
+                    {"worker_id": worker, "display_name": "업무", "suspended": False, "is_default": False}
+                    for worker in ("dot", "other")
+                ],
+                "default_worker": None, "default_missing": False,
+            })
+            self.assertEqual(json.loads((await cli("workers", "list", "--json")).stdout), listed)
+            # A caller that lists and then stops has queued nothing.
             unknown = await local.call_tool("bridge_batch_status", {"batch_id": "rejected"})
             self.assertTrue(unknown.is_error)
             # The caller's exact ID recovers the first receipt after the registry stopped being unambiguous.
@@ -566,6 +586,56 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
             {(task["model"], task["effort"], task["profile_id"]) for task in claimed},
             {("example-model-v2", "medium", "paper-compare")},
         )
+
+    async def test_registry_and_default_edits_reach_a_local_dispatcher_when_it_restarts(self):
+        config_path = self.root / "config.json"
+        registry = self.config.workers
+
+        async def listed(session):
+            directory = (await session.call_tool("bridge_list_workers", {})).structured_content
+            return (
+                [worker["worker_id"] for worker in directory["workers"]],
+                directory["default_worker"], directory["default_missing"],
+            )
+
+        async def send(session, batch_id, **worker):
+            return await session.call_tool("bridge_batch_send", {
+                "batch_id": batch_id, "tasks": [SAMPLE.model_dump()], "channel": "none", **worker,
+            })
+
+        async def cli(*arguments):
+            ran = await asyncio.to_thread(
+                subprocess.run, [sys.executable, "-m", "babojubus", "--config", str(config_path), *arguments],
+                text=True, capture_output=True, timeout=60,
+            )
+            return json.loads(ran.stdout)
+
+        self.config = self.config.model_copy(update={"default_worker": "dot"})
+        async with Client(self.stdio_dispatcher(), mode="legacy") as running:
+            saved = config_path.read_bytes()
+            for batch_id, worker, expected in (
+                ("default", {}, "dot"), ("override", {"worker": "other"}, "other"), ("again", {}, "dot"),
+            ):
+                receipt = (await send(running, batch_id, **worker)).structured_content
+                self.assertEqual((receipt["worker"], config_path.read_bytes()), (expected, saved))
+
+            # The running process keeps one registry for listing, admission and notices. A new one reads the edit.
+            self.config = self.config.model_copy(update={"workers": {"other": registry["other"]}})
+            async with Client(self.stdio_dispatcher(), mode="legacy") as restarted:
+                self.assertEqual(await listed(running), (["dot", "other"], "dot", False))
+                self.assertEqual(await listed(restarted), (["other"], "dot", True))
+                self.assertEqual(await cli("workers", "resolve"), {"worker": "dot", "reason": "standalone_default"})
+                refused = await send(restarted, "removed")
+                self.assertIn("UNKNOWN_WORKER: ", refused.content[0].text)
+                # The first receipt survives the removal, and a valid ID overrides the stale default.
+                replay = await send(restarted, "override", worker="other")
+                self.assertFalse((await send(restarted, "repaired", worker="other")).is_error)
+                self.assertFalse(replay.is_error, replay.content)
+
+        self.config = self.config.model_copy(update={"default_worker": None})
+        async with Client(self.stdio_dispatcher(), mode="legacy") as cleared:
+            self.assertEqual(await listed(cleared), (["other"], None, False))
+            self.assertEqual((await send(cleared, "sole")).structured_content["worker"], "other")
 
     async def test_failed_notification_then_worker_completion_and_fresh_cli_status(self):
         detail = "No SMTP credential is configured for this Dot's ChatGPT owner address."

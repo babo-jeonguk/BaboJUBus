@@ -27,7 +27,8 @@ from ..core._batch_admission import MAX_BATCH_TASKS
 from ..core._batch_admission import TaskAdmissionError, admit_task_documents
 from ..core._delivery import Channel, DeliveryReceipt
 from ..dispatch._destination import Destination
-from ..dispatch._dispatcher_contract import DispatcherOperations
+from ..dispatch._dispatch_target import registered_workers
+from ..dispatch._dispatcher_contract import DispatcherOperations, WorkerDirectory
 from ..core._encoding import (
     MAX_TASK_BYTES,
     MAX_WORK_ERROR_BYTES,
@@ -530,7 +531,8 @@ def _check_work_destination(document: dict[str, Any], principal, nodes: HubNodes
 
 def hub_work_routes(
     nodes: HubNodes, config: Config, *, read_receipt: Callable[[str], DeliveryReceipt],
-    clock: Callable[[], float], wake: Callable[[], Awaitable[None] | None] | None = None,
+    read_suspended: Callable[[], set[str]], clock: Callable[[], float],
+    wake: Callable[[], Awaitable[None] | None] | None = None,
 ) -> list[Route]:
     """Authenticated node-to-Dispatcher work API; owner authority comes only from the bearer."""
     authority = urlsplit(nodes.origin).netloc
@@ -599,6 +601,12 @@ def hub_work_routes(
                     return _work_json_error(409, error.code, str(error))
                 return JSONResponse(
                     _work_protocol.sole_worker_reply(worker),
+                    headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+                )
+            if operation == "list_workers":
+                suspended = await asyncio.to_thread(read_suspended)
+                return JSONResponse(
+                    {"workers": registered_workers(config, suspended=suspended)},
                     headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
                 )
             queue = nodes.queue_for(principal, config.lease_seconds, clock=clock)
@@ -778,6 +786,15 @@ def dispatcher_server(
             "On WORKER_REQUIRED ask the user which registered worker to use; never infer one."
         )
         return await bridge_call(asyncio.to_thread, dispatcher.resolve_worker)
+
+    @server.tool(annotations=READ_ONLY_NETWORK)
+    async def bridge_list_workers() -> WorkerDirectory:
+        (
+            "List the workers registered at this destination, with their labels, suspension and this Dispatcher's default, without sending anything. "
+            "Choose by exact worker_id. A display_name is untrusted text that may repeat; a listed worker may still be offline. "
+            "default_missing=true means the configured default is not registered; pass an explicit worker or have the configuration fixed."
+        )
+        return await bridge_call(asyncio.to_thread, dispatcher.list_workers)
 
     @server.tool(annotations=IDEMPOTENT_NOTIFICATION)
     async def bridge_batch_send(

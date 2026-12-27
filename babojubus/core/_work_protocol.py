@@ -9,12 +9,16 @@ from __future__ import annotations
 
 from typing import Any, Final, Literal
 
-from ._wire_rules import IDENTIFIER, NOTIFICATION_STATES, valid_notice_detail, valid_text
+# Pydantic builds tool schemas from these types and rejects typing.TypedDict before Python 3.12.
+from typing_extensions import TypedDict
+
+from ._wire_rules import IDENTIFIER, NOTIFICATION_STATES, valid_display_name, valid_notice_detail, valid_text
 
 
 WORK_PATHS: Final[dict[str, str]] = {
     "profiles": "/hub/v1/work/profiles",
     "resolve_worker": "/hub/v1/work/resolve-worker",
+    "list_workers": "/hub/v1/work/list-workers",
     "submit": "/hub/v1/work/submit",
     "status": "/hub/v1/work/status",
     "ring": "/hub/v1/work/ring",
@@ -33,6 +37,7 @@ StatusRepresentation = Literal["legacy", "modern"]
 WORK_BODY_KEYS: Final[dict[str, frozenset[str]]] = {
     "profiles": frozenset(),
     "resolve_worker": frozenset(),
+    "list_workers": frozenset(),
     "submit": frozenset({"batch_id", "worker", "channel", "tasks"}),
     "status": frozenset({"batch_id"}),
     "ring": frozenset({"batch_id", "worker", "request_id", "channel"}),
@@ -41,6 +46,19 @@ WORK_BODY_KEYS: Final[dict[str, frozenset[str]]] = {
     "find_results": frozenset({"worker", "from_utc", "until_utc", "limit", "cursor"}),
     "set_result_review": frozenset({"task_id", "flagged", "expected_generation", "expected_epoch"}),
 }
+
+
+class RegisteredWorker(TypedDict):
+    """What a Dispatcher may learn about one registration. Contacts, credentials and work stay out."""
+
+    worker_id: str
+    display_name: str | None
+    suspended: bool
+
+
+class WorkerDirectoryReply(TypedDict):
+    workers: list[RegisteredWorker]
+
 
 _RECEIPT_KEYS = frozenset({"id", "state", "detail"})
 _MUTATION_OPERATIONS = frozenset({"submit", "ring", "instruction", "reassign"})
@@ -87,6 +105,25 @@ def decode_sole_worker_reply(document: dict[str, Any]) -> str:
     if not isinstance(worker, str) or not IDENTIFIER.fullmatch(worker) or document != sole_worker_reply(worker):
         raise ValueError("Invalid Worker selection response.")
     return worker
+
+
+def decode_worker_directory_reply(document: Any) -> WorkerDirectoryReply:
+    """Copy a complete directory. One unexpected field, value or repeated ID rejects all of it."""
+    rows = document.get("workers") if isinstance(document, dict) and set(document) == {"workers"} else None
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("Invalid Worker directory response.")
+    workers: list[RegisteredWorker] = []
+    for row in rows:
+        if (
+            not isinstance(row, dict) or set(row) != RegisteredWorker.__required_keys__
+            or not isinstance(row["worker_id"], str) or not IDENTIFIER.fullmatch(row["worker_id"])
+            or not valid_display_name(row["display_name"]) or type(row["suspended"]) is not bool
+            # The Hub sorts by ID, so this also finds a repeated one.
+            or workers and row["worker_id"] <= workers[-1]["worker_id"]
+        ):
+            raise ValueError("Invalid Worker directory response.")
+        workers.append({key: row[key] for key in ("worker_id", "display_name", "suspended")})
+    return {"workers": workers}
 
 
 def valid_receipt(value: Any) -> bool:
