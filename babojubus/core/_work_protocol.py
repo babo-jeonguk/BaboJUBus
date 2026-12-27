@@ -49,7 +49,7 @@ WORK_PATHS: Final[dict[str, str]] = {
     "set_result_review": "/hub/v1/work/set-result-review",
 }
 
-WORK_BODY_KEYS: Final[dict[str, frozenset[str]]] = {
+_WORK_BODY_KEYS: Final[dict[str, frozenset[str]]] = {
     "profiles": frozenset(),
     "resolve_worker": frozenset(),
     "list_workers": frozenset(),
@@ -110,11 +110,11 @@ def check_fields(operation: str, document: Any, *, enveloped: bool) -> None:
     Caller bodies never carry a destination. The actual request envelope has
     exactly one destination beside the operation's body fields.
     """
-    if operation not in WORK_BODY_KEYS:
+    if operation not in _WORK_BODY_KEYS:
         raise ValueError("Unknown work operation.")
     if not isinstance(document, dict):
         raise ValueError("Invalid work request document.")
-    expected = set(WORK_BODY_KEYS[operation])
+    expected = set(_WORK_BODY_KEYS[operation])
     if enveloped:
         expected.add("destination")
     if set(document) != expected:
