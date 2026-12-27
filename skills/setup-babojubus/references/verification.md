@@ -36,7 +36,13 @@ Check after setting, changing or clearing the default. To clear it, remove the k
 "$cli" --json-errors --config "$config" workers resolve
 ```
 
-`doctor` shows the ID as `standalone_default_worker` or `remote_default_worker`. `DEFAULT_WORKER_NOT_REGISTERED` means that the standalone default names no Worker in this config. In the list require `default_missing: false` and `suspended: false` for the default. `workers resolve` returns `standalone_default` or `remote_default` as the reason. `--worker` overrides the default for one submission and never changes it.
+`doctor` shows the ID as `standalone_default_worker` or `remote_default_worker`. `DEFAULT_WORKER_NOT_REGISTERED` means that the standalone default names no Worker in this config. `--worker` overrides the default for one submission and never changes it.
+
+| Default | `workers list --json` | `workers resolve` |
+| --- | --- | --- |
+| Set or changed | `default_missing: false`, and `suspended: false` for that Worker | The ID with `standalone_default` or `remote_default` |
+| Cleared, one Worker registered | `default_worker: null` | The ID with `sole_registered` |
+| Cleared, several registered | `default_worker: null` | `WORKER_REQUIRED`, which is correct here |
 
 The commands read the file as it is now. With approval, restart a running standalone Dispatcher and Worker to apply the change there. Then compare `bridge_list_workers` on that connection. A remote Dispatcher needs no restart.
 

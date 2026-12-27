@@ -523,7 +523,7 @@ work-dot [suspended, unavailable]
 - `default_missing: true` means that the default is not registered. Correct it or pass an explicit ID.
 - A Worker can be suspended or removed after you list it. The queue checks again at submission.
 
-A Hub reply that is not a valid list fails with `REMOTE_HUB_ERROR`. An interrupted lookup fails with `REMOTE_UNAVAILABLE`, and you can repeat it.
+A Hub reply with missing, unexpected or invalid list fields fails with `REMOTE_HUB_ERROR`. An interrupted lookup or a reply that cannot be read as a JSON object fails with `REMOTE_UNAVAILABLE`, and you can repeat it.
 
 #### Set a default
 
@@ -531,8 +531,8 @@ Each config keeps its own default, and no command changes it. `--worker` and the
 
 1. Edit the config. In standalone mode set the top-level `default_worker`. On a remote node set `remote.default_worker`. To clear it, remove the key or set it to `null`.
 2. Restart a running standalone Dispatcher.
-3. Run `doctor --json`, then `workers list`. The default must be registered and not suspended.
-4. Run `workers resolve` and compare the ID and `reason`.
+3. Run `doctor --json`, then `workers list`. A default you set must be registered and not suspended. After clearing it, the list shows `Configured default: (none)`.
+4. Run `workers resolve`. With a default, compare the ID and `reason`. Without one, expect `sole_registered` for a single registered Worker and `WORKER_REQUIRED` for several.
 
 ```json
 {

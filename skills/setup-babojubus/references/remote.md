@@ -35,7 +35,7 @@ A default Worker is optional. Without one, the Hub names the Worker when exactly
 3. Run `workers list` with the same config to see the registered IDs, labels and suspensions. If it returns `WORKER_DISCOVERY_UNSUPPORTED`, the Hub is an earlier release, so ask the operator for the IDs.
 4. Have the operator confirm the Worker ID for the verified origin, Hub and node and set `remote.default_worker` in that config. Repeat the check and match `remote_default_worker` to the approved ID. In `workers list --json` require `default_missing: false`.
 
-The default belongs to this config. It affects no other node, and the Hub does not know it. Change or clear it by editing the same key, then repeat the check. Labels and registrations belong to the Hub operator.
+The default belongs to this config. It affects no other node, and the Hub does not know it. To change it, edit the same key and repeat the check. To clear it, remove the key or set it to `null`, then require `remote_default_worker: null`. With several registered Workers, `workers resolve` then returns `WORKER_REQUIRED` as intended. Labels and registrations belong to the Hub operator.
 
 To roll back, restore explicit `--worker` arguments and remove the key before downgrading the CLI and skills.
 
