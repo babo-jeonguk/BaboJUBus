@@ -241,6 +241,14 @@ class ClaimLeases:
             ))
         return tasks
 
+    def reassign(self, task_id: str, worker: str, revision: int) -> None:
+        # Unlike expiry or suspension, this also drops claimed_at, which belongs to the former Worker.
+        self._db.execute(
+            """UPDATE tasks SET worker = ?, revision = ?, state = 'queued', claim_token = NULL,
+                   claimed_at = NULL, lease_until = NULL, progress = NULL WHERE id = ?""",
+            (worker, revision, task_id),
+        )
+
     def is_live(self, row: sqlite3.Row) -> bool:
         lease_until = row["lease_until"]
         return (
