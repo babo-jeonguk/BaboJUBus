@@ -6,10 +6,10 @@ import sys
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
-from typing import Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from ._encoding import DuplicateJsonKeyError, load_unique_json
 from ._node_protocol import (
@@ -18,7 +18,7 @@ from ._node_protocol import (
     CREDENTIAL_LIFETIME_MIN_DAYS,
 )
 from ._retention_policy import DEFAULT_COMPLETED_RETENTION, valid_completed_retention
-from ._wire_rules import IDENTIFIER
+from ._wire_rules import IDENTIFIER, valid_display_name
 from .errors import BridgeError, BridgeRejection, PublicBridgeError
 
 
@@ -176,6 +176,14 @@ def identifier(value: str) -> str:
     return value
 
 
+def _optional_identifier(value: str | None) -> str | None:
+    return None if value is None else identifier(value)
+
+
+# A preference may name a Worker that is not registered. Admission decides that, so the ID stays readable.
+DefaultWorker = Annotated[str | None, AfterValidator(_optional_identifier)]
+
+
 def address(value: str) -> str:
     if not re.fullmatch(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", value):
         raise ValueError("Expected one plain email address.")
@@ -188,6 +196,15 @@ class Worker(BaseModel):
     oauth_subject: str | None = Field(default=None, min_length=1)
     dot_email: str | None = None
     owner_email: str | None = None
+    # Shown beside the Worker ID. It never selects, authorizes or identifies a Worker.
+    display_name: str | None = None
+
+    @field_validator("display_name", mode="before")
+    @classmethod
+    def validate_display_name(cls, value: Any) -> Any:
+        if not valid_display_name(value):
+            raise ValueError("Worker display_name must be null or 1–80 plain display characters without @.")
+        return value
 
     @model_validator(mode="after")
     def validate_mail(self):
@@ -340,7 +357,7 @@ class RemoteSettings(BaseModel):
     origin: str
     ca_file: str | None = None
     credential_file: str
-    default_worker: str | None = None
+    default_worker: DefaultWorker = None
 
     @field_validator("origin")
     @classmethod
@@ -361,17 +378,13 @@ class RemoteSettings(BaseModel):
             raise ValueError("Remote credential_file must be a non-blank path without NUL characters.")
         return value
 
-    @field_validator("default_worker")
-    @classmethod
-    def validate_default_worker(cls, value: str | None) -> str | None:
-        return None if value is None else identifier(value)
-
 
 class Config(BaseModel):
     model_config = ConfigDict(extra="forbid")
     mode: Literal["standalone", "hub", "remote"] = "standalone"
     database: str = "state.sqlite3"
     workers: dict[str, Worker] = Field(default_factory=dict)
+    default_worker: DefaultWorker = None
     smtp: Smtp | None = None
     oauth: OAuth | None = None
     lease_seconds: int = Field(default=1800, ge=60, le=86400)
@@ -410,6 +423,8 @@ class Config(BaseModel):
                 raise ValueError("Hub mode requires hub settings.")
             if self.remote is not None:
                 raise ValueError("Hub mode cannot include remote settings.")
+            if "default_worker" in self.model_fields_set:
+                raise ValueError("Hub mode cannot include default_worker; each Dispatcher keeps its own.")
             if not self.workers:
                 raise ValueError("Register at least one worker.")
         else:
@@ -418,7 +433,7 @@ class Config(BaseModel):
             if self.hub is not None:
                 raise ValueError("Remote mode cannot include hub settings.")
             forbidden = sorted(set(self.model_fields_set) & {
-                "database", "workers", "smtp", "oauth", "lease_seconds", "completed_retention",
+                "database", "workers", "default_worker", "smtp", "oauth", "lease_seconds", "completed_retention",
                 "residual_reminder",
             })
             if forbidden:

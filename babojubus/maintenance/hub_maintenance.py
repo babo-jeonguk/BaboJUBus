@@ -455,7 +455,11 @@ def _load_standalone_config(source_config: str | os.PathLike[str]) -> tuple[Conf
 def _config_binding(config: Config) -> dict[str, Any]:
     return {
         "mode": config.mode,
-        "workers": {key: config.workers[key].model_dump(mode="json") for key in sorted(config.workers)},
+        # A label is no identity: a rename must not reject earlier backups.
+        "workers": {
+            key: config.workers[key].model_dump(mode="json", exclude={"display_name"})
+            for key in sorted(config.workers)
+        },
         "smtp": config.smtp.model_dump(mode="json") if config.smtp is not None else None,
         "oauth": config.oauth.model_dump(mode="json") if config.oauth is not None else None,
         "lease_seconds": config.lease_seconds,
