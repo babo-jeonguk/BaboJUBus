@@ -1310,6 +1310,11 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
                 ("sending", None), [("accepted", accepted), ("sending", None)],
                 ("accepted", accepted), [("accepted", accepted), ("uncertain", unsure)],
             ),
+            # A settled notice stays as it is, but its open attempt may still have been sent.
+            "settled-with-open-attempt": (
+                ("accepted", accepted), [("accepted", accepted), ("sending", None)],
+                ("accepted", accepted), [("accepted", accepted), ("uncertain", unsure)],
+            ),
             "retrying": (("sending", None), [("failed", failed)], ("failed", failed), [("failed", failed)]),
             "unacknowledged": (
                 ("sending", None), [("uncertain", "OSError"), ("failed", failed)],
