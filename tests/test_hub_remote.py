@@ -2882,19 +2882,47 @@ class RemoteWorkClientTests(unittest.TestCase):
 
         dispatcher = RemoteDispatcher(Config.load(self.config_path), self.config_path, self.destination)
         submission = {"batch_id": "b", "tasks": [make_task("client").model_dump(mode="json")], "channel": "none"}
+        valid = self.config_path.read_bytes()
+        load = Config.load_verified
+
+        async def codes_by_read(client, name, arguments, break_config):
+            """Break the config just before each successive read of one call, until a call outruns the break."""
+            codes = []
+            while True:
+                reads = 0
+
+                def load_after_edit(path):
+                    nonlocal reads
+                    reads += 1
+                    if reads == len(codes) + 1:
+                        break_config()
+                    return load(path)
+
+                self.config_path.write_bytes(valid)
+                self.server.requests.clear()
+                with patch.object(Config, "load_verified", side_effect=load_after_edit):
+                    reply = await client.call_tool(name, arguments)
+                if reads <= len(codes):
+                    return codes
+                text = reply.content[0].text
+                self.assertTrue(reply.is_error)
+                self.assertNotIn(str(self.root), text)
+                self.assertNotIn("POST", [request[0] for request in self.server.requests])
+                codes.append(text.removeprefix(f"Error executing tool {name}: ").partition(":")[0])
 
         async def exercise():
             async with Client(dispatcher_server(dispatcher), mode="legacy") as client:
-                self.server.requests.clear()
-                for break_config in (lambda: self.config_path.write_text("{"), self.config_path.unlink):
-                    break_config()
-                    for name, arguments in (("bridge_resolve_worker", {}), ("bridge_batch_send", submission)):
-                        with self.subTest(name=name, exists=self.config_path.exists()):
-                            failed = await client.call_tool(name, arguments)
-                            self.assertTrue(failed.is_error)
-                            self.assertIn("CONFIG_INVALID: ", failed.content[0].text)
-                            self.assertNotIn(str(self.root), failed.content[0].text)
-                self.assertEqual(self.server.requests, [])
+                for name, arguments in (
+                    ("bridge_resolve_worker", {}),
+                    ("bridge_batch_send", submission),
+                    ("bridge_batch_send", {**submission, "worker": "dot"}),
+                ):
+                    for break_config in (lambda: self.config_path.write_text("{"), self.config_path.unlink):
+                        with self.subTest(name=name, worker=arguments.get("worker"), how=break_config):
+                            *early, last = await codes_by_read(client, name, arguments, break_config)
+                            self.assertEqual(set(early), {"CONFIG_INVALID"})
+                            # The final check compares with the config the identity was confirmed for.
+                            self.assertEqual(last, "REMOTE_RENEWAL_CONFLICT")
 
         asyncio.run(exercise())
 
@@ -3378,7 +3406,7 @@ class RemoteWorkClientTests(unittest.TestCase):
         with self.assertRaises(BridgeError) as caught:
             asyncio.run(dispatcher.batch_send("b", "dot", [make_task("client")], channel="none"))
         self.assertEqual(caught.exception.code, "CONFIG_INVALID")
-        self.assertIn("duplicate keys", str(caught.exception))
+        self.assertIn("duplicate keys", str(caught.exception.__cause__))
         self.assertEqual(self.server.requests, [])
 
     def test_reloaded_config_reference_pins_destination_and_mode(self):

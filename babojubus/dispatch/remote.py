@@ -9,6 +9,8 @@ import re
 import secrets
 import ssl
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -1378,6 +1380,19 @@ def work_call(
         raise PublicBridgeError("REMOTE_UNREACHABLE", "Could not complete the request to the Hub.") from None
 
 
+@contextmanager
+def public_config_errors() -> Iterator[None]:
+    """Report a config that became unusable without the local path its original error names."""
+    try:
+        yield
+    except BridgeError as error:
+        if error.code != "CONFIG_INVALID":
+            raise
+        raise PublicBridgeError(
+            error.code, "The Dispatcher configuration is missing or invalid; no work was sent.",
+        ) from error
+
+
 class PinnedWorkCall:
     """Work calls bound to one configuration path and destination, rechecked on every call."""
 
@@ -1386,10 +1401,12 @@ class PinnedWorkCall:
         self._destination = destination
 
     def __call__(self, operation: str, body: dict[str, Any]) -> dict[str, Any]:
-        current = Config.load_verified(Path(self._config_path))
-        return work_call(
-            current, self._config_path, self._destination, operation, body, pinned=True,
-        )
+        # The config is read again until the identity is confirmed, always before the request is sent.
+        with public_config_errors():
+            current = Config.load_verified(Path(self._config_path))
+            return work_call(
+                current, self._config_path, self._destination, operation, body, pinned=True,
+            )
 
 
 def _same_path(first: str | os.PathLike[str], second: str | os.PathLike[str]) -> bool:

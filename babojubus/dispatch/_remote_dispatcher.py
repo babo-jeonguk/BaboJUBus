@@ -32,7 +32,7 @@ from ..core._task_outcome import Instruction, TERMINAL_STATES
 from ..core._wire_rules import valid_text
 from ..core.config import Config, identifier
 from ..core.errors import BridgeError, BridgeRejection, PublicBridgeError
-from .remote import PinnedWorkCall, unknown_work_outcome
+from .remote import PinnedWorkCall, public_config_errors, unknown_work_outcome
 from ..core.task_snapshot import Task
 
 
@@ -77,13 +77,8 @@ class RemoteDispatcher:
 
     def resolve_worker(self) -> WorkerSelection:
         # Honor a default edited since this Dispatcher started, but only for the same enrolled node.
-        try:
+        with public_config_errors():
             config = Config.load_verified(Path(self._config_path))
-        except BridgeError as error:
-            # The original message names a local path, which MCP callers must not see.
-            raise PublicBridgeError(
-                error.code, "The Dispatcher configuration is missing or invalid; no work was sent.",
-            ) from error
         bind_dispatch_target(config, self._config_path, self._destination)
         return resolve_worker(config, self._config_path, self._destination, work_call=self._work_call)
 
