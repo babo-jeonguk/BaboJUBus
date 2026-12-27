@@ -10,7 +10,9 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
+from babojubus.storage import _notice_settlement
 from babojubus.storage._storage import _Store
+from babojubus.core._delivery import Outcome
 from babojubus.core.config import Config
 from babojubus.dispatch.dispatcher import Dispatcher
 from babojubus.doctor import diagnose
@@ -160,6 +162,58 @@ class DoorbellTests(unittest.IsolatedAsyncioTestCase):
         receipt = {"id": notice, "state": "disabled", "detail": "Notification suppressed by channel=none."}
         self.assertEqual(await restored.deliver(notice), receipt)
         self.assertEqual(await self.doorbell.deliver(notice), receipt)
+
+    def test_only_an_open_notice_accepts_an_attempt_or_an_outcome(self):
+        def never(*_):
+            self.fail("Asked who may be notified about a notice that is not open.")
+
+        accepted = Outcome("accepted", "MCP event acknowledged (HTTP 202).")
+        late = Outcome("failed", "MCP event rejected (HTTP 503).")
+        notice = self.queue.enqueue("order", "dot", [TASK], "events")
+        reserved_at = self.now
+        with _Store(self.database).transaction() as db:
+            def begin(notification_id, permitted):
+                return _notice_settlement.begin_attempt_in(
+                    db, notification_id, "mcp-events", self.now, permitted=permitted,
+                )
+
+            def finish(notification_id, sequence, outcome):
+                _notice_settlement.finish_attempt_in(db, notification_id, sequence, outcome, self.now)
+
+            def finalize(notification_id):
+                return _notice_settlement.finalize_in(db, notification_id, "failed", late.detail, self.now, hub=False)
+
+            def claim(row, admit):
+                return _notice_settlement.claim_in(db, row, self.now, admit=admit)
+
+            def stored():
+                return db.execute("SELECT * FROM notifications WHERE id = ?", (notice,)).fetchone()
+
+            pending = stored()
+            for too_early in (lambda: begin(notice, never), lambda: finalize(notice)):
+                with self.assertRaisesRegex(RuntimeError, "^Expected a sending notification\\.$"):
+                    too_early()
+            self.now += 5
+            claimed, channel, admitted = claim(pending, lambda: "worker")
+            self.assertEqual((claimed.id, claimed.reserved_at, channel, admitted), (notice, reserved_at, "events", "worker"))
+            self.assertEqual(claim(stored(), never), {"id": notice, "state": "sending", "detail": None})
+            with self.assertRaisesRegex(RuntimeError, "^Expected a pending notification\\.$"):
+                claim(pending, lambda: "worker")
+
+            self.assertIsNone(begin(notice, lambda worker: worker != "dot"))
+            self.assertEqual(begin(notice, lambda worker: worker == "dot"), 1)
+            with self.assertRaisesRegex(RuntimeError, "^Expected a sending delivery attempt\\.$"):
+                finish(notice, 2, accepted)
+            for outcome in (accepted, late):
+                finish(notice, 1, outcome)
+            # Expiry can remove a notice before its sender reports back.
+            self.assertIsNone(begin("removed", never))
+            finish("removed", 1, accepted)
+            self.assertEqual(finalize("removed"), {
+                "id": "removed", "state": "disabled", "detail": "Notification suppressed because the work expired.",
+            })
+        status, = self.queue.status("order")["notifications"]
+        self.assertEqual([(a["state"], a["detail"]) for a in status["attempts"]], [("accepted", accepted.detail)])
 
     async def test_cancel_during_transport(self):
         await self.subscribe()

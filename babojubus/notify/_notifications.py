@@ -409,97 +409,35 @@ class Delivery:
                     return _notice_settlement.expired_receipt(notification_id)
             if not lane.matches(self._store, row):
                 return None
-            if row["state"] != "pending":
-                return _notice_settlement.receipt_from_row(row)
-            refusal = None
-            if is_suspended_in(db, row["worker"], hub=self._store.is_hub):
-                refusal = SUSPENDED_NOTICE_DETAIL
-            elif not lane.permits(self._store, db, now, row):
-                refusal = _RESIDUAL_REMINDER_CANCELED_DETAIL
-            if refusal is not None:
-                update = db.execute(
-                    """UPDATE notifications SET state = 'disabled', detail = ?, updated_at = ?
-                       WHERE id = ? AND state = 'pending'""",
-                    (refusal, now, notification_id),
-                )
-                if update.rowcount != 1:
-                    raise RuntimeError("Expected a pending notification.")
-                row = db.execute(
-                    "SELECT id, state, detail FROM notifications WHERE id = ?", (notification_id,),
-                ).fetchone()
-                return _notice_settlement.receipt_from_row(row)
-            try:
-                worker = worker_for(row["worker"])
-            except PublicBridgeError as error:
-                if not self._store.is_hub or error.code != "UNKNOWN_WORKER":
-                    raise
-                update = db.execute(
-                    """UPDATE notifications SET state = 'failed', detail = ?, updated_at = ?
-                       WHERE id = ? AND state = 'pending'""",
-                    (_MISSING_WORKER_DETAIL, now, notification_id),
-                )
-                if update.rowcount != 1:
-                    raise RuntimeError("Expected a pending notification.")
-                return {
-                    "id": notification_id, "state": "failed", "detail": _MISSING_WORKER_DETAIL,
-                }
-            notice = Notice(
-                id=row["id"], worker=row["worker"], batch=row["batch"], kind=row["kind"],
-                task=row["task"], reserved_at=row["updated_at"],
-            )
-            update = db.execute(
-                "UPDATE notifications SET state = 'sending', updated_at = ? WHERE id = ? AND state = 'pending'",
-                (now, notification_id),
-            )
-            if update.rowcount != 1:
-                raise RuntimeError("Expected a pending notification.")
-            return notice, row["channel"], worker
+
+            def admit() -> Worker | _notice_settlement.Refusal:
+                if is_suspended_in(db, row["worker"], hub=self._store.is_hub):
+                    return _notice_settlement.Refusal("disabled", SUSPENDED_NOTICE_DETAIL)
+                if not lane.permits(self._store, db, now, row):
+                    return _notice_settlement.Refusal("disabled", _RESIDUAL_REMINDER_CANCELED_DETAIL)
+                try:
+                    return worker_for(row["worker"])
+                except PublicBridgeError as error:
+                    if not self._store.is_hub or error.code != "UNKNOWN_WORKER":
+                        raise
+                    return _notice_settlement.Refusal("failed", _MISSING_WORKER_DETAIL)
+
+            return _notice_settlement.claim_in(db, row, now, admit=admit)
 
     def _begin_attempt(self, notification_id: str, transport: Transport) -> int | None:
-        """Record one attempt as the permission to send it, or None once the notice is closed."""
         with self._store.transaction() as db:
             now = int(self._clock())
             self._store.prune_completed_in(db, now, limit=20)
-            row = db.execute(
-                "SELECT state, worker FROM notifications WHERE id = ?", (notification_id,),
-            ).fetchone()
-            if row is not None and row["state"] == "pending":
-                raise RuntimeError("Expected a sending notification.")
-            if (
-                row is None or row["state"] != "sending"
-                or is_suspended_in(db, row["worker"], hub=self._store.is_hub)
-            ):
-                return None
-            sequence = db.execute(
-                "SELECT COALESCE(MAX(sequence), 0) + 1 FROM deliveries WHERE notification = ?", (notification_id,),
-            ).fetchone()[0]
-            db.execute(
-                """INSERT INTO deliveries(notification, sequence, transport, state, detail, updated_at)
-                   VALUES (?, ?, ?, 'sending', NULL, ?)""",
-                (notification_id, sequence, safe_transport(transport), now),
+            return _notice_settlement.begin_attempt_in(
+                db, notification_id, transport, now,
+                permitted=lambda worker: not is_suspended_in(db, worker, hub=self._store.is_hub),
             )
-            return sequence
 
     def _finish_attempt(self, notification_id: str, sequence: int, outcome: Outcome) -> None:
         with self._store.transaction() as db:
             now = int(self._clock())
             self._store.prune_completed_in(db, now, limit=20)
-            state = safe_state(outcome.state, delivery=True)
-            detail = safe_detail(state, outcome.detail)
-            update = db.execute(
-                """UPDATE deliveries SET state = ?, detail = ?, updated_at = ?
-                   WHERE notification = ? AND sequence = ? AND state = 'sending'""",
-                (state, detail, now, notification_id, sequence),
-            )
-            # Suspension may have settled this attempt, and expiry may have removed its notice. A late
-            # answer changes neither.
-            if update.rowcount != 1 and db.execute(
-                """SELECT 1 FROM notifications WHERE id = ? AND NOT EXISTS (
-                       SELECT 1 FROM deliveries WHERE notification = notifications.id AND sequence = ?
-                   )""",
-                (notification_id, sequence),
-            ).fetchone():
-                raise RuntimeError("Expected a sending delivery attempt.")
+            _notice_settlement.finish_attempt_in(db, notification_id, sequence, outcome, now)
 
     def _finalize(self, notification_id: str, state: str, detail: str) -> DeliveryReceipt:
         with self._store.transaction() as db:

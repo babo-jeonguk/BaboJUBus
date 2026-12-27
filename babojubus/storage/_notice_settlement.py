@@ -12,17 +12,33 @@ from __future__ import annotations
 
 import sqlite3
 import uuid
-from typing import Final
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Final, Literal, TypeVar
 
 from ..core._delivery import (
     DeliveryReceipt,
+    Notice,
+    Outcome,
+    Transport,
     safe_detail,
     safe_state,
+    safe_transport,
 )
 
 
+_AdmittedT = TypeVar("_AdmittedT")
+
 # A message in one of these states may have been sent. A pending notice has not started.
 UNRESOLVED_TRANSPORT_STATES: Final[tuple[str, str]] = ("sending", "uncertain")
+
+
+@dataclass(frozen=True)
+class Refusal:
+    """Why a pending notice is closed without sending, as it will be stored."""
+
+    state: Literal["disabled", "failed"]
+    detail: str
 
 
 def receipt_from_row(row: sqlite3.Row) -> DeliveryReceipt:
@@ -53,6 +69,86 @@ def reserve_in(
     return db.execute(
         "SELECT id FROM notifications WHERE event = ? AND worker = ?", (event, worker),
     ).fetchone()["id"]
+
+
+def claim_in(
+    db: sqlite3.Connection, row: sqlite3.Row, now: int, *, admit: Callable[[], _AdmittedT | Refusal],
+) -> tuple[Notice, str, _AdmittedT] | DeliveryReceipt:
+    """Open a pending notice for sending with what `admit` returned, or return its receipt.
+
+    `row` is the whole notice as this transaction last read it. Only a pending one is put to `admit`.
+    """
+    if row["state"] != "pending":
+        return receipt_from_row(row)
+    admitted = admit()
+    if isinstance(admitted, Refusal):
+        update = db.execute(
+            "UPDATE notifications SET state = ?, detail = ?, updated_at = ? WHERE id = ? AND state = 'pending'",
+            (admitted.state, admitted.detail, now, row["id"]),
+        )
+    else:
+        update = db.execute(
+            "UPDATE notifications SET state = 'sending', updated_at = ? WHERE id = ? AND state = 'pending'",
+            (now, row["id"]),
+        )
+    if update.rowcount != 1:
+        raise RuntimeError("Expected a pending notification.")
+    if isinstance(admitted, Refusal):
+        return receipt_from_row(db.execute(
+            "SELECT id, state, detail FROM notifications WHERE id = ?", (row["id"],),
+        ).fetchone())
+    notice = Notice(
+        id=row["id"], worker=row["worker"], batch=row["batch"], kind=row["kind"],
+        task=row["task"], reserved_at=row["updated_at"],
+    )
+    return notice, row["channel"], admitted
+
+
+def begin_attempt_in(
+    db: sqlite3.Connection, notification_id: str, transport: Transport, now: int, *,
+    permitted: Callable[[str], bool],
+) -> int | None:
+    """Record one attempt as the permission to send it, or None once the notice is closed.
+
+    `permitted` decides for the notice's Worker, and only while the notice is open.
+    """
+    row = db.execute(
+        "SELECT state, worker FROM notifications WHERE id = ?", (notification_id,),
+    ).fetchone()
+    if row is not None and row["state"] == "pending":
+        raise RuntimeError("Expected a sending notification.")
+    if row is None or row["state"] != "sending" or not permitted(row["worker"]):
+        return None
+    sequence = db.execute(
+        "SELECT COALESCE(MAX(sequence), 0) + 1 FROM deliveries WHERE notification = ?", (notification_id,),
+    ).fetchone()[0]
+    db.execute(
+        """INSERT INTO deliveries(notification, sequence, transport, state, detail, updated_at)
+           VALUES (?, ?, ?, 'sending', NULL, ?)""",
+        (notification_id, sequence, safe_transport(transport), now),
+    )
+    return sequence
+
+
+def finish_attempt_in(
+    db: sqlite3.Connection, notification_id: str, sequence: int, outcome: Outcome, now: int,
+) -> None:
+    state = safe_state(outcome.state, delivery=True)
+    detail = safe_detail(state, outcome.detail)
+    update = db.execute(
+        """UPDATE deliveries SET state = ?, detail = ?, updated_at = ?
+           WHERE notification = ? AND sequence = ? AND state = 'sending'""",
+        (state, detail, now, notification_id, sequence),
+    )
+    # Suspension may have settled this attempt, and expiry may have removed its notice. A late
+    # answer changes neither.
+    if update.rowcount != 1 and db.execute(
+        """SELECT 1 FROM notifications WHERE id = ? AND NOT EXISTS (
+               SELECT 1 FROM deliveries WHERE notification = notifications.id AND sequence = ?
+           )""",
+        (notification_id, sequence),
+    ).fetchone():
+        raise RuntimeError("Expected a sending delivery attempt.")
 
 
 def finalize_in(
