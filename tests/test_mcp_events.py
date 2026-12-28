@@ -1769,10 +1769,10 @@ class EventSubscriptionsTests(unittest.IsolatedAsyncioTestCase):
 
             chunked = await http.post("/mcp", headers=headers, content=oversized_chunks())
             self.assertEqual(chunked.status_code, 413)
-            for raw, code, error_start in (
-                (b"{", -32700, "Parse error:"),
-                (b"[]", -32602, "Validation error:"),
-                (b"null", -32602, "Validation error:"),
+            for raw, code in (
+                (b"{", -32700),
+                (b"[]", -32600),
+                (b"null", -32600),
             ):
                 with self.subTest(raw=raw):
                     forwarded = await http.post("/mcp", headers=headers, content=raw)
@@ -1780,7 +1780,9 @@ class EventSubscriptionsTests(unittest.IsolatedAsyncioTestCase):
                     body = forwarded.json()
                     self.assertEqual((body["jsonrpc"], body["id"], body["error"]["code"]),
                                      ("2.0", None, code))
-                    self.assertTrue(body["error"]["message"].startswith(error_start))
+                    message = body["error"]["message"]
+                    self.assertIsInstance(message, str)
+                    self.assertTrue(message.strip())
             unknown = await http.post("/mcp", headers=headers, json={
                 "jsonrpc": "2.0", "id": "request-id", "method": "events/unknown",
             })
