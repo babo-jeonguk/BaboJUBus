@@ -705,7 +705,7 @@ Use a filesystem with atomic no-replace directory publication and directory sync
 
 1. Stop all Hub writers, standalone writers, Workers that can claim work, and notification senders on both sides. Keep the Hub stopped. `--stopped` is an explicit operator confirmation, not a substitute for stopping services. Backup and migration also take SQLite writer locks and check the Hub instance lock.
 2. Run `hub backup --out NEW --stopped` with the Hub config. Add `--config-out NEW` to write the matching configuration separately as an owner-only file. The database bundle contains only the SQLite image and its redacted private manifest. Keep the Hub master key, credential-bearing configuration and TLS or service keys outside the bundle. The key is never copied into it.
-3. Inspect the reported active claims, uncertain or sending deliveries, pending notifications and retention-due tasks in the backup report. A pending notice is never-started. `sending` or `uncertain` means delivery may have occurred and must be reconciled outside these commands before enabling a sender again. The next Hub start [settles](#retries) every `sending` notice, so reconcile them before it.
+3. Inspect the reported active claims, uncertain or sending deliveries, pending notifications and retention-due tasks in the backup report. A pending notice is never-started. `sending` or `uncertain` means delivery may have occurred. Reconcile every entry of `uncertain_deliveries` outside these commands before the next Hub start, which [settles](#retries) what is `sending`. An entry can be an `accepted` notice, so check its `attempt_states` too.
 
 ```sh
 babojubus --config /absolute/private/hub.json hub backup --out /absolute/private/backups/snap-1 \
@@ -737,7 +737,7 @@ A restored Hub preserves its Hub ID, node IDs/owners/generations/invitations, ow
 - Reconcile work accepted, instructions/reassignments, deliveries, invites and other side effects that happened after the snapshot. Staging starts no service or sender. Until reconciliation is complete, keep writers and senders stopped.
 - Review `retention_due_tasks` and notification delivery states. `--apply-retention` applies normal completion expiry to the staged copy only. Otherwise the first normal Hub open under its retention clock applies expiry. A restored backup cannot contain later writes and cannot resolve those differences.
 
-Obtain explicit operator approval after [cutover verification](#verify-cutover-and-roll-back). Activate only by pointing a stopped, fenced Hub configuration at the staged database after verification. Keep only one sender active. Reconcile every `sending`/`uncertain` notice with its external transport before the first Hub start on the staged database, which [settles](#retries) the `sending` ones. Never blindly resend a notice with an unknown outcome.
+Obtain explicit operator approval after [cutover verification](#verify-cutover-and-roll-back). Activate only by pointing a stopped, fenced Hub configuration at the staged database after verification. Keep only one sender active. Reconcile every entry of `uncertain_deliveries`, including its `attempt_states`, with its external transport before the first Hub start on the staged database, which [settles](#retries) what is `sending`. The list is in the output of the staging command and under `inventory` in the stage's `maintenance.json`. Never blindly resend a notice with an unknown outcome.
 
 ### Migrate a stopped standalone queue
 

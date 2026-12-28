@@ -106,7 +106,7 @@ until the last step passes.
 
 4. **Replace every surviving node credential**
 
-   - Redeeming a rotation needs the staged Hub. Reconcile each sending or uncertain notice with the transport before its first start, which settles the sending ones without sending them again.
+   - Redeeming a rotation needs the staged Hub. Before its first start, reconcile every entry of `inventory.uncertain_deliveries` in the stage's `maintenance.json` with the transport, including its `attempt_states`. That start settles what is `sending` without sending it again.
    - For every remaining independently approved node, including one whose generation already equals the snapshot, privately authenticate its current operator and device.
    - Issue one fresh same-ID rotation.
    - Redeem it on the isolated TLS path at canonical `N`.
@@ -402,7 +402,7 @@ A standalone v3 queue already records submission times and set-aside marks, and 
 
 1. Repeat the selected check with final options, then remove `--check-only` to create `hub.sqlite3` and `maintenance.json` in the isolated stage. Compare source inventories and receipt mappings with staged work, revisions, results and expiry.
 2. Block outbound delivery and production access **before startup** on a disposable copy. Startup drains pending notices. Verify owner visibility and second-node isolation, Worker claims and routing with synthetic work and a recording transport. Check subscription scope, expiry and rotation.
-3. Reconcile each sending or uncertain notice in the staged database with the transport before its first Hub start, which settles the sending ones without sending them again. The disposable copy no longer shows them. Account for all post-snapshot changes. Keep both sides stopped until discrepancies are resolved. Present evidence for activation approval.
+3. Before the first Hub start on the staged database, reconcile every entry of `inventory.uncertain_deliveries` in its `maintenance.json` with the transport, including its `attempt_states`. That start settles what is `sending` without sending it again, so the disposable copy no longer shows which ones were `sending`. Account for all post-snapshot changes. Keep both sides stopped until discrepancies are resolved. Present evidence for activation approval.
 4. Point the stopped Hub config at the verified staged database. Keep old services fenced, start one sender and verify identity, routing and outstanding work. Retain the protected originals.
 
 For rollback, stop both sides. Before new production writes or external effects, restore the untouched original config and queue with one sender. Afterwards reconcile new work, credential changes, expiry and delivery history first.
