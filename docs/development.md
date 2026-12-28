@@ -36,7 +36,7 @@ When changing Worker selection, walk through a node with a Hub that lacks the lo
 
 ### Automated checks
 
-Run `.venv/bin/python -B -m unittest tests.test_public_docs` for links, decision tables and configuration examples. For changes to commands, skills or CI evidence, run the relevant modules from `tests.test_skill_bundle`, `tests.test_setup_skill_bundle`, `tests.test_setup_modes` and `tests.test_release_approval`. These exercise copied bundles and CLI examples with temporary state, including the installed guides without a checkout and the documented credential-health, maintain and restore-node options. Live OAuth, TLS and transport delivery need separate authorization.
+Run `.venv/bin/python -B scripts/run_unittests.py tests.test_public_docs -v` for links, decision tables and configuration examples. For changes to commands, skills or CI evidence, run the relevant modules from `tests.test_skill_bundle`, `tests.test_setup_skill_bundle`, `tests.test_setup_modes` and `tests.test_release_approval`. These exercise copied bundles and CLI examples with temporary state, including the installed guides without a checkout and the documented credential-health, maintain and restore-node options. Live OAuth, TLS and transport delivery need separate authorization.
 
 Installed skills are tested as copies in a temporary directory: the setup guides' documented commands and JSON examples must work from the copied bundle, documented commands and options must parse and behave as specified against temporary state, and every relative link between installed guides must resolve without the repository checkout. Do not replace these behavioral checks with assertions on prose.
 
@@ -136,10 +136,12 @@ Commit messages use `<type>: <subject>` (optional scope, for example `fix(queue)
 Run before opening a PR and after the last change. Expect all tests and public content checks to pass.
 
 ```bash
-.venv/bin/python -B -m unittest discover -s tests -v
+.venv/bin/python -B scripts/run_unittests.py discover -s tests -v
 bash scripts/test-public-content.sh
 bash scripts/check-public-content.sh --tracked
 ```
+
+For a focused run, replace `discover -s tests` with a module, class or method, such as `test_hub_remote`. The runner ends a run that reaches no test boundary for four minutes; use `python -m unittest` with the same arguments to run without that limit, for example in a debugger.
 
 On Windows use `.venv\Scripts\python.exe` for Python and Git Bash or WSL for the shell checks. The suite checks documentation links, examples and document boundaries. Report which checks ran.
 
@@ -187,7 +189,7 @@ After confirming the version, set `version` and `raw_sha256` to the verified val
 "$codex_bin" debug models --bundled > raw-models.json
 .venv/bin/python scripts/update_codex_models.py --codex-version "$version" \
   --raw raw-models.json --expected-raw-sha256 "$raw_sha256"
-.venv/bin/python -B -m unittest tests.test_model_catalog -v
+.venv/bin/python -B scripts/run_unittests.py tests.test_model_catalog -v
 ```
 
 Expect no change for reordering or provenance alone. Keep the raw export out of the commit and rerun the quality gates.

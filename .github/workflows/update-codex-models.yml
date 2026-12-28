@@ -111,7 +111,7 @@ jobs:
 
       - name: Validate regenerated catalog with tests
         if: steps.generate.outputs.changed == 'true'
-        run: python -B -m unittest discover -s tests -q
+        run: python -B scripts/run_unittests.py discover -s tests -q
 
       - name: Upload proposed catalog
         if: steps.generate.outputs.changed == 'true'

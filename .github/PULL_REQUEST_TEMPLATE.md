@@ -40,7 +40,7 @@ Closes #
 
 | Check | Command or CI run | Result |
 | --- | --- | --- |
-| Tests | POSIX: `.venv/bin/python -B -m unittest discover -s tests -v` · Windows: `.venv\Scripts\python.exe -B -m unittest discover -s tests -v` |  |
+| Tests | POSIX: `.venv/bin/python -B scripts/run_unittests.py discover -s tests -v` · Windows: `.venv\Scripts\python.exe -B scripts/run_unittests.py discover -s tests -v` |  |
 | Public content tests | `bash scripts/test-public-content.sh` |  |
 | Public content | `bash scripts/check-public-content.sh --tracked` |  |
 
