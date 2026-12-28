@@ -2696,7 +2696,7 @@ class RemoteWorkClientTests(unittest.TestCase):
         self.server.mode = "invalid_json"
         self.server.requests.clear()
         failure = _run_cli_error(self.config_path, "status", "b", "--wait", "5")
-        self.assertEqual(failure, {"error": {"code": "REMOTE_UNAVAILABLE", "retryable": False}})
+        self.assertEqual(failure, {"error": {"code": "REMOTE_UNAVAILABLE", "retryable": True}})
         self.assertEqual(
             [request[1] for request in self.server.requests if request[0] == "POST"], [remote.WORK_PATHS["status"]],
         )

@@ -135,8 +135,12 @@ def _render_workers(directory: WorkerDirectory) -> str:
     return "\n".join(lines)
 
 
+# Nothing changed under these codes, so the same command may simply run again.
+_RETRYABLE_CODES = frozenset({"HUB_LOCK_BUSY", "REMOTE_UNAVAILABLE"})
+
+
 def error_json(code: str, **details: str) -> str:
-    return json.dumps({"error": {"code": code, "retryable": False, **details}})
+    return json.dumps({"error": {"code": code, "retryable": code in _RETRYABLE_CODES, **details}})
 
 
 def _print_diagnostic(
