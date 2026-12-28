@@ -42,7 +42,7 @@ An operator issues a single-use invitation. The node verifies the Hub over HTTPS
 
 Managed credentials expire and renew through the node's original Hub. An offline managed node that has expired needs operator recovery. A compromised node is revoked instead of rotated.
 
-The Hub terminates TLS directly or trusts an explicitly configured, isolated ingress. The [hardened deployment profile](../skills/setup-babojubus-hub/references/deploy.md#hardened-deployment-profile) exposes only Worker and discovery routes publicly. Protect the upstream and the proxy as part of the Hub. See [connection and credential recovery](reference.md#hub).
+The Hub terminates TLS directly or trusts an explicitly configured, isolated ingress. The [hardened host](../skills/setup-babojubus-hub/references/hardened-host.md) exposes only Worker and discovery routes publicly. Protect the upstream and the proxy as part of the Hub. See [connection and credential recovery](reference.md#hub).
 
 ## Authority boundaries
 

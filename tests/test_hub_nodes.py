@@ -4342,7 +4342,7 @@ class DispatcherRenewalTests(unittest.TestCase):
         self.assertFalse(Path(str(hub_database) + "-wal").exists())
         self.assertFalse(Path(str(hub_database) + "-shm").exists())
 
-        assets = ROOT / "skills" / "setup-babojubus-hub" / "assets" / "phase1"
+        assets = ROOT / "skills" / "setup-babojubus-hub" / "assets" / "hardened-host"
         service_template = (assets / "expiry@.service").read_text(encoding="utf-8")
         timer_template = (assets / "expiry@.timer").read_text(encoding="utf-8")
         guard = (assets / "expiry-hub-guard.service").read_text(encoding="utf-8")

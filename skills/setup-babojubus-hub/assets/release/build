@@ -1,0 +1,103 @@
+#!/bin/bash
+# Complete an unsigned release in $stage, which already holds wheels/. Prints the manifest digest.
+# Environment: stage source_tree builder_python release_id sequence source_commit role target
+set -euo pipefail
+install -d -m 0700 "$stage/wheels" "$stage/kit"
+cat > "$stage/RELEASE.txt" <<EOF
+product: babojubus
+release_id: $release_id
+sequence: $sequence
+source_commit: $source_commit
+role: $role
+target: $target
+compatibility_epoch: lease-v1
+EOF
+"$builder_python" -I - "$stage" <<'PY'
+import hashlib
+import pathlib
+import re
+import sys
+
+stage = pathlib.Path(sys.argv[1])
+rows = []
+for wheel in sorted((stage / "wheels").glob("*.whl")):
+    dist, version = wheel.name.split("-")[:2]
+    name = re.sub(r"[._]+", "-", dist.lower())
+    digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+    rows.append((name, version, digest))
+rows.sort()
+(stage / "requirements.txt").write_bytes(
+    "".join(f"{name}=={version} --hash=sha256:{digest}\n" for name, version, digest in rows).encode("ascii")
+)
+PY
+case "$role" in
+  hub)
+    kit_files=(
+      skills/setup-babojubus-hub/references/signed-releases.md
+      skills/setup-babojubus-hub/references/hardened-host.md
+      skills/setup-babojubus-hub/references/encrypted-backups.md
+      skills/setup-babojubus-hub/assets/hardened-host/archive.py
+      skills/setup-babojubus-hub/assets/hardened-host/capture@.service
+      skills/setup-babojubus-hub/assets/hardened-host/export.sshd.conf
+      skills/setup-babojubus-hub/assets/hardened-host/expiry@.service
+      skills/setup-babojubus-hub/assets/hardened-host/expiry@.timer
+      skills/setup-babojubus-hub/SKILL.md
+      skills/setup-babojubus-hub/agents/openai.yaml
+      skills/setup-babojubus-hub/references/deploy.md
+      skills/setup-babojubus-hub/references/operations.md
+      skills/setup-babojubus-hub/references/recovery.md
+      skills/setup-babojubus-hub/references/dot-instructions.md
+      skills/setup-babojubus-hub/assets/hardened-host/window
+      skills/setup-babojubus-hub/assets/hardened-host/hub.service
+      skills/setup-babojubus-hub/assets/hardened-host/hub-window.service
+      skills/setup-babojubus-hub/assets/hardened-host/hub-window.timer
+      skills/setup-babojubus-hub/assets/hardened-host/capture@hub-preflight.conf
+      skills/setup-babojubus-hub/assets/hardened-host/public.nginx.conf
+      skills/setup-babojubus-hub/assets/hardened-host/tunnel.sshd.conf
+      skills/setup-babojubus-hub/assets/hardened-host/expiry-hub-guard.service
+    )
+    ;;
+  dispatcher)
+    kit_files=(
+      skills/setup-babojubus-hub/references/signed-releases.md
+      skills/setup-babojubus-hub/references/hardened-host.md
+      skills/setup-babojubus-hub/references/encrypted-backups.md
+      skills/setup-babojubus-hub/assets/hardened-host/archive.py
+      skills/setup-babojubus-hub/assets/hardened-host/capture@.service
+      skills/setup-babojubus-hub/assets/hardened-host/export.sshd.conf
+      skills/setup-babojubus-hub/assets/hardened-host/expiry@.service
+      skills/setup-babojubus-hub/assets/hardened-host/expiry@.timer
+      skills/setup-babojubus/SKILL.md
+      skills/setup-babojubus/agents/openai.yaml
+      skills/setup-babojubus/references/installation.md
+      skills/setup-babojubus/references/maintenance.md
+      skills/setup-babojubus/references/connection.md
+      skills/setup-babojubus/references/verification.md
+      skills/setup-babojubus/references/remote.md
+      skills/setup-babojubus/references/dot-instructions.md
+      skills/setup-babojubus-hub/assets/hardened-host/capture@dispatcher.conf
+      skills/setup-babojubus-hub/assets/hardened-host/dispatcher-capture.timer
+      skills/setup-babojubus-hub/assets/hardened-host/tunnel.service
+      skills/setup-babojubus-hub/assets/hardened-host/tunnel.ssh_config
+    )
+    ;;
+  *)
+    echo "invalid role" >&2
+    exit 1
+    ;;
+esac
+for rel in "${kit_files[@]}"; do
+  install -D -m 0644 "$source_tree/$rel" "$stage/kit/$rel"
+done
+(
+  cd "$stage"
+  {
+    printf '%s\0' RELEASE.txt requirements.txt
+    find wheels kit -type f -print0
+  } | LC_ALL=C sort -z | while IFS= read -r -d '' rel; do
+    digest="$(sha256sum "$rel")"
+    digest="${digest%% *}"
+    printf '%s  %s\n' "$digest" "$rel"
+  done > SHA256SUMS
+  sha256sum SHA256SUMS | cut -d' ' -f1
+)

@@ -24,7 +24,7 @@ Verify the stable absolute launcher path and actual installed revision after ins
 
 - **POSIX:** `cli="$(command -v babojubus)"` and `"$cli" --help`
 - **Windows PowerShell:** `$cli = (Get-Command babojubus -CommandType Application).Source` (or `where.exe babojubus`)
-- Confirm the installed revision matches the pinned commit/tag (for example via `uv tool list` / `pipx list --include-injected` or checking package `direct_url.json` metadata in the tool venv).
+- Confirm the installed revision matches the pinned commit/tag.
 
 ### Option B: Source checkout (development only)
 
@@ -59,5 +59,6 @@ Set `$config` to the absolute path. Platform defaults follow.
 - macOS — `$HOME/Library/Application Support/babojubus/config.json`
 - Windows — `%APPDATA%\babojubus\config.json`
 
-- Relative `database` paths resolve against `config.json`'s lexical parent directory; absolute `database` paths are used as-is.
-- Create a new private directory under `umask 077` and create the file exclusively. Use a canonical path without symlinked ancestors. Verify ownership and modes after default ACLs apply (directory `0700`, regular file `0600`), or Windows user-only ACLs. Preserve existing configs and merge requested changes.
+A relative `database` path starts at the config directory.
+
+Create the config in a new private directory under `umask 077` (directory `0700`, file `0600`). On Windows use user-only ACLs. Use a path without symlinks. Preserve existing configs and merge requested changes.

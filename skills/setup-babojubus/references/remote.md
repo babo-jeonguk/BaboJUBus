@@ -2,7 +2,7 @@
 
 Use POSIX with file locking and owner-only permissions (Linux filesystem on WSL). Confirm the operator's HTTPS origin, CA trust and Hub ID. The node owns batches. The Worker receives assignments. Preparation stays local and the running Hub can read submitted content.
 
-Follow [installation and paths](installation.md). On a managed host, use only the release and operations kit supplied by the Hub operator. Save the following JSON at a separate, stable `$config` path with a dedicated credential file. The Hub hosts the database, Worker, OAuth and notifications.
+Follow [installation and paths](installation.md). If the Hub operator supplies a release or operations kit, use that one. Save the following JSON at a separate, stable `$config` path with a dedicated credential file. The Hub hosts the database, Worker, OAuth and notifications.
 
 ```json
 {

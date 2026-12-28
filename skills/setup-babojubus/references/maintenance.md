@@ -6,7 +6,7 @@ Keep the Worker and HTTPS proxy running while Dot works. Use absolute paths and 
 
 ### Linux (`systemd --user`)
 
-Create `$HOME/.config/systemd/user/babojubus-worker.service` (no `WorkingDirectory` needed when both paths are absolute; quote paths containing spaces per systemd rules):
+Create `$HOME/.config/systemd/user/babojubus-worker.service`. Quote paths that contain spaces.
 
 ```ini
 [Unit]
@@ -26,7 +26,7 @@ WantedBy=default.target
 ```
 
 - For local bearer mode load tokens via a mode-`0600` `EnvironmentFile`.
-- Configure a companion user unit (for example `babojubus-tunnel.service` with `After=babojubus-worker.service`) for your HTTPS reverse proxy or tunnel. The unit above binds the default loopback backend; a same-host proxy can forward to `http://127.0.0.1:8731`. For a separate host, choose an appropriate `--host`/`--port` bind, terminate TLS at the proxy, and restrict access to the worker port; see [Connection](connection.md).
+- Add a companion user unit for the HTTPS proxy or tunnel, for example `babojubus-tunnel.service` with `After=babojubus-worker.service`. Set its routes and `Host` as in [Connection](connection.md#https-reverse-proxy-or-tunnel). If it runs on another host, add `--host` to the Worker command.
 - Enable and inspect logs:
 
 ```sh
@@ -57,7 +57,7 @@ If the database format is unsupported, finish its work on the original release, 
 
 ## 3. Back up
 
-Stop **all** writers (`babojubus worker`, `dot-bridge-dispatcher`, active CLI `dispatch`/`status` runs). Copy `config.json`, the SQLite database file, and any existing `-wal` and `-shm` sidecar files together into a private directory (`0700`) outside the checkout and verify the backup.
+Stop **all** writers: the Worker, every Dispatcher and running CLI commands. Copy `config.json`, the SQLite database file, and any existing `-wal` and `-shm` sidecar files together into a private directory (`0700`) outside the checkout and verify the backup.
 
 ## 4. Clean removal (protect state first)
 

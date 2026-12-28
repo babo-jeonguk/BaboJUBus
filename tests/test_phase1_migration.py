@@ -67,7 +67,7 @@ from tests.test_phase1_ingress import (
 from tests.test_skill_bundle import _copy_skill, _init_tiny_repo, _isolated_git_env
 
 
-ASSETS = ROOT / "skills" / "setup-babojubus-hub" / "assets" / "phase1"
+ASSETS = ROOT / "skills" / "setup-babojubus-hub" / "assets" / "hardened-host"
 
 
 def _port(used: set[int]) -> int:
@@ -1266,13 +1266,13 @@ class CopiedKitTests(unittest.TestCase):
             root = Path(tmp).resolve()
             os.chmod(root, 0o700)
             bundle = _copy_skill(root, "setup-babojubus-hub")
-            assets = bundle / "assets" / "phase1"
+            assets = bundle / "assets" / "hardened-host"
             self.assertTrue(assets.is_dir())
 
             named_assets: set[str] = set()
             for guide in (bundle / "SKILL.md", *sorted((bundle / "references").glob("*.md"))):
                 text = guide.read_text(encoding="utf-8")
-                named_assets.update(re.findall(r"assets/phase1/([A-Za-z0-9@._-]+)", text))
+                named_assets.update(re.findall(r"assets/hardened-host/([A-Za-z0-9@._-]+)", text))
             self.assertTrue(named_assets)
             for name in sorted(named_assets):
                 with self.subTest(asset=name):
@@ -1526,7 +1526,7 @@ class DispatcherCaptureRenewalTests(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         os.chmod(self.root, 0o700)
         bundle = _copy_skill(self.root, "setup-babojubus-hub")
-        assets = bundle / "assets" / "phase1"
+        assets = bundle / "assets" / "hardened-host"
         spec = importlib.util.spec_from_file_location(
             "copied_phase1_archive_renewal", assets / "archive.py",
         )

@@ -1255,7 +1255,7 @@ def _threaded_worker_transport(url: str, ca_file: Path, token: str):
     return transport()
 
 
-ASSETS = ROOT / "skills" / "setup-babojubus-hub" / "assets" / "phase1"
+ASSETS = ROOT / "skills" / "setup-babojubus-hub" / "assets" / "hardened-host"
 SSHD_FRAGMENT = ASSETS / "tunnel.sshd.conf"
 CLIENT_FRAGMENT = ASSETS / "tunnel.ssh_config"
 SERVICE_FRAGMENT = ASSETS / "tunnel.service"
@@ -2524,7 +2524,7 @@ class ReleaseFixtureHelperTests(unittest.TestCase):
         self.assertNotIn(b"OnCalendar=daily", timer)
         with tempfile.TemporaryDirectory(dir="/tmp") as temporary:
             root = Path(temporary)
-            suffix = "bundle/kit/skills/setup-babojubus-hub/assets/phase1/window"
+            suffix = "bundle/kit/skills/setup-babojubus-hub/assets/hardened-host/window"
             window = root / suffix
             window.parent.mkdir(parents=True)
             window.write_bytes(b"#!/bin/sh\n")
@@ -4930,7 +4930,7 @@ if len(claims) != 1:
             "OnCalendar=daily\n",
             "OnActiveSec=1h\nAccuracySec=1s\n",
         ).encode("ascii")
-        base = "skills/setup-babojubus-hub/assets/phase1/"
+        base = "skills/setup-babojubus-hub/assets/hardened-host/"
         definitions = (
             ("bb-capture@.service", "capture@.service", None),
             ("bb-expiry-hub-guard.service", "expiry-hub-guard.service", None),
@@ -5029,7 +5029,7 @@ if len(claims) != 1:
     @classmethod
     def _make_release_tree_readable(cls, directory: Path) -> None:
         executable_window = (
-            "bundle/kit/skills/setup-babojubus-hub/assets/phase1/window"
+            "bundle/kit/skills/setup-babojubus-hub/assets/hardened-host/window"
         )
         for current, _dirs, files in os.walk(directory, followlinks=False):
             folder = Path(current)
@@ -5340,7 +5340,7 @@ if len(claims) != 1:
             launcher.unlink()
         os.symlink("/opt/bb/current/venv/bin/babojubus", launcher)
         helper_targets = Path(
-            "/opt/bb/current/bundle/kit/skills/setup-babojubus-hub/assets/phase1"
+            "/opt/bb/current/bundle/kit/skills/setup-babojubus-hub/assets/hardened-host"
         )
         for name in ("archive.py", "window"):
             link = Path("/usr/local/libexec/bb") / name
@@ -5732,7 +5732,7 @@ if len(claims) != 1:
                 self.assertTrue(link.is_symlink())
                 target = Path(
                     f"/opt/bb/releases/{release_id}/bundle/kit/skills/"
-                    f"setup-babojubus-hub/assets/phase1/{name}"
+                    f"setup-babojubus-hub/assets/hardened-host/{name}"
                 )
                 self.assertEqual(link.resolve(), target)
                 self.assertTrue(target.is_file())

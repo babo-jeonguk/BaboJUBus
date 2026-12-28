@@ -26,7 +26,7 @@ import unittest
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-ASSETS = REPO_ROOT / "skills" / "setup-babojubus-hub" / "assets" / "phase1"
+ASSETS = REPO_ROOT / "skills" / "setup-babojubus-hub" / "assets" / "hardened-host"
 ARCHIVE_PATH = ASSETS / "archive.py"
 WINDOW_PATH = ASSETS / "window"
 EXPORT_SSHD_CONF = ASSETS / "export.sshd.conf"

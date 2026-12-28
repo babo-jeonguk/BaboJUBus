@@ -80,10 +80,10 @@ With approval and no active work, restart installed worker and proxy services. C
 
 | Symptom | Root cause & action |
 | --- | --- |
-| HTTP `401 Unauthorized` on `/mcp` | OAuth token verification failed. Verify `RS256` signature, `iss == oauth.issuer`, `aud == oauth.resource_url`, `scope` includes `oauth.scope`, unexpired `exp`, token size `<= 16 KiB`, and `sub == workers.<id>.oauth_subject`. |
-| HTTP `421` / invalid `Host` header | The forwarded `Host` and port are not an allowed authority. Configure the HTTPS reverse proxy or tunnel to forward one from [the Connection guide](connection.md). |
+| HTTP `401 Unauthorized` on `/mcp` | The OAuth token was rejected. Match its issuer, audience, scope and subject to `oauth.issuer`, `oauth.resource_url`, `oauth.scope` and the Worker's `oauth_subject`. It must be unexpired and signed with RS256. |
+| HTTP `421` / invalid `Host` header | The proxy or tunnel forwards the wrong `Host`. [Forward the one in `oauth.resource_url`](connection.md#https-reverse-proxy-or-tunnel). |
 | `notification.state == "disabled"` | Expected with `channel="none"`. Otherwise read the detail, then complete the SMTP settings (`smtp` + `dot_email` + `owner_email`), confirm Dot subscribed to `bridge.work_available` or ask the operator about a suspension. |
-| `notification.state == "sending"` | Delivery was claimed and may still be in flight or was interrupted (duplicate-delivery risk). Inspect status and webhook/mail server logs before ringing with a new `request_id`. |
+| `notification.state == "sending"` | Delivery may still be running or was interrupted. Check status and the mail or webhook logs before another reminder, because the notice may arrive twice. |
 | `No SMTP credential is configured` | The env var named in `smtp.password_env_by_sender` is unset or empty in the process running `dispatch` or `dispatcher` (or missing from the MCP client's `env` block). |
 | `Could not load config at ...` | Config path missing, invalid JSON/schema, or wrong precedence (`--config` > `BABOJUBUS_CONFIG` > platform default). |
 | Tasks stay `queued` while Dot is reachable | Check whether the worker already holds 6 active unexpired leases across all batches, or whether the worker or HTTPS proxy/tunnel service stopped. |

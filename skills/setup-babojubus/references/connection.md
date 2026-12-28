@@ -4,11 +4,11 @@ Use the [private path and permission rules](installation.md). For an existing de
 
 ## 1. OAuth 2.1 configuration (ChatGPT Dot)
 
-ChatGPT custom MCP servers use OAuth 2.1 (authorization code + PKCE, `RS256` access tokens over HTTPS). Verify these requirements before writing config:
-- `oauth.issuer`, `oauth.jwks_url`, and `oauth.resource_url` must all use HTTPS without credentials, queries, or fragments.
-- `oauth.resource_url` must have exact path `/mcp`.
-- `oauth.scope` defaults to `"bridge:worker"`.
-- Each `workers.<worker_id>.oauth_subject` must be unique and match that ChatGPT account's stable `sub` claim. Keep each Worker ID bound to its original principal.
+Set these values from the OAuth provider and the ChatGPT account:
+
+- `oauth.issuer` and `oauth.jwks_url` — the provider's HTTPS URLs.
+- `oauth.resource_url` — the public HTTPS URL of this Worker, ending in `/mcp`.
+- `oauth_subject` — the account's stable `sub` claim, different for each Worker. Keep each Worker ID bound to its original account.
 
 For a new installation choose a fresh database path. Replace example values with verified settings.
 
@@ -37,12 +37,12 @@ When no worker service is already running for `$config`, start the OAuth worker.
 ```
 
 ### HTTPS reverse proxy or tunnel
-- Forward both `/mcp` and `/.well-known/oauth-protected-resource/mcp` on your public HTTPS reverse proxy or tunnel. The `http://127.0.0.1:8731` backend is the same-host/default-bind example; for a separate host, terminate TLS at the proxy and restrict access to the worker port.
-- Ensure the proxy forwards an allowed `Host` authority. Allowed HTTP `Host` authorities are `127.0.0.1:<port>`, `localhost:<port>`, a concrete bind's canonical authority (`host:<port>` for IPv4/DNS, `[address]:<port>` for IPv6), and, in OAuth mode, the `oauth.resource_url` authority including any explicit port. Wildcard binds add no authority. A remote proxy should forward the configured resource authority.
+- Forward `/mcp` and `/.well-known/oauth-protected-resource/mcp` to the worker, by default `http://127.0.0.1:8731`. If the proxy runs on another host, restrict access to the worker port.
+- Forward the `Host` of `oauth.resource_url`, including any explicit port.
 - Install the custom MCP plugin in ChatGPT with OAuth selected.
 - Preserve the owner’s existing Dot instructions when merging the template.
 
-### Optional connected GitHub access (separate from worker OAuth)
+### GitHub access
 
 Worker OAuth authenticates the bridge. GitHub permissions are independent. Leave them unchanged. The [Dot template](dot-instructions.md) covers when Dot may use them.
 
@@ -66,7 +66,7 @@ Supply a unique random bearer token (`>= 32` characters) via the named environme
 
 ## 3. Notification channels
 
-Confirm Dot Mail availability directly in the user's ChatGPT account rather than assuming from plan tier. With either channel, Dot still reads task content through the OAuth-authenticated `/mcp` endpoint; notifications carry only routing metadata.
+Confirm in the user's ChatGPT account that Dot Mail is available. Notices carry only routing metadata, so Dot needs the `/mcp` connection with either channel.
 
 ### Dot Mail via SMTP (recommended when available)
 
@@ -105,13 +105,14 @@ Add `smtp`, `dot_email`, and `owner_email` to the existing `config.json` while k
 
 ### MCP Events (`bridge.work_available`)
 
-For Workers using Events,
+For a Worker that uses Events:
+
 1. Refresh the `dot-bridge` custom MCP plugin in ChatGPT so event capabilities are loaded.
 2. Separately ask Dot to subscribe to `bridge.work_available` and confirm the subscription succeeded.
 
-### Channel selection semantics
+### Channel selection
 
-- `auto` uses Dot Mail via SMTP when global `smtp` plus both `dot_email` and `owner_email` are configured for the worker, and active MCP Events subscriptions otherwise—with **no failover** after an attempt.
+`auto` uses Dot Mail when `smtp`, `dot_email` and `owner_email` are configured, and otherwise MCP Events. It keeps that channel after a failed attempt.
 
 ## 4. Optional local-agent integrations (independent)
 

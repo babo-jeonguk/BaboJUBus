@@ -197,7 +197,7 @@ babojubus --config /absolute/private/remote.json remote connect < /absolute/priv
 
 If enrollment loses its response or the credential cannot be saved, inspect `hub nodes` and rotate or revoke. Never replay the invitation.
 
-For offline operations follow [hub backup](#prepare-and-back-up), [hub restore](#test-restore-and-reconciliation), [hub migrate-standalone](#migrate-a-stopped-standalone-queue) or [encrypted environment backups](../skills/setup-babojubus-hub/references/recovery.md#encrypted-environment-backups).
+For offline operations follow [hub backup](#prepare-and-back-up), [hub restore](#test-restore-and-reconciliation), [hub migrate-standalone](#migrate-a-stopped-standalone-queue) or [encrypted backups](../skills/setup-babojubus-hub/references/encrypted-backups.md).
 
 ### Suspend a Worker
 
@@ -665,7 +665,7 @@ Use database paths without `..` components or symbolic links for both Hub and st
 
 If you see `MAINTENANCE_PARTIAL_OUTPUT`, the configuration copy was written but the database bundle could not be confirmed. Leave the original Hub stopped and retry with a fresh `--out` directory. Use a new `--config-out` path or omit it if the saved configuration still matches. Verify the new bundle with `hub restore --check-only` before relying on it.
 
-Check the reported Hub ID and origin against independent records. Keep the key separate and retain both the backup and the key. Historical snapshots can contain content that has expired on the live Hub. Backups exclude the material listed under [backup exclusions](../skills/setup-babojubus-hub/references/recovery.md#backup-exclusions).
+Check the reported Hub ID and origin against independent records. Keep the key separate and retain both the backup and the key. Backups do not contain the Hub key, TLS keys or service secrets. Historical snapshots can contain content that has expired on the live Hub.
 
 Standalone databases, their sidecars, configuration and backups are plaintext and contain task content and claim tokens. Protect them with owner-only permissions and encrypted storage. Hub encryption does not protect them after a migration.
 
