@@ -76,7 +76,8 @@ class WorkerDirectoryReply(TypedDict):
 
 
 _RECEIPT_KEYS = frozenset({"id", "state", "detail"})
-# These lookups can always be repeated, so a lost answer never leaves an uncertain write.
+# None of these requests a write that must be reconciled before it is repeated.
+# Status may still requeue expired claims.
 _LOOKUP_OPERATIONS = frozenset({"profiles", "resolve_worker", "list_workers", "status", "find_results"})
 # A malformed answer to these is reported as a Hub error. To any other operation it counts as a missing answer.
 _MALFORMED_REPLIES = {

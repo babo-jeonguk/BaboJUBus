@@ -2677,8 +2677,14 @@ class RemoteWorkClientTests(unittest.TestCase):
                 self.assertEqual(
                     str(caught.exception), "Could not read the batch status from the Hub. Retry the same lookup.",
                 )
-        failure = _run_cli_error(self.config_path, "status", "b", "--wait", "1")
+        # A lost answer ends the wait at once instead of being polled again.
+        self.server.mode = "invalid_json"
+        self.server.requests.clear()
+        failure = _run_cli_error(self.config_path, "status", "b", "--wait", "5")
         self.assertEqual(failure, {"error": {"code": "REMOTE_UNAVAILABLE", "retryable": False}})
+        self.assertEqual(
+            [request[1] for request in self.server.requests if request[0] == "POST"], [remote.WORK_PATHS["status"]],
+        )
         self.server.mode = "invalid_schema"
         with self.assertRaises(PublicBridgeError) as caught:
             dispatcher.batch_status("b")
