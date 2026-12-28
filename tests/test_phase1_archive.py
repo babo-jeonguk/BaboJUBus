@@ -1,6 +1,6 @@
 """Unprivileged checks for backup publication and the read-only mirror pull."""
 
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
 import base64
 import fcntl
 import hashlib
@@ -997,11 +997,14 @@ class EnvironmentBackupTests(unittest.TestCase):
         _write_private(path, json.dumps(payload))
         return path
 
-    def run_capture(self, instance: str, policy: Path, export: Path, stage: Path, runtime: Path) -> tuple[int, str]:
+    def run_capture(
+        self, instance: str, policy: Path, export: Path, stage: Path, runtime: Path, *,
+        cli: Path | None = None, age: str | None = AGE,
+    ) -> tuple[int, str]:
         output = io.StringIO()
         with redirect_stdout(output):
             code = archive.run_capture(
-                instance, policy_path=policy, cli=str(self.cli), age_bin=AGE,
+                instance, policy_path=policy, cli=str(cli or self.cli), age_bin=age,
                 export_root=export, stage_root=stage, runtime_dir=runtime,
                 window_enabled=self.root / "window-enabled",
             )
@@ -1016,6 +1019,191 @@ class EnvironmentBackupTests(unittest.TestCase):
                 age_bin=AGE,
             )
         return code, output.getvalue()
+
+    def make_hub_window(self, hub: dict, recipients: tuple[str, str]) -> tuple[Path, Path, Path, Path]:
+        """Return the policy, export, stage and runtime paths of an enabled Hub window."""
+        policy = self.write_policy("window", {
+            "role": "hub",
+            "hub_recipient": recipients[0], "dispatcher_recipient": recipients[1],
+            "config_file": str(hub["config"]),
+            "expected_hub_id": hub["hub_id"], "expected_origin": hub["origin"],
+        })
+        _write_private(self.root / "window-enabled", b"v1\n")
+        export, stage, runtime = (self.root / name / "hub" for name in ("export", "stage", "run"))
+        for path, mode in ((export, 0o755), (stage, 0o700), (runtime, 0o700)):
+            path.parent.mkdir(mode=0o700)
+            path.mkdir(mode=mode)
+        # As installed: the preflight measures the free space here before the first capture.
+        (export / "published" / "objects").mkdir(parents=True)
+        for path in (export / "published", export / "published" / "objects"):
+            path.chmod(0o2750)
+        return policy, export, stage, runtime
+
+    def make_age_stand_in(self) -> str:
+        """Pass the archive through unencrypted, so the backup gates also run without age."""
+        path = self.root / "age-stand-in"
+        path.write_text("#!/bin/sh\nexec cat\n", encoding="utf-8")
+        path.chmod(0o700)
+        return str(path)
+
+    def enqueue(self, hub: dict, batch: str) -> str:
+        from babojubus.core.task_snapshot import Task
+        from babojubus.queue.queue import HubQueue
+
+        task = Task(
+            task_version=2, project="Window", instruction="Review the file.", model="gpt-6.3-astra",
+            effort="high", allowed_paths=["main.py"], artifacts={"main.py": "value = 1\n"},
+        )
+        queue = HubQueue(hub["store"], hub["enrollments"][0].node_id, clock=lambda: 10_000)
+        return queue.enqueue(batch, "dot", [task], "events")
+
+    def add_settled_unknowns(self, hub: dict) -> dict[str, tuple[str, list[str]]]:
+        """Store closed notices with an unknown outcome at either level."""
+        notices = {
+            self.enqueue(hub, "lost-reply"): ("uncertain", ["disabled"]),
+            self.enqueue(hub, "partly-acknowledged"): ("accepted", ["accepted", "uncertain"]),
+        }
+        with closing(sqlite3.connect(hub["database"])) as db, db:
+            for notice_id, (state, attempts) in notices.items():
+                db.execute("UPDATE notifications SET state = ? WHERE id = ?", (state, notice_id))
+                db.executemany(
+                    "INSERT INTO deliveries VALUES (?, ?, 'mcp-events', ?, NULL, 10000)",
+                    [(notice_id, number, attempt) for number, attempt in enumerate(attempts, 1)],
+                )
+        return notices
+
+    def stored_notices(self, database: Path) -> dict[str, tuple[str, list[str]]]:
+        with closing(sqlite3.connect(database)) as db:
+            return {
+                notice_id: (state, [attempt for attempt, in db.execute(
+                    "SELECT state FROM deliveries WHERE notification = ? ORDER BY sequence", (notice_id,),
+                )])
+                for notice_id, state in db.execute("SELECT id, state FROM notifications")
+            }
+
+    def test_settled_unknown_deliveries_are_backed_up_as_stored(self):
+        self.require_age()
+        hub = self.make_hub_fixture(shared=False, task=False)
+        notices = self.add_settled_unknowns(hub)
+        window_paths = self.make_hub_window(hub, (self.hub_recipient, self.dispatcher_recipient))
+        published = window_paths[1] / "published"
+        # The rows stay as they are, so the next window meets them again.
+        for sequence in (1, 2):
+            for instance, step in (("hub-preflight", "preflight"), ("hub", "capture")):
+                self.assertEqual(
+                    self.run_capture(instance, *window_paths),
+                    (archive.EXIT_OK, f"role=hub step={step} result=ok\n"),
+                )
+            descriptor = archive.parse_descriptor((published / "current").read_bytes(), role="hub")
+            self.assertEqual(descriptor.sequence, sequence)
+        self.assertEqual(self.stored_notices(hub["database"]), notices)
+
+        recovered = self.root / "recovered"
+        code, output = self.run_unpack(
+            "hub", published / "objects" / f"{descriptor.digest}.age", self.hub_identity, recovered,
+        )
+        self.assertEqual(code, archive.EXIT_OK, output)
+        isolated = self.root / "isolated"
+        _write_private(isolated / "hub.key", hub["key"].read_bytes())
+        _write_private(isolated / "config.json", json.dumps(hub["document"]))
+        restored = _run_cli(
+            self.cli, "--config", str(isolated / "config.json"), "hub", "restore",
+            "--from", str(recovered / "snapshot"), "--stage", str(isolated / "stage"),
+            "--expected-hub-id", hub["hub_id"], "--expected-origin", hub["origin"],
+        )
+        self.assertEqual(restored.returncode, 0, restored.stderr + restored.stdout)
+        self.assertEqual(
+            {
+                entry["notification_id"]: (entry["state"], entry["attempt_states"])
+                for entry in json.loads(restored.stdout)["uncertain_deliveries"]
+            },
+            notices,
+        )
+        self.assertEqual(self.stored_notices(isolated / "stage" / "hub.sqlite3"), notices)
+
+    def test_open_work_defers_the_preflight_and_a_late_capture(self):
+        from babojubus.queue.queue import Queue
+
+        hub = self.make_hub_fixture(shared=False)
+        partly_acknowledged = list(self.add_settled_unknowns(hub))[1]
+        window_paths = self.make_hub_window(hub, ("age1" + "q" * 58, "age1" + "p" * 58))
+        published, age = window_paths[1] / "published", self.make_age_stand_in()
+
+        def run(instance):
+            return self.run_capture(instance, *window_paths, age=age)
+
+        def update(statement, *parameters):
+            with closing(sqlite3.connect(hub["database"])) as db, db:
+                self.assertEqual(db.execute(statement, parameters).rowcount, 1)
+
+        preflight_ok = (archive.EXIT_OK, "role=hub step=preflight result=ok\n")
+        capture_ok = (archive.EXIT_OK, "role=hub step=capture result=ok\n")
+        self.assertEqual(run("hub"), capture_ok)
+        quiet = hub["database"].read_bytes()
+        for case, change in {
+            "pending notice": lambda: self.enqueue(hub, "not-started"),
+            "sending notice without attempts": lambda: update(
+                "UPDATE notifications SET state = 'sending' WHERE state = 'disabled'",
+            ),
+            "sending attempt of a closed notice": lambda: update(
+                "UPDATE deliveries SET state = 'sending' WHERE notification = ? AND state = 'accepted'",
+                partly_acknowledged,
+            ),
+            "live claim": lambda: Queue(hub["store"], 1800).claim("dot", 1),
+        }.items():
+            with self.subTest(case=case):
+                # Passing first shows that only this change is refused.
+                self.assertEqual(run("hub-preflight"), preflight_ok)
+                head = (published / "current").read_bytes()
+                change()
+                self.assertEqual(
+                    run("hub"), (archive.EXIT_DEFERRED, "role=hub step=capture result=deferred\n"),
+                )
+                self.assertEqual((published / "current").read_bytes(), head)
+                self.assertEqual(
+                    run("hub-preflight"),
+                    (archive.EXIT_DEFERRED, "role=hub step=preflight result=deferred\n"),
+                )
+            hub["database"].write_bytes(quiet)
+        self.assertEqual(run("hub"), capture_ok)
+
+    def test_capture_defers_on_a_report_it_cannot_read_as_settled(self):
+        hub = self.make_hub_fixture(shared=False)
+        window_paths = self.make_hub_window(hub, ("age1" + "q" * 58, "age1" + "p" * 58))
+        current, age = window_paths[1] / "published" / "current", self.make_age_stand_in()
+        reported = self.root / "reported.json"
+        # The real CLI makes the backup. Only the delivery list of its report is replaced.
+        cli = self.root / "reporting-cli"
+        cli.write_text(
+            f"#!{sys.executable}\n"
+            "import json, pathlib, subprocess, sys\n"
+            f"done = subprocess.run([{str(self.cli)!r}, *sys.argv[1:]], stdout=subprocess.PIPE)\n"
+            "report = json.loads(done.stdout)\n"
+            "if 'backup' in sys.argv:\n"
+            f"    report['uncertain_deliveries'] = json.loads(pathlib.Path({str(reported)!r}).read_text())\n"
+            "print(json.dumps(report))\n"
+            "sys.exit(done.returncode)\n",
+            encoding="utf-8",
+        )
+        cli.chmod(0o700)
+
+        def capture(deliveries):
+            reported.write_text(json.dumps(deliveries), encoding="utf-8")
+            return self.run_capture("hub", *window_paths, cli=cli, age=age)[0]
+
+        settled = {"state": "accepted", "attempt_states": ["uncertain"]}
+        for case, deliveries in {
+            "no list": None,
+            "entry is no object": [settled, "uncertain"],
+            "no attempt states": [settled, {"state": "uncertain"}],
+            "unknown state": [settled, {"state": "uncertain", "attempt_states": ["lost"]}],
+            "nothing uncertain": [settled, {"state": "accepted", "attempt_states": ["accepted"]}],
+        }.items():
+            with self.subTest(case=case):
+                self.assertEqual(capture(deliveries), archive.EXIT_DEFERRED)
+                self.assertFalse(current.exists())
+        self.assertEqual(capture([settled]), archive.EXIT_OK)
+        self.assertTrue(current.exists())
 
     def test_environment_specific_envelopes(self):
         self.require_age()
