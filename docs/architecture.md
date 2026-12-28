@@ -107,6 +107,8 @@ A profile selects requested settings. Instructions define the work within the ap
 
 The queue looks for an earlier request with the same ID before it checks that the recipient is registered, in one transaction. A retried submission, reminder or change therefore creates no new notice and returns the same receipt ID with the current delivery state after the Worker is removed, until Hub retention expires the batch or request. A new submission, reminder or reassignment needs a registered Worker. Delivery of a notice that is still pending is a separate step. If its recipient is gone, the [outcome depends on the mode](reference.md#retries).
 
+Only the running Hub sends the notices of its database, and it holds an exclusive lock from before it opens the database until its sends have ended. A send that is still open when the next Hub starts was therefore interrupted. That start [settles it](reference.md#retries) before anything is sent. Standalone Dispatchers have no such lock, so their interrupted notices stay open.
+
 ### Records for an incident
 
 ```mermaid
@@ -128,7 +130,7 @@ A Hub administrator can change the database, so these records support an investi
 
 ### Worker suspension
 
-A Hub operator can [suspend a Worker](reference.md#suspend-a-worker). The hold takes effect when its database transaction commits. The same transaction revokes the Worker's claims and result replays, deletes its webhook subscriptions and pending verifications, and closes its open notices. Every later Worker operation checks for the hold in its own transaction, even on a connection that authenticated earlier. A new submission that names the Worker makes the same check and is refused before anything is stored.
+A Hub operator can [suspend a Worker](reference.md#suspend-a-worker). The hold takes effect when its database transaction commits. The same transaction revokes the Worker's claims and result replays, deletes its webhook subscriptions and pending verifications, and closes its open notices. Closed notices of expired work are removed unless a send has an unknown outcome. Every later Worker operation checks for the hold in its own transaction, even on a connection that authenticated earlier. A new submission that names the Worker makes the same check and is refused before anything is stored.
 
 A read, webhook check or send that was admitted before the commit can still finish. Suspension does not secure the Worker's account, stop its independent connectors or show that earlier answers are trustworthy. The owner keeps the tasks, their last progress and every accepted answer.
 

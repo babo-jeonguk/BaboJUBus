@@ -18,7 +18,7 @@ A notice failure never requires resubmission. Check [task status](status.md) bef
 | Notice | Action |
 | --- | --- |
 | `pending` | Wait for delivery. |
-| `sending` | Check delivery records first to avoid duplicate notices. |
+| `sending` | Check delivery records first to avoid duplicate notices. If delivery was interrupted, a Hub settles the notice at its next start. A standalone Dispatcher leaves it as it is. |
 | `accepted` | Transport acknowledged the notice. Check task progress. |
 | `uncertain` | Check whether the task was claimed before reminding. |
 | `failed` | Resolve the transport error, then remind only if still queued. Check missing SMTP variables in the standalone Dispatcher or Hub process. |
