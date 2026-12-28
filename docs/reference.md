@@ -192,7 +192,7 @@ The check opens no database and makes no network requests. Service health, HTTPS
 
 ### `hub`
 
-Use `mode: "hub"` and an owner-only key file. Only one Hub can serve a database. `hub status` reports `configured`, `reachable`, `ready` and `origin` without opening the database. Verify public HTTPS separately.
+Use `mode: "hub"` and an owner-only key file. Only one Hub can serve a database, also when configurations reach it through a symlink. If your configured database path is a symlink, stop a Hub of an earlier release before you start this one, because its lock is elsewhere. `hub status` reports `configured`, `reachable`, `ready` and `origin` without opening the database. Verify public HTTPS separately.
 
 Opening a compatible encrypted Hub v2, v3 or v4 database with its original key authenticates it and upgrades the schema to v5 while preserving the Hub ID and data. Earlier releases refuse a v5 database, so stop every process of the earlier release and [back up](#prepare-and-back-up) first. The Hub rejects plaintext and unsupported databases unchanged. A stopped standalone queue requires a separate [staged import](#migrate-a-stopped-standalone-queue).
 
@@ -247,7 +247,7 @@ While a Worker is suspended:
 | Task owners | A new submission fails with `WORKER_SUSPENDED` and leaves nothing in the queue. Moving a task to the Worker fails with the same code and leaves the task as it was. Repeating a submission or reassignment that the Hub already accepted still returns its receipt. Reminders and instructions for work that the Worker already holds still succeed. Existing work stays `queued` with its last reported progress and no lease. New notices are `disabled` with `Notification suppressed while Worker access was suspended.` |
 | Other Workers | Nothing changes. |
 
-Suspending also closes the Worker's open notices. A `pending` notice becomes `disabled`, and so does a `sending` notice without a delivery attempt. An attempt that had already started becomes `uncertain`. Its notice becomes `accepted` if another of its attempts was acknowledged, otherwise `uncertain`. A `sending` notice whose attempts had all ended becomes `accepted`, `uncertain` or `failed`, in that order of precedence. Check the attempts of each notice to find every send with an unknown outcome. A closed notice of [expired](#protected-hub-storage-and-retention) work is removed unless it or one of its attempts is `uncertain`. Accepted answers stay available to their owner. An owner can reassign held work to another Worker. The Hub never does that on its own.
+Suspending also closes the Worker's open notices. A `pending` notice becomes `disabled`, and so does a `sending` notice without a delivery attempt. An attempt that was still open becomes `uncertain`. A `sending` notice with such an attempt becomes `accepted` if another of its attempts was acknowledged, otherwise `uncertain`. A `sending` notice whose attempts had all ended becomes `accepted`, `uncertain` or `failed`, in that order of precedence. Check the attempts of each notice to find every send with an unknown outcome. A closed notice of [expired](#protected-hub-storage-and-retention) work is removed unless it or one of its attempts is `uncertain`. Accepted answers stay available to their owner. An owner can reassign held work to another Worker. The Hub never does that on its own.
 
 Before resuming, complete the [account recovery steps](../skills/setup-babojubus-hub/references/operations.md#worker-access). Then lift the suspension:
 
@@ -863,7 +863,7 @@ A complete match requires the requested `model` and `effort` and a `run_referenc
 | `events` | Use active MCP Events subscriptions only. | `No active MCP Events subscription.` |
 | `none` | Suppress this notice and queue the tasks. | `Notification suppressed by channel=none.` |
 
-On a Hub, a notice for a [suspended Worker](#suspend-a-worker) is `disabled` on every channel.
+On a Hub, a new notice for a [suspended Worker](#suspend-a-worker) is `disabled` on every channel.
 
 SMTP is configured for a worker when global `smtp`, `dot_email`, and `owner_email` are present. A missing sender mapping or a missing or empty password records one failed `smtp` attempt, with zero SMTP connections and no MCP Events failover.
 

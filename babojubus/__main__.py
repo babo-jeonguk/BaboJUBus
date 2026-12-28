@@ -135,7 +135,7 @@ def _render_workers(directory: WorkerDirectory) -> str:
     return "\n".join(lines)
 
 
-# Nothing changed under these codes, so the same command may simply run again.
+# These leave no requested write to reconcile, so the same command may simply run again.
 _RETRYABLE_CODES = frozenset({"HUB_LOCK_BUSY", "REMOTE_UNAVAILABLE"})
 
 

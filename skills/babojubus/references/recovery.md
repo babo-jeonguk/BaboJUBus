@@ -23,7 +23,7 @@ A notice failure never requires resubmission. Check [task status](status.md) bef
 | `accepted` | Transport acknowledged the notice. Check task progress. |
 | `uncertain` | Check whether the task was claimed before reminding. |
 | `failed` | Resolve the transport error, then remind only if still queued. Check missing SMTP variables in the standalone Dispatcher or Hub process. |
-| `disabled` | Read its detail. For `none`, ask Dot directly to claim. If Worker access was suspended, asking Dot cannot help. Report it and wait for the operator, or [reassign](follow-up.md) to another Worker if the user authorizes one. Resuming the Worker does not send the notice again, so remind if the task is still queued. Otherwise check SMTP configuration or the MCP Events subscription. |
+| `disabled` | Read its detail. If the work expired or a reminder was canceled, do nothing. If Worker access was suspended, asking Dot cannot help. Report it and wait for the operator, or [reassign](follow-up.md) to another Worker if the user authorizes one. Resuming the Worker does not send the notice again, so remind if the task is still queued. For `none`, ask Dot directly to claim. Otherwise check the SMTP configuration or the MCP Events subscription that the detail names. |
 
 If work stays queued, check worker and tunnel availability and the limit of 6 active leases per worker. Terminal tasks are ineligible for follow-ups. Repeating a task requires a new authorized batch.
 
