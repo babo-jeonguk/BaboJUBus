@@ -390,7 +390,8 @@ class Delivery:
             await asyncio.to_thread(self._finish_attempt, notification_id, *sent)
             return sent[1]
 
-        # A failed write or interrupted send leaves the notice in sending for replay.
+        # A failed write or interrupted send leaves the notice in sending, and nothing sends it again.
+        # The next Hub start settles it. A standalone queue cannot tell that its sender is gone.
         state, detail = await send_channels(notice, channel, worker, attempt)
         return await asyncio.to_thread(self._finalize, notification_id, state, detail)
 

@@ -247,7 +247,7 @@ While a Worker is suspended:
 | Task owners | A new submission fails with `WORKER_SUSPENDED` and leaves nothing in the queue. Moving a task to the Worker fails with the same code and leaves the task as it was. Repeating a submission or reassignment that the Hub already accepted still returns its receipt. Reminders and instructions for work that the Worker already holds still succeed. Existing work stays `queued` with its last reported progress and no lease. New notices are `disabled` with `Notification suppressed while Worker access was suspended.` |
 | Other Workers | Nothing changes. |
 
-A delivery attempt that had already started becomes `uncertain`. Its notice becomes `accepted` if another of its attempts was acknowledged, otherwise `uncertain`. Check the attempts of each notice to find every send with an unknown outcome. Accepted answers stay available to their owner. An owner can reassign held work to another Worker. The Hub never does that on its own.
+A delivery attempt that had already started becomes `uncertain`. Its notice becomes `accepted` if another of its attempts was acknowledged, otherwise `uncertain`. Check the attempts of each notice to find every send with an unknown outcome. A closed notice of [expired](#protected-hub-storage-and-retention) work is removed unless it or one of its attempts is `uncertain`. Accepted answers stay available to their owner. An owner can reassign held work to another Worker. The Hub never does that on its own.
 
 Before resuming, complete the [account recovery steps](../skills/setup-babojubus-hub/references/operations.md#worker-access). Then lift the suspension:
 
@@ -706,7 +706,7 @@ Use a filesystem with atomic no-replace directory publication and directory sync
 
 1. Stop all Hub writers, standalone writers, Workers that can claim work, and notification senders on both sides. Keep the Hub stopped. `--stopped` is an explicit operator confirmation, not a substitute for stopping services. Backup and migration also take SQLite writer locks and check the Hub instance lock.
 2. Run `hub backup --out NEW --stopped` with the Hub config. Add `--config-out NEW` to write the matching configuration separately as an owner-only file. The database bundle contains only the SQLite image and its redacted private manifest. Keep the Hub master key, credential-bearing configuration and TLS or service keys outside the bundle. The key is never copied into it.
-3. Inspect the reported active claims, uncertain or sending deliveries, pending notifications and retention-due tasks in the backup report. A pending notice is never-started. `sending` or `uncertain` means delivery may have occurred and must be reconciled outside these commands before enabling a sender again.
+3. Inspect the reported active claims, uncertain or sending deliveries, pending notifications and retention-due tasks in the backup report. A pending notice is never-started. `sending` or `uncertain` means delivery may have occurred. Reconcile every entry of `uncertain_deliveries` outside these commands before the next Hub start, which [settles](#retries) what is `sending`. An entry can be an `accepted` notice, so check its `attempt_states` too.
 
 ```sh
 babojubus --config /absolute/private/hub.json hub backup --out /absolute/private/backups/snap-1 \
@@ -738,7 +738,7 @@ A restored Hub preserves its Hub ID, node IDs/owners/generations/invitations, ow
 - Reconcile work accepted, instructions/reassignments, deliveries, invites and other side effects that happened after the snapshot. Staging starts no service or sender. Until reconciliation is complete, keep writers and senders stopped.
 - Review `retention_due_tasks` and notification delivery states. `--apply-retention` applies normal completion expiry to the staged copy only. Otherwise the first normal Hub open under its retention clock applies expiry. A restored backup cannot contain later writes and cannot resolve those differences.
 
-Obtain explicit operator approval after [cutover verification](#verify-cutover-and-roll-back). Activate only by pointing a stopped, fenced Hub configuration at the staged database after verification. Keep only one sender active. Reconcile every `sending`/`uncertain` notice with its external transport before resuming delivery. Never blindly resend a notice with an unknown outcome.
+Obtain explicit operator approval after [cutover verification](#verify-cutover-and-roll-back). Activate only by pointing a stopped, fenced Hub configuration at the staged database after verification. Keep only one sender active. Reconcile every entry of `uncertain_deliveries`, including its `attempt_states`, with its external transport before the first Hub start on the staged database, which [settles](#retries) what is `sending`. The list is in the output of the staging command and under `inventory` in the stage's `maintenance.json`. Never blindly resend a notice with an unknown outcome.
 
 ### Migrate a stopped standalone queue
 
@@ -771,7 +771,7 @@ Store-bound standalone subscriptions are converted with the Hub key, preserving 
 
 ### Verify cutover and roll back
 
-Before accepting writes, verify the staged generation on a disposable copy. Block outbound delivery at the network level before starting a test Hub. Startup can drain pending notices even if test submissions use a disabled channel.
+Before accepting writes, verify the staged generation on a disposable copy. Block outbound delivery at the network level before starting a test Hub. Startup can drain pending notices even if test submissions use a disabled channel. It also settles `sending` notices, so compare delivery receipts before the start.
 
 1. Compare source and staged inventories, task revisions, assignments, results, instructions, delivery receipts and expiry/tombstone state.
 2. Using the existing remote node binding, confirm the assigned owner sees its migrated local batches and task results through the remote CLI. Confirm a second node is denied for the owner's local IDs and Hub-wide references while overlapping local IDs remain isolated.
@@ -793,7 +793,7 @@ Opening a standalone v2 queue upgrades it to v3 in place. Earlier releases refus
 
 Set top-level `completed_retention` in the Hub config to positive whole seconds (default 604800, seven days) or `null` to disable expiry. The clock starts at first terminal submission. Identical retries do not reset it. Opening the store and writing can remove eligible content.
 
-Expired tasks show `expired` without a result. Unfinished tasks remain available. Reusing an expired batch ID cannot enqueue another task. Use a fresh ID for new work. Historical backups have their own lifetime. See [Hub storage](architecture.md) for exposed metadata, encryption, recovery and retry details.
+Expired tasks show `expired` without a result. Unfinished tasks remain available. The notices of expired work are removed too, except those that are `sending` or `uncertain` or have such an attempt. A notice that settles later without an unknown outcome is removed then. Reusing an expired batch ID cannot enqueue another task. Use a fresh ID for new work. Historical backups have their own lifetime. See [Hub storage](architecture.md) for exposed metadata, encryption, recovery and retry details.
 
 ## MCP tools
 
@@ -916,6 +916,7 @@ Never omit the ID on a retry, because the automatic choice can differ by then. I
 - **Approved submission** — replay only through the original interface with the same destination, manifest, approved digest and exact task files. Preserve the batch ID, worker, channel and task order.
 - **Raw CLI or MCP submission** — direct `dispatch` and raw `bridge_batch_send` require no approval digest. Replay only on the same queue and interface with the original batch ID, worker, channel and identical ordered payloads. Preserve any supplied destination.
 - **Accepted work** — delivery is separate. The Hub drains pending notices, including after restart. It does not automatically resend sending, uncertain or failed attempts. Reconcile delivery before a fresh reminder. Never resubmit for a failed notice.
+- **Interrupted delivery** — a stopped process or a failed write can leave a notice in `sending`. The next Hub start settles it and sends nothing again. An open attempt becomes `uncertain`. The notice becomes `accepted` if one of its attempts was acknowledged, otherwise `uncertain` if the message may have been sent, otherwise `failed`. After a failed write, a running Hub leaves the notice in `sending` until its next start. Standalone Dispatchers can share a database, so none of them can tell that a sender has stopped. Their interrupted notices stay `sending`, and their work never expires.
 - Retry a reminder or change with the same `request_id` and arguments. It creates no new notice and returns the same receipt ID with the current delivery state, even if the named Worker is no longer registered. Once the Hub's [retention](#protected-hub-storage-and-retention) has expired the batch or request, the retry is refused with `BATCH_EXPIRED` or `REQUEST_EXPIRED`. Other arguments under that ID are refused. Instructions and reassignments share an ID namespace.
 - If the recipient of a pending notice was removed, the result depends on the mode. A standalone Dispatcher reports `UNKNOWN_WORKER` and keeps the notice pending, so restore the Worker and replay. A Hub marks the notice `failed` when it tries to deliver it, not when the Worker is removed. Restoring the Worker after that does not send it again. Reconcile delivery before a fresh reminder.
 - A repeated claim can reserve additional work. A repeated identical result with the same token and revision returns its receipt even after lease expiry. A different terminal result conflicts. Suspending the Worker invalidates its old tokens, so repeating a result then fails too.
@@ -970,7 +971,7 @@ systemctl --user disable --now babojubus-worker.service
 ## Troubleshooting
 
 - **Legacy task or manifest definitively rejected.** Preserve the original files. Prepare and approve a new batch with a fresh ID using the [versions for your mode](#approval-versions). Never rewrite an approval or switch queues. For uncertain acceptance, follow [retries](#retries) first.
-- **Notification remains in `sending`.** Delivery was claimed and may have been interrupted. Check your webhook or mail server logs before calling `bridge_ring_doorbell` with a new `request_id`.
+- **Notification remains in `sending`.** Delivery was claimed and may have been interrupted. A Hub [settles](#retries) an interrupted notice at its next start, a standalone Dispatcher never does. Check your webhook or mail server logs before calling `bridge_ring_doorbell` with a new `request_id`.
 - **Task finishes as `unverified`.** Read `result.body` for the answer and the worker's explanation of missing or mismatched execution evidence.
 - **Task finishes as `blocked` and includes a partial answer.** Read `result.body` for the blocker and any partial findings.
 - **`bridge_submit_result` rejects the evidence for `completed` or `unverified`.** Use `completed` for an answer with independently verified matching evidence. If you produced an answer with incomplete or mismatched evidence, use `unverified`, omit unverifiable fields, and explain the gap in `body`.

@@ -20,6 +20,7 @@ NOTICE_KINDS: Final[frozenset[str]] = frozenset({"new", "manual", "update", "new
 # Neither text claims that nothing was sent or that any work finished.
 SUSPENDED_NOTICE_DETAIL: Final = "Notification suppressed while Worker access was suspended."
 SUSPENDED_ATTEMPT_DETAIL: Final = "Delivery may have started before Worker access was suspended."
+DELIVERY_FAILED_DETAIL: Final = "Notification delivery failed."
 _SAFE_DETAILS = frozenset({
     SUSPENDED_NOTICE_DETAIL,
     SUSPENDED_ATTEMPT_DETAIL,
@@ -31,7 +32,7 @@ _SAFE_DETAILS = frozenset({
     "SMTP accepted the message. Check task claim status separately.",
     "MCP event delivery was not acknowledged.",
     "MCP event destination failed validation.",
-    "Notification delivery failed.",
+    DELIVERY_FAILED_DETAIL,
     "Worker is not registered; notification failed.",
     "Residual reminder canceled because the batch state changed.",
 })
@@ -115,7 +116,7 @@ def safe_detail(state: str, detail: object) -> str | None:
         or any(pattern.fullmatch(detail) for pattern in _SAFE_DETAIL_PATTERNS)
     ):
         return detail
-    return "Notification delivery failed."
+    return DELIVERY_FAILED_DETAIL
 
 
 def is_stored_detail(state: str, detail: object) -> bool:

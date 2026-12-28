@@ -24,6 +24,7 @@ from .dispatch._dispatcher_contract import DispatcherOperations
 from .hub._hub_nodes import HubNodes
 from .hub._hub_operator import require_hub_operator
 from .storage._incident_audit import audit_due_in, prune_audit_age_in, resume_review_lineage_in
+from .storage._notice_settlement import settle_interrupted_in
 from .storage._storage import _Store, open_hub
 from .storage._worker_access import suspended_ids_in
 from .notify._subscriptions import EventSubscriptions
@@ -223,7 +224,9 @@ def start_hub(config: Config, *, clock=time.time) -> None:
     with hub_instance.own(config) as lease:
         parts = hub_parts(config, clock=clock)
         with parts.store.transaction() as db:
-            resume_review_lineage_in(db, int(clock()))
+            now = int(clock())
+            resume_review_lineage_in(db, now)
+            settle_interrupted_in(db, now)
         app = build_hub_app(config, parts=parts, clock=clock)
         kwargs: dict[str, Any] = {
             "access_log": False, "log_level": "warning",
