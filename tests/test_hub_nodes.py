@@ -334,7 +334,7 @@ class HubNodeLifecycleTests(unittest.TestCase):
         self.assertEqual(self.nodes.authenticate(enrollment.credential).node_id, enrollment.node_id)
 
         # Accepted work remains after revocation; recovery invites and auth fail across reopen.
-        queue = HubQueue(self.store, 1800, target, clock=self.clock)
+        queue = HubQueue(self.store, target, clock=self.clock)
         queue.enqueue("accepted", "dot", [_task()], "none")
         pending_recovery = self.nodes.rotate(target, ttl=60)
         revoked = self.nodes.revoke(target)
@@ -348,7 +348,7 @@ class HubNodeLifecycleTests(unittest.TestCase):
         with self.assertRaisesRegex(BridgeRejection, "authentication required"):
             reopened.authenticate(rotated.credential)
         self.assertEqual(
-            HubQueue(reopened_store, 1800, target, clock=self.clock).status("accepted")["tasks"][0]["state"],
+            HubQueue(reopened_store, target, clock=self.clock).status("accepted")["tasks"][0]["state"],
             "queued",
         )
         states = {item["node_id"]: item["state"] for item in reopened.list_nodes()}
@@ -360,7 +360,7 @@ class HubNodeLifecycleTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             NodePrincipal("hub", self.origin, target, 1)
         self.assertEqual(reopened.queue_for(
-            reopened.authenticate(enrollment.credential), 1800, clock=self.clock,
+            reopened.authenticate(enrollment.credential), clock=self.clock,
         ).owner, enrollment.node_id)
 
         # Raw secrets stay out of Hub storage files.
@@ -379,8 +379,8 @@ class HubNodeLifecycleTests(unittest.TestCase):
     def test_lease_upgrade_rotates_once_and_preserves_owner(self):
         a = self.nodes.redeem(self.nodes.issue_invite(ttl=60).invitation)
         b = self.nodes.redeem(self.nodes.issue_invite(ttl=60).invitation)
-        queue_a = HubQueue(self.store, 1800, a.node_id, clock=self.clock)
-        queue_b = HubQueue(self.store, 1800, b.node_id, clock=self.clock)
+        queue_a = HubQueue(self.store, a.node_id, clock=self.clock)
+        queue_b = HubQueue(self.store, b.node_id, clock=self.clock)
         queue_a.enqueue("shared", "dot", [_task()], "none")
         queue_b.enqueue("shared", "dot", [_task()], "none")
 
@@ -439,7 +439,7 @@ class HubNodeLifecycleTests(unittest.TestCase):
 
         principal_a = self.nodes.authenticate(candidate)
         self.assertEqual(principal_a.node_id, a.node_id)
-        bound_a = self.nodes.queue_for(principal_a, 1800, clock=self.clock)
+        bound_a = self.nodes.queue_for(principal_a, clock=self.clock)
         self.assertEqual(bound_a.owner, a.node_id)
         status_a = bound_a.status("shared")
         status_b = queue_b.status("shared")
@@ -448,7 +448,7 @@ class HubNodeLifecycleTests(unittest.TestCase):
         self.assertEqual(self.nodes.authenticate(b.credential).generation, 1)
         self.assertEqual(
             self.nodes.queue_for(
-                self.nodes.authenticate(b.credential), 1800, clock=self.clock,
+                self.nodes.authenticate(b.credential), clock=self.clock,
             ).status("shared")["batch_id"],
             "shared",
         )
@@ -552,7 +552,7 @@ class HubNodeLifecycleTests(unittest.TestCase):
         with self.assertRaises(BridgeRejection):
             self.nodes.authenticate(credential)
         with self.assertRaises(NodeAuthenticationError):
-            self.nodes.queue_for(captured_rotation, 1800, clock=self.clock).enqueue(
+            self.nodes.queue_for(captured_rotation, clock=self.clock).enqueue(
                 "after-rotation", "dot", [_task()], "none",
             )
         with closing(sqlite3.connect(self.database)) as db:
@@ -561,7 +561,7 @@ class HubNodeLifecycleTests(unittest.TestCase):
         credential = candidate
         live_principal = self.nodes.authenticate(credential)
         self.assertEqual(live_principal.generation, 3)
-        live_queue = self.nodes.queue_for(live_principal, 1800, clock=self.clock)
+        live_queue = self.nodes.queue_for(live_principal, clock=self.clock)
         live_queue.enqueue("kept", "dot", [_task()], "none")
         expires_at = renew_at + 90 * 86400
         self.now = expires_at - 1
@@ -580,11 +580,11 @@ class HubNodeLifecycleTests(unittest.TestCase):
         )
         self.assertEqual(expired_renew.status_code, 401)
         with self.assertRaises(NodeAuthenticationError):
-            self.nodes.queue_for(captured_expiry, 1800, clock=self.clock).enqueue(
+            self.nodes.queue_for(captured_expiry, clock=self.clock).enqueue(
                 "after-expiry", "dot", [_task()], "none",
             )
         self.assertEqual(
-            HubQueue(self.store, 1800, a.node_id, clock=self.clock)
+            HubQueue(self.store, a.node_id, clock=self.clock)
             .status("kept")["tasks"][0]["state"],
             "queued",
         )
@@ -617,11 +617,11 @@ class HubNodeLifecycleTests(unittest.TestCase):
             )
             self.assertEqual(exchange.status_code, 401)
         with self.assertRaises(NodeAuthenticationError):
-            self.nodes.queue_for(captured_revoke, 1800, clock=self.clock).enqueue(
+            self.nodes.queue_for(captured_revoke, clock=self.clock).enqueue(
                 "after-revoke", "dot", [_task()], "none",
             )
         with self.assertRaises(NodeAuthenticationError):
-            self.nodes.queue_for(captured_revoke, 1800, clock=self.clock).status("kept")
+            self.nodes.queue_for(captured_revoke, clock=self.clock).status("kept")
         with self.assertRaisesRegex(BridgeRejection, "revoked"):
             self.nodes.rotate(a.node_id, ttl=60)
         with closing(sqlite3.connect(self.database)) as db:
@@ -641,7 +641,7 @@ class HubNodeLifecycleTests(unittest.TestCase):
         }
         managed_credential = _credential("G")
         self.nodes.renew(a.credential, destination, 1, managed_credential)
-        HubQueue(self.store, 1800, a.node_id, clock=self.clock).enqueue(
+        HubQueue(self.store, a.node_id, clock=self.clock).enqueue(
             "work", "dot", [_task()], "none",
         )
 
@@ -772,7 +772,7 @@ class HubNodeLifecycleTests(unittest.TestCase):
             (restored_b.generation, restored_b.lease, restored_b.expires_at), (1, "legacy", None),
         )
         self.assertEqual(
-            HubQueue(restored_store, 1800, a.node_id, clock=self.clock)
+            HubQueue(restored_store, a.node_id, clock=self.clock)
             .status("work")["tasks"][0]["state"],
             "queued",
         )
@@ -1913,7 +1913,7 @@ class HubCliIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
         # Accepted work under A is seeded before revocation and must survive it.
         worker_store = open_hub(str(self.root / "hub.sqlite3"), key_source=self.root / "hub.key")
-        HubQueue(worker_store, 1800, connected_a["node_id"]).enqueue("accepted-a", "dot", [_task()], "none")
+        HubQueue(worker_store, connected_a["node_id"]).enqueue("accepted-a", "dot", [_task()], "none")
 
         revoke_stale = _run_cli(self.hub_config_path, "hub", "rotate", connected_a["node_id"],
                                 "--output", str(stale_rotation_path.with_name("revoke-pending.json")))
@@ -1966,7 +1966,7 @@ class HubCliIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(submitted.structured_content["state"], "completed")
         persisted = HubQueue(
             open_hub(str(self.root / "hub.sqlite3"), key_source=self.root / "hub.key"),
-            1800, connected_a["node_id"],
+            connected_a["node_id"],
         ).status("accepted-a")
         self.assertEqual(persisted["tasks"][0]["state"], "completed")
         self.assertIn(RESULT_MARKER, persisted["tasks"][0]["result"]["body"])
@@ -2210,7 +2210,7 @@ class _LocalTlsHub:
 
     def queue(self, node_id: str) -> HubQueue:
         store = open_hub(str(self.database), key_source=self.key_path, clock=self.clock)
-        return HubQueue(store, 1800, node_id, clock=self.clock)
+        return HubQueue(store, node_id, clock=self.clock)
 
     def invite(self, ttl: int = 120) -> str:
         return self.nodes().issue_invite(ttl=ttl).invitation

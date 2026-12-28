@@ -592,7 +592,7 @@ def hub_work_routes(
                     {"workers": registered_workers(config, suspended=suspended)},
                     headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
                 )
-            queue = nodes.queue_for(principal, config.lease_seconds, clock=clock)
+            queue = nodes.queue_for(principal, clock=clock)
             if operation == "submit":
                 batch_id = _work_identifier(document["batch_id"])
                 worker = _work_worker_id(document["worker"])

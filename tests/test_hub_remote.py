@@ -280,7 +280,7 @@ class HubWorkRequestTests(unittest.TestCase):
                 raise ValueError("invalid")
             return SimpleNamespace(node_id="node_one", protocol_version=PROTOCOL_VERSION)
 
-        def queue_for(self, principal, lease, *, clock):
+        def queue_for(self, principal, *, clock):
             writes = self.writes
 
             class Queue:
@@ -615,7 +615,7 @@ class WorkProtocolFixtureTests(unittest.TestCase):
                 raise ValueError("invalid")
             return SimpleNamespace(node_id="node_one", protocol_version=1)
 
-        def queue_for(self, principal, lease, *, clock):
+        def queue_for(self, principal, *, clock):
             return self.queue
 
     def _build(self, *, with_workspace=True):
@@ -4044,7 +4044,7 @@ class HubDeliveryLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.callback = ScriptedCallback()
         self.events = EventSubscriptions(self.store, clock=self.clock, callback=self.callback)
         self.doorbell = self.make_doorbell(self.store, self.events, self.callback)
-        self.queue = HubQueue(self.store, 1800, "node-a", clock=self.clock)
+        self.queue = HubQueue(self.store, "node-a", clock=self.clock)
 
     def make_doorbell(self, store, events, callback):
         return Doorbell(store, self.config, clock=self.clock, events=events)
@@ -4057,7 +4057,7 @@ class HubDeliveryLifecycleTests(unittest.IsolatedAsyncioTestCase):
         store = open_hub(self.database, key_source=self.root / "hub.key", clock=self.clock)
         callback = ScriptedCallback()
         events = EventSubscriptions(store, clock=self.clock, callback=callback)
-        return store, HubQueue(store, 1800, "node-a", clock=self.clock), self.make_doorbell(
+        return store, HubQueue(store, "node-a", clock=self.clock), self.make_doorbell(
             store, events, callback,
         ), callback
 
@@ -4245,7 +4245,7 @@ class HubDeliveryAcceptanceTests(unittest.IsolatedAsyncioTestCase):
 
     def node_queue(self, parts):
         principal = parts.nodes.authenticate(self.credential)
-        return parts.nodes.queue_for(principal, 1800, clock=self.clock)
+        return parts.nodes.queue_for(principal, clock=self.clock)
 
     @asynccontextmanager
     async def running_app(self, app):
@@ -4582,7 +4582,7 @@ class HubLifespanDrainTests(unittest.IsolatedAsyncioTestCase):
         config = Config.load(config_path)
         from babojubus.storage._storage import open_hub as open_hub_store
         store = open_hub_store(database, key_source=root / "hub.key", clock=clock)
-        queue = HubQueue(store, 1800, "node-a", clock=clock)
+        queue = HubQueue(store, "node-a", clock=clock)
         notice = queue.enqueue_admitted(admit_batch("pending", [make_task("startup")]), "dot", "none")
         parts = runtime.hub_parts(config, clock=clock)
         self.assertEqual(parts.doorbell.notification_receipt(notice)["state"], "pending")
@@ -4624,7 +4624,7 @@ class HubLifespanDrainTests(unittest.IsolatedAsyncioTestCase):
         callback = ScriptedCallback()
         events = EventSubscriptions(store, clock=clock, callback=callback)
         doorbell = Doorbell(store, config, clock=clock, events=events)
-        queue = HubQueue(store, 1800, "node-a", clock=clock)
+        queue = HubQueue(store, "node-a", clock=clock)
         nodes = HubNodes(store, origin=config.hub.origin, clock=clock)
         parts = runtime.HubParts(store, queue, events, doorbell, nodes, clock)
         await events.subscribe("dot", url=URL, secret=signing_secret())

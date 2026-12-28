@@ -680,7 +680,7 @@ class HubNodes:
                 _token=_PRINCIPAL_TOKEN,
             )
 
-    def queue_for(self, principal: NodePrincipal, lease_seconds: int, *, clock=time.time):
+    def queue_for(self, principal: NodePrincipal, *, clock=time.time):
         """Bind an owner-scoped Hub Dispatcher queue that rechecks the live principal."""
         if not isinstance(principal, NodePrincipal) or principal._token is not _PRINCIPAL_TOKEN:
             raise TypeError("A verified NodePrincipal is required.")
@@ -691,7 +691,7 @@ class HubNodes:
             raise BridgeRejection("Node principal does not belong to this Hub.")
         from ..queue.queue import HubQueue
         return HubQueue(
-            self._store, lease_seconds, principal.node_id, clock=clock,
+            self._store, principal.node_id, clock=clock,
             authorize=lambda db: self.authorize_principal_in(db, principal),
         )
 

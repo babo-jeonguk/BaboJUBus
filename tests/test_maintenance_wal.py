@@ -139,7 +139,7 @@ class MaintenanceWalTests(unittest.TestCase):
     @unittest.skipUnless(hub_maintenance._no_ckpt_on_close_option() is not None, 'SQLite WAL preservation unavailable')
     def test_repeated_migration_preserves_wal_and_replays_after_checkpoint(self):
         hub_cfg, target_db, hub_store, hub_nodes, node = self.make_hub("wal-target")
-        target_queue = HubQueue(hub_store, 1800, node.node_id, clock=self.clock)
+        target_queue = HubQueue(hub_store, node.node_id, clock=self.clock)
         target_queue.enqueue("targetbatch", "dot", [task("TARGET")], "none")
         target_batch_ref = target_queue.status("targetbatch")["tasks"][0]["task_id"].rsplit(":", 1)[0]
         self.leave_committed_wal(

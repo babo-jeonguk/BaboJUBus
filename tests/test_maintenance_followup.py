@@ -153,7 +153,7 @@ class MaintenanceFollowupTests(unittest.TestCase):
                     f"malformed-hub-{attempt_state}",
                 )
                 notice_id = HubQueue(
-                    store, 1800, enrollment.node_id, clock=self.clock,
+                    store, enrollment.node_id, clock=self.clock,
                 ).enqueue("bad", "dot", [task()], "events")
                 with closing(sqlite3.connect(str(database))) as db, db:
                     db.execute(
@@ -171,7 +171,7 @@ class MaintenanceFollowupTests(unittest.TestCase):
 
     def test_backup_fsyncs_created_parent_chain_and_stages_config_in_its_parent(self):
         config_path, _database, store, nodes, enrollment = self.make_hub("durable-followup")
-        HubQueue(store, 1800, enrollment.node_id, clock=self.clock).enqueue(
+        HubQueue(store, enrollment.node_id, clock=self.clock).enqueue(
             "durable", "dot", [task()], "none",
         )
         config_out = self.root / "config-area" / "config.json"

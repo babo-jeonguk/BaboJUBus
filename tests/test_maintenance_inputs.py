@@ -209,7 +209,7 @@ class MaintenanceInputTests(unittest.TestCase):
 
     def test_restore_uses_private_verified_image_copy(self):
         config_path, database, store, nodes, enrollment = self.make_hub("image-race")
-        queue = HubQueue(store, 1800, enrollment.node_id, clock=self.clock)
+        queue = HubQueue(store, enrollment.node_id, clock=self.clock)
         queue.enqueue("first", "dot", [task("FIRST")], "none")
         backup_a = self.root / "backup-a"
         hub_maintenance.backup(config_path, backup_a, stopped=True, clock=self.clock)

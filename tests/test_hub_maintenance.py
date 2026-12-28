@@ -155,7 +155,7 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
 
     def test_backup_wal_restore_key_binding_corruption_and_no_markers(self):
         config_path, database, store, nodes, enrollment = self.make_hub("source")
-        queue = HubQueue(store, 1800, enrollment.node_id, clock=self.clock)
+        queue = HubQueue(store, enrollment.node_id, clock=self.clock)
         queue.enqueue("walbatch", "dot", [task()], "none")
         batch_ref = queue.status("walbatch")["tasks"][0]["task_id"].rsplit(":", 1)[0]
         # Commit a row and exit without closing SQLite so committed data remains only in WAL.
@@ -238,7 +238,7 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
         restored_nodes = HubNodes(restored_store, origin=ORIGIN, clock=self.clock)
         principal = restored_nodes.authenticate(enrollment.credential)
         self.assertEqual(principal.node_id, enrollment.node_id)
-        restored_queue = HubQueue(restored_store, 1800, enrollment.node_id, clock=self.clock)
+        restored_queue = HubQueue(restored_store, enrollment.node_id, clock=self.clock)
         self.assertEqual(restored_queue.status("walbatch")["tasks"][0]["state"], "queued")
         replayed = restored_queue.enqueue("walbatch", "dot", [task()], "none")
         self.assertEqual(replayed, restored_queue.status("walbatch")["notifications"][0]["id"])
@@ -291,7 +291,7 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
 
     def test_restore_retention_reconciliation_and_revoke_without_backup_mutation(self):
         config_path, database, store, nodes, enrollment = self.make_hub("retention", retention=100)
-        queue = HubQueue(store, 1800, enrollment.node_id, clock=self.clock)
+        queue = HubQueue(store, enrollment.node_id, clock=self.clock)
         queue.enqueue("done", "dot", [task()], "none")
         worker = Queue(store, 1800, clock=self.clock)
         claim, = worker.claim("dot", 1)
@@ -307,7 +307,7 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((backup_dir / "hub.sqlite3").read_bytes(), backup_bytes)
         staged_store = self.open_hub_store(stage / "hub.sqlite3", retention=100)
         # Opening the stage under the original retention clock applies expiry; backup is untouched.
-        status = HubQueue(staged_store, 1800, enrollment.node_id, clock=self.clock).status("done")
+        status = HubQueue(staged_store, enrollment.node_id, clock=self.clock).status("done")
         self.assertEqual(status["tasks"][0]["state"], "expired")
         self.assertEqual((backup_dir / "hub.sqlite3").read_bytes(), backup_bytes)
 
@@ -327,7 +327,7 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
         config_path, database, store, _nodes, enrollment = self.make_hub(
             "review", workers={"dot": {"token_env": "REVIEW_DOT_TOKEN"}}, retention=DISABLED_COMPLETED_RETENTION,
         )
-        HubQueue(store, 1800, enrollment.node_id, clock=self.clock).enqueue("done", "dot", [task()], "none")
+        HubQueue(store, enrollment.node_id, clock=self.clock).enqueue("done", "dot", [task()], "none")
         worker = Queue(store, 1800, clock=self.clock)
         claim, = worker.claim("dot", 1)
         worker.submit("dot", claim["task_id"], claim["claim_token"], 1, completed())
@@ -399,14 +399,14 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
                     patch.dict(os.environ, {"REVIEW_DOT_TOKEN": "x" * 32}):
                 runtime.start_hub(config, clock=self.clock)
         self.assertEqual(served, [(restored["epoch"][0], start, start + 51)] * 2)
-        queue = HubQueue(staged, 1800, enrollment.node_id, clock=self.clock)
+        queue = HubQueue(staged, enrollment.node_id, clock=self.clock)
         for begin, reasons in ((start + 50, ["restored_history"]), (start + 51, [])):
             page = queue.find_results("dot", format_utc(begin), format_utc(start + 60))
             self.assertEqual(page["coverage"]["reasons"], reasons)
 
     async def test_restore_can_suspend_workers_that_an_older_snapshot_still_trusts(self):
         config_path, database, store, _nodes, enrollment = self.make_hub("stale")
-        queue = HubQueue(store, 1800, enrollment.node_id, clock=self.clock)
+        queue = HubQueue(store, enrollment.node_id, clock=self.clock)
         worker = Queue(store, 1800, clock=self.clock)
         claims = {}
         for batch in ("done", "open"):
@@ -475,12 +475,12 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await restored_events.deliver(notice, send=lambda prepared: self.fail("sent")))
         fresh, = restored_worker.claim("dot", 1)
         self.assertEqual(fresh["task_id"], claims["open"]["task_id"])
-        answer = HubQueue(restored, 1800, enrollment.node_id, clock=self.clock).status("done")["tasks"][0]
+        answer = HubQueue(restored, enrollment.node_id, clock=self.clock).status("done")["tasks"][0]
         self.assertEqual(answer["result"]["body"], completed("done").body)
 
     def test_workers_command_changes_only_an_existing_current_hub(self):
         config_path, database, store, _nodes, enrollment = self.make_hub("operated", retention=100)
-        queue = HubQueue(store, 1800, enrollment.node_id, clock=self.clock)
+        queue = HubQueue(store, enrollment.node_id, clock=self.clock)
         queue.enqueue("done", "dot", [task()], "none")
         claim, = Queue(store, 1800, clock=self.clock).claim("dot", 1)
         Queue(store, 1800, clock=self.clock).submit(
@@ -584,7 +584,7 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
         config_path, database, store, _nodes, enrollment = self.make_hub(
             "audited", workers={"dot": {}, "other": {}},
         )
-        queue = HubQueue(store, 1800, enrollment.node_id, clock=self.clock)
+        queue = HubQueue(store, enrollment.node_id, clock=self.clock)
         worker = Queue(store, 1800, clock=self.clock)
         events = EventSubscriptions(store, clock=self.clock, callback=self.callback)
         claims = {}
@@ -663,7 +663,7 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
             "target", workers={"dot": {}, "other": {}}, retention=DISABLED_COMPLETED_RETENTION,
         )
         node_b = hub_nodes.redeem(hub_nodes.issue_invite(ttl=3600).invitation)
-        b_queue = HubQueue(hub_store, 1800, node_b.node_id, clock=self.clock)
+        b_queue = HubQueue(hub_store, node_b.node_id, clock=self.clock)
         b_queue.enqueue("shared", "dot", [task("NODE-B-ONLY")], "none")
         b_notice = b_queue.status("shared")["notifications"][0]["id"]
 
@@ -740,8 +740,8 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
         migrated_nodes = HubNodes(migrated_store, origin=ORIGIN, clock=self.clock)
         principal_a = migrated_nodes.authenticate(node_a.credential)
         principal_b = migrated_nodes.authenticate(node_b.credential)
-        queue_a = migrated_nodes.queue_for(principal_a, 1800, clock=self.clock)
-        queue_b = migrated_nodes.queue_for(principal_b, 1800, clock=self.clock)
+        queue_a = migrated_nodes.queue_for(principal_a, clock=self.clock)
+        queue_b = migrated_nodes.queue_for(principal_b, clock=self.clock)
 
         status_a = queue_a.status("shared")
         self.assertEqual(status_a["batch_id"], "shared")
@@ -869,7 +869,7 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
             hub_cfg, source_cfg, owners, stage, stopped=True, clock=self.clock,
         )
         migrated_store = self.open_hub_store(stage / "hub.sqlite3")
-        queue = HubQueue(migrated_store, 1800, node.node_id, clock=self.clock)
+        queue = HubQueue(migrated_store, node.node_id, clock=self.clock)
         row = queue.status("leased")["tasks"][0]
         self.assertEqual((row["state"], row["worker"], row["progress"], row["lease_until"]),
                          ("queued", "dot", None, None))
@@ -908,7 +908,7 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(source_db.read_bytes(), source_bytes)
         self.assert_no_marker(MARK, [expire_stage / "hub.sqlite3", expire_stage / "maintenance.json"])
         migrated_store = self.open_hub_store(expire_stage / "hub.sqlite3")
-        queue = HubQueue(migrated_store, 1800, node.node_id, clock=self.clock)
+        queue = HubQueue(migrated_store, node.node_id, clock=self.clock)
         task_row = queue.status("old")["tasks"][0]
         self.assertEqual(task_row["state"], "expired")
         self.assertIsNone(task_row["result"])
@@ -925,7 +925,7 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
             stopped=True, clock=self.clock,
         )
         kept_store = self.open_hub_store(keep_stage / "hub.sqlite3")
-        kept = HubQueue(kept_store, 1800, node.node_id, clock=self.clock).status("old")["tasks"][0]
+        kept = HubQueue(kept_store, node.node_id, clock=self.clock).status("old")["tasks"][0]
         self.assertEqual(kept["state"], "completed")
         self.assertEqual(kept["result"]["body"], "Findings " + MARK + ".")
 
@@ -960,7 +960,7 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
         existing_owner = next(
             candidate for candidate in (node, revoked) if candidate.node_id == node.node_id
         )
-        hub_queue = HubQueue(hub_store, 1800, existing_owner.node_id, clock=self.clock)
+        hub_queue = HubQueue(hub_store, existing_owner.node_id, clock=self.clock)
         hub_queue.enqueue("one", "dot", [task("EXISTING")], "none")
         with self.assertRaises(BridgeError):
             hub_maintenance.stage_migration(
@@ -1035,7 +1035,7 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
 
     def test_stopped_confirmation_and_writer_locking(self):
         config_path, database, store, nodes, node = self.make_hub("lockhub")
-        queue = HubQueue(store, 1800, node.node_id, clock=self.clock)
+        queue = HubQueue(store, node.node_id, clock=self.clock)
         queue.enqueue("lockbatch", "dot", [task()], "none")
         source_cfg, source_db = standalone_config(self.root, "locksource")
         source_store = self.standalone_store(source_db)

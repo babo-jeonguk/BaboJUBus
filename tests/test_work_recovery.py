@@ -670,7 +670,7 @@ class WorkRecoveryTests(unittest.IsolatedAsyncioTestCase):
     def test_bound_owner_rechecks_live_generation_before_replaying_any_mutation(self):
         nodes = self.parts.nodes
         enrollment = nodes.redeem(nodes.issue_invite(ttl=3600).invitation)
-        old_queue = nodes.queue_for(nodes.authenticate(enrollment.credential), 1800, clock=self.clock)
+        old_queue = nodes.queue_for(nodes.authenticate(enrollment.credential), clock=self.clock)
         task = make_task("rotated")
         old_queue.enqueue("rotated", "dot", [task], "none")
         task_id = old_queue.status("rotated")["tasks"][0]["task_id"]
@@ -683,7 +683,7 @@ class WorkRecoveryTests(unittest.IsolatedAsyncioTestCase):
         receipts = [call(old_queue) for call in calls]
         committed = old_queue.status("rotated")
         rotated = nodes.redeem(nodes.rotate(enrollment.node_id).invitation)
-        current = nodes.queue_for(nodes.authenticate(rotated.credential), 1800, clock=self.clock)
+        current = nodes.queue_for(nodes.authenticate(rotated.credential), clock=self.clock)
         for call, receipt in zip(calls, receipts):
             with self.assertRaises(NodeAuthenticationError):
                 call(old_queue)
@@ -698,7 +698,7 @@ class WorkRecoveryTests(unittest.IsolatedAsyncioTestCase):
         enrollment = self.parts.nodes.redeem(self.parts.nodes.issue_invite(ttl=3600).invitation)
         credential = enrollment.credential
         principal = self.parts.nodes.authenticate(credential)
-        node_queue = self.parts.nodes.queue_for(principal, 1800, clock=self.clock)
+        node_queue = self.parts.nodes.queue_for(principal, clock=self.clock)
         destination = {
             "kind": "remote", "origin": ORIGIN, "hub_id": enrollment.hub_id,
             "node_id": enrollment.node_id, "protocol_version": PROTOCOL_VERSION,
@@ -807,7 +807,7 @@ class WorkRecoveryTests(unittest.IsolatedAsyncioTestCase):
     def test_submit_replay_repairs_missing_receipt_without_revalidating_worker(self):
         nodes = self.parts.nodes
         enrollment = nodes.redeem(nodes.issue_invite(ttl=3600).invitation)
-        queue = nodes.queue_for(nodes.authenticate(enrollment.credential), 1800, clock=self.clock)
+        queue = nodes.queue_for(nodes.authenticate(enrollment.credential), clock=self.clock)
         task = make_task("missing-receipt")
         batch_id = "missing-receipt"
         original = queue.enqueue(batch_id, "dot", [task], "none")
@@ -831,7 +831,7 @@ class WorkRecoveryTests(unittest.IsolatedAsyncioTestCase):
     def test_notice_write_failure_rolls_back_each_owned_mutation_and_allows_retry(self):
         nodes = self.parts.nodes
         enrollment = nodes.redeem(nodes.issue_invite(ttl=3600).invitation)
-        queue = nodes.queue_for(nodes.authenticate(enrollment.credential), 1800, clock=self.clock)
+        queue = nodes.queue_for(nodes.authenticate(enrollment.credential), clock=self.clock)
         worker_queue = self.parts.queue
         task = make_task("rollback")
         queue.enqueue("existing", "dot", [task], "none")

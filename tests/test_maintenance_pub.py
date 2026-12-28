@@ -135,7 +135,7 @@ class MaintenancePublicationTests(unittest.TestCase):
 
     def test_backup_and_restore_publish_directories_only(self):
         config_path, database, store, enrollment = self.make_hub("pubhub")
-        queue = HubQueue(store, 1800, enrollment.node_id, clock=self.clock)
+        queue = HubQueue(store, enrollment.node_id, clock=self.clock)
         queue.enqueue("pubbatch", "dot", [task()], "none")
 
         # File-looking names are still directory generations, never split sidecar layouts.
@@ -175,7 +175,7 @@ class MaintenancePublicationTests(unittest.TestCase):
 
     def test_backup_leaves_nothing_when_its_parent_cannot_be_synced(self):
         config_path, _database, store, enrollment = self.make_hub("durablehub")
-        HubQueue(store, 1800, enrollment.node_id, clock=self.clock).enqueue(
+        HubQueue(store, enrollment.node_id, clock=self.clock).enqueue(
             "durablebatch", "dot", [task()], "none",
         )
         output = self.root / "durable-backup"
