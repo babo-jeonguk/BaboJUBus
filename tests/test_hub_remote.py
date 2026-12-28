@@ -2667,20 +2667,18 @@ class RemoteWorkClientTests(unittest.TestCase):
 
     def test_status_error_categories_stay_distinct(self):
         dispatcher = RemoteDispatcher(self.config, self.config_path, self.destination)
-        for mode in ("array", "null"):
+        for mode in ("drop", "invalid_json", "array", "null", "server_error"):
             with self.subTest(mode=mode):
                 self.server.mode = mode
-                with self.assertRaises(RemoteOutcomeUnknown) as caught:
+                with self.assertRaises(PublicBridgeError) as caught:
                     dispatcher.batch_status("b")
-                self.assertEqual(caught.exception.code, "REMOTE_OUTCOME_UNKNOWN")
+                self.assertNotIsInstance(caught.exception, RemoteOutcomeUnknown)
+                self.assertEqual(caught.exception.code, "REMOTE_UNAVAILABLE")
                 self.assertEqual(
-                    str(caught.exception), "Status outcome is unknown; retry status, which does not change work.",
+                    str(caught.exception), "Could not read the batch status from the Hub. Retry the same lookup.",
                 )
-        self.server.mode = "invalid_json"
-        with self.assertRaises(RemoteOutcomeUnknown) as caught:
-            dispatcher.batch_status("b")
-        self.assertEqual(caught.exception.code, "REMOTE_OUTCOME_UNKNOWN")
-        self.assertIn("Status outcome is unknown", str(caught.exception))
+        failure = _run_cli_error(self.config_path, "status", "b", "--wait", "1")
+        self.assertEqual(failure, {"error": {"code": "REMOTE_UNAVAILABLE", "retryable": False}})
         self.server.mode = "invalid_schema"
         with self.assertRaises(PublicBridgeError) as caught:
             dispatcher.batch_status("b")
@@ -2849,10 +2847,12 @@ class RemoteWorkClientTests(unittest.TestCase):
                 raise remote.httpx.ConnectError("peer-marker") from ssl.SSLCertVerificationError("peer-marker")
             return stream(client, method, url, **kwargs)
 
-        lookups = (dispatcher.resolve_worker, dispatcher.list_workers, self._review_calls(dispatcher)[0][1])
+        lookups = (
+            dispatcher.resolve_worker, dispatcher.list_workers, self._review_calls(dispatcher)[0][1],
+            lambda: dispatcher.batch_status("b"),
+        )
         uncertain = (
             lambda: asyncio.run(dispatcher.batch_send("b", "dot", [make_task("client")], channel="none")),
-            lambda: dispatcher.batch_status("b"),
         )
         with patch.object(remote.httpx.Client, "stream", new=fail_verification):
             for failing, sent, lookup_code, uncertain_code in (

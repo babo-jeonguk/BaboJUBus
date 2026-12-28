@@ -76,9 +76,8 @@ class WorkerDirectoryReply(TypedDict):
 
 
 _RECEIPT_KEYS = frozenset({"id", "state", "detail"})
-# These lookups change nothing, so a lost answer never leaves an uncertain write.
-# Status is not listed although it changes nothing: its lost answer is reported as unknown.
-_LOOKUP_OPERATIONS = frozenset({"profiles", "resolve_worker", "list_workers", "find_results"})
+# These lookups can always be repeated, so a lost answer never leaves an uncertain write.
+_LOOKUP_OPERATIONS = frozenset({"profiles", "resolve_worker", "list_workers", "status", "find_results"})
 # A malformed answer to these is reported as a Hub error. To any other operation it counts as a missing answer.
 _MALFORMED_REPLIES = {
     "resolve_worker": "Hub returned an invalid Worker selection.",
@@ -137,6 +136,8 @@ def _guidance_for(operation: str, body: dict[str, Any]) -> str:
         return "Could not read the Worker selection from the Hub. Retry the lookup or pass an explicit Worker ID."
     if operation == "list_workers":
         return "Could not read the Worker directory from the Hub. Retry the lookup."
+    if operation == "status":
+        return "Could not read the batch status from the Hub. Retry the same lookup."
     if operation == "find_results":
         return "Could not read results from the Hub. Retry the same lookup."
     if operation == "set_result_review":
@@ -161,7 +162,7 @@ def _guidance_for(operation: str, body: dict[str, Any]) -> str:
             f"Outcome is unknown for change request {_safe_label(body.get('request_id'))}: "
             "check batch status or retry the identical request with the same request_id."
         )
-    return "Status outcome is unknown; retry status, which does not change work."
+    raise ValueError("Unknown work operation.")
 
 
 def request_metadata(operation: str) -> tuple[str, dict[str, str]]:
