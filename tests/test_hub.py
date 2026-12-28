@@ -1545,7 +1545,7 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
             {"unknown": ["new"], "resolved": ["new", "manual"]},
         )
 
-    async def test_held_worker_gets_no_new_batch_but_keeps_its_owners_existing_work(self):
+    async def test_held_worker_gets_no_new_work_but_keeps_its_owners_existing_work(self):
         await self.subscribe("dot")
         await self.subscribe("other")
         for batch in ("active", "leaving"):
@@ -1556,7 +1556,10 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
             db.execute("DELETE FROM notifications WHERE channel = 'events'")
         task = {name: self.a_queue.status(name)["tasks"][0]["task_id"] for name in ("active", "leaving")}
         arriving = self.claimed(self.a_queue, "arriving", "other")["task_id"]
+        late = self.claimed(self.a_queue, "late", "other")
+        self.worker_queue.progress("other", late["task_id"], late["claim_token"], "Half done.")
         foreign = self.claimed(self.b_queue, "foreign", "other")["task_id"]
+        arrived = await self.a.reassign_task(arriving, "arrive", "dot")
         self.set_suspended("dot", True)
         self.callback.calls.clear()
 
@@ -1569,11 +1572,19 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
             "arrive": lambda: self.a.reassign_task(arriving, "arrive", "dot"),
         }
         before = self.state_snapshot()
-        with self.assertRaises(PublicBridgeError) as refused_new:
-            await self.a.batch_send("new", "dot", [TASK], channel="events")
-        self.assertEqual(refused_new.exception.code, "WORKER_SUSPENDED")
-        self.assertEqual(self.state_snapshot(), before)
+        for name, refused_new, code in (
+            ("submission", lambda: self.a.batch_send("new", "dot", [TASK], channel="events"), "WORKER_SUSPENDED"),
+            ("reassignment", lambda: self.a.reassign_task(late["task_id"], "late", "dot"), "WORKER_SUSPENDED"),
+            # A request that was refused before the hold keeps its reason.
+            ("same-worker", lambda: self.a.reassign_task(task["active"], "stay", "dot"), "REQUEST_REJECTED"),
+        ):
+            with self.subTest(refused=name):
+                with self.assertRaises(PublicBridgeError) as caught:
+                    await refused_new()
+                self.assertEqual(caught.exception.code, code)
+                self.assertEqual(self.state_snapshot(), before)
         replies = {name: await operation() for name, operation in operations.items()}
+        self.assertEqual(replies["arrive"], arrived)
         accepted = "MCP event acknowledged (HTTP 202)."
         receipts = {
             name: [reply["notification"]] if "notification" in reply else reply.get("notifications", [reply])
@@ -1584,11 +1595,10 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
             {
                 **dict.fromkeys(("imported", "ring", "quiet-ring", "edit"), [("disabled", HELD_NOTICE)]),
                 "leave": [("accepted", accepted)],
-                # The held Worker gets no notice, but the Worker that lost a live claim still does.
-                "arrive": [("disabled", HELD_NOTICE), ("accepted", accepted)],
+                "arrive": [("accepted", accepted), ("accepted", accepted)],
             },
         )
-        self.assertEqual([call[3]["data"]["kind"] for call in self.callback.calls], ["new_assignment", "revoked"])
+        self.assertEqual([call[3]["data"]["kind"] for call in self.callback.calls], ["new_assignment"])
         # The Dispatcher adds the Worker to its receipt. Released clients accept the rest only in this shape.
         self.assertEqual(replies["imported"]["worker"], "dot")
         kinds = {"imported": "submit", "edit": "instruction", "leave": "reassign", "arrive": "reassign"}
@@ -1634,6 +1644,10 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         await self.subscribe("dot")
         ring = await self.a.ring_doorbell("active", "dot", "after-recovery", channel="events")
         self.assertEqual(ring["state"], "accepted")
+        # The refused reassignment left its request ID unused.
+        moved = await self.a.reassign_task(late["task_id"], "late", "dot")
+        self.assertEqual([notice["state"] for notice in moved["notifications"]], ["accepted", "accepted"])
+        self.assertEqual(self.a_queue.status("late")["tasks"][0]["worker"], "dot")
 
     async def test_suspension_stops_delivery_at_every_pause_point(self):
         """The first hook pauses one real delivery; the hold and any recovery happen inside it."""

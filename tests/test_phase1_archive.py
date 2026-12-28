@@ -21,6 +21,7 @@ import sys
 import tarfile
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -1525,6 +1526,8 @@ class WindowTests(unittest.TestCase):
     # to the root-only deployment lane (tests/test_phase1_deployment.py). These
     # tests replace only systemctl with a recording executable; they do not
     # claim a real-systemd pass.
+    LIMIT = 30.0  # Only a failing run waits this long for real.
+
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.root.chmod(0o700)
@@ -1621,10 +1624,7 @@ class WindowTests(unittest.TestCase):
         script.chmod(0o700)
         return script, state_path, log_path
 
-    def run_window(
-        self, verb: str, script: Path, *, stop_timeout: float = 3.0,
-        resume_timeout: float = 1.5,
-    ) -> tuple[int, str]:
+    def run_window(self, verb: str, script: Path) -> tuple[int, str]:
         output = io.StringIO()
         with redirect_stdout(output):
             code = window.run_window(
@@ -1632,10 +1632,20 @@ class WindowTests(unittest.TestCase):
                 enabled_path=self.enabled, systemctl=str(script),
                 cgroup_root=self.root / "cgroups",
                 hub_status_command=(str(self.status_script),), hub_account=None,
-                stop_timeout=stop_timeout, capture_timeout=2.0,
-                resume_timeout=resume_timeout,
+                stop_timeout=self.LIMIT, capture_timeout=self.LIMIT, resume_timeout=self.LIMIT,
             )
         return code, output.getvalue()
+
+    def run_window_until_limit(self, script: Path) -> tuple[int, str]:
+        """Stop the clock until the window first pauses between two checks, then let its limit pass."""
+        now = [0.0]
+
+        def pause(_seconds):
+            now[0] += self.LIMIT
+
+        clock = SimpleNamespace(monotonic=lambda: now[0], sleep=pause)
+        with mock.patch.object(window, "time", clock):
+            return self.run_window("run", script)
 
     def test_happy_path_order_and_cleanup(self):
         script, _state, log = self.make_systemctl({"hub": "active"})
@@ -1728,7 +1738,7 @@ class WindowTests(unittest.TestCase):
 
     def test_active_service_without_ready_fails_resume(self):
         script, _state, log = self.make_systemctl({"hub": "active", "ready": False})
-        code, output = self.run_window("run", script, resume_timeout=1.0)
+        code, output = self.run_window_until_limit(script)
         self.assertEqual(code, window.EXIT_UNCERTAIN, output)
         self.assertIn("step=resume result=failed", output)
         calls = log.read_text(encoding="utf-8").splitlines()
@@ -1781,7 +1791,7 @@ class WindowTests(unittest.TestCase):
         script, _state, log = self.make_systemctl({
             "hub": "active", "capture_stuck": True,
         })
-        code, output = self.run_window("run", script, stop_timeout=1.0, resume_timeout=1.5)
+        code, output = self.run_window_until_limit(script)
         self.assertEqual(code, window.EXIT_UNCERTAIN, output)
         calls = log.read_text(encoding="utf-8").splitlines()
         self.assertIn("stop bb-capture@hub.service", calls)

@@ -31,7 +31,6 @@ from ..dispatch._dispatch_target import registered_workers
 from ..dispatch._dispatcher_contract import DispatcherOperations, WorkerDirectory
 from ..core._encoding import (
     MAX_TASK_BYTES,
-    MAX_WORK_ERROR_BYTES,
     MAX_WORK_REQUEST_BYTES,
     bounded_utf8,
     load_unique_json,

@@ -130,7 +130,7 @@ A Hub administrator can change the database, so these records support an investi
 
 ### Worker suspension
 
-A Hub operator can [suspend a Worker](reference.md#suspend-a-worker). The hold takes effect when its database transaction commits. The same transaction revokes the Worker's claims and result replays, deletes its webhook subscriptions and pending verifications, and closes its open notices. Closed notices of expired work are removed unless a send has an unknown outcome. Every later Worker operation checks for the hold in its own transaction, even on a connection that authenticated earlier. A new submission that names the Worker makes the same check and is refused before anything is stored.
+A Hub operator can [suspend a Worker](reference.md#suspend-a-worker). The hold takes effect when its database transaction commits. The same transaction revokes the Worker's claims and result replays, deletes its webhook subscriptions and pending verifications, and closes its open notices. Closed notices of expired work are removed unless a send has an unknown outcome. Every later Worker operation checks for the hold in its own transaction, even on a connection that authenticated earlier. A new submission or reassignment that names the Worker makes the same check and is refused before anything is stored.
 
 A read, webhook check or send that was admitted before the commit can still finish. Suspension does not secure the Worker's account, stop its independent connectors or show that earlier answers are trustworthy. The owner keeps the tasks, their last progress and every accepted answer.
 

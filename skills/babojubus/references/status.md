@@ -5,7 +5,7 @@ Use the [original queue](bindings.md). Status expires stale claims globally and 
 - CLI — `"$cli" --json-errors --config "$config" status "$batch_id" --wait 180`
 - MCP — `bridge_batch_status(batch_id)` with backoff
 
-For a single lookup omit the wait. When waiting use the user's deadline or a bounded window such as three minutes per round for three rounds.
+For a single lookup omit the wait. When waiting use the user's deadline or a bounded window such as three minutes per round for three rounds. After `REMOTE_UNAVAILABLE`, repeat the same status lookup on the original queue within the remaining wait, and do not submit anything again.
 
 Check `review_support` and each task's `review` first. Then read `result.body` for every terminal task, including partial batches.
 

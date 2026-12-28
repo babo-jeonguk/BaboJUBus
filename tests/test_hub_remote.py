@@ -13,7 +13,7 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import asynccontextmanager, closing, redirect_stderr, redirect_stdout
+from contextlib import asynccontextmanager, redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -1920,10 +1920,11 @@ class RemoteHubIntegrationTests(unittest.IsolatedAsyncioTestCase):
             "--work", str(work_a), "--approved-sha256", manifest_a["sha256"],
         )
         async with Client(self._stdio_params(config_b), mode="legacy") as client_b:
-            await call(
-                client_b, "bridge_batch_send", batch_id="shared", worker="other", channel="none",
-                tasks=[make_task("B-mark").model_dump(mode="json")],
-            )
+            for batch in ("shared", "moving"):
+                await call(
+                    client_b, "bridge_batch_send", batch_id=batch, worker="other", channel="none",
+                    tasks=[make_task("B-mark").model_dump(mode="json")],
+                )
         earlier = _run_cli(
             config_a, "dispatch", "earlier", "--worker", "dot", "--channel", "none",
             stdin=make_task("earlier").model_dump_json(),
@@ -1938,6 +1939,8 @@ class RemoteHubIntegrationTests(unittest.IsolatedAsyncioTestCase):
             )
             held = await claim_batch(dot, config_a, "shared")
             unaffected = await claim_batch(other, config_b, "shared")
+            moving = await claim_batch(other, config_b, "moving")
+            await call(other, "bridge_report_progress", **moving, progress="Half done.")
             chunk = await call(
                 dot, "bridge_read_artifact", **held, revision=1, path="main.py", offset=0, limit=5,
             )
@@ -2004,6 +2007,14 @@ class RemoteHubIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 })
                 self.assertTrue(reply.is_error)
                 self.assertIn("WORKER_SUSPENDED: ", reply.content[0].text)
+                # A refused reassignment leaves the task, its live claim and its notices alone.
+                move = {"task_id": moving["task_id"], "request_id": "move", "worker": "dot"}
+                before_move = in_process(config_b, "status", "moving")
+                reply = await client_b.call_tool("bridge_reassign_task", move)
+                self.assertTrue(reply.is_error)
+                self.assertIn("WORKER_SUSPENDED: ", reply.content[0].text)
+                self.assertEqual(in_process(config_b, "status", "moving"), before_move)
+                await call(other, "bridge_get_task", **moving)
             for config in (config_a, config_b):
                 self.assertEqual(_run_cli_error(config, "status", "later")["error"]["code"], "UNKNOWN_BATCH")
             # A repeated submission still returns the receipt of the batch it created.
@@ -2029,6 +2040,10 @@ class RemoteHubIntegrationTests(unittest.IsolatedAsyncioTestCase):
             await refused(dot, held, finished, "claim is invalid", tools={
                 "bridge_get_task", "bridge_read_artifact", "bridge_report_progress", "bridge_submit_result",
             })
+            async with Client(self._stdio_params(config_b), mode="legacy") as client_b:
+                await call(client_b, "bridge_reassign_task", **move)
+            task, = tasks(config_b, "moving")
+            self.assertEqual((task["worker"], task["state"], task["revision"]), ("dot", "queued", 2))
             fresh = await claim_batch(dot, config_a, "shared")
             self.assertEqual(fresh["task_id"], held["task_id"])
             self.assertNotEqual(fresh["claim_token"], held["claim_token"])
@@ -2667,20 +2682,24 @@ class RemoteWorkClientTests(unittest.TestCase):
 
     def test_status_error_categories_stay_distinct(self):
         dispatcher = RemoteDispatcher(self.config, self.config_path, self.destination)
-        for mode in ("array", "null"):
+        for mode in ("drop", "invalid_json", "array", "null", "server_error"):
             with self.subTest(mode=mode):
                 self.server.mode = mode
-                with self.assertRaises(RemoteOutcomeUnknown) as caught:
+                with self.assertRaises(PublicBridgeError) as caught:
                     dispatcher.batch_status("b")
-                self.assertEqual(caught.exception.code, "REMOTE_OUTCOME_UNKNOWN")
+                self.assertNotIsInstance(caught.exception, RemoteOutcomeUnknown)
+                self.assertEqual(caught.exception.code, "REMOTE_UNAVAILABLE")
                 self.assertEqual(
-                    str(caught.exception), "Status outcome is unknown; retry status, which does not change work.",
+                    str(caught.exception), "Could not read the batch status from the Hub. Retry the same lookup.",
                 )
+        # A lost answer ends the wait at once instead of being polled again.
         self.server.mode = "invalid_json"
-        with self.assertRaises(RemoteOutcomeUnknown) as caught:
-            dispatcher.batch_status("b")
-        self.assertEqual(caught.exception.code, "REMOTE_OUTCOME_UNKNOWN")
-        self.assertIn("Status outcome is unknown", str(caught.exception))
+        self.server.requests.clear()
+        failure = _run_cli_error(self.config_path, "status", "b", "--wait", "5")
+        self.assertEqual(failure, {"error": {"code": "REMOTE_UNAVAILABLE", "retryable": False}})
+        self.assertEqual(
+            [request[1] for request in self.server.requests if request[0] == "POST"], [remote.WORK_PATHS["status"]],
+        )
         self.server.mode = "invalid_schema"
         with self.assertRaises(PublicBridgeError) as caught:
             dispatcher.batch_status("b")
@@ -2849,10 +2868,12 @@ class RemoteWorkClientTests(unittest.TestCase):
                 raise remote.httpx.ConnectError("peer-marker") from ssl.SSLCertVerificationError("peer-marker")
             return stream(client, method, url, **kwargs)
 
-        lookups = (dispatcher.resolve_worker, dispatcher.list_workers, self._review_calls(dispatcher)[0][1])
+        lookups = (
+            dispatcher.resolve_worker, dispatcher.list_workers, self._review_calls(dispatcher)[0][1],
+            lambda: dispatcher.batch_status("b"),
+        )
         uncertain = (
             lambda: asyncio.run(dispatcher.batch_send("b", "dot", [make_task("client")], channel="none")),
-            lambda: dispatcher.batch_status("b"),
         )
         with patch.object(remote.httpx.Client, "stream", new=fail_verification):
             for failing, sent, lookup_code, uncertain_code in (
