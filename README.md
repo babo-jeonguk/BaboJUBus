@@ -219,7 +219,7 @@ Keep the worker and HTTPS proxy or tunnel running while Dot works. Once the test
 
 ## Update and remove
 
-- **Update** with `uv tool upgrade babojubus` or `pipx upgrade babojubus`. Reinstall pinned versions at the new Git ref. For a checkout, run `git pull --ff-only` and `.venv/bin/pip install -e .`. Update the worker, agent connections, skills and Dot instructions together. Repeat the manual test.
+- **Update** after stopping every BaboJUBus process and [copying the queue](docs/reference.md#protected-hub-storage-and-retention), because an older version cannot open an upgraded queue. Use `uv tool upgrade babojubus` or `pipx upgrade babojubus`. Reinstall pinned versions at the new Git ref. For a checkout, run `git pull --ff-only` and `.venv/bin/pip install -e .`. Update the worker, agent connections, skills and Dot instructions together. Repeat the manual test.
 - **Remove** by unsubscribing Dot, disconnecting both MCP servers, stopping services and removing installed skills. Back up private data before deleting a checkout. See [removal](docs/reference.md#removal).
 
 ## Known limits

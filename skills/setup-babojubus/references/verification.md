@@ -58,7 +58,7 @@ Inspect the task and manifest for secrets, pins, destination and channel. Set `m
   --channel "$channel" --cli "$cli" --work "$work" --approved-sha256 "$manifest_sha256"
 ```
 
-3. For `channel="none"` expect a disabled notice. Ask Dot to claim this batch manually. Confirm a claim and response within a bounded wait.
+3. For `channel="none"` expect a disabled notice. Ask Dot to claim this batch manually. On a Hub node, give Dot the reference from `tasks[0].task_id` in the status, without the final `:number`. Confirm a claim and response within a bounded wait.
 
 ```sh
 "$cli" --json-errors --config "$config" status "$batch_id"

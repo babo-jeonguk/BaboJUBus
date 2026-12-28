@@ -109,7 +109,7 @@ Set `$id` to the release ID and take every expected value from the signer, not f
 
 ```sh
 release="/opt/bb/releases/$id"
-install -d -m 0755 "$release"
+mkdir -m 0755 "$release"
 python3 -I /usr/local/sbin/bb-release-verify --input "$received" --stage "$release/bundle" \
   --expected-manifest "<digest>" --target "<platform-label>" --sequence "<sequence>" \
   --role "<hub-or-dispatcher>" --release-id "<release-name>"
@@ -134,7 +134,7 @@ On a Hub, also set `$release/bundle/kit/skills/setup-babojubus-hub/assets/harden
 | 3 `UNVERIFIED` | The signature, signer file or revocation list was not accepted. |
 | 4 `IO` | The stage could not be written. Retry with a new path. |
 
-A failure leaves the running release unchanged. Delete the failed stage and keep the checks as they are.
+`mkdir` stops if this release is already installed. After a failure delete only the directory that this attempt created. The running release is unchanged.
 
 Then render this release's templates for the host and list them in `/etc/bb/release/renders/<id>.json`, mode `0600`. Include one entry for every unit file, every rendered drop-in and any other rendered host file:
 
@@ -158,7 +158,7 @@ bb-release-receipt "$id"
 
 ## First release
 
-Close the ingress, stop clients and hold the lock while you replace the unsigned installation. Keep copies of the launcher link and every file you replace.
+Start the release on a copy of the database first, because it can upgrade the storage. Close the ingress, stop clients and hold the lock while you replace the unsigned installation. Keep copies of the launcher link and every file you replace.
 
 1. In one root shell, take the lock and stop the timers and the serving unit (`bb-hub.service` or `bb-tunnel.service`):
 
@@ -181,7 +181,7 @@ Close the ingress, stop clients and hold the lock while you replace the unsigned
 4. Run `systemctl daemon-reload` and start the serving unit. On a Hub, require `ready: true` from `hub status`. On a node, run `remote maintain` and require `server_confirmed: true` from `remote status`.
 5. Release the lock with `exec 9>&-`, start the timers and reopen the ingress and clients.
 
-If step 4 fails, stop the serving unit, restore the copies and start the previous installation.
+If step 4 fails, stop the serving unit. If the storage was not upgraded and no node credential was renewed, restore the copies and start the previous installation. Otherwise keep the current state and repair the new release.
 
 ## Switch releases
 
@@ -225,4 +225,4 @@ If the old key was lost or stolen, stop switching, remove it from `allowed_signe
 ssh-keygen -k -u -f /etc/bb/release/revoked.krl <old-public-key>
 ```
 
-Have the signer review and sign the releases that you still need with the new key. Replace `SHA256SUMS.sig` in each installed `bundle` and run `bb-release-receipt` again.
+Have the signer review and sign the releases that you still need with the new key. For each installed release, unset `role` and `target` and run `bb-release-receipt "$id"`. Continue only if the digest equals `tree_sha256` in its `receipt.json`. Then replace `SHA256SUMS.sig` in its `bundle`, export `role` and `target` and run the command again.

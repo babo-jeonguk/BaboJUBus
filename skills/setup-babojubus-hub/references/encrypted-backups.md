@@ -75,7 +75,7 @@ Read the result with `systemctl show -p ExecMainStatus bb-hub-window.service`:
 | 0 | The backup is published and the Hub is ready. |
 | 2 | The backup window's own files or permissions are wrong. |
 | 3 | Skipped without stopping the Hub. Work or a notice is in progress, the Hub was not running, or the check in `bb-capture@hub-preflight.service` failed. |
-| 4 | The backup failed. The Hub is ready again. |
+| 4 | The backup failed. Check that the Hub is ready. |
 | 6 | The Hub may not be ready. Check it now. |
 
 The last published backup stays available after every failure.
@@ -90,7 +90,7 @@ Save the policy as `/etc/bb/backup/dispatcher.json`, owned by `root:<dispatcher-
   "hub_recipient": "<hub-age-recipient>",
   "dispatcher_recipient": "<dispatcher-age-recipient>",
   "config_file": "/etc/bb/dispatcher/config.json",
-  "known_hosts_file": "/etc/bb/dispatcher/ssh-known-hosts",
+  "known_hosts_file": "/etc/bb/tunnel/known_hosts",
   "profiles_file": "/etc/bb/dispatcher/profiles.json",
   "ca_file": "/etc/bb/dispatcher/node-ca.pem"
 }

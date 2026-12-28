@@ -56,7 +56,7 @@ Suspend a Worker when its connected account, token, mailbox or webhook receiver 
 
    This ends its claims, subscriptions and open notices. Content it already received cannot be recalled. Owners keep their tasks and answers and can reassign waiting work to another authorized Worker.
 
-   On `UNKNOWN_WORKER` nothing was suspended. Compare the ID and `$config` with the running service.
+   On `UNKNOWN_WORKER` nothing was suspended. Compare the ID and `$config` with the running service. If you cannot suspend the right Worker at once, stop the Hub.
 2. **Recover the account** while the Worker stays suspended. Confirm that the intended person controls the account, mailbox and webhook receiver.
    - **OAuth** — remove unauthorized sessions and grants and replace compromised factors at the provider. Issued access tokens stay valid until they expire, so wait for their maximum lifetime or map the Worker to a new verified subject and restart the Hub.
    - **Token** — put a new secret in the Worker's `token_env`, update the authorized client and restart the Hub.

@@ -48,7 +48,7 @@ The Hub terminates TLS directly or trusts an explicitly configured, isolated ing
 
 | Action | Who may do it |
 | --- | --- |
-| Approve a release | An independent offline custodian |
+| Sign a release | An independent offline custodian |
 | Install, switch or roll back a release | A trusted host administrator |
 | Issue an invitation, rotate a node manually or revoke a node | Hub operator with the Hub key and local operator access |
 | Suspend or resume a Worker | Hub operator with the Hub key and local operator access |

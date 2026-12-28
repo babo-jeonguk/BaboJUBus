@@ -24,7 +24,7 @@ For a private CA, copy the verified certificate beside the config and set `remot
 
 Require exit 0 and `server_confirmed: true`. Match `origin` and `hub_id` to operator records. Confirm the newly assigned `node_id` with the operator before sending work.
 
-A default Worker is optional. If several Workers are registered, run `workers list`, have the operator confirm one ID and set `remote.default_worker` to it. Check the result with `workers resolve`. The default affects only this config.
+A default Worker is optional. To set one, run `workers list`, have the operator confirm the ID and set `remote.default_worker` to it. Check the result with `workers resolve`. The default affects only this config.
 
 For agent use, [register the stdio Dispatcher](connection.md#register-stdio-dot-bridge-dispatcher-mcp-server) with the verified config.
 
@@ -43,6 +43,7 @@ The node credential expires. It renews by itself while the node is in use. On an
 | Exit | Meaning |
 | --- | --- |
 | `0` | Healthy |
+| `2` | Invalid arguments or configuration |
 | `3` | Warning |
 | `5` | The Hub was busy or unreachable. Retry later. |
 | `1`, `4` | Failed or could not be verified. Resolve it before sending work. |

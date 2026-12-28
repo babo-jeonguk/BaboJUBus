@@ -44,7 +44,7 @@ Without the release that wrote the backup, stop and tell the operator.
 
 A snapshot can bring back node credentials and invitations that were replaced or withdrawn since. This procedure gives every remaining node a fresh credential under its existing node ID before the Hub reopens.
 
-Point `$isolated_config` at `$stage/hub.sqlite3` and the recovered Hub key. Set `$recovered_hub`, `$hub_id` and `$origin` from operator records.
+Make `$isolated_config` from the Hub config with the recovered Hub key and a `database` path outside `$stage`. Set `$recovered_hub`, `$hub_id` and `$origin` from operator records.
 
 1. **Isolate** the old Hub and the stage from nodes, Workers and outbound delivery, including after a reboot. Collect from independent records which nodes are authorized and which Workers were suspended or recovered since the snapshot. Without those records, keep the Hub offline.
 2. **Check, then stage.** Pass `--revoke-node` for every node in the snapshot without current authorization and `--suspend-worker` for every Worker on the list.
@@ -53,6 +53,8 @@ Point `$isolated_config` at `$stage/hub.sqlite3` and the recovered Hub key. Set 
    babojubus --config "$isolated_config" hub restore --from "$recovered_hub/snapshot" --stage "$stage" --expected-hub-id "$hub_id" --expected-origin "$origin" --check-only
    babojubus --config "$isolated_config" hub restore --from "$recovered_hub/snapshot" --stage "$stage" --expected-hub-id "$hub_id" --expected-origin "$origin" --revoke-node NODE_ID --suspend-worker WORKER_ID
    ```
+
+   Then set `database` in `$isolated_config` to `$stage/hub.sqlite3`.
 
 3. **Wait out old invitations.** Read `last_unused_invite_expires_at` and continue after that time.
 
@@ -68,7 +70,7 @@ Point `$isolated_config` at `$stage/hub.sqlite3` and the recovered Hub key. Set 
    ```
 
    Here `$config` is the node's config. Require `server_confirmed: true` with the expected Hub ID, node ID and owner. After an unclear result, repeat with a fresh rotation or revoke the node.
-5. **Reopen** once every node is confirmed or revoked. Resume a Worker only after its [account recovery](operations.md#worker-access). Then [verify and activate](recovery.md#verify-and-activate-either-stage) the stage.
+5. **Reopen** once every node is confirmed or revoked. Resume a Worker only after its [account recovery](operations.md#worker-access). Stop the staged Hub and continue with step 3 of [verify and activate](recovery.md#verify-and-activate-either-stage) on this stage. Staging again would drop the new credentials.
 
 ## Migrate standalone v2
 

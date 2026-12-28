@@ -105,7 +105,7 @@ restrict,port-forwarding,permitopen="127.0.0.1:8743",command="/usr/bin/false" ss
 
 Run a separate `sshd` service for each node so that you can cut off one node alone. Give it its own port, `UsePAM no`, `AllowUsers bb-tun-a`, `KillMode=control-group` and the rules in [tunnel.sshd.conf](../assets/hardened-host/tunnel.sshd.conf). Check it with `sshd -t -f <sshd-config>` and keep the administrator's own SSH access.
 
-On the node's machine, create a `bb-tunnel` account and install [tunnel.ssh_config](../assets/hardened-host/tunnel.ssh_config) as `/etc/bb/tunnel/ssh_config` and [tunnel.service](../assets/hardened-host/tunnel.service) as `/etc/systemd/system/bb-tunnel.service`. Set the host, port, user and `LocalForward` for the chosen [origin](hardened-host.md#origins). Put the private key in `/etc/bb/tunnel/node-key`. Pin the server's host key, obtained separately, in `/etc/bb/tunnel/known_hosts` under the name `bb-hub-transport`. Start the service and require `server_confirmed: true` from `remote status`.
+On the node's machine, create a `bb-tunnel` account and install [tunnel.ssh_config](../assets/hardened-host/tunnel.ssh_config) as `/etc/bb/tunnel/ssh_config` and [tunnel.service](../assets/hardened-host/tunnel.service) as `/etc/systemd/system/bb-tunnel.service`. Set the host, port, user and `LocalForward` for the chosen [origin](hardened-host.md#origins). Put the private key in `/etc/bb/tunnel/node-key`, owned by `bb-tunnel` with mode `0600`, and keep the directory at `0755`. Pin the server's host key, obtained separately, in `/etc/bb/tunnel/known_hosts` under the name `bb-hub-transport`. Start the service and require `server_confirmed: true` from `remote status`.
 
 ### Revoke a node
 
@@ -159,11 +159,11 @@ Keep the Hub ID, origins, key and enrolled nodes. Agree on a maintenance window 
 
 1. **Record** `hub nodes`, `hub workers list`, the Hub ID, origins, listeners and every service or timer that starts the old Hub.
 2. **Prepare** the account, files, ingress and tunnels above without starting them. Copy the config with the new paths.
-3. **Stop** the old Hub and disable its automatic start. [Back up and check it](recovery.md#back-up).
+3. **Stop** the old Hub and its public ingress and disable their automatic start. [Back up and check it](recovery.md#back-up).
 4. **Copy** the stopped database, with its `-wal` and `-shm` files if present, to `/var/lib/bb-hub` and the key to `/etc/bb/hub/store.key`. Set owner `bb-hub` and mode `0600`. Leave the originals unchanged.
 5. **Check** `doctor --json`, then compare `hub nodes` with the record.
 6. **Start** `bb-hub.service`, check it and open the ingress.
 7. **Switch each node** to its tunnel. Keep its config and credential. Require `server_confirmed: true` with the same Hub ID and node ID.
-8. **Close** the old listener, routes and SSH access after every node and Worker works. Keep the old files until the operator approves deletion.
+8. **Remove** the old listener, routes and SSH access after every node and Worker works. Keep the old files until the operator approves deletion.
 
-If a check fails before the new Hub accepts work, stop it and start the old one. Afterwards keep the new database, because the old one lacks the new work, and repair the new Hub.
+If a check fails before the new Hub accepts work or sends a notice, stop it and start the old one. Afterwards keep the new database, because the old one lacks the new work, and repair the new Hub.
