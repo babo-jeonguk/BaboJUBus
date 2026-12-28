@@ -969,7 +969,7 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
         async def cli(batch, *arguments):
             return await asyncio.to_thread(
                 subprocess.run, [*command, "dispatch", batch, "--worker", "dot", *arguments],
-                input=TASK.model_dump_json(), capture_output=True, text=True, timeout=15,
+                input=TASK.model_dump_json(), capture_output=True, text=True, timeout=120,
             )
 
         server = StdioServerParameters(

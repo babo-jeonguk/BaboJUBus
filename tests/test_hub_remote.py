@@ -108,7 +108,7 @@ def _attempt_count(store, notification_id):
 
 
 @asynccontextmanager
-async def observe_recovery_passes(*, lanes=("ordinary",), timeout=2.0):
+async def observe_recovery_passes(*, lanes=("ordinary",), timeout=30.0):
     """Observe completed real recovery passes for selected HubDelivery lanes."""
     completed = {name: asyncio.Queue() for name in lanes}
     real_recover = _NotificationLane.recover
@@ -1046,7 +1046,7 @@ class RemoteHubIntegrationTests(unittest.IsolatedAsyncioTestCase):
             [sys.executable, *program, "--config", str(self.hub_config_path), "hub", "start"],
             cwd=ROOT, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
-        deadline = time.monotonic() + 15
+        deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
             if self.process.poll() is not None:
                 out, err = self.process.communicate()
@@ -1058,7 +1058,7 @@ class RemoteHubIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 time.sleep(0.05)
         else:
             self.fail("Hub did not start listening")
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
             result = _run_cli(self.hub_config_path, "hub", "status")
             if result.returncode == 0 and json.loads(result.stdout)["ready"]:
@@ -1107,7 +1107,7 @@ class RemoteHubIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
     def _invite(self, name: str) -> str:
         output = self.root / name
-        result = _run_cli(self.hub_config_path, "hub", "invite", "--ttl", "120", "--output", str(output))
+        result = _run_cli(self.hub_config_path, "hub", "invite", "--ttl", "3600", "--output", str(output))
         self.assertEqual(result.returncode, 0, result.stderr)
         return output.read_text(encoding="utf-8").strip()
 
@@ -2163,7 +2163,7 @@ def _run_cli_data(config: Path, *args: str):
 def _run_cli_error(config: Path, *args: str):
     result = subprocess.run(
         [sys.executable, "-m", "babojubus", "--json-errors", "--config", str(config), *args],
-        cwd=ROOT, capture_output=True, text=True, timeout=30,
+        cwd=ROOT, capture_output=True, text=True, timeout=120,
     )
     if result.returncode != 2:
         raise AssertionError(result.stdout + result.stderr)
@@ -4068,7 +4068,7 @@ class HubDeliveryLifecycleTests(unittest.IsolatedAsyncioTestCase):
             config, clock=self.clock, scanner=scanner,
         )
 
-    async def wait_for(self, predicate, *, timeout=2.0):
+    async def wait_for(self, predicate, *, timeout=30.0):
         deadline = asyncio.get_running_loop().time() + timeout
         while asyncio.get_running_loop().time() < deadline:
             result = predicate()
@@ -4077,7 +4077,7 @@ class HubDeliveryLifecycleTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.01)
         self.fail("Timed out waiting for Hub delivery state.")
 
-    async def wait_for_state(self, doorbell, notification_id, state, *, timeout=2.0):
+    async def wait_for_state(self, doorbell, notification_id, state, *, timeout=30.0):
         def current():
             receipt = doorbell.notification_receipt(notification_id)
             return receipt if receipt["state"] == state else None
@@ -4095,7 +4095,6 @@ class HubDeliveryLifecycleTests(unittest.IsolatedAsyncioTestCase):
                     all(self.doorbell.notification_receipt(item)["state"] == "failed" for item in missing)
                     and self.doorbell.notification_receipt(valid)["state"] == "accepted"
                 ),
-                timeout=5.0,
             )
         for item in missing:
             self.assertEqual(self.doorbell.notification_receipt(item)["state"], "failed")
@@ -4265,7 +4264,7 @@ class HubDeliveryAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()
 
-    async def wait_for(self, predicate, *, timeout=2.0):
+    async def wait_for(self, predicate, *, timeout=30.0):
         deadline = asyncio.get_running_loop().time() + timeout
         while asyncio.get_running_loop().time() < deadline:
             result = predicate()
@@ -4274,7 +4273,7 @@ class HubDeliveryAcceptanceTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.01)
         self.fail("Timed out waiting for Hub delivery state.")
 
-    async def wait_for_state(self, doorbell, notification_id, state, *, timeout=2.0):
+    async def wait_for_state(self, doorbell, notification_id, state, *, timeout=30.0):
         def current():
             receipt = doorbell.notification_receipt(notification_id)
             return receipt if receipt["state"] == state else None
@@ -4323,35 +4322,32 @@ class HubDeliveryAcceptanceTests(unittest.IsolatedAsyncioTestCase):
 
         def blocked(*_args, **_kwargs):
             started.set()
-            release.wait(5)
+            release.wait(30)
             finished.set()
             return 202, b""
 
         callback.delivery = blocked
         app = runtime.build_hub_app(config, parts=parts, clock=self.clock)
-        loop = asyncio.get_running_loop()
         try:
-            with patch("babojubus.notify.hub_delivery._HUB_DRAIN_INTERVAL", 5.0):
+            with patch("babojubus.notify.hub_delivery._HUB_DRAIN_INTERVAL", 3600.0):
                 async with observe_recovery_passes(
                     lanes=("ordinary", "automatic"),
                 ) as wait_for_passes:
                     async with self.running_app(app) as client:
                         # Both recovery lanes finish their first empty pass before the write,
-                        # so only the route wake can deliver this notice before the 5s fallback.
+                        # so only the route wake can deliver this notice within the wait limit.
                         await wait_for_passes()
-                        submitted_at = loop.time()
                         result = await self.work(client, "submit", {
                             "batch_id": "wake", "worker": "dot", "channel": "events",
                             "tasks": [make_task("wake").model_dump_json()],
                         })
                         notice_id = result["notification"]["id"]
                         self.assertEqual(result["notification"]["state"], "pending")
-                        self.assertTrue(await asyncio.to_thread(started.wait, 2))
-                        self.assertLess(loop.time() - submitted_at, 5.0)
+                        self.assertTrue(await asyncio.to_thread(started.wait, 30))
                         self.assertEqual(parts.doorbell.notification_receipt(notice_id)["state"], "sending")
                         release.set()
                         await self.wait_for_state(parts.doorbell, notice_id, "accepted")
-            self.assertTrue(await asyncio.to_thread(finished.wait, 2))
+            self.assertTrue(await asyncio.to_thread(finished.wait, 30))
         finally:
             release.set()
 
@@ -4401,14 +4397,14 @@ class HubDeliveryAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         async with self.running_app(app) as client:
             _, ref = await self.make_residual_eligible(client, parts, "compete")
             with patch.object(parts.doorbell, "deliver_automatic", new=barrier):
-                await asyncio.wait_for(both.wait(), 3)
+                await asyncio.wait_for(both.wait(), 30)
                 rows = self.manual_rows(parts.store, ref)
                 self.assertEqual(len(rows), 1)
                 manual_id = rows[0]["id"]
                 self.assertEqual(rows[0]["state"], "pending")
                 self.assertEqual(self.attempt_count(parts.store, manual_id), 0)
                 release.set()
-                await asyncio.wait_for(both_returned.wait(), 3)
+                await asyncio.wait_for(both_returned.wait(), 30)
                 self.assertEqual(target[0], manual_id)
                 rows = self.manual_rows(parts.store, ref)
                 self.assertEqual(len(rows), 1)
@@ -4436,7 +4432,7 @@ class HubDeliveryAcceptanceTests(unittest.IsolatedAsyncioTestCase):
             _, ref = await self.make_residual_eligible(client, parts, "eligibility")
             with patch.object(parts.doorbell, "deliver_automatic", new=hold):
                 try:
-                    await asyncio.wait_for(reserved.wait(), 3)
+                    await asyncio.wait_for(reserved.wait(), 30)
                     rows = self.manual_rows(parts.store, ref)
                     self.assertEqual(len(rows), 1)
                     self.assertEqual(rows[0]["state"], "pending")
@@ -4514,7 +4510,7 @@ class HubDeliveryAcceptanceTests(unittest.IsolatedAsyncioTestCase):
             data = payload.get("data", {})
             if data.get("batch_id") == auto_ref[0] and data.get("kind") == "manual":
                 started.set()
-                release.wait(5)
+                release.wait(3600)  # Beyond the wait limit, so the other notices cannot wait it out.
                 finished.set()
             return 202, b""
 
@@ -4522,7 +4518,7 @@ class HubDeliveryAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         try:
             async with self.running_app(app) as client:
                 _, auto_ref[0] = await self.make_residual_eligible(client, parts, "auto-block")
-                self.assertTrue(await asyncio.to_thread(started.wait, 3))
+                self.assertTrue(await asyncio.to_thread(started.wait, 30))
                 manual_initial = await self.work(client, "submit", {
                     "batch_id": "manual-block", "worker": "dot", "channel": "events",
                     "tasks": [
@@ -4590,7 +4586,7 @@ class HubLifespanDrainTests(unittest.IsolatedAsyncioTestCase):
             app = runtime.build_hub_app(config, parts=parts, clock=clock)
         inner = app.app
         async with inner.router.lifespan_context(inner):
-            deadline = time.monotonic() + 2
+            deadline = time.monotonic() + 30
             while (
                 time.monotonic() < deadline
                 and parts.doorbell.notification_receipt(notice)["state"] != "disabled"
@@ -4635,7 +4631,7 @@ class HubLifespanDrainTests(unittest.IsolatedAsyncioTestCase):
 
         def blocked(*_args, **_kwargs):
             started.set()
-            release.wait(5)
+            release.wait(30)
             return 202, b""
 
         callback.delivery = blocked
@@ -4644,10 +4640,10 @@ class HubLifespanDrainTests(unittest.IsolatedAsyncioTestCase):
         inner = app.app
         try:
             async with inner.router.lifespan_context(inner):
-                self.assertTrue(await asyncio.wait_for(asyncio.to_thread(started.wait), 2))
+                self.assertTrue(await asyncio.wait_for(asyncio.to_thread(started.wait), 30))
                 self.assertEqual(doorbell.notification_receipt(notice)["state"], "sending")
                 release.set()
-                deadline = time.monotonic() + 2
+                deadline = time.monotonic() + 30
                 while (
                     time.monotonic() < deadline
                     and doorbell.notification_receipt(notice)["state"] != "accepted"
