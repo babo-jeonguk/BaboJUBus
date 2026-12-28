@@ -54,7 +54,7 @@ class MaintenanceStateTests(unittest.IsolatedAsyncioTestCase):
         queue = HubQueue(store, 1800, "node-a", clock=self.clock)
         worker = Queue(store, 1800, clock=self.clock)
         notices = {}
-        for batch in ("uncertain-notice", "uncertain-attempt", "settled"):
+        for batch in ("uncertain-notice", "uncertain-attempt", "open-attempt", "settled"):
             notice_id = queue.enqueue(batch, "dot", [task(batch)], "events")
             claim, = worker.claim("dot", 1)
             view = worker.get_task("dot", claim["task_id"], claim["claim_token"])
@@ -77,18 +77,21 @@ class MaintenanceStateTests(unittest.IsolatedAsyncioTestCase):
                 "VALUES (?, 1, 'mcp-events', 'uncertain', ?, ?)",
                 (notices["uncertain-notice"], uncertain_detail, self.now),
             )
-            db.execute(
-                "UPDATE notifications SET state = 'accepted', detail = ? WHERE id = ?",
-                (accepted_detail, notices["uncertain-attempt"]),
-            )
-            db.executemany(
-                "INSERT INTO deliveries(notification, sequence, transport, state, detail, updated_at) "
-                "VALUES (?, ?, 'mcp-events', ?, ?, ?)",
-                [
-                    (notices["uncertain-attempt"], 1, "accepted", accepted_detail, self.now),
-                    (notices["uncertain-attempt"], 2, "uncertain", uncertain_detail, self.now),
-                ],
-            )
+            for batch, unresolved in (
+                ("uncertain-attempt", ("uncertain", uncertain_detail)), ("open-attempt", ("sending", None)),
+            ):
+                db.execute(
+                    "UPDATE notifications SET state = 'accepted', detail = ? WHERE id = ?",
+                    (accepted_detail, notices[batch]),
+                )
+                db.executemany(
+                    "INSERT INTO deliveries(notification, sequence, transport, state, detail, updated_at) "
+                    "VALUES (?, ?, 'mcp-events', ?, ?, ?)",
+                    [
+                        (notices[batch], 1, "accepted", accepted_detail, self.now),
+                        (notices[batch], 2, *unresolved, self.now),
+                    ],
+                )
             db.execute(
                 "UPDATE notifications SET state = 'failed', detail = ? WHERE id = ?",
                 (failed_detail, notices["settled"]),
@@ -100,11 +103,14 @@ class MaintenanceStateTests(unittest.IsolatedAsyncioTestCase):
             )
 
         self.now += 10
-        self.assertEqual(store.prune_completed(self.now, limit=100), 3)
+        self.assertEqual(store.prune_completed(self.now, limit=100), 4)
         with closing(sqlite3.connect(str(database))) as db:
             self.assertEqual(
                 {row[0]: row[1] for row in db.execute("SELECT id, state FROM notifications")},
-                {notices["uncertain-notice"]: "uncertain", notices["uncertain-attempt"]: "accepted"},
+                {
+                    notices["uncertain-notice"]: "uncertain", notices["uncertain-attempt"]: "accepted",
+                    notices["open-attempt"]: "accepted",
+                },
             )
             self.assertEqual(
                 db.execute(
@@ -115,10 +121,12 @@ class MaintenanceStateTests(unittest.IsolatedAsyncioTestCase):
                     (notices["uncertain-notice"], 1, "uncertain"),
                     (notices["uncertain-attempt"], 1, "accepted"),
                     (notices["uncertain-attempt"], 2, "uncertain"),
+                    (notices["open-attempt"], 1, "accepted"),
+                    (notices["open-attempt"], 2, "sending"),
                 ]),
             )
             self.assertEqual(
-                db.execute("SELECT count(*) FROM tasks WHERE state = 'expired'").fetchone()[0], 3,
+                db.execute("SELECT count(*) FROM tasks WHERE state = 'expired'").fetchone()[0], 4,
             )
         # Repeated pruning neither duplicates preserved history nor retains settled work.
         self.assertEqual(store.prune_completed(self.now, limit=100), 0)
@@ -126,7 +134,9 @@ class MaintenanceStateTests(unittest.IsolatedAsyncioTestCase):
         config = Config(database=str(database), workers={"dot": {}, "other": {}})
         events = EventSubscriptions(store, clock=self.clock, callback=self.callback)
         doorbell = Doorbell(store, config, clock=self.clock, events=events)
-        for batch, expected in (("uncertain-notice", "uncertain"), ("uncertain-attempt", "accepted")):
+        for batch, expected in (
+            ("uncertain-notice", "uncertain"), ("uncertain-attempt", "accepted"), ("open-attempt", "accepted"),
+        ):
             receipt = await doorbell.deliver(notices[batch])
             self.assertEqual((receipt["id"], receipt["state"]), (notices[batch], expected))
         self.assertEqual(self.callback.delivered, [])

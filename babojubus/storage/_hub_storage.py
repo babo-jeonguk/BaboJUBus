@@ -24,6 +24,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
+from ._notice_settlement import forget_expiring_in
 from ..core._retention_policy import answer_due_through, valid_completed_retention
 from ..core._node_protocol import valid_node_credential_lease
 from ..core._task_outcome import RESULT_STATES
@@ -583,44 +584,6 @@ def authenticate_records(store: Any, db: Any, *, version: int) -> None:
         raise HubStorageError("Protected Hub record could not be authenticated.") from None
 
 
-def _forget_notices(
-    db: Any, batch: str, task: str | None = None, *, notification_id: str | None = None,
-) -> None:
-    # A sender may still need its receipt. The receipt never needs review content.
-    rows = db.execute(
-        """SELECT id FROM notifications WHERE batch = ? AND (? IS NULL OR task = ?)
-           AND (? IS NULL OR id = ?) AND state NOT IN ('sending', 'uncertain') AND NOT EXISTS (
-               SELECT 1 FROM deliveries
-               WHERE notification = notifications.id AND state IN ('sending', 'uncertain')
-           )""", (batch, task, task, notification_id, notification_id),
-    ).fetchall()
-    for row in rows:
-        db.execute("DELETE FROM deliveries WHERE notification = ?", (row["id"],))
-        db.execute("DELETE FROM notifications WHERE id = ?", (row["id"],))
-
-
-def forget_settled_notice(store: Any, db: Any, notification_id: str) -> None:
-    if not store.is_hub:
-        return
-    row = db.execute(
-        "SELECT batch, task FROM notifications WHERE id = ?", (notification_id,),
-    ).fetchone()
-    if row is None:
-        return
-    task = row["task"]
-    if task is not None:
-        if db.execute(
-            "SELECT 1 FROM tasks WHERE id = ? AND state = 'expired'", (task,),
-        ).fetchone() is None:
-            return
-    elif db.execute(
-        "SELECT 1 FROM tasks WHERE batch = ? AND state != 'expired' LIMIT 1",
-        (row["batch"],),
-    ).fetchone() is not None:
-        return
-    _forget_notices(db, row["batch"], task, notification_id=notification_id)
-
-
 def prune_completed_in(store: Any, db: Any, now: int, limit: int, priority: str | None = None) -> int:
     retention = store.completed_retention
     if not store.is_hub or retention is None:
@@ -659,7 +622,7 @@ def prune_completed_in(store: Any, db: Any, now: int, limit: int, priority: str 
                 lookup = accessor.tombstone_lookup("change", owner, change["request_id"])
                 accessor.mark_tombstone("change", lookup, now)
         db.execute("DELETE FROM changes WHERE task = ?", (task_id,))
-        _forget_notices(db, batch_id, task_id)
+        forget_expiring_in(db, batch_id, task_id)
         db.execute(
             """UPDATE tasks SET state = 'expired', payload = NULL, progress = NULL, result = NULL,
                       claim_token = NULL, claimed_at = NULL, lease_until = NULL, expired_at = ?,
@@ -685,7 +648,7 @@ def prune_completed_in(store: Any, db: Any, now: int, limit: int, priority: str 
                             "ring", owner_row["owner"], notice["event"],
                         )
                         accessor.mark_tombstone("ring", lookup, now)
-            _forget_notices(db, batch_id)
+            forget_expiring_in(db, batch_id)
             for owner_row in owners_rows:
                 lookup = accessor.tombstone_lookup(
                     "batch", owner_row["owner"], owner_row["local_id"],

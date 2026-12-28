@@ -17,6 +17,7 @@ from babojubus.storage._storage import _Store
 from babojubus.storage._worker_access import set_suspended_in
 from babojubus.notify._subscriptions import EventSubscriptions
 from babojubus.core.config import Config
+from babojubus.core.errors import PublicBridgeError
 from babojubus.notify.doorbell import Doorbell
 from babojubus.notify.hub_delivery import HubDelivery
 from babojubus.queue.queue import HubQueue, Queue
@@ -33,6 +34,7 @@ from babojubus.notify.residual_reminder import (
 EVENT_URL = "https://receiver.example.test/callback"
 EVENT_SECRET = "whsec_" + base64.b64encode(b"r" * 32).decode("ascii")
 CANCELED_DETAIL = "Residual reminder canceled because the batch state changed."
+HELD_DETAIL = "Notification suppressed while Worker access was suspended."
 
 
 def make_task(marker: str) -> Task:
@@ -636,6 +638,41 @@ class ResidualReminderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.delivery_count(pending), 0)
         self.assertEqual([reminders(batch) for batch in ("pending", "fresh")], [["disabled"], ["accepted"]])
         self.assertEqual(self.callback.deliveries, 1)
+
+    async def test_pending_reminder_closes_for_the_first_reason_that_applies(self):
+        def doorbell(*, enabled):
+            # Nobody is registered here, so a missing Worker is always one of the reasons.
+            config = self.config.model_copy(update={
+                "workers": {}, "residual_reminder": type(self.config.residual_reminder)(enabled=enabled),
+            })
+            return Doorbell(self.store, config, clock=self.clock, events=self.events)
+
+        held, _ = await self.reserve_pending_auto("held")
+        with patch.object(Config, "worker", side_effect=PublicBridgeError("OTHER", "Lookup failed.")), \
+                self.assertRaisesRegex(PublicBridgeError, "Lookup failed"):
+            await self.doorbell.deliver_automatic(held)
+        self.assertEqual(self.notice_row(held)["state"], "pending")
+        # Suspending closes pending notices itself, so only a bare hold can meet one here.
+        with self.store.transaction() as db:
+            db.execute("INSERT INTO hub_worker_suspensions(worker) VALUES ('dot')")
+        self.assertIsNone(await doorbell(enabled=False).deliver(held))
+        self.assertEqual(self.notice_row(held)["state"], "pending")
+        receipts = [await doorbell(enabled=False).deliver_automatic(held)]
+        with self.store.transaction() as db:
+            db.execute("DELETE FROM hub_worker_suspensions")
+        canceled, _ = await self.reserve_pending_auto("canceled")
+        receipts.append(await doorbell(enabled=False).deliver_automatic(canceled))
+        missing, _ = await self.reserve_pending_auto("missing")
+        deliveries = self.callback.deliveries
+        receipts.append(await doorbell(enabled=True).deliver_automatic(missing))
+        self.assertEqual(receipts, [
+            {"id": held, "state": "disabled", "detail": HELD_DETAIL},
+            {"id": canceled, "state": "disabled", "detail": CANCELED_DETAIL},
+            {"id": missing, "state": "failed", "detail": "Worker is not registered; notification failed."},
+        ])
+        self.assertEqual([self.doorbell.notification_receipt(receipt["id"]) for receipt in receipts], receipts)
+        self.assertEqual([self.delivery_count(receipt["id"]) for receipt in receipts], [0, 0, 0])
+        self.assertEqual(self.callback.deliveries, deliveries)
 
     async def test_disabled_config_cancels_pending_automatic_reminder_on_restart(self):
         await self.prepare_eligible("restart-disabled")

@@ -1,21 +1,24 @@
-import json
-import secrets
 import sqlite3
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from typing import Any, Literal, NotRequired, Protocol, TypedDict
+from typing import Any, Literal, Protocol
 
 from ..notify import _notifications
 from ..core._batch_admission import AdmittedBatch, admit_batch
-from ..storage._claim_leases import MAX_ACTIVE_CLAIMS, ClaimLeases
-from ..core._encoding import encoded
+from ..storage._claim_leases import (
+    MAX_ACTIVE_CLAIMS,
+    Claim,
+    ClaimLeases,
+    ProgressReceipt,
+    SubmitReceipt,
+    TaskView,
+)
 from ._hub_replay import DispatcherReplay, batch_ref
 from ..core._hub_status import (
     BatchStatus,
     HUB_STATUS_ATTEMPT_LIMIT,
     HUB_STATUS_NOTIFICATION_LIMIT,
-    TaskStatus,
 )
 from ..core._incident_review import (
     DEFAULT_PAGE_LIMIT,
@@ -44,73 +47,13 @@ from ..storage._hub_storage import RESULT_STATES_SQL
 from ..storage._incident_audit import AuditInput, append_events_in, review_epoch_in
 from ..storage._storage import _Store
 from ..storage._worker_access import require_worker_in
-from ..core._task_outcome import RESULT_STATES, Result, TERMINAL_STATES, TerminalOutcome
+from ..core._task_outcome import RESULT_STATES, Result, TERMINAL_STATES
 from ..core.config import identifier
 from ..core.errors import BridgeRejection, PublicBridgeError
-from ..core.model_catalog import EffortId, ModelId
-from ..core.task_snapshot import (
-    ArtifactChunk,
-    ArtifactIndexEntry,
-    Task,
-    parse_stored_task_json,
-    project_claim_artifacts,
-    read_artifact_range,
-)
+from ..core.task_snapshot import ArtifactChunk, Task
 
 
 Clock = Callable[[], float]
-
-
-def _stored_task(raw: str | bytes) -> Task:
-    """Strictly validate a stored v2 payload without legacy defaults or tolerant parsing."""
-    return parse_stored_task_json(raw)
-
-
-class Claim(TypedDict):
-    task_id: str
-    batch_id: str
-    revision: int
-    claim_token: str
-    lease_until: int
-    task_version: Literal[2]
-    project: str
-    model: ModelId
-    effort: EffortId
-    profile_id: NotRequired[str]
-
-
-class _TaskUpdate(TypedDict):
-    revision: int
-    instruction: str
-
-
-class TaskView(TypedDict):
-    task_version: Literal[2]
-    project: str
-    instruction: str
-    model: ModelId
-    effort: EffortId
-    allowed_paths: list[str]
-    artifacts: dict[str, str]
-    artifact_index: NotRequired[list[ArtifactIndexEntry]]
-    committed_paths: list[str]
-    profile_id: NotRequired[str]
-    indexed: NotRequired[Literal[True]]
-    task_id: str
-    batch_id: str
-    revision: int
-    lease_until: int
-    updates: list[_TaskUpdate]
-
-
-class ProgressReceipt(TypedDict):
-    revision: int
-    lease_until: int
-
-
-class SubmitReceipt(TypedDict):
-    task_id: str
-    state: TerminalOutcome
 
 
 class DispatcherQueue(Protocol):
@@ -140,191 +83,6 @@ class DispatcherQueue(Protocol):
     def set_result_review(
         self, task_id: str, *, flagged: bool, expected_generation: int, expected_epoch: str,
     ) -> ReviewReceipt: ...
-
-
-class _Claims:
-    def __init__(
-        self, db: sqlite3.Connection, now: int, lease_seconds: int,
-        records=None,
-    ):
-        self._db = db
-        self._now = now
-        self._lease_seconds = lease_seconds
-        self._records = records
-        self._leases = ClaimLeases(db, now)
-
-    def acquire(self, worker: str, limit: int, batch: str | None) -> list[Claim]:
-        self._leases.expire(worker=worker)
-        available = min(limit, self._leases.available(worker))
-        if available == 0:
-            return []
-        rows = self._db.execute(
-            """SELECT id, batch, revision, payload FROM tasks WHERE worker = ? AND state = 'queued'
-               AND (? IS NULL OR batch = ?) ORDER BY rowid LIMIT ?""",
-            (worker, batch, batch, available),
-        ).fetchall()
-        claims: list[Claim] = []
-        expiration = self._now + self._lease_seconds
-        for row in rows:
-            payload = self._records.open_task_payload(row["id"], row["payload"])
-            task = _stored_task(payload)
-            token = secrets.token_urlsafe(24)
-            stored_token = self._records.protect_claim(row["id"], worker, token)
-            self._db.execute(
-                """UPDATE tasks SET state = 'claimed', claim_token = ?, claimed_at = ?, lease_until = ?,
-                          progress = NULL WHERE id = ?""",
-                (stored_token, self._now, expiration, row["id"]),
-            )
-            claim: Claim = {
-                "task_version": task.task_version,
-                "task_id": row["id"], "batch_id": row["batch"], "revision": row["revision"],
-                "claim_token": token, "lease_until": expiration,
-                "project": task.project, "model": task.model, "effort": task.effort,
-            }
-            if task.profile_id is not None:
-                claim["profile_id"] = task.profile_id
-            claims.append(claim)
-        if self._records.is_hub:
-            append_events_in(self._db, self._now, [
-                AuditInput("claim_granted", worker, claim["task_id"]) for claim in claims
-            ])
-        return claims
-
-    def status(self, batch: str, *, review_epoch: str, expire_all: bool = True) -> list[TaskStatus]:
-        if expire_all:
-            self._leases.expire()
-        else:
-            self._leases.expire(batch=batch)
-        tasks = []
-        for row in self._db.execute(
-            """SELECT id AS task_id, worker, state, revision, claimed_at, lease_until, progress, result,
-                      review_generation
-               FROM tasks WHERE batch = ? ORDER BY rowid""",
-            (batch,),
-        ):
-            progress = None
-            if row["progress"] is not None:
-                progress = self._records.open_task_progress(row["task_id"], row["progress"])
-            result = None
-            if row["result"] is not None:
-                result = json.loads(self._records.open_task_result(row["task_id"], row["result"]))
-            tasks.append(TaskStatus(
-                task_id=row["task_id"], worker=row["worker"], state=row["state"], revision=row["revision"],
-                claimed_at=row["claimed_at"], lease_until=row["lease_until"], progress=progress,
-                result=result,
-                review=None if result is None else review_value(review_epoch, row["review_generation"]),
-            ))
-        return tasks
-
-    def read(self, worker: str, task_id: str, token: str) -> TaskView:
-        task, payload = self._owned(worker, task_id, token)
-        instructions = [
-            _TaskUpdate(
-                revision=row["revision"],
-                instruction=self._records.open_change_value(row["request_id"], row["value"]),
-            )
-            for row in self._db.execute(
-                """SELECT request_id, revision, value FROM changes
-                   WHERE task = ? AND operation = 'instruction' ORDER BY revision""",
-                (task_id,),
-            )
-        ]
-        projection = project_claim_artifacts(payload)
-        view: TaskView = {
-            "task_version": payload.task_version,
-            "project": payload.project,
-            "instruction": payload.instruction,
-            "model": payload.model,
-            "effort": payload.effort,
-            "allowed_paths": list(payload.allowed_paths),
-            "artifacts": projection.artifacts,
-            "committed_paths": list(payload.committed_paths),
-            "task_id": task_id, "batch_id": task["batch"],
-            "revision": task["revision"], "lease_until": task["lease_until"], "updates": instructions,
-        }
-        if payload.profile_id is not None:
-            view["profile_id"] = payload.profile_id
-        if projection.indexed:
-            view["indexed"] = True
-            view["artifact_index"] = projection.index
-        return view
-
-    def read_artifact(
-        self, worker: str, task_id: str, token: str, revision: int,
-        path: str, offset: int, limit: int,
-    ) -> ArtifactChunk:
-        task, payload = self._owned(worker, task_id, token)
-        if type(revision) is not int or revision != task["revision"]:
-            raise BridgeRejection("Task revision changed. Read the task again and incorporate the latest instructions.")
-        return read_artifact_range(payload, path, offset, limit)
-
-    def renew(self, worker: str, task_id: str, token: str, progress: str) -> ProgressReceipt:
-        task, _payload = self._owned(worker, task_id, token)
-        expiration = self._now + self._lease_seconds
-        stored_progress = self._records.seal_task_progress(task_id, progress)
-        self._db.execute(
-            "UPDATE tasks SET progress = ?, lease_until = ? WHERE id = ?",
-            (stored_progress, expiration, task_id),
-        )
-        return {"revision": task["revision"], "lease_until": expiration}
-
-    def finish(self, worker: str, task_id: str, token: str, revision: int, result: Result) -> SubmitReceipt:
-        task, requested = self._owned(worker, task_id, token, allow_terminal=True)
-        if revision != task["revision"]:
-            raise BridgeRejection("Task revision changed. Read the task again and incorporate the latest instructions.")
-        body = encoded(result.model_dump())
-        if task["result"] is not None:
-            existing = self._records.open_task_result(task_id, task["result"])
-            if body == existing:
-                return {"task_id": task_id, "state": task["state"]}
-            raise BridgeRejection("A different result was already submitted.")
-        matching = (
-            result.model == requested.model
-            and result.effort == requested.effort
-            and bool(result.run_reference)
-        )
-        if result.outcome == "completed" and not matching:
-            raise BridgeRejection(
-                "Completed reviews need the requested model, effort and a run reference. "
-                "Report unverified if an answer was produced, or blocked if not."
-            )
-        if result.outcome == "unverified" and matching:
-            raise BridgeRejection(
-                "Unverified reviews cannot include complete matching execution evidence. "
-                "Report completed if verified, or omit unverifiable fields."
-            )
-        stored_result = self._records.seal_task_result(task_id, body)
-        self._db.execute(
-            "UPDATE tasks SET state = ?, result = ?, lease_until = NULL, terminal_at = ? WHERE id = ?",
-            (result.outcome, stored_result, self._now, task_id),
-        )
-        return {"task_id": task_id, "state": result.outcome}
-
-    def _owned(
-        self, worker: str, task_id: str, token: str, *, allow_terminal: bool = False,
-    ) -> tuple[sqlite3.Row, Task]:
-        task = self._db.execute(
-            "SELECT * FROM tasks WHERE id = ? AND worker = ?",
-            (task_id, worker),
-        ).fetchone()
-        if task is not None and task["state"] == "expired":
-            if allow_terminal:
-                raise BridgeRejection("Task result has expired.")
-            raise BridgeRejection("Task claim is invalid, reassigned, expired, or already finished.")
-        if task is not None and self._records.verify_claim(
-            task_id, worker, token, task["claim_token"],
-        ) and (
-            self._live(task)
-            or (allow_terminal and task["state"] in TERMINAL_STATES)
-        ):
-            # Every claim-bound operation, including progress renewal, must prove the stored
-            # task is readable before mutating or renewing its lease.
-            payload = _stored_task(self._records.open_task_payload(task_id, task["payload"]))
-            return task, payload
-        raise BridgeRejection("Task claim is invalid, reassigned, expired, or already finished.")
-
-    def _live(self, task: sqlite3.Row) -> bool:
-        return self._leases.is_live(task)
 
 
 class _DispatcherCore:
@@ -410,9 +168,7 @@ class _DispatcherCore:
         if ref is None:
             raise PublicBridgeError("UNKNOWN_BATCH", "Unknown batch.")
         records = self._store.accessor(db)
-        tasks = _Claims(db, now, self.lease_seconds, records).status(
-            ref, review_epoch=review_epoch_in(db).epoch, expire_all=not self._store.is_hub,
-        )
+        tasks = ClaimLeases(db, now).status(ref, review_epoch=review_epoch_in(db).epoch, records=records)
         bounded = self._store.is_hub
         notifications = _notifications.project(
             db, ref,
@@ -560,13 +316,20 @@ class Queue(_DispatcherCore):
             now = int(self._clock())
             self._store.prune_completed_in(db, now, limit=20)
             records = self._store.accessor(db)
-            return _Claims(db, now, self.lease_seconds, records).acquire(worker, limit, batch)
+            claims = ClaimLeases(db, now).acquire(
+                worker, limit, batch, records=records, lease_seconds=self.lease_seconds,
+            )
+            if records.is_hub and claims:
+                append_events_in(db, now, [
+                    AuditInput("claim_granted", worker, claim["task_id"]) for claim in claims
+                ])
+            return claims
 
     def get_task(self, worker: str, task_id: str, claim_token: str) -> TaskView:
         with self._worker_transaction(worker, read_only=True) as db:
             now = int(self._clock())
             records = self._store.accessor(db)
-            return _Claims(db, now, self.lease_seconds, records).read(worker, task_id, claim_token)
+            return ClaimLeases(db, now).read(worker, task_id, claim_token, records=records)
 
     def read_artifact(
         self, worker: str, task_id: str, claim_token: str, revision: int,
@@ -575,8 +338,8 @@ class Queue(_DispatcherCore):
         with self._worker_transaction(worker, read_only=True) as db:
             now = int(self._clock())
             records = self._store.accessor(db)
-            return _Claims(db, now, self.lease_seconds, records).read_artifact(
-                worker, task_id, claim_token, revision, path, offset, limit,
+            return ClaimLeases(db, now).read_artifact(
+                worker, task_id, claim_token, revision, path, offset, limit, records=records,
             )
 
     def progress(self, worker: str, task_id: str, claim_token: str, progress: str) -> ProgressReceipt:
@@ -584,15 +347,17 @@ class Queue(_DispatcherCore):
             now = int(self._clock())
             self._store.prune_completed_in(db, now, limit=20)
             records = self._store.accessor(db)
-            return _Claims(db, now, self.lease_seconds, records).renew(worker, task_id, claim_token, progress)
+            return ClaimLeases(db, now).renew(
+                worker, task_id, claim_token, progress, records=records, lease_seconds=self.lease_seconds,
+            )
 
     def submit(self, worker: str, task_id: str, claim_token: str, revision: int, result: Result) -> SubmitReceipt:
         with self._worker_transaction(worker) as db:
             now = int(self._clock())
             self._store.prune_completed_in(db, now, limit=20, priority=task_id.partition(":")[0])
             records = self._store.accessor(db)
-            return _Claims(db, now, self.lease_seconds, records).finish(
-                worker, task_id, claim_token, revision, result,
+            return ClaimLeases(db, now).finish(
+                worker, task_id, claim_token, revision, result, records=records,
             )
 
 

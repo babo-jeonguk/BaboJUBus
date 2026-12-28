@@ -9,6 +9,7 @@ from typing import Protocol
 
 from . import _notifications
 from ..core._delivery import DeliveryReceipt, EventOutcome, Notice, Outcome
+from ..storage._notice_settlement import expired_receipt
 from ..storage._storage import _Store
 from ._subscriptions import EventSubscriptions
 from ._webhook import Clock, PreparedEvent
@@ -84,7 +85,7 @@ class Doorbell:
         with self._store.transaction(read_only=True) as db:
             receipt = _notifications.receipt(db, notification_id)
             if receipt is None:
-                return _notifications.expired_receipt(notification_id)
+                return expired_receipt(notification_id)
             return receipt
 
     async def drain_pending(self, limit: int = 20) -> list[DeliveryReceipt]:

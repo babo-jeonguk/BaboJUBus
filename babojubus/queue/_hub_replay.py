@@ -211,12 +211,9 @@ class DispatcherReplay:
                 "INSERT INTO changes VALUES (?, ?, ?, ?, ?, ?)",
                 (request_id, task_id, operation, stored_value, revision, self._now),
             )
+            leases = ClaimLeases(self._db, self._now)
             if operation == "reassign":
-                self._db.execute(
-                    """UPDATE tasks SET worker = ?, revision = ?, state = 'queued', claim_token = NULL,
-                           claimed_at = NULL, lease_until = NULL, progress = NULL WHERE id = ?""",
-                    (value, revision, task_id),
-                )
+                leases.reassign(task_id, value, revision)
             else:
                 self._db.execute("UPDATE tasks SET revision = ? WHERE id = ?", (revision, task_id))
             ids = [_notifications.reserve(
@@ -225,7 +222,7 @@ class DispatcherReplay:
                 kind="new_assignment" if operation == "reassign" else "update",
                 channel="auto", task=task_id,
             )]
-            if operation == "reassign" and ClaimLeases(self._db, self._now).is_live(target):
+            if operation == "reassign" and leases.is_live(target):
                 ids.append(_notifications.reserve(
                     self._db, store=self._store, now=self._now, event=event, batch=target["batch"], worker=target["worker"],
                     kind="revoked", channel="auto", task=task_id,

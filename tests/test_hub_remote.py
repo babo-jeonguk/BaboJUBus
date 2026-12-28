@@ -36,7 +36,7 @@ from babojubus.storage._storage import open_hub
 from babojubus.core.config import Config
 from babojubus.dispatch.dispatcher import Dispatcher
 from babojubus.notify.doorbell import Doorbell
-from babojubus.core.errors import BridgeError, BridgeRejection, PublicBridgeError
+from babojubus.core.errors import BridgeError, BridgeRejection, PublicBridgeError, RemoteOutcomeUnknown
 from babojubus.notify.hub_delivery import HubDelivery, _NotificationLane
 from babojubus.prepare.manifest import MANIFEST_NAME, create_manifest, load_approved_manifest
 from babojubus.dispatch._destination import Remote
@@ -2466,7 +2466,7 @@ class RemoteWorkClientTests(unittest.TestCase):
             with self.subTest(mode=mode):
                 self.server.requests.clear()
                 self.server.mode = mode
-                with self.assertRaises(remote.RemoteOutcomeUnknown) as caught:
+                with self.assertRaises(RemoteOutcomeUnknown) as caught:
                     remote.work_call(
                         self.config, self.config_path, self.destination, "submit", self.body,
                     )
@@ -2478,7 +2478,7 @@ class RemoteWorkClientTests(unittest.TestCase):
 
         self.server.mode = "invalid_schema"
         dispatcher = RemoteDispatcher(self.config, self.config_path, self.destination)
-        with self.assertRaises(remote.RemoteOutcomeUnknown) as caught:
+        with self.assertRaises(RemoteOutcomeUnknown) as caught:
             asyncio.run(dispatcher.batch_send("b", "dot", [make_task("client")], channel="none"))
         self.assertEqual(caught.exception.code, "REMOTE_OUTCOME_UNKNOWN")
 
@@ -2490,7 +2490,7 @@ class RemoteWorkClientTests(unittest.TestCase):
             )
         self.assertEqual(caught.exception.code, "BATCH_CONFLICT")
         self.assertNotIn("response-secret-marker", str(caught.exception))
-        self.assertNotIsInstance(caught.exception, remote.RemoteOutcomeUnknown)
+        self.assertNotIsInstance(caught.exception, RemoteOutcomeUnknown)
 
         # Redirects are refused without following or resending.
         self.server.requests.clear()
@@ -2642,13 +2642,13 @@ class RemoteWorkClientTests(unittest.TestCase):
                 self.assertEqual(self.server.requests, [])
 
         self.server.mode = "oversized_body"
-        with patch("babojubus.dispatch.remote.MAX_WORK_RESPONSE_BYTES", 64):
-            with self.assertRaises(remote.RemoteOutcomeUnknown) as caught:
+        with patch("babojubus.core._work_protocol.MAX_WORK_RESPONSE_BYTES", 64):
+            with self.assertRaises(RemoteOutcomeUnknown) as caught:
                 remote.work_call(
                     self.config, self.config_path, self.destination, "submit", self.body,
                 )
         self.assertEqual(caught.exception.code, "REMOTE_OUTCOME_UNKNOWN")
-        with patch("babojubus.dispatch.remote.MAX_PROFILES_BYTES", 64):
+        with patch("babojubus.core._work_protocol.MAX_PROFILES_BYTES", 64):
             self.server.mode = "oversized_body"
             with self.assertRaises(PublicBridgeError) as caught:
                 remote.work_call(
@@ -2657,7 +2657,7 @@ class RemoteWorkClientTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "REMOTE_UNAVAILABLE")
 
         self.server.mode = "oversized_error"
-        with patch("babojubus.dispatch.remote.MAX_WORK_ERROR_BYTES", 64):
+        with patch("babojubus.core._work_protocol.MAX_WORK_ERROR_BYTES", 64):
             with self.assertRaises(PublicBridgeError) as caught:
                 remote.work_call(
                     self.config, self.config_path, self.destination, "submit", self.body,
@@ -2670,19 +2670,21 @@ class RemoteWorkClientTests(unittest.TestCase):
         for mode in ("array", "null"):
             with self.subTest(mode=mode):
                 self.server.mode = mode
-                with self.assertRaises(remote.RemoteOutcomeUnknown) as caught:
+                with self.assertRaises(RemoteOutcomeUnknown) as caught:
                     dispatcher.batch_status("b")
                 self.assertEqual(caught.exception.code, "REMOTE_OUTCOME_UNKNOWN")
-                self.assertIn("Status outcome is unknown", str(caught.exception))
+                self.assertEqual(
+                    str(caught.exception), "Status outcome is unknown; retry status, which does not change work.",
+                )
         self.server.mode = "invalid_json"
-        with self.assertRaises(remote.RemoteOutcomeUnknown) as caught:
+        with self.assertRaises(RemoteOutcomeUnknown) as caught:
             dispatcher.batch_status("b")
         self.assertEqual(caught.exception.code, "REMOTE_OUTCOME_UNKNOWN")
         self.assertIn("Status outcome is unknown", str(caught.exception))
         self.server.mode = "invalid_schema"
         with self.assertRaises(PublicBridgeError) as caught:
             dispatcher.batch_status("b")
-        self.assertNotIsInstance(caught.exception, remote.RemoteOutcomeUnknown)
+        self.assertNotIsInstance(caught.exception, RemoteOutcomeUnknown)
         self.assertEqual(caught.exception.code, "REMOTE_HUB_ERROR")
         self.assertIn("invalid status response", str(caught.exception))
 
@@ -2799,10 +2801,10 @@ class RemoteWorkClientTests(unittest.TestCase):
                 self.server.mode = mode
                 with self.assertRaises(PublicBridgeError) as caught:
                     find()
-                self.assertNotIsInstance(caught.exception, remote.RemoteOutcomeUnknown)
+                self.assertNotIsInstance(caught.exception, RemoteOutcomeUnknown)
                 self.assertEqual(caught.exception.code, "REMOTE_UNAVAILABLE")
                 self.server.requests.clear()
-                with self.assertRaises(remote.RemoteOutcomeUnknown) as caught:
+                with self.assertRaises(RemoteOutcomeUnknown) as caught:
                     mark()
                 self.assertIn(
                     "Read status at the same destination. "
@@ -2834,8 +2836,38 @@ class RemoteWorkClientTests(unittest.TestCase):
         ):
             with self.subTest(document=document):
                 self.server.reply = 200, document, []
-                with self.assertRaises(remote.RemoteOutcomeUnknown):
+                with self.assertRaises(RemoteOutcomeUnknown):
                     mark()
+
+    def test_a_failed_work_connection_is_a_missing_answer_not_an_unreachable_hub(self):
+        dispatcher = RemoteDispatcher(self.config, self.config_path, self.destination)
+        stream = remote.httpx.Client.stream
+        failing = None
+
+        def fail_verification(client, method, url, **kwargs):
+            if method == failing:
+                raise remote.httpx.ConnectError("peer-marker") from ssl.SSLCertVerificationError("peer-marker")
+            return stream(client, method, url, **kwargs)
+
+        lookups = (dispatcher.resolve_worker, dispatcher.list_workers, self._review_calls(dispatcher)[0][1])
+        uncertain = (
+            lambda: asyncio.run(dispatcher.batch_send("b", "dot", [make_task("client")], channel="none")),
+            lambda: dispatcher.batch_status("b"),
+        )
+        with patch.object(remote.httpx.Client, "stream", new=fail_verification):
+            for failing, sent, lookup_code, uncertain_code in (
+                ("GET", [], "REMOTE_TLS_UNVERIFIED", "REMOTE_TLS_UNVERIFIED"),
+                ("POST", ["GET"], "REMOTE_UNAVAILABLE", "REMOTE_OUTCOME_UNKNOWN"),
+            ):
+                calls = [(call, lookup_code) for call in lookups] + [(call, uncertain_code) for call in uncertain]
+                for index, (call, expected) in enumerate(calls):
+                    with self.subTest(failing=failing, call=index):
+                        self.server.requests.clear()
+                        with self.assertRaises(PublicBridgeError) as caught:
+                            call()
+                        self.assertEqual(caught.exception.code, expected)
+                        self.assertNotIn("peer-marker", str(caught.exception))
+                        self.assertEqual([request[0] for request in self.server.requests], sent)
 
     def test_submit_acknowledgment_for_another_batch_is_unknown(self):
         document = {
@@ -2843,12 +2875,17 @@ class RemoteWorkClientTests(unittest.TestCase):
             "notification": {"id": "notice-1", "state": "pending", "detail": None},
         }
         dispatcher = self._answering("submit", document)
-        with self.assertRaises(remote.RemoteOutcomeUnknown) as caught:
+        with self.assertRaises(RemoteOutcomeUnknown) as caught:
             asyncio.run(dispatcher.batch_send(
-                "b", "dot", [make_task("client")], channel="none",
+                "b", "other", [make_task("client")], channel="none",
             ))
-        self.assertEqual(caught.exception.code, "REMOTE_OUTCOME_UNKNOWN")
-        self.assertIn("batch b", str(caught.exception))
+        self.assertEqual((caught.exception.code, caught.exception.worker), ("REMOTE_OUTCOME_UNKNOWN", "other"))
+        self.assertEqual(
+            str(caught.exception),
+            "Outcome is unknown for batch b to Worker other: the Hub may have accepted it. "
+            "Check status for this batch first. To retry, repeat the identical submission with the same batch ID "
+            "and this explicit Worker ID; do not create a new batch ID.",
+        )
 
     def test_empty_status_projection_is_rejected(self):
         dispatcher = RemoteDispatcher(self.config, self.config_path, self.destination)
@@ -2893,6 +2930,9 @@ class RemoteWorkClientTests(unittest.TestCase):
         for status, payload, expected in (
             (409, {"error": {"code": "WORKER_REQUIRED", "message": "peer-marker"}}, "WORKER_REQUIRED"),
             (404, None, "WORKER_RESOLUTION_UNSUPPORTED"), (405, None, "WORKER_RESOLUTION_UNSUPPORTED"),
+            # A stable code explains more than the status that also marks a missing route.
+            (404, {"error": {"code": "WORKER_REQUIRED"}}, "WORKER_REQUIRED"),
+            (404, {"error": {"code": "DESTINATION_MISMATCH"}}, "REMOTE_DESTINATION_MISMATCH"),
             (401, {"error": {"code": "WORKER_REQUIRED"}}, "REMOTE_AUTH_REJECTED"),
             (409, {"error": {"code": "DESTINATION_MISMATCH"}}, "REMOTE_DESTINATION_MISMATCH"),
             (500, {"error": {"code": "WORKER_REQUIRED"}}, "REMOTE_UNAVAILABLE"), (503, None, "REMOTE_UNAVAILABLE"),
@@ -3196,7 +3236,7 @@ class RemoteWorkClientTests(unittest.TestCase):
                     with self.subTest(operation=operation, invalid=count):
                         document = {"notifications": receipts(count)}
                         dispatcher = self._answering(operation, document)
-                        with self.assertRaises(remote.RemoteOutcomeUnknown) as caught:
+                        with self.assertRaises(RemoteOutcomeUnknown) as caught:
                             if operation == "instruction":
                                 await dispatcher.add_instruction(
                                     "b:1", request_id, "Check the change.",
@@ -3214,7 +3254,7 @@ class RemoteWorkClientTests(unittest.TestCase):
 
         async def exercise():
             dispatcher = self._answering("reassign", document)
-            with self.assertRaises(remote.RemoteOutcomeUnknown) as caught:
+            with self.assertRaises(RemoteOutcomeUnknown) as caught:
                 await dispatcher.reassign_task("b:1", "move-dup", "other")
             self.assertEqual(caught.exception.code, "REMOTE_OUTCOME_UNKNOWN")
             self.assertIn("move-dup", str(caught.exception))
@@ -3254,7 +3294,7 @@ class RemoteWorkClientTests(unittest.TestCase):
                 for operation, document, call, expected in cases:
                     with self.subTest(expected=expected):
                         dispatcher = self._answering(operation, document)
-                        with self.assertRaises(remote.RemoteOutcomeUnknown) as caught:
+                        with self.assertRaises(RemoteOutcomeUnknown) as caught:
                             await call(dispatcher)
                         self.assertEqual(caught.exception.code, "REMOTE_OUTCOME_UNKNOWN")
                         self.assertIn(expected, str(caught.exception))
@@ -3279,7 +3319,7 @@ class RemoteWorkClientTests(unittest.TestCase):
                 if valid:
                     self.assertEqual(asyncio.run(call), receipt)
                 else:
-                    with self.assertRaises(remote.RemoteOutcomeUnknown):
+                    with self.assertRaises(RemoteOutcomeUnknown):
                         asyncio.run(call)
 
             for source in ("notification", "attempt"):

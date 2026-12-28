@@ -43,7 +43,7 @@ from ._hub_nodes import (
     NodeRenewalConflict,
     NodeRenewalError,
 )
-from ..core._hub_status import status_reply_for_node
+from ..core._hub_status import REVIEW_HEADER, announced_status_representation, status_reply_for_node
 from ..core._incident_review import (
     DEFAULT_PAGE_LIMIT,
     INCIDENT_ERRORS,
@@ -630,9 +630,7 @@ def hub_work_routes(
                 )
             if operation == "status":
                 batch_id = _work_identifier(document["batch_id"])
-                representation = _work_protocol.announced_status_representation(
-                    request.headers.getlist(_work_protocol.REVIEW_HEADER),
-                )
+                representation = announced_status_representation(request.headers.getlist(REVIEW_HEADER))
                 if representation is None:
                     raise _WorkRequestError(400, "INVALID_REQUEST", "Invalid request headers.")
                 body, review_headers = status_reply_for_node(

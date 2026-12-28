@@ -33,10 +33,10 @@ from babojubus.core.errors import BridgeRejection, PublicBridgeError
 from babojubus.hub._hub_nodes import HubNodes
 from babojubus.hub.mcp_events import EventSubscriptions
 from babojubus.queue.queue import HubQueue, Queue
-from babojubus.core import _work_protocol
 from babojubus.core._batch_admission import admit_batch
 from babojubus.core._task_outcome import Result
 from babojubus.core.task_snapshot import Task
+from babojubus.core._work_protocol import call_work
 from babojubus.hub.server import worker_server
 from old_formats import rewrite_as
 from test_bridge import OTHER, TOKEN, sdk_http_client
@@ -1213,6 +1213,7 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
                 "dot", finished[name]["task_id"], finished[name]["claim_token"], 1, result,
             )
         lapsed = self.claimed(self.a_queue, "lapsed")
+        self.worker_queue.progress("dot", lapsed["task_id"], lapsed["claim_token"], "Just started.")
         self.now += 1000
         active = self.claimed(self.a_queue, "active")
         self.worker_queue.progress("dot", active["task_id"], active["claim_token"], "Half done.")
@@ -1241,12 +1242,13 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         inventory = inspect_hub_database(self.database, key_source=self.key, clock=self.clock)
         self.assertEqual(inventory["suspended_workers"], ["dot"])
 
-        held = self.a_queue.status("active")["tasks"][0]
-        self.assertEqual(
-            (held["worker"], held["state"], held["revision"], held["progress"], held["lease_until"]),
-            ("dot", "queued", 1, "Half done.", None),
-        )
-        self.assertEqual(self.a_queue.status("lapsed")["tasks"][0]["state"], "queued")
+        for name, claimed_at, progress in (("active", 11_000, "Half done."), ("lapsed", 10_000, "Just started.")):
+            held = self.a_queue.status(name)["tasks"][0]
+            self.assertEqual(
+                (held["worker"], held["state"], held["revision"], held["claimed_at"], held["progress"],
+                 held["lease_until"]),
+                ("dot", "queued", 1, claimed_at, progress, None),
+            )
         self.assertEqual({name: self.a_queue.status(name)["tasks"] for name in results}, answers)
         # The other Worker keeps its live claim and may still repeat its accepted result.
         self.assertEqual(self.worker_calls("other", other, COMPLETED_B)["get"]()["revision"], 1)
@@ -1306,6 +1308,11 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
             "in-flight": (("sending", None), [("sending", None)], ("uncertain", unsure), [("uncertain", unsure)]),
             "fan-out": (
                 ("sending", None), [("accepted", accepted), ("sending", None)],
+                ("accepted", accepted), [("accepted", accepted), ("uncertain", unsure)],
+            ),
+            # A settled notice stays as it is, but its open attempt may still have been sent.
+            "settled-with-open-attempt": (
+                ("accepted", accepted), [("accepted", accepted), ("sending", None)],
                 ("accepted", accepted), [("accepted", accepted), ("uncertain", unsure)],
             ),
             "retrying": (("sending", None), [("failed", failed)], ("failed", failed), [("failed", failed)]),
@@ -1396,13 +1403,13 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
             },
         )
         self.assertEqual([call[3]["data"]["kind"] for call in self.callback.calls], ["new_assignment", "revoked"])
-        # The Dispatcher adds the Worker to its receipt. Released clients validate the rest with this decoder.
+        # The Dispatcher adds the Worker to its receipt. Released clients accept the rest only in this shape.
         self.assertEqual(replies["imported"]["worker"], "dot")
         kinds = {"imported": "submit", "edit": "instruction", "leave": "reassign", "arrive": "reassign"}
         for name, reply in replies.items():
             wire = {key: value for key, value in reply.items() if (name, key) != ("imported", "worker")}
             self.assertEqual(
-                _work_protocol.decode_mutation_reply(kinds.get(name, "ring"), wire, batch_id=name), wire,
+                call_work(lambda _operation, _body: wire, kinds.get(name, "ring"), {"batch_id": name}), wire,
             )
 
         status = self.a_queue.status("active")["tasks"][0]

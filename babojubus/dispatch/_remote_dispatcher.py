@@ -5,13 +5,11 @@ from __future__ import annotations
 import asyncio
 import os
 import time
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from pydantic import TypeAdapter
 
-from ..core import _work_protocol
 from ..core._batch_admission import AdmittedBatch, admit_submitted_tasks
 from ..core._delivery import Channel, DeliveryReceipt
 from ._destination import Destination, Remote as RemoteDestination
@@ -23,22 +21,21 @@ from ._dispatch_target import (
     validate_channel,
 )
 from ._dispatcher_contract import BatchSubmission, ChangeDelivery, WorkerDirectory, WorkerSelection
-from ..core._hub_status import BatchStatus, decode_status_reply
+from ..core._hub_status import BatchStatus
 from ..core._incident_review import (
     DEFAULT_PAGE_LIMIT,
     ResultPage,
     ReviewReceipt,
     parse_window,
     validate_page_args,
-    validate_result_page,
-    validate_review_receipt,
     validate_review_request,
 )
 from ..core._task_outcome import Instruction, TERMINAL_STATES
 from ..core._wire_rules import valid_text
+from ..core._work_protocol import RawWorkCall, call_work
 from ..core.config import Config, identifier
-from ..core.errors import BridgeError, BridgeRejection, PublicBridgeError
-from .remote import PinnedWorkCall, public_config_errors, unknown_work_outcome
+from ..core.errors import BridgeError, BridgeRejection
+from .remote import PinnedWorkCall, public_config_errors
 from ..core.task_snapshot import Task
 
 
@@ -51,7 +48,7 @@ class RemoteDispatcher:
     def __init__(
         self, config: Config, config_path: str | os.PathLike[str],
         expected_destination: RemoteDestination, *,
-        work_call: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
+        work_call: RawWorkCall | None = None,
     ) -> None:
         if config.mode != "remote" or config.remote is None:
             raise BridgeError("REMOTE_MODE_REQUIRED", "Remote mode configuration is required.")
@@ -116,13 +113,7 @@ class RemoteDispatcher:
             "batch_id": batch.batch_id, "worker": worker,
             "channel": channel, "tasks": list(batch.payloads),
         }
-        document = await asyncio.to_thread(self._work_call, "submit", body)
-        try:
-            reply = _work_protocol.decode_mutation_reply(
-                "submit", document, batch_id=batch.batch_id,
-            )
-        except (ValueError, TypeError):
-            raise unknown_work_outcome("submit", body) from None
+        reply = await asyncio.to_thread(call_work, self._work_call, "submit", body)
         return {"batch_id": reply["batch_id"], "worker": worker, "notification": reply["notification"]}
 
     async def ring_doorbell(
@@ -137,22 +128,14 @@ class RemoteDispatcher:
             "batch_id": batch_id, "worker": worker,
             "request_id": request_id, "channel": channel,
         }
-        document = await asyncio.to_thread(self._work_call, "ring", body)
-        try:
-            return _work_protocol.decode_mutation_reply("ring", document)
-        except (ValueError, TypeError):
-            raise unknown_work_outcome("ring", body) from None
+        return await asyncio.to_thread(call_work, self._work_call, "ring", body)
 
     async def add_instruction(self, task_id: str, request_id: str, instruction: Instruction) -> ChangeDelivery:
         normalized = _instruction_adapter.validate_python(instruction)
         self._bounded_task_id(task_id)
         self._bounded_identifier(request_id, "request_id")
         body = {"task_id": task_id, "request_id": request_id, "instruction": normalized}
-        document = await asyncio.to_thread(self._work_call, "instruction", body)
-        try:
-            return _work_protocol.decode_mutation_reply("instruction", document)
-        except (ValueError, TypeError):
-            raise unknown_work_outcome("instruction", body) from None
+        return await asyncio.to_thread(call_work, self._work_call, "instruction", body)
 
     async def reassign_task(self, task_id: str, request_id: str, worker: str) -> ChangeDelivery:
         self._bounded_task_id(task_id)
@@ -160,11 +143,7 @@ class RemoteDispatcher:
         if not isinstance(worker, str) or not worker or len(worker) > 128:
             raise BridgeRejection("Expected a registered destination worker ID.")
         body = {"task_id": task_id, "request_id": request_id, "worker": worker}
-        document = await asyncio.to_thread(self._work_call, "reassign", body)
-        try:
-            return _work_protocol.decode_mutation_reply("reassign", document)
-        except (ValueError, TypeError):
-            raise unknown_work_outcome("reassign", body) from None
+        return await asyncio.to_thread(call_work, self._work_call, "reassign", body)
 
     def batch_status(self, batch_id: str, *, wait: int = 0) -> BatchStatus:
         if not isinstance(wait, int) or isinstance(wait, bool) or wait < 0:
@@ -172,11 +151,7 @@ class RemoteDispatcher:
         self._bounded_identifier(batch_id, "batch_id")
         deadline = time.monotonic() + wait
         while True:
-            document = self._work_call("status", {"batch_id": batch_id})
-            try:
-                status = decode_status_reply(document, batch_id)
-            except (ValueError, TypeError):
-                raise PublicBridgeError("REMOTE_HUB_ERROR", "Hub returned an invalid status response.") from None
+            status = call_work(self._work_call, "status", {"batch_id": batch_id})
             if wait == 0 or all(task["state"] in TERMINAL_STATES for task in status["tasks"]):
                 return status
             remaining = deadline - time.monotonic()
@@ -190,13 +165,9 @@ class RemoteDispatcher:
         self._bounded_identifier(worker, "worker")
         parse_window(start, until)
         validate_page_args(limit, cursor)
-        document = self._work_call("find_results", {
+        return call_work(self._work_call, "find_results", {
             "worker": worker, "from_utc": start, "until_utc": until, "limit": limit, "cursor": cursor,
         })
-        try:
-            return validate_result_page(document, worker, start, until, limit, cursor)
-        except (ValueError, TypeError):
-            raise PublicBridgeError("REMOTE_HUB_ERROR", "Hub returned an invalid result page.") from None
 
     def set_result_review(
         self, task_id: str, *, flagged: bool, expected_generation: int, expected_epoch: str,
@@ -204,12 +175,7 @@ class RemoteDispatcher:
         validate_review_request(
             task_id, flagged=flagged, expected_generation=expected_generation, expected_epoch=expected_epoch,
         )
-        body = {
+        return call_work(self._work_call, "set_result_review", {
             "task_id": task_id, "flagged": flagged,
             "expected_generation": expected_generation, "expected_epoch": expected_epoch,
-        }
-        document = self._work_call("set_result_review", body)
-        try:
-            return validate_review_receipt(document, task_id, flagged, expected_generation, expected_epoch)
-        except (ValueError, TypeError):
-            raise unknown_work_outcome("set_result_review", body) from None
+        })
