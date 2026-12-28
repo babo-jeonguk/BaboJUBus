@@ -4515,8 +4515,9 @@ class HubDeliveryAcceptanceTests(unittest.IsolatedAsyncioTestCase):
             return 202, b""
 
         callback.delivery = blocked
-        try:
-            async with self.running_app(app) as client:
+        async with self.running_app(app) as client:
+            # The app waits for its sends when it stops, so release a failed test first.
+            try:
                 _, auto_ref[0] = await self.make_residual_eligible(client, parts, "auto-block")
                 self.assertTrue(await asyncio.to_thread(started.wait, 30))
                 manual_initial = await self.work(client, "submit", {
@@ -4551,8 +4552,8 @@ class HubDeliveryAcceptanceTests(unittest.IsolatedAsyncioTestCase):
                 release.set()
                 await self.wait_for_state(parts.doorbell, rows[0]["id"], "accepted")
                 self.assertEqual(self.attempt_count(parts.store, rows[0]["id"]), 1)
-        finally:
-            release.set()
+            finally:
+                release.set()
 
 
 class HubLifespanDrainTests(unittest.IsolatedAsyncioTestCase):
@@ -4640,7 +4641,7 @@ class HubLifespanDrainTests(unittest.IsolatedAsyncioTestCase):
         inner = app.app
         try:
             async with inner.router.lifespan_context(inner):
-                self.assertTrue(await asyncio.wait_for(asyncio.to_thread(started.wait), 30))
+                self.assertTrue(await asyncio.to_thread(started.wait, 30))
                 self.assertEqual(doorbell.notification_receipt(notice)["state"], "sending")
                 release.set()
                 deadline = time.monotonic() + 30

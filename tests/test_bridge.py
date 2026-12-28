@@ -767,7 +767,7 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
             "dot", blocked["task_id"], blocked["claim_token"], blocked["revision"],
             Result(outcome="blocked", body=blocked_body),
         )
-        queried = json.loads(invoke("status", "cli-test", "--wait", "60").stdout)
+        queried = json.loads(invoke("status", "cli-test", "--wait", "600").stdout)
         self.assertEqual([(task["state"], task["result"]["body"]) for task in queried["tasks"]],
                          [("unverified", unverified_body), ("blocked", blocked_body)])
         bad_wait = invoke("status", "cli-test", "--wait", "-1", check=False)

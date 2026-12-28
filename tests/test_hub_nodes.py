@@ -1497,7 +1497,9 @@ class HubLockAndProtectionTests(unittest.TestCase):
                 with self.assertRaises(BridgeError) as caught:
                     with hub_instance.own(self.config):
                         pass
+                code, _, err = _invoke_cli(self.config_path, "--json-errors", "hub", "start")
             self.assertEqual(caught.exception.code, "HUB_LOCK_BUSY")
+            self.assertEqual((code, json.loads(err)), (2, {"error": {"code": "HUB_LOCK_BUSY", "retryable": True}}))
         finally:
             try:
                 hub_instance.fcntl.flock(descriptor, hub_instance.fcntl.LOCK_UN)
