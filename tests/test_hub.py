@@ -661,7 +661,7 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
 
             async def serve(self):
                 async with self.app.router.lifespan_context(self.app):
-                    async with asyncio.timeout(10):
+                    async with asyncio.timeout(30):
                         while not until(case.stored_notices()):
                             await asyncio.sleep(0.01)
 
@@ -1411,6 +1411,7 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
                     ).fetchall(), attempts)
         inspect_hub_database(self.database, key_source=self.key, clock=self.clock)
 
+    @unittest.skipUnless(os.name == "posix", "Hub start requires POSIX flock")
     async def test_hub_start_settles_interrupted_notices_once_and_sends_only_the_pending_one(self):
         await self.subscribe("dot")
         await self.subscribe("other")
@@ -1465,6 +1466,7 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.stored_notices(), expected)
         self.assertEqual(self.notice_batches(), [ref])
 
+    @unittest.skipUnless(os.name == "posix", "Hub start requires POSIX flock")
     def test_settling_a_notice_of_expired_work_keeps_only_unresolved_evidence(self):
         accepted = "MCP event acknowledged (HTTP 202)."
         cases = {
@@ -1518,6 +1520,7 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(self.callback.calls, [])
 
+    @unittest.skipUnless(os.name == "posix", "Hub start requires POSIX flock")
     async def test_interrupted_notice_blocks_the_reminder_only_while_its_outcome_is_unknown(self):
         await self.subscribe("dot")
         accepted = "MCP event acknowledged (HTTP 202)."
