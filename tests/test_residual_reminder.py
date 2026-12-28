@@ -359,6 +359,8 @@ class ResidualReminderTests(unittest.IsolatedAsyncioTestCase):
                             "UPDATE notifications SET state = ?, detail = NULL, updated_at = ? WHERE id = ?",
                             (state, self.now, update),
                         )
+                # The update counts as activity. Past the idle time, only its state still blocks.
+                self.now += RESIDUAL_REMINDER_IDLE_SECONDS
                 deliveries_before = self.callback.deliveries
                 self.assertEqual(await self.scanner.scan_once(), [])
                 self.assertEqual(self.callback.deliveries, deliveries_before)
