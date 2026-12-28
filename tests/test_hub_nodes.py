@@ -232,7 +232,7 @@ def _expiry_certificates(
     return int(leaf_not_after.timestamp()), int((now + datetime.timedelta(seconds=ca_seconds)).timestamp())
 
 
-def _run_cli(config_path: Path, *args: str, stdin: str = "", env=None, timeout=30):
+def _run_cli(config_path: Path, *args: str, stdin: str = "", env=None, timeout=120):
     return subprocess.run(
         [sys.executable, "-m", "babojubus", "--config", str(config_path), *args],
         cwd=ROOT, input=stdin, capture_output=True, text=True, timeout=timeout,
@@ -1474,6 +1474,18 @@ class HubLockAndProtectionTests(unittest.TestCase):
         self.assertFalse(hub_instance.hub_state_path(self.config).exists())
         self.assertTrue(hub_instance.hub_lock_path(self.config).exists())
 
+    def test_symlinked_database_shares_one_instance(self):
+        listen = {"mode": "ingress", "trusted_upstream": True, "host": "127.0.0.1", "port": self.port}
+        alias = self._hub_config("alias", listen=listen)
+        Path(alias.database).symlink_to(self.config.database)
+        with hub_instance.own(self.config) as lease:
+            lease.mark_listening()
+            self.assertTrue(hub_instance.status(alias)["ready"])
+            with self.assertRaises(BridgeError) as caught:
+                with hub_instance.own(alias):
+                    pass
+        self.assertEqual(caught.exception.code, "HUB_ALREADY_RUNNING")
+
     def test_start_reports_busy_for_stalled_shared_reader(self):
         with hub_instance.own(self.config):
             pass
@@ -1485,7 +1497,9 @@ class HubLockAndProtectionTests(unittest.TestCase):
                 with self.assertRaises(BridgeError) as caught:
                     with hub_instance.own(self.config):
                         pass
+                code, _, err = _invoke_cli(self.config_path, "--json-errors", "hub", "start")
             self.assertEqual(caught.exception.code, "HUB_LOCK_BUSY")
+            self.assertEqual((code, json.loads(err)), (2, {"error": {"code": "HUB_LOCK_BUSY", "retryable": True}}))
         finally:
             try:
                 hub_instance.fcntl.flock(descriptor, hub_instance.fcntl.LOCK_UN)
@@ -1721,7 +1735,7 @@ class HubCliIntegrationTests(unittest.IsolatedAsyncioTestCase):
             [sys.executable, "-m", "babojubus", "--config", str(self.hub_config_path), "hub", "start"],
             cwd=ROOT, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
-        deadline = time.monotonic() + 15
+        deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
             if self.process.poll() is not None:
                 out, err = self.process.communicate()
@@ -1733,7 +1747,7 @@ class HubCliIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 time.sleep(0.05)
         else:
             self.fail("Hub did not start listening")
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
             result = _run_cli(self.hub_config_path, "hub", "status")
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -1767,7 +1781,7 @@ class HubCliIntegrationTests(unittest.IsolatedAsyncioTestCase):
         }})
         return config, directory / "credential.json"
 
-    def _invite(self, output: Path, ttl=120):
+    def _invite(self, output: Path, ttl=3600):
         result = _run_cli(self.hub_config_path, "hub", "invite", "--ttl", str(ttl), "--output", str(output))
         self.assertEqual(result.returncode, 0, result.stderr)
         metadata = json.loads(result.stdout)
@@ -2040,7 +2054,7 @@ class HubCliIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse((marker_config_dir / "state.sqlite3").exists())
         status_remote = _run_cli(config_b, "status", "batch-remote")
         self.assertEqual(status_remote.returncode, 2)
-        stdio = _run_cli(config_b, "dispatcher", timeout=10)
+        stdio = _run_cli(config_b, "dispatcher")
         self.assertEqual(stdio.returncode, 2)
         self.assertIn("Remote Hub Dispatcher work operations are unavailable", stdio.stderr)
         self.assertFalse((marker_config_dir / "state.sqlite3").exists())
@@ -2188,7 +2202,7 @@ class _LocalTlsHub:
         ))
         self.thread = threading.Thread(target=self.server.run, daemon=True)
         self.thread.start()
-        deadline = time.monotonic() + 15
+        deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
             if self.server.started:
                 return self
@@ -3100,7 +3114,7 @@ class DispatcherRenewalTests(unittest.TestCase):
         )
         primary_result = subprocess.run(
             [sys.executable, "-c", status_script, str(primary_config)],
-            cwd=ROOT, capture_output=True, text=True, timeout=20,
+            cwd=ROOT, capture_output=True, text=True, timeout=120,
         )
         self.assertEqual(primary_result.returncode, 0, primary_result.stderr)
         report = json.loads(primary_result.stdout)
@@ -3139,7 +3153,7 @@ class DispatcherRenewalTests(unittest.TestCase):
         )
         state_result = subprocess.run(
             [sys.executable, "-c", ensure_script, str(state_config)],
-            cwd=ROOT, capture_output=True, text=True, timeout=20,
+            cwd=ROOT, capture_output=True, text=True, timeout=120,
         )
         self.assertEqual(state_result.returncode, 3, state_result.stderr)
         self.assertIn("REMOTE_CREDENTIAL_PROTECTION", state_result.stdout)

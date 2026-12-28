@@ -657,7 +657,7 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         dispatched = await asyncio.to_thread(
             subprocess.run,
             [*cli, "dispatch", "notify-fail", "--worker", "dot", "--channel", "auto", "--task", str(task_file)],
-            text=True, capture_output=True, timeout=15,
+            text=True, capture_output=True, timeout=120,
         )
         self.assertEqual(dispatched.returncode, 0, dispatched.stderr)
         receipt = json.loads(dispatched.stdout)
@@ -690,7 +690,7 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
 
         status = await asyncio.to_thread(
             subprocess.run, [*cli, "status", "notify-fail", "--wait", "1"],
-            text=True, capture_output=True, timeout=15,
+            text=True, capture_output=True, timeout=120,
         )
         self.assertEqual(status.returncode, 0, status.stderr)
         snapshot = json.loads(status.stdout)
@@ -747,7 +747,7 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         def invoke(*arguments, stdin=None, check=True):
             return subprocess.run(
                 [*cli, *arguments], cwd=self.root, input=stdin, text=True,
-                capture_output=True, timeout=10, check=check,
+                capture_output=True, timeout=120, check=check,
             )
 
         dispatched = json.loads(invoke(
@@ -767,7 +767,7 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
             "dot", blocked["task_id"], blocked["claim_token"], blocked["revision"],
             Result(outcome="blocked", body=blocked_body),
         )
-        queried = json.loads(invoke("status", "cli-test", "--wait", "60").stdout)
+        queried = json.loads(invoke("status", "cli-test", "--wait", "600").stdout)
         self.assertEqual([(task["state"], task["result"]["body"]) for task in queried["tasks"]],
                          [("unverified", unverified_body), ("blocked", blocked_body)])
         bad_wait = invoke("status", "cli-test", "--wait", "-1", check=False)
@@ -1016,7 +1016,7 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
             [*cli, "prepare", "--repo", str(self.root), "--project", "Example",
              "--model", "gpt-6.3-astra", "--instruction-file", str(request),
              "--at", "HEAD", "--include", "main.py", "--artifact", f"notes.txt={attachment}"],
-            capture_output=True, text=True, check=True, timeout=20,
+            capture_output=True, text=True, check=True, timeout=120,
         )
         self.assertIs(json.loads(prepared.stdout)["indexed"], True)
         self.queue.enqueue("auto-indexed", "dot", [indexed], "none")

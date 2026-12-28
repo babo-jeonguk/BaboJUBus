@@ -37,12 +37,13 @@ def sidecar_paths(database: str | os.PathLike[str]) -> tuple[Path, Path, Path]:
     )
 
 
+# Every configuration that reaches one database must share its lock, also through a symlink.
 def hub_state_path(config: Config) -> Path:
-    return Path(f"{os.fspath(config.database)}.hub-state.json")
+    return Path(f"{os.path.realpath(config.database)}.hub-state.json")
 
 
 def hub_lock_path(config: Config) -> Path:
-    return Path(f"{os.fspath(config.database)}.hub.lock")
+    return Path(f"{os.path.realpath(config.database)}.hub.lock")
 
 
 def _require_hub_origin(config: Config) -> str:
