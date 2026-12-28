@@ -76,8 +76,8 @@ class HubProtectionTests(unittest.IsolatedAsyncioTestCase):
             )
         events = EventSubscriptions(store, clock=self.clock, callback=self.callback)
         doorbell = Doorbell(store, self.config, clock=self.clock, events=events)
-        qa = HubQueue(store, 1800, "node-a", clock=self.clock)
-        qb = HubQueue(store, 1800, "node-b", clock=self.clock)
+        qa = HubQueue(store, "node-a", clock=self.clock)
+        qb = HubQueue(store, "node-b", clock=self.clock)
         worker = Queue(store, 1800, clock=self.clock)
         return events, Dispatcher(qa, self.config, doorbell=doorbell), Dispatcher(qb, self.config, doorbell=doorbell), worker
 
@@ -503,7 +503,7 @@ class HubProtectionTests(unittest.IsolatedAsyncioTestCase):
         )
         events = EventSubscriptions(disabled, clock=self.clock, callback=self.callback)
         doorbell = Doorbell(disabled, self.config, clock=self.clock, events=events)
-        disp = Dispatcher(HubQueue(disabled, 1800, "node-a", clock=self.clock), self.config, doorbell=doorbell)
+        disp = Dispatcher(HubQueue(disabled, "node-a", clock=self.clock), self.config, doorbell=doorbell)
         worker = Queue(disabled, 1800, clock=self.clock)
         await disp.batch_send("disabled", "dot", [marked_task()], channel="none")
         task = disp.batch_status("disabled")["tasks"][0]["task_id"]
@@ -521,7 +521,7 @@ class HubProtectionTests(unittest.IsolatedAsyncioTestCase):
         )
         events = EventSubscriptions(bounded, clock=self.clock, callback=self.callback)
         doorbell = Doorbell(bounded, self.config, clock=self.clock, events=events)
-        disp = Dispatcher(HubQueue(bounded, 1800, "node-a", clock=self.clock), self.config, doorbell=doorbell)
+        disp = Dispatcher(HubQueue(bounded, "node-a", clock=self.clock), self.config, doorbell=doorbell)
         worker = Queue(bounded, 1800, clock=self.clock)
         for index in range(3):
             batch = f"bounded-{index}"
@@ -570,7 +570,7 @@ class HubProtectionTests(unittest.IsolatedAsyncioTestCase):
         events, _, _, worker = self.open_parts(store)
         await events.subscribe("dot", url=URL_MARKER, secret=SECRET)
         doorbell = Doorbell(store, self.config, clock=self.clock, events=events)
-        queue = HubQueue(store, 1800, "node-a", clock=self.clock)
+        queue = HubQueue(store, "node-a", clock=self.clock)
 
         def expire_during_delivery(*_):
             self.now += 10
@@ -608,7 +608,7 @@ class HubProtectionTests(unittest.IsolatedAsyncioTestCase):
         await events.subscribe("dot", url=URL_MARKER, secret=SECRET)
         self.callback.calls.clear()
         doorbell = Doorbell(store, self.config, clock=self.clock, events=events)
-        queue = HubQueue(store, 1800, "node-a", clock=self.clock)
+        queue = HubQueue(store, "node-a", clock=self.clock)
         for index in range(42):
             queue.enqueue(f"older-{index}", "dot", [marked_task()], "none")
             claim, = worker.claim("dot", 1)
@@ -634,7 +634,7 @@ class HubProtectionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_requested_batch_expires_even_with_a_backlog(self):
         store = open_hub(self.database, key_source=self.key_path, completed_retention=10, clock=self.clock)
-        queue = HubQueue(store, 1800, "node-a", clock=self.clock)
+        queue = HubQueue(store, "node-a", clock=self.clock)
         worker = Queue(store, 1800, clock=self.clock)
         for index in range(42):
             batch = f"backlog-{index}"

@@ -97,7 +97,7 @@ class MigrationRegressionTests(unittest.IsolatedAsyncioTestCase):
         hub_cfg, hub_db, hub_store, hub_nodes, (node_a, node_b) = self.make_hub(
             "target", retention=100, nodes=2,
         )
-        b_queue = HubQueue(hub_store, 1800, node_b.node_id, clock=self.clock)
+        b_queue = HubQueue(hub_store, node_b.node_id, clock=self.clock)
         b_notice = b_queue.enqueue("shared", "dot", [task("TARGET-B")], "none")
 
         source_cfg, source_db, source_store, sq = self.make_source("legacy")
@@ -395,8 +395,8 @@ class MigrationRegressionTests(unittest.IsolatedAsyncioTestCase):
         migrated_nodes = HubNodes(migrated_store, origin=ORIGIN, clock=self.clock)
         principal_a = migrated_nodes.authenticate(node_a.credential)
         principal_b = migrated_nodes.authenticate(node_b.credential)
-        queue_a = migrated_nodes.queue_for(principal_a, 1800, clock=self.clock)
-        queue_b = migrated_nodes.queue_for(principal_b, 1800, clock=self.clock)
+        queue_a = migrated_nodes.queue_for(principal_a, clock=self.clock)
+        queue_b = migrated_nodes.queue_for(principal_b, clock=self.clock)
         status_a = queue_a.status("shared")
         self.assertEqual([row["state"] for row in status_a["tasks"]], ["queued", "expired"])
         self.assertEqual(status_a["tasks"][0]["revision"], 2)
@@ -482,7 +482,7 @@ class MigrationRegressionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(report["status"], "staged")
                 migrated = open_hub(str(stage / "hub.sqlite3"), key_source=str(self.key), clock=self.clock)
                 queue_row = HubQueue(
-                    migrated, 1800, node.node_id, clock=self.clock,
+                    migrated, node.node_id, clock=self.clock,
                 ).status("b")["tasks"][0]
                 self.assertEqual(queue_row["state"], "queued")
                 self.assertIsNone(queue_row["lease_until"])
@@ -509,7 +509,7 @@ class MigrationRegressionTests(unittest.IsolatedAsyncioTestCase):
                     completed_retention=100, clock=self.clock,
                 )
                 task_row = HubQueue(
-                    migrated, 1800, node.node_id, clock=self.clock,
+                    migrated, node.node_id, clock=self.clock,
                 ).status("b")["tasks"][0]
                 self.assertEqual(task_row["state"], "expired" if expired else "completed")
                 if expired:
@@ -532,7 +532,7 @@ class MigrationRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["migration"]["expired_tasks"], 0)
         migrated = open_hub(str(stage / "hub.sqlite3"), key_source=str(self.key), clock=self.clock)
         self.assertEqual(
-            HubQueue(migrated, 1800, node.node_id, clock=self.clock).status("b")["tasks"][0]["state"],
+            HubQueue(migrated, node.node_id, clock=self.clock).status("b")["tasks"][0]["state"],
             "completed",
         )
 

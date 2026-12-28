@@ -918,7 +918,7 @@ class EnvironmentBackupTests(unittest.TestCase):
                 effort="high", allowed_paths=["main.py"],
                 artifacts={"main.py": "ENVELOPE-TASK-MARKER\n"},
             )
-            HubQueue(store, 1800, enrollments[0].node_id, clock=clock).enqueue(
+            HubQueue(store, enrollments[0].node_id, clock=clock).enqueue(
                 "envelope-batch", "dot", [task_value], "none",
             )
             with sqlite3.connect(database) as connection:

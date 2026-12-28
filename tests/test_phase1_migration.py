@@ -1204,7 +1204,7 @@ class FailedGateTests(unittest.TestCase):
                 str(restored_stage / "hub.sqlite3"), key_source=str(original_key),
             )
             staged_status = HubQueue(
-                staged_store, Config.load(config).lease_seconds, nodes["b"]["node_id"],
+                staged_store, nodes["b"]["node_id"],
             ).status("original")
             self.assertEqual(
                 [task["task_id"] for task in staged_status["tasks"]], [original_task_id],

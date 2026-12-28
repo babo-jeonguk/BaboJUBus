@@ -78,8 +78,8 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         )
         self.callback = ScriptedCallback()
         self.events = EventSubscriptions(self.store, clock=self.clock, callback=self.callback)
-        self.a_queue = HubQueue(self.store, 1800, "node-a", clock=self.clock)
-        self.b_queue = HubQueue(self.store, 1800, "node-b", clock=self.clock)
+        self.a_queue = HubQueue(self.store, "node-a", clock=self.clock)
+        self.b_queue = HubQueue(self.store, "node-b", clock=self.clock)
         self.worker_queue = Queue(self.store, 1800, clock=self.clock)
         self.a = self.open_dispatcher(self.a_queue)
         self.b = self.open_dispatcher(self.b_queue)
@@ -212,8 +212,8 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
             await self.b.reassign_task(task_b, "update", "dot")
 
         reopened_store = _Store(self.database, mode="hub", key_source=self.key, clock=self.clock)
-        reopened_a = HubQueue(reopened_store, 1800, "node-a", clock=self.clock)
-        reopened_b = HubQueue(reopened_store, 1800, "node-b", clock=self.clock)
+        reopened_a = HubQueue(reopened_store, "node-a", clock=self.clock)
+        reopened_b = HubQueue(reopened_store, "node-b", clock=self.clock)
         dispatcher_a = self.open_dispatcher(reopened_a, events=EventSubscriptions(
             reopened_store, clock=self.clock, callback=self.callback,
         ))
@@ -401,8 +401,8 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
             start.wait(timeout=2)
             return queue.enqueue_admitted(admitted, "dot", "none")
 
-        first = HubQueue(self.database, 1800, "node-a", clock=self.clock, key_source=self.key)
-        second = HubQueue(self.database, 1800, "node-a", clock=self.clock, key_source=self.key)
+        first = HubQueue(self.database, "node-a", clock=self.clock, key_source=self.key)
+        second = HubQueue(self.database, "node-a", clock=self.clock, key_source=self.key)
         ids = await asyncio.gather(
             asyncio.to_thread(send, first),
             asyncio.to_thread(send, second),
@@ -468,7 +468,7 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         migrated = _Store(self.database, mode="hub", key_source=self.key, clock=self.clock)
         self.assertEqual(migrated.store_id, store_id)
         self.assertEqual(
-            HubQueue(migrated, 1800, "node-a", clock=self.clock).status("kept")["tasks"][0]["state"],
+            HubQueue(migrated, "node-a", clock=self.clock).status("kept")["tasks"][0]["state"],
             "queued",
         )
         with closing(sqlite3.connect(self.database)) as db:
@@ -487,7 +487,7 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         origin = "https://hub.example.test"
         nodes = HubNodes(self.store, origin=origin, clock=self.clock)
         enrolled = nodes.redeem(nodes.issue_invite(ttl=3600).invitation)
-        queue = HubQueue(self.store, 1800, enrolled.node_id, clock=self.clock)
+        queue = HubQueue(self.store, enrolled.node_id, clock=self.clock)
         notice = queue.enqueue("kept", "dot", [TASK], "none")
         claim, = self.worker_queue.claim("dot", 1)
         self.worker_queue.submit("dot", claim["task_id"], claim["claim_token"], 1, COMPLETED_A)
@@ -499,7 +499,7 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(migrated.store_id, self.store.store_id)
         principal = HubNodes(migrated, origin=origin, clock=self.clock).authenticate(enrolled.credential)
         self.assertEqual(principal.node_id, enrolled.node_id)
-        reopened = HubQueue(migrated, 1800, enrolled.node_id, clock=self.clock)
+        reopened = HubQueue(migrated, enrolled.node_id, clock=self.clock)
         self.assertEqual(legacy_status(reopened.status("kept")), expected)
         self.assertEqual(reopened.enqueue("kept", "dot", [TASK], "none"), notice)
         with closing(sqlite3.connect(migrated.database)) as db:
@@ -537,7 +537,7 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
                         db.execute("SELECT started_at, restored_from FROM review_epoch").fetchall(), [(10_500, None)],
                     )
                     self.assertEqual(db.execute("SELECT lost_through FROM hub_incident_loss").fetchall(), [(None,)])
-                queue = HubQueue(store, 1800, "node-a", clock=self.clock)
+                queue = HubQueue(store, "node-a", clock=self.clock)
                 self.assertEqual([legacy_status(queue.status(batch)) for batch in claims], expected)
 
     def test_current_hub_with_inconsistent_review_metadata_is_refused(self):
@@ -775,7 +775,7 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
             self.database, mode="hub", key_source=self.key, clock=self.clock, completed_retention=1000,
         )
         self.a_queue, self.b_queue = (
-            HubQueue(self.store, 1800, owner, clock=self.clock) for owner in ("node-a", "node-b")
+            HubQueue(self.store, owner, clock=self.clock) for owner in ("node-a", "node-b")
         )
         self.worker_queue = Queue(self.store, 1800, clock=self.clock)
         kept = self.finished(self.a_queue, "kept", at=10_100)
@@ -802,7 +802,7 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
             self.database, mode="hub", key_source=self.key, clock=self.clock,
             completed_retention=DISABLED_COMPLETED_RETENTION,
         )
-        reader = HubQueue(unlimited, 1800, "node-a", clock=self.clock)
+        reader = HubQueue(unlimited, "node-a", clock=self.clock)
         self.assertEqual(self.find(reader, 10_100, 10_101)["coverage"], {
             "complete": False, "reasons": ["result_expired"], "completed_retention_seconds": None,
         })
@@ -841,12 +841,12 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
             completed_retention=DISABLED_COMPLETED_RETENTION,
         )
         self.store = _Store(self.database, mode="hub", key_source=self.key, clock=self.clock, completed_retention=80)
-        queue = HubQueue(self.store, 1800, "node-a", clock=self.clock)
+        queue = HubQueue(self.store, "node-a", clock=self.clock)
         rest = self.find(queue, 10_000, 10_100, cursor=anchor)
         # Everything through the cutoff second is due, whether or not a bounded sweep reached it.
         self.assertEqual([row["submitted_at"] for row in rest["results"]], [format_utc(at) for at in range(10_021, 10_025)])
         self.assertEqual(rest["coverage"]["reasons"], ["result_expired"])
-        self.assertEqual(len(self.find(HubQueue(limited, 1800, "node-a", clock=self.clock), 10_000, 10_100)["results"]), 4)
+        self.assertEqual(len(self.find(HubQueue(limited, "node-a", clock=self.clock), 10_000, 10_100)["results"]), 4)
 
     def test_set_aside_changes_one_owned_counter_and_nothing_else(self):
         results = {
@@ -919,7 +919,7 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
                 [("expired", 0)],
             )
         self.assert_code(
-            "RESULT_EXPIRED", HubQueue(due, 1800, "node-a", clock=self.clock).set_result_review,
+            "RESULT_EXPIRED", HubQueue(due, "node-a", clock=self.clock).set_result_review,
             tasks["blocked"], flagged=False, expected_generation=3, expected_epoch=epoch,
         )
 
@@ -932,7 +932,7 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
 
         def write(flagged):
             queue = HubQueue(
-                _Store(self.database, mode="hub", key_source=self.key, clock=self.clock), 1800, "node-a", clock=self.clock,
+                _Store(self.database, mode="hub", key_source=self.key, clock=self.clock), "node-a", clock=self.clock,
             )
             barrier.wait(timeout=5)
             try:
@@ -956,7 +956,7 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
             if revoked:
                 raise PublicBridgeError("NODE_REVOKED", "Node access was revoked.")
 
-        queue = HubQueue(self.store, 1800, "node-a", clock=self.clock, authorize=authorize)
+        queue = HubQueue(self.store, "node-a", clock=self.clock, authorize=authorize)
         self.find(queue, 10_100, 10_101)
         revoked = True
         self.assert_code("NODE_REVOKED", self.find, queue, 10_100, 10_101)

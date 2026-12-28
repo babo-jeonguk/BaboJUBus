@@ -51,7 +51,7 @@ class MaintenanceStateTests(unittest.IsolatedAsyncioTestCase):
     async def test_retention_preserves_unsettled_notices_and_attempts(self):
         database = self.root / "retention-state.sqlite3"
         store = self.open_hub_store(database, retention=10)
-        queue = HubQueue(store, 1800, "node-a", clock=self.clock)
+        queue = HubQueue(store, "node-a", clock=self.clock)
         worker = Queue(store, 1800, clock=self.clock)
         notices = {}
         for batch in ("uncertain-notice", "uncertain-attempt", "open-attempt", "settled"):
@@ -144,7 +144,7 @@ class MaintenanceStateTests(unittest.IsolatedAsyncioTestCase):
     def test_inventory_reports_due_answers_without_pruning(self):
         database = self.root / "due.sqlite3"
         store = self.open_hub_store(database)
-        queue = HubQueue(store, 1800, "node-a", clock=self.clock)
+        queue = HubQueue(store, "node-a", clock=self.clock)
         worker = Queue(store, 1800, clock=self.clock)
         answered = []
         for batch in ("first", "second"):
@@ -333,7 +333,7 @@ class MaintenanceStateTests(unittest.IsolatedAsyncioTestCase):
     def test_restore_validation_rejects_inconsistent_claimed_state(self):
         database = self.root / "claimed-state.sqlite3"
         store = self.open_hub_store(database)
-        queue = HubQueue(store, 1800, "node-a", clock=self.clock)
+        queue = HubQueue(store, "node-a", clock=self.clock)
         queue.enqueue("claimed", "dot", [task()], "none")
         worker = Queue(store, 1800, clock=self.clock)
         claim, = worker.claim("dot", 1)
@@ -370,7 +370,7 @@ class MaintenanceStateTests(unittest.IsolatedAsyncioTestCase):
     async def test_image_rejects_authority_left_with_a_suspended_worker(self):
         database = self.root / "suspended.sqlite3"
         store = self.open_hub_store(database)
-        queue = HubQueue(store, 1800, "node-a", clock=self.clock)
+        queue = HubQueue(store, "node-a", clock=self.clock)
         worker = Queue(store, 1800, clock=self.clock)
         notice = queue.enqueue("held", "dot", [task()], "none")
         done, = worker.claim("dot", 1)

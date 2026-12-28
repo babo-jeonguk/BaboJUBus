@@ -873,13 +873,13 @@ def _enqueue(database, key, node_id, batch_id, marker, value=1):
                 model='gpt-6.3-astra', effort='high', allowed_paths=['main.py'],
                 artifacts={'main.py': f'VALUE = {value}\n'})
     store = open_hub(database, key_source=key, completed_retention=None)
-    queue = HubQueue(store, 1800, node_id)
+    queue = HubQueue(store, node_id)
     queue.enqueue(batch_id, 'dot', [task], 'none')
     return queue.status(batch_id)['tasks'][0]['task_id']
 
 def _queue_state(database, key, node_id, batch_id):
     store = open_hub(database, key_source=key, completed_retention=None)
-    status = HubQueue(store, 1800, node_id).status(batch_id)
+    status = HubQueue(store, node_id).status(batch_id)
     return {'tasks': [(t['task_id'], t['state']) for t in status['tasks']],
             'notifications': [n['id'] for n in status['notifications']]}
 
@@ -3822,7 +3822,7 @@ task = Task(
     model='gpt-6.3-astra', effort='high', allowed_paths=['main.py'],
     artifacts={{'main.py': 'VALUE = 1\\n'}},
 )
-HubQueue(store, 1800, enrollment.node_id).enqueue({batch_id!r}, 'dot', [task], 'none')
+HubQueue(store, enrollment.node_id).enqueue({batch_id!r}, 'dot', [task], 'none')
 """
         cls_result = cls._run_hub_script(script)
         cls._require_ok(cls_result, "seed synthetic queued task")
@@ -4519,7 +4519,7 @@ HubQueue(store, 1800, enrollment.node_id).enqueue({batch_id!r}, 'dot', [task], '
         node_states = {row["node_id"]: row["state"] for row in restored_nodes.list_nodes()}
         self.assertEqual(node_states[capture_ids["node_a"]], "revoked")
         self.assertEqual(node_states[capture_ids["node_b"]], "active")
-        b_status = HubQueue(store, 1800, capture_ids["node_b"]).status("accepted-b")
+        b_status = HubQueue(store, capture_ids["node_b"]).status("accepted-b")
         b_tasks = [task for task in b_status["tasks"] if task["task_id"] == capture_ids["task_b"]]
         self.assertEqual(len(b_tasks), 1)
         self.assertEqual(b_tasks[0]["state"], "queued")
@@ -4860,7 +4860,7 @@ task = Task(
     model='gpt-6.3-astra', effort='high', allowed_paths=['main.py'],
     artifacts={{'main.py': 'VALUE = 1\\n'}},
 )
-queue = HubQueue(store, 1800, node_b.node_id)
+queue = HubQueue(store, node_b.node_id)
 queue.enqueue('accepted-b', 'dot', [task], 'none')
 with sqlite3.connect('/var/lib/bb-hub/hub.sqlite3') as connection:
     row = connection.execute(
@@ -4905,7 +4905,7 @@ task = Task(
     model='gpt-6.3-astra', effort='high', allowed_paths=['main.py'],
     artifacts={{'main.py': 'VALUE = 1\\n'}},
 )
-HubQueue(store, 1800, enrollment.node_id).enqueue({batch_id!r}, 'dot', [task], 'none')
+HubQueue(store, enrollment.node_id).enqueue({batch_id!r}, 'dot', [task], 'none')
 claims = Queue(store, 1800).claim('dot', 1)
 if len(claims) != 1:
     raise SystemExit(5)

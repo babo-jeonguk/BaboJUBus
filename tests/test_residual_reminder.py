@@ -134,7 +134,7 @@ class ResidualReminderTests(unittest.IsolatedAsyncioTestCase):
         self.callback = RecordingCallback()
         self.events = EventSubscriptions(self.store, clock=self.clock, callback=self.callback)
         self.doorbell = Doorbell(self.store, self.config, clock=self.clock, events=self.events)
-        self.queue = HubQueue(self.store, 1800, "node-a", clock=self.clock)
+        self.queue = HubQueue(self.store, "node-a", clock=self.clock)
         self.worker = Queue(self.store, 1800, clock=self.clock)
         self.scanner = ResidualReminderScanner(self.store, self.doorbell, clock=self.clock)
         self._subscribed = False
@@ -1395,7 +1395,7 @@ class ResidualReminderRuntimeTests(unittest.IsolatedAsyncioTestCase):
             database=self.database, workers={"dot": {}},
         )
         self.doorbell = Doorbell(self.store, self.config, clock=self.clock, events=self.events)
-        self.queue = HubQueue(self.store, 1800, "node-a", clock=self.clock)
+        self.queue = HubQueue(self.store, "node-a", clock=self.clock)
         self.worker = Queue(self.store, 1800, clock=self.clock)
 
     async def make_eligible(self, batch: str):
@@ -1609,7 +1609,7 @@ class ResidualReminderRuntimeTests(unittest.IsolatedAsyncioTestCase):
         reopened_doorbell = Doorbell(
             reopened_store, self.config, clock=self.clock, events=reopened_events,
         )
-        reopened_queue = HubQueue(reopened_store, 1800, "node-a", clock=self.clock)
+        reopened_queue = HubQueue(reopened_store, "node-a", clock=self.clock)
         started = threading.Event()
         release = threading.Event()
         finished = threading.Event()

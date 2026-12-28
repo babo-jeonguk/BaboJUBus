@@ -74,7 +74,7 @@ def traced():
     connection.set_trace_callback(statements.append)
     return connection
 store._connect = traced
-queue = HubQueue(store, 1800, "owner-0", clock=clock)
+queue = HubQueue(store, "owner-0", clock=clock)
 lo, hi = start, start + rows
 deep = rows - rows % 40 - 40
 cursor = encode_cursor(1, epoch, "worker-w", lo, hi, start + deep, f"batch-{deep:032x}:1")

@@ -89,12 +89,11 @@ class _DispatcherCore:
     """Shared dispatcher operations; subclasses bind storage identity and ownership."""
 
     def __init__(
-        self, store: _Store, lease_seconds: int, *, clock: Clock = time.time, owner: str | None = None,
+        self, store: _Store, *, clock: Clock = time.time, owner: str | None = None,
         authorize: Callable[[sqlite3.Connection], None] | None = None,
     ):
         self._store = store
         self.database: str = store.database
-        self.lease_seconds = lease_seconds
         self._clock = clock
         self._owner = owner
         self._authorize = authorize
@@ -300,7 +299,8 @@ class Queue(_DispatcherCore):
         self, database: str | _Store, lease_seconds: int, *, clock: Clock = time.time,
     ):
         store = database if isinstance(database, _Store) else _Store(database)
-        super().__init__(store, lease_seconds, clock=clock)
+        super().__init__(store, clock=clock)
+        self.lease_seconds = lease_seconds
 
     @contextmanager
     def _worker_transaction(self, worker: str, *, read_only: bool = False) -> Iterator[sqlite3.Connection]:
@@ -365,7 +365,7 @@ class HubQueue(_DispatcherCore):
     """Dispatcher queue bound once to one trusted Hub node owner."""
 
     def __init__(
-        self, database: str | _Store, lease_seconds: int, owner: str, *, clock: Clock = time.time,
+        self, database: str | _Store, owner: str, *, clock: Clock = time.time,
         key_source: Any = None, completed_retention: Any = DEFAULT_COMPLETED_RETENTION,
         authorize: Callable[[sqlite3.Connection], None] | None = None,
     ):
@@ -380,4 +380,4 @@ class HubQueue(_DispatcherCore):
                 database, mode="hub", key_source=key_source,
                 completed_retention=completed_retention, clock=clock,
             )
-        super().__init__(store, lease_seconds, clock=clock, owner=owner, authorize=authorize)
+        super().__init__(store, clock=clock, owner=owner, authorize=authorize)

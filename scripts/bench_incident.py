@@ -35,6 +35,7 @@ _ENVIRONMENT = ("revision", "python", "sqlite", "mcp", "machine", "cpus")
 # Runs in the measured checkout, so both revisions seed through their own storage code.
 _SEED = """
 import json, sys
+from inspect import signature
 from babojubus.storage._storage import open_hub
 from babojubus.queue.queue import HubQueue, Queue
 from babojubus.core._task_outcome import Result
@@ -47,8 +48,10 @@ task = Task(task_version=2, project="Benchmark", instruction="Review the synthet
             artifacts={"main.txt": text}, indexed=True)
 result = Result(outcome="unverified", body="Synthetic finding. " * 100)
 worker_queue = Queue(store, 1800)
+# An older revision still takes a lease before the owner.
+lease = (1800,) if "lease_seconds" in signature(HubQueue).parameters else ()
 for item in spec["batches"]:
-    queue = HubQueue(store, 1800, item["owner"])
+    queue = HubQueue(store, *lease, item["owner"])
     queue.enqueue(item["batch"], item["worker"], [task] * item["tasks"], "none")
     ref = queue.status(item["batch"])["tasks"][0]["task_id"].rpartition(":")[0]
     for claim in worker_queue.claim(item["worker"], item["finish"], ref) if item["finish"] else ():
