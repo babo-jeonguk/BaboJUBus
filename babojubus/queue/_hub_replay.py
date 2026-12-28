@@ -204,8 +204,10 @@ class DispatcherReplay:
             if not target or target["state"] not in ("queued", "claimed"):
                 raise PublicBridgeError("TASK_UNAVAILABLE", "Expected an active task.")
             revision = target["revision"] + 1
-            if operation == "reassign" and target["worker"] == value:
-                raise PublicBridgeError("REQUEST_REJECTED", "The task is already assigned to that worker.")
+            if operation == "reassign":
+                if target["worker"] == value:
+                    raise PublicBridgeError("REQUEST_REJECTED", "The task is already assigned to that worker.")
+                require_worker_in(self._db, value, hub=self._records.is_hub)
             stored_value = self._records.seal_change_value(request_id, value)
             self._db.execute(
                 "INSERT INTO changes VALUES (?, ?, ?, ?, ?, ?)",

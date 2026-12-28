@@ -1920,10 +1920,11 @@ class RemoteHubIntegrationTests(unittest.IsolatedAsyncioTestCase):
             "--work", str(work_a), "--approved-sha256", manifest_a["sha256"],
         )
         async with Client(self._stdio_params(config_b), mode="legacy") as client_b:
-            await call(
-                client_b, "bridge_batch_send", batch_id="shared", worker="other", channel="none",
-                tasks=[make_task("B-mark").model_dump(mode="json")],
-            )
+            for batch in ("shared", "moving"):
+                await call(
+                    client_b, "bridge_batch_send", batch_id=batch, worker="other", channel="none",
+                    tasks=[make_task("B-mark").model_dump(mode="json")],
+                )
         earlier = _run_cli(
             config_a, "dispatch", "earlier", "--worker", "dot", "--channel", "none",
             stdin=make_task("earlier").model_dump_json(),
@@ -1938,6 +1939,8 @@ class RemoteHubIntegrationTests(unittest.IsolatedAsyncioTestCase):
             )
             held = await claim_batch(dot, config_a, "shared")
             unaffected = await claim_batch(other, config_b, "shared")
+            moving = await claim_batch(other, config_b, "moving")
+            await call(other, "bridge_report_progress", **moving, progress="Half done.")
             chunk = await call(
                 dot, "bridge_read_artifact", **held, revision=1, path="main.py", offset=0, limit=5,
             )
@@ -2004,6 +2007,14 @@ class RemoteHubIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 })
                 self.assertTrue(reply.is_error)
                 self.assertIn("WORKER_SUSPENDED: ", reply.content[0].text)
+                # A refused reassignment leaves the task, its live claim and its notices alone.
+                move = {"task_id": moving["task_id"], "request_id": "move", "worker": "dot"}
+                before_move = in_process(config_b, "status", "moving")
+                reply = await client_b.call_tool("bridge_reassign_task", move)
+                self.assertTrue(reply.is_error)
+                self.assertIn("WORKER_SUSPENDED: ", reply.content[0].text)
+                self.assertEqual(in_process(config_b, "status", "moving"), before_move)
+                await call(other, "bridge_get_task", **moving)
             for config in (config_a, config_b):
                 self.assertEqual(_run_cli_error(config, "status", "later")["error"]["code"], "UNKNOWN_BATCH")
             # A repeated submission still returns the receipt of the batch it created.
@@ -2029,6 +2040,10 @@ class RemoteHubIntegrationTests(unittest.IsolatedAsyncioTestCase):
             await refused(dot, held, finished, "claim is invalid", tools={
                 "bridge_get_task", "bridge_read_artifact", "bridge_report_progress", "bridge_submit_result",
             })
+            async with Client(self._stdio_params(config_b), mode="legacy") as client_b:
+                await call(client_b, "bridge_reassign_task", **move)
+            task, = tasks(config_b, "moving")
+            self.assertEqual((task["worker"], task["state"], task["revision"]), ("dot", "queued", 2))
             fresh = await claim_batch(dot, config_a, "shared")
             self.assertEqual(fresh["task_id"], held["task_id"])
             self.assertNotEqual(fresh["claim_token"], held["claim_token"])

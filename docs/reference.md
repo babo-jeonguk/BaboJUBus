@@ -244,7 +244,7 @@ While a Worker is suspended:
 | Who | What they see |
 | --- | --- |
 | The Worker | Every task tool and event method fails with `Worker access is suspended.` This includes repeating a result that was already accepted. Connecting and listing tools still work. |
-| Task owners | A new submission fails with `WORKER_SUSPENDED` and leaves nothing in the queue. Repeating a submission that the Hub already accepted still returns its receipt. Reminders, instructions and reassignments that name the Worker still succeed. Existing work stays `queued` with its last reported progress and no lease. New notices are `disabled` with `Notification suppressed while Worker access was suspended.` |
+| Task owners | A new submission fails with `WORKER_SUSPENDED` and leaves nothing in the queue. A new reassignment to the Worker fails with the same code and leaves the task as it was. Repeating a submission or reassignment that the Hub already accepted still returns its receipt. Reminders and instructions for work that the Worker already holds still succeed. Existing work stays `queued` with its last reported progress and no lease. New notices are `disabled` with `Notification suppressed while Worker access was suspended.` |
 | Other Workers | Nothing changes. |
 
 A delivery attempt that had already started becomes `uncertain`. Its notice becomes `accepted` if another of its attempts was acknowledged, otherwise `uncertain`. Check the attempts of each notice to find every send with an unknown outcome. Accepted answers stay available to their owner. An owner can reassign held work to another Worker. The Hub never does that on its own.
@@ -807,6 +807,7 @@ These codes refuse a reminder, instruction or reassignment before anything chang
 | `BATCH_EXPIRED` | The batch of a reminder has expired. |
 | `NO_ACTIVE_TASKS` | The Worker has no queued or claimed task in this batch. |
 | `TASK_UNAVAILABLE` | The task is unknown, finished or not yours. |
+| `WORKER_SUSPENDED` | The Hub operator [suspended](#suspend-a-worker) the Worker that a reassignment names. The task keeps its Worker. Wait for the operator or choose another authorized Worker. A Hub from an earlier release moves the task and holds it instead. |
 | `REQUEST_REJECTED` | Any other refusal, such as reassigning to the current Worker. |
 
 ### Dispatcher (`babojubus dispatcher`, stdio)

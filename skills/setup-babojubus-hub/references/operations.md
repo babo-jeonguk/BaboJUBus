@@ -114,7 +114,7 @@ Suspend a Worker when its connected account, token, mailbox or webhook receiver 
 2. **Verify the hold**
    - Confirm `"state": "suspended"` in `hub workers list`.
    - Existing claims, result retries, subscriptions and open notices are now invalid. Content that the Worker already received cannot be recalled. A send that had already started can still arrive. Its attempt shows `uncertain`, but its notice shows `accepted` if another attempt was acknowledged. Check the attempts of each notice, not only its state.
-   - Owners keep their tasks and accepted answers. Have them [set aside answers](operations.md#suspect-answers) from the affected period. They can reassign waiting work to another authorized Worker. New submissions to the suspended Worker fail with `WORKER_SUSPENDED`.
+   - Owners keep their tasks and accepted answers. Have them [set aside answers](operations.md#suspect-answers) from the affected period. They can reassign waiting work to another authorized Worker. New submissions and reassignments to the suspended Worker fail with `WORKER_SUSPENDED`.
 3. **Recover the account while the hold stays in place**
    - Confirm independently that the same intended person controls the account, the mail recipient and the webhook receiver, and that no unexpected OAuth subject or second Worker ID maps to it.
    - **OAuth:** recover the provider account, remove unauthorized sessions, devices and grants, and replace compromised factors. The Hub verifies signed tokens locally, so signing out at the provider does not invalidate an unexpired access token. Wait for the verified maximum token lifetime plus clock skew, or map the Worker to a new verified subject and restart the Hub.
