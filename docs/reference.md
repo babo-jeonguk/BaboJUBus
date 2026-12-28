@@ -192,7 +192,7 @@ The check opens no database and makes no network requests. Service health, HTTPS
 
 ### `hub`
 
-Use `mode: "hub"` and an owner-only key file. Only one Hub can serve a database, also when configurations reach it through a symlink. If your configured database path is a symlink, stop a Hub of an earlier release before you start this one, because its lock is elsewhere. `hub status` reports `configured`, `reachable`, `ready` and `origin` without opening the database. Verify public HTTPS separately.
+Use `mode: "hub"` and an owner-only key file. Only one Hub can serve a database, also when configurations reach it through a symlink. An earlier release locks the configured path instead. If any configuration uses such a symlink, confirm that every Hub process has ended before you upgrade or roll back. `hub status` reports `configured`, `reachable`, `ready` and `origin` without opening the database. Verify public HTTPS separately.
 
 Opening a compatible encrypted Hub v2, v3 or v4 database with its original key authenticates it and upgrades the schema to v5 while preserving the Hub ID and data. Earlier releases refuse a v5 database, so stop every process of the earlier release and [back up](#prepare-and-back-up) first. The Hub rejects plaintext and unsupported databases unchanged. A stopped standalone queue requires a separate [staged import](#migrate-a-stopped-standalone-queue).
 
