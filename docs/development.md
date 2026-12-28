@@ -141,7 +141,7 @@ bash scripts/test-public-content.sh
 bash scripts/check-public-content.sh --tracked
 ```
 
-For a single module, run `.venv/bin/python -B scripts/run_unittests.py test_hub_remote -v` or use its dotted name, for example `tests.test_residual_reminder`. A class or method name can follow the module. The ordinary runner prints the case name and dumps thread stacks before exiting if a test boundary is not reached for four minutes. Use stock unittest when pausing in a debugger.
+Use the guarded command above on CI-like machines. On a slow machine, or when pausing in a debugger, use `.venv/bin/python -B -m unittest discover -s tests -v` instead; record the command actually run and its result in the PR’s Tests row. For a focused run, replace `discover -s tests` in the guarded command with a module, class or method, such as `test_hub_remote` or `tests.test_residual_reminder`. On timeout the runner dumps the test process’s thread stacks; the last printed case, if any, is context, not necessarily what stalled. A hard exit skips cleanup and can leave a Hub running. Before retrying locally, identify and stop only that run’s surviving Hub, or retry in a disposable environment.
 
 On Windows use `.venv\Scripts\python.exe` for Python and Git Bash or WSL for the shell checks. The suite checks documentation links, examples and document boundaries. Report which checks ran.
 
