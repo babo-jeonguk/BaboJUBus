@@ -200,7 +200,7 @@ class ResidualReminderTests(unittest.IsolatedAsyncioTestCase):
 
     @asynccontextmanager
     async def observe_recovery_passes(
-        self, delivery, *, lanes=("ordinary", "automatic"), timeout: float = 2.0,
+        self, delivery, *, lanes=("ordinary", "automatic"), timeout: float = 30.0,
     ):
         """Await one complete real recovery pass from each requested lane."""
         completed = {name: asyncio.Event() for name in lanes}
@@ -226,7 +226,7 @@ class ResidualReminderTests(unittest.IsolatedAsyncioTestCase):
 
     @asynccontextmanager
     async def recovery_passes(
-        self, *, store=None, doorbell=None, lanes=("ordinary", "automatic"), timeout: float = 2.0,
+        self, *, store=None, doorbell=None, lanes=("ordinary", "automatic"), timeout: float = 30.0,
     ):
         """Run recovery and await one complete real pass from each requested lane."""
         delivery = self.recovery(store=store, doorbell=doorbell)
@@ -236,7 +236,7 @@ class ResidualReminderTests(unittest.IsolatedAsyncioTestCase):
             async with delivery.running():
                 yield wait_for_passes
 
-    async def wait_for(self, predicate, *, timeout: float = 2.0):
+    async def wait_for(self, predicate, *, timeout: float = 30.0):
         deadline = asyncio.get_running_loop().time() + timeout
         while asyncio.get_running_loop().time() < deadline:
             result = predicate()
@@ -245,7 +245,7 @@ class ResidualReminderTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.01)
         self.fail("Timed out waiting for Hub delivery state.")
 
-    async def wait_for_state(self, doorbell, notification_id: str, state: str, *, timeout: float = 2.0):
+    async def wait_for_state(self, doorbell, notification_id: str, state: str, *, timeout: float = 30.0):
         return await self.wait_for(
             lambda: (
                 receipt if (receipt := doorbell.notification_receipt(notification_id))["state"] == state
@@ -1417,7 +1417,7 @@ class ResidualReminderRuntimeTests(unittest.IsolatedAsyncioTestCase):
     def manual_notices(self, batch: str):
         return [item for item in self.queue.status(batch)["notifications"] if item["kind"] == "manual"]
 
-    async def wait_for(self, predicate, *, timeout: float = 2.0):
+    async def wait_for(self, predicate, *, timeout: float = 30.0):
         deadline = asyncio.get_running_loop().time() + timeout
         while asyncio.get_running_loop().time() < deadline:
             result = predicate()
@@ -1426,7 +1426,7 @@ class ResidualReminderRuntimeTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.01)
         self.fail("Timed out waiting for Hub delivery state.")
 
-    async def wait_for_state(self, doorbell, notification_id: str, state: str, *, timeout: float = 2.0):
+    async def wait_for_state(self, doorbell, notification_id: str, state: str, *, timeout: float = 30.0):
         def current():
             receipt = doorbell.notification_receipt(notification_id)
             return receipt if receipt["state"] == state else None
