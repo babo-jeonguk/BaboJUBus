@@ -166,4 +166,4 @@ Keep the Hub ID, origins, key and enrolled nodes. Agree on a maintenance window 
 7. **Switch each node** to its tunnel. Keep its config and credential. Require `server_confirmed: true` with the same Hub ID and node ID.
 8. **Remove** the old listener, routes and SSH access after every node and Worker works. Keep the old files until the operator approves deletion.
 
-If a check fails before the new Hub accepts work or sends a notice, stop it and start the old one. Afterwards keep the new database, because the old one lacks the new work, and repair the new Hub.
+If a check fails before any new writes or notices, stop the new Hub and start the old one with its ingress. Afterwards keep the new database, because the old one lacks the new work and node credentials, and repair the new Hub.
