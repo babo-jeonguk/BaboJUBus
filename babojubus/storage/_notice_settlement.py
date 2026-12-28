@@ -18,6 +18,7 @@ from typing import Final, Literal, TypeVar
 
 from ..core._delivery import (
     ATTEMPT_STATES_STRONGEST_FIRST,
+    DELIVERY_FAILED_DETAIL,
     SUSPENDED_ATTEMPT_DETAIL,
     SUSPENDED_NOTICE_DETAIL,
     DeliveryReceipt,
@@ -179,6 +180,18 @@ def finalize_in(
     return receipt
 
 
+def settle_interrupted_in(db: sqlite3.Connection, now: int) -> None:
+    """Settle every send that an earlier Hub process left open, and forget what expired work no longer needs.
+
+    Only the Hub that owns the database may call this, before it sends: any open send is then a dead one.
+    """
+    _settle_started_in(
+        db, now, worker=None, uncertain_detail=DELIVERY_FAILED_DETAIL,
+        unsent=Refusal("failed", DELIVERY_FAILED_DETAIL),
+    )
+    _forget_expired_in(db, worker=None)
+
+
 def settle_worker_in(db: sqlite3.Connection, worker: str, now: int) -> None:
     """Close every open notice of a Worker that is being suspended, keeping what may have been sent."""
     _settle_started_in(
@@ -190,19 +203,25 @@ def settle_worker_in(db: sqlite3.Connection, worker: str, now: int) -> None:
            WHERE worker = ? AND state = 'pending'""",
         (SUSPENDED_NOTICE_DETAIL, now, worker),
     )
+    _forget_expired_in(db, worker=worker)
 
 
 def _settle_started_in(
-    db: sqlite3.Connection, now: int, *, worker: str, uncertain_detail: str, unsent: Refusal,
+    db: sqlite3.Connection, now: int, *, worker: str | None, uncertain_detail: str, unsent: Refusal,
 ) -> None:
-    """Settle open attempts, then each `sending` notice by its strongest attempt or as `unsent`."""
+    """Settle open attempts, then each `sending` notice by its strongest attempt or as `unsent`.
+
+    Without a Worker this covers all of them.
+    """
     db.execute(
         """UPDATE deliveries SET state = 'uncertain', detail = ?, updated_at = ?
-           WHERE state = 'sending' AND notification IN (SELECT id FROM notifications WHERE worker = ?)""",
-        (uncertain_detail, now, worker),
+           WHERE state = 'sending' AND notification IN (
+               SELECT id FROM notifications WHERE ? IS NULL OR worker = ?
+           )""",
+        (uncertain_detail, now, worker, worker),
     )
     sending = db.execute(
-        "SELECT id FROM notifications WHERE worker = ? AND state = 'sending'", (worker,),
+        "SELECT id FROM notifications WHERE (? IS NULL OR worker = ?) AND state = 'sending'", (worker, worker),
     ).fetchall()
     for notice in sending:
         best = db.execute(
@@ -227,6 +246,18 @@ def _settle_started_in(
 def forget_expiring_in(db: sqlite3.Connection, batch: str, task: str | None = None) -> None:
     """Drop the notices of a task or whole batch that this transaction expires, except unresolved ones."""
     _forget_in(db, batch, task)
+
+
+def _forget_expired_in(db: sqlite3.Connection, *, worker: str | None) -> None:
+    """Drop the settled notices of work that expired while their send was open."""
+    # Asking about each live batch would search all tasks again, so skip batches without expired work.
+    for row in db.execute(
+        """SELECT id, batch, task FROM notifications WHERE (? IS NULL OR worker = ?)
+           AND batch IN (SELECT batch FROM tasks WHERE state = 'expired')""",
+        (worker, worker),
+    ).fetchall():
+        if _is_expired_in(db, row["batch"], row["task"]):
+            _forget_in(db, row["batch"], row["task"], notification_id=row["id"])
 
 
 def _is_expired_in(db: sqlite3.Connection, batch: str, task: str | None) -> bool:

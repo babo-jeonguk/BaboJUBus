@@ -27,7 +27,7 @@ from babojubus.storage._storage import (
 )
 from babojubus.core.config import Config
 from babojubus.dispatch.dispatcher import Dispatcher
-from babojubus.notify._notifications import Delivery
+from babojubus.notify._notifications import RESIDUAL_REMINDER_IDLE_SECONDS, Delivery
 from babojubus.notify.doorbell import Doorbell
 from babojubus.core.errors import BridgeRejection, PublicBridgeError
 from babojubus.hub._hub_nodes import HubNodes
@@ -53,6 +53,7 @@ COMPLETED_B = Result(
 
 HELD_NOTICE = "Notification suppressed while Worker access was suspended."
 HELD_ATTEMPT = "Delivery may have started before Worker access was suspended."
+NOT_CONFIRMED = "Notification delivery failed."
 INDEXED = TASK.model_copy(update={"indexed": True})
 
 
@@ -613,6 +614,63 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         operator = _Store(self.database, mode="hub", key_source=self.key, clock=self.clock)
         with operator.transaction() as db:
             return set_suspended_in(db, worker, suspended, self.now)
+
+    def store_notice(self, notice_id: str, notice: tuple, attempts: list[tuple]) -> None:
+        """Write a notice and its attempts as an earlier process left them."""
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("UPDATE notifications SET state = ?, detail = ? WHERE id = ?", (*notice, notice_id))
+            # Earlier attempts carry later update times, so only the sequence can break a tie.
+            db.executemany(
+                "INSERT INTO deliveries VALUES (?, ?, 'mcp-events', ?, ?, ?)",
+                [(notice_id, number, *attempt, 9 - number) for number, attempt in enumerate(attempts, 1)],
+            )
+
+    def stored_notices(self) -> dict[str, tuple[tuple, list[tuple]]]:
+        with closing(sqlite3.connect(self.database)) as db:
+            return {
+                notice_id: (notice, db.execute(
+                    "SELECT state, detail, updated_at FROM deliveries WHERE notification = ? ORDER BY sequence",
+                    (notice_id,),
+                ).fetchall())
+                for notice_id, *notice in db.execute("SELECT id, state, detail, updated_at FROM notifications")
+            }
+
+    def start_hub(self, *, until) -> None:
+        """Start the Hub on this database and run its senders, without a listener, until the condition holds.
+
+        The Hub runs its own event loop, so an asynchronous test calls this in a thread.
+        """
+        key = self.root / "hub.key"
+        key.write_bytes(self.key)
+        key.chmod(0o600)
+        config = Config(
+            mode="hub", database=self.database, workers=self.config.workers,
+            hub={
+                "origin": "https://hub.example.test", "key_file": str(key),
+                "listen": {"mode": "ingress", "trusted_upstream": True, "host": "127.0.0.1", "port": 8743},
+            },
+        )
+        case = self
+
+        class SendersOnly:
+            def __init__(self, config, *, on_listening):
+                self.app = config.app.app
+
+            def run(self):
+                asyncio.run(self.serve())
+
+            async def serve(self):
+                async with self.app.router.lifespan_context(self.app):
+                    async with asyncio.timeout(10):
+                        while not until(case.stored_notices()):
+                            await asyncio.sleep(0.01)
+
+        with (
+            patch.object(runtime, "_HubUvicornServer", SendersOnly),
+            patch.object(runtime, "EventSubscriptions", partial(EventSubscriptions, callback=self.callback)),
+            patch.dict(os.environ, {"DOT_TEST_TOKEN": TOKEN, "OTHER_TEST_TOKEN": OTHER}),
+        ):
+            runtime.start_hub(config, clock=self.clock)
 
     def claimed(self, queue, batch: str, worker: str = "dot") -> dict:
         queue.enqueue(batch, worker, [INDEXED], "none")
@@ -1336,13 +1394,7 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         for name, (notice, attempts, _, _) in cases.items():
             for worker in ("dot", "other"):
                 ids[name, worker] = notice_id = self.a_queue.enqueue(f"{name}-{worker}", worker, [TASK], "events")
-                with closing(sqlite3.connect(self.database)) as db, db:
-                    db.execute("UPDATE notifications SET state = ?, detail = ? WHERE id = ?", (*notice, notice_id))
-                    # Earlier attempts carry later update times, so only the sequence can break a tie.
-                    db.executemany(
-                        "INSERT INTO deliveries VALUES (?, ?, 'mcp-events', ?, ?, ?)",
-                        [(notice_id, number, *attempt, 9 - number) for number, attempt in enumerate(attempts, 1)],
-                    )
+                self.store_notice(notice_id, notice, attempts)
         self.set_suspended("dot", True)
         with closing(sqlite3.connect(self.database)) as db:
             for (name, worker), notice_id in ids.items():
@@ -1358,6 +1410,137 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
                         "SELECT state, detail FROM deliveries WHERE notification = ? ORDER BY sequence", (notice_id,),
                     ).fetchall(), attempts)
         inspect_hub_database(self.database, key_source=self.key, clock=self.clock)
+
+    async def test_hub_start_settles_interrupted_notices_once_and_sends_only_the_pending_one(self):
+        await self.subscribe("dot")
+        await self.subscribe("other")
+        accepted, failed = "MCP event acknowledged (HTTP 202).", "MCP event rejected (HTTP 503)."
+        silent, unsure = "Notification suppressed by channel=none.", NOT_CONFIRMED
+        old, new = self.now, self.now + 60
+        # Each case is the stored notice, its attempts, and both with their times as they must read afterwards.
+        cases = {
+            "claimed": (("sending", None), [], ["failed", unsure, new], []),
+            "in-flight": (
+                ("sending", None), [("sending", None)], ["uncertain", unsure, new], [("uncertain", unsure, new)],
+            ),
+            "fan-out": (
+                ("sending", None), [("accepted", accepted), ("sending", None)],
+                ["accepted", accepted, new], [("accepted", accepted, 8), ("uncertain", unsure, new)],
+            ),
+            "unacknowledged": (
+                ("sending", None), [("uncertain", "OSError"), ("failed", failed)],
+                ["uncertain", unsure, new], [("uncertain", "OSError", 8), ("failed", failed, 7)],
+            ),
+            "retrying": (("sending", None), [("failed", failed)], ["failed", failed, new], [("failed", failed, 8)]),
+            "settled-with-open-attempt": (
+                ("accepted", accepted), [("accepted", accepted), ("sending", None)],
+                ["accepted", accepted, old], [("accepted", accepted, 8), ("uncertain", unsure, new)],
+            ),
+            "settled": (("failed", failed), [("failed", failed)], ["failed", failed, old], [("failed", failed, 8)]),
+            "suppressed": (("disabled", silent), [], ["disabled", silent, old], []),
+            "unresolved": (
+                ("uncertain", "OSError"), [("uncertain", "OSError")],
+                ["uncertain", "OSError", old], [("uncertain", "OSError", 8)],
+            ),
+        }
+        expected = {}
+        for name, (notice, attempts, settled, settled_attempts) in cases.items():
+            for worker in ("dot", "other"):
+                notice_id = self.a_queue.enqueue(f"{name}-{worker}", worker, [TASK], "events")
+                self.store_notice(notice_id, notice, attempts)
+                expected[notice_id] = (settled, settled_attempts)
+        # The drain goes by age, so it has passed all the others when this one is sent.
+        pending = self.a_queue.enqueue("pending", "dot", [TASK], "events")
+        expected[pending] = (["accepted", accepted, new], [("accepted", accepted, new)])
+        ref = self.a_queue.status("pending")["tasks"][0]["task_id"].rsplit(":", 1)[0]
+
+        self.now = new
+        await asyncio.to_thread(self.start_hub, until=lambda notices: notices[pending][0][0] == "accepted")
+        self.assertEqual(self.stored_notices(), expected)
+        self.assertEqual(self.notice_batches(), [ref])
+        inspect_hub_database(self.database, key_source=self.key, clock=self.clock)
+
+        self.now += 60
+        await asyncio.to_thread(self.start_hub, until=lambda _: True)
+        self.assertEqual(self.stored_notices(), expected)
+        self.assertEqual(self.notice_batches(), [ref])
+
+    def test_settling_a_notice_of_expired_work_keeps_only_unresolved_evidence(self):
+        accepted = "MCP event acknowledged (HTTP 202)."
+        cases = {
+            "claimed": [], "acknowledged": [("accepted", accepted)], "in-flight": [("sending", None)],
+            "fan-out": [("accepted", accepted), ("sending", None)],
+        }
+        ids = {}
+        for worker in ("dot", "other"):
+            for name, attempts in cases.items():
+                batch = f"{name}-{worker}"
+                self.finished(self.a_queue, batch, at=10_000, worker=worker)
+                ids[name, worker] = notice_id = self.a_queue.status(batch)["notifications"][0]["id"]
+                self.store_notice(notice_id, ("sending", None), attempts)
+            # Only one task of this batch expires. Its own notice goes, but not the one for the batch.
+            batch = f"partial-{worker}"
+            ids["batch", worker] = self.a_queue.enqueue(batch, worker, [INDEXED, TASK], "events")
+            claim, = self.worker_queue.claim(worker, 1)
+            ids["task", worker], = self.a_queue.change(claim["task_id"], "edit-" + worker, "instruction", "Look again.")
+            for name in ("batch", "task"):
+                self.store_notice(ids[name, worker], ("sending", None), [])
+            self.worker_queue.submit(worker, claim["task_id"], claim["claim_token"], 2, COMPLETED_A)
+        self.finished(self.a_queue, "left-behind", at=10_000, worker="other")
+        left_behind = self.a_queue.status("left-behind")["notifications"][0]["id"]
+        self.store_notice(left_behind, ("sending", None), [])
+        self.now += self.store.completed_retention
+        self.assertEqual(self.store.prune_completed(self.now, limit=100), 11)
+        # Earlier releases settled such a notice and then kept it.
+        self.store_notice(left_behind, ("disabled", HELD_NOTICE), [])
+        before = self.stored_notices()
+        self.assertEqual(set(before), {*ids.values(), left_behind})
+
+        def kept(worker, detail, unsent):
+            at = self.now
+            return {
+                ids["in-flight", worker]: (["uncertain", detail, at], [("uncertain", detail, at)]),
+                ids["fan-out", worker]: (
+                    ["accepted", accepted, at], [("accepted", accepted, 8), ("uncertain", detail, at)],
+                ),
+                ids["batch", worker]: ([*unsent, at], []),
+            }
+
+        self.set_suspended("dot", True)
+        suspended = kept("dot", HELD_ATTEMPT, ("disabled", HELD_NOTICE))
+        others = {left_behind, *(notice_id for (_, worker), notice_id in ids.items() if worker == "other")}
+        self.assertEqual(self.stored_notices(), {**suspended, **{key: before[key] for key in others}})
+
+        self.now += 60
+        self.start_hub(until=lambda _: True)
+        self.assertEqual(
+            self.stored_notices(), {**suspended, **kept("other", NOT_CONFIRMED, ("failed", NOT_CONFIRMED))},
+        )
+        self.assertEqual(self.callback.calls, [])
+
+    async def test_interrupted_notice_blocks_the_reminder_only_while_its_outcome_is_unknown(self):
+        await self.subscribe("dot")
+        accepted = "MCP event acknowledged (HTTP 202)."
+        refs = {}
+        # The scan follows this order, so the first batch had its turn when the last one is reminded.
+        for name, attempts in (
+            ("unknown", [("accepted", accepted), ("sending", None)]), ("resolved", [("accepted", accepted)]),
+        ):
+            notice_id = self.a_queue.enqueue(name, "dot", [INDEXED, TASK], "events")
+            refs[name] = self.a_queue.status(name)["tasks"][0]["task_id"].rsplit(":", 1)[0]
+            claim, = self.worker_queue.claim("dot", 1, refs[name])
+            self.worker_queue.submit("dot", claim["task_id"], claim["claim_token"], 1, COMPLETED_A)
+            self.store_notice(notice_id, ("sending", None), attempts)
+        await asyncio.to_thread(self.start_hub, until=lambda _: True)
+        self.now += RESIDUAL_REMINDER_IDLE_SECONDS
+        await asyncio.to_thread(
+            self.start_hub, until=lambda notices: [state for (state, *_), _ in notices.values()] == ["accepted"] * 3,
+        )
+        self.assertEqual(self.notice_batches(), [refs["resolved"]])
+        self.assertEqual(
+            {name: [notice["kind"] for notice in self.a_queue.status(name)["notifications"]] for name in refs},
+            {"unknown": ["new"], "resolved": ["new", "manual"]},
+        )
 
     async def test_held_worker_gets_no_new_batch_but_keeps_its_owners_existing_work(self):
         await self.subscribe("dot")
