@@ -51,6 +51,7 @@ from babojubus.core._task_outcome import Result
 from babojubus.core.task_snapshot import Task
 from babojubus.notify.residual_reminder import RESIDUAL_REMINDER_IDLE_SECONDS
 
+from hub_delivery_waits import wait_for_receipt, wait_until
 from test_hub_nodes import (
     ROOT, WORKER_TOKEN, _LocalTlsHub, _certificates, _credential, _free_port,
     _invoke_cli, _run_cli, _write_config, _write_private,
@@ -4072,21 +4073,6 @@ class HubDeliveryLifecycleTests(unittest.IsolatedAsyncioTestCase):
             config, clock=self.clock, scanner=scanner,
         )
 
-    async def wait_for(self, predicate, *, timeout=30.0):
-        deadline = asyncio.get_running_loop().time() + timeout
-        while asyncio.get_running_loop().time() < deadline:
-            result = predicate()
-            if result:
-                return result
-            await asyncio.sleep(0.01)
-        self.fail("Timed out waiting for Hub delivery state.")
-
-    async def wait_for_state(self, doorbell, notification_id, state, *, timeout=30.0):
-        def current():
-            receipt = doorbell.notification_receipt(notification_id)
-            return receipt if receipt["state"] == state else None
-        return await self.wait_for(current, timeout=timeout)
-
     def test_wake_immediately_before_shutdown_returns(self):
         # The child fixture creates its own SQLite database inside our temp tree.
         env = dict(os.environ, TMPDIR=str(self.root), TMP=str(self.root),
@@ -4136,11 +4122,12 @@ class HubDeliveryLifecycleTests(unittest.IsolatedAsyncioTestCase):
                    for i in range(3)]
         valid = self.queue.enqueue("valid", "dot", [make_task("b")], "events")
         async with self.recovery().running():
-            await self.wait_for(
+            await wait_until(
                 lambda: (
                     all(self.doorbell.notification_receipt(item)["state"] == "failed" for item in missing)
                     and self.doorbell.notification_receipt(valid)["state"] == "accepted"
                 ),
+                description="all removed-worker notices failed and the valid notice was accepted",
             )
         for item in missing:
             self.assertEqual(self.doorbell.notification_receipt(item)["state"], "failed")
@@ -4154,7 +4141,7 @@ class HubDeliveryLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.doorbell.notification_receipt(notice)["state"], "pending")
         delivery = self.recovery()
         async with delivery.running():
-            receipt = await self.wait_for_state(self.doorbell, notice, "accepted")
+            receipt = await wait_for_receipt(self.doorbell, notice, "accepted")
             self.assertEqual(receipt["state"], "accepted")
             self.assertEqual(len(self.callback.calls), 1)
             await asyncio.sleep(0.05)
@@ -4171,8 +4158,9 @@ class HubDeliveryLifecycleTests(unittest.IsolatedAsyncioTestCase):
             self.callback.delivery = first_fails
             failed_id = self.queue.enqueue_admitted(admit_batch("failed", [make_task("retry")]), "dot", "events")
             delivery.wake()
-            await self.wait_for(
+            await wait_until(
                 lambda: self.doorbell.notification_receipt(failed_id)["state"] in {"failed", "uncertain"},
+                description="failed delivery classified as failed or uncertain",
             )
             failed_receipt = self.doorbell.notification_receipt(failed_id)
             self.assertIn(failed_receipt["state"], {"failed", "uncertain"})
@@ -4192,7 +4180,7 @@ class HubDeliveryLifecycleTests(unittest.IsolatedAsyncioTestCase):
             ring_id = self.queue.ring("failed", "dot", "ring-fresh", "events")
             self.assertNotEqual(ring_id, failed_id)
             delivery.wake()
-            await self.wait_for_state(self.doorbell, ring_id, "accepted")
+            await wait_for_receipt(self.doorbell, ring_id, "accepted")
             self.assertEqual(len(self.callback.calls), calls_after_failure + 1)
             # Exact ring replay returns the existing notice and never sends it again.
             self.assertEqual(self.queue.ring("failed", "dot", "ring-fresh", "events"), ring_id)
@@ -4310,21 +4298,6 @@ class HubDeliveryAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()
 
-    async def wait_for(self, predicate, *, timeout=30.0):
-        deadline = asyncio.get_running_loop().time() + timeout
-        while asyncio.get_running_loop().time() < deadline:
-            result = predicate()
-            if result:
-                return result
-            await asyncio.sleep(0.01)
-        self.fail("Timed out waiting for Hub delivery state.")
-
-    async def wait_for_state(self, doorbell, notification_id, state, *, timeout=30.0):
-        def current():
-            receipt = doorbell.notification_receipt(notification_id)
-            return receipt if receipt["state"] == state else None
-        return await self.wait_for(current, timeout=timeout)
-
     def manual_rows(self, store, batch):
         with store.transaction(read_only=True) as db:
             return db.execute(
@@ -4343,7 +4316,7 @@ class HubDeliveryAcceptanceTests(unittest.IsolatedAsyncioTestCase):
                 make_task(f"{batch}-b").model_dump_json(),
             ],
         })
-        await self.wait_for_state(parts.doorbell, submitted["notification"]["id"], "accepted")
+        await wait_for_receipt(parts.doorbell, submitted["notification"]["id"], "accepted")
         ref = self.node_queue(parts).status(batch)["tasks"][0]["task_id"].rsplit(":", 1)[0]
         worker = Queue(parts.store, 1800, clock=self.clock)
         self.now += 10
@@ -4392,7 +4365,7 @@ class HubDeliveryAcceptanceTests(unittest.IsolatedAsyncioTestCase):
                         self.assertTrue(await asyncio.to_thread(started.wait, 30))
                         self.assertEqual(parts.doorbell.notification_receipt(notice_id)["state"], "sending")
                         release.set()
-                        await self.wait_for_state(parts.doorbell, notice_id, "accepted")
+                        await wait_for_receipt(parts.doorbell, notice_id, "accepted")
             self.assertTrue(await asyncio.to_thread(finished.wait, 30))
         finally:
             release.set()
@@ -4405,7 +4378,7 @@ class HubDeliveryAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         reopened, reopened_callback = await self.open_parts(config, subscribe=False)
         reopened_app = runtime.build_hub_app(config, parts=reopened, clock=self.clock)
         async with self.running_app(reopened_app):
-            await self.wait_for_state(reopened.doorbell, pending_id, "accepted")
+            await wait_for_receipt(reopened.doorbell, pending_id, "accepted")
         self.assertEqual(
             len([call for call in reopened_callback.calls if not call[-1]]), 1,
         )
@@ -4485,7 +4458,7 @@ class HubDeliveryAcceptanceTests(unittest.IsolatedAsyncioTestCase):
                     Queue(parts.store, 1800, clock=self.clock).claim("dot", 1, ref)
                 finally:
                     release.set()
-                receipt = await self.wait_for_state(
+                receipt = await wait_for_receipt(
                     parts.doorbell, rows[0]["id"], "disabled",
                 )
                 self.assertEqual(receipt["detail"], self.CANCELED_DETAIL)
@@ -4511,12 +4484,13 @@ class HubDeliveryAcceptanceTests(unittest.IsolatedAsyncioTestCase):
                         "tasks": [make_task("interrupted").model_dump_json()],
                     })
                     notice_id = result["notification"]["id"]
-                    await self.wait_for(
+                    await wait_until(
                         lambda: (
                             len([call for call in callback.calls if not call[-1]]) == 1
                             and self.attempt_count(parts.store, notice_id) == 1
                             and parts.doorbell.notification_receipt(notice_id)["state"] == "sending"
                         ),
+                        description="one non-challenge callback, one attempt, and the interrupted notice still sending",
                     )
                     await wait_for_passes(fresh=True)
                     self.assertEqual(
@@ -4573,7 +4547,7 @@ class HubDeliveryAcceptanceTests(unittest.IsolatedAsyncioTestCase):
                         make_task("manual-b").model_dump_json(),
                     ],
                 })
-                await self.wait_for_state(
+                await wait_for_receipt(
                     parts.doorbell, manual_initial["notification"]["id"], "accepted",
                 )
                 ring = await self.work(client, "ring", {
@@ -4584,10 +4558,10 @@ class HubDeliveryAcceptanceTests(unittest.IsolatedAsyncioTestCase):
                     "batch_id": "new-block", "worker": "dot", "channel": "events",
                     "tasks": [make_task("new-blocked").model_dump_json()],
                 })
-                await self.wait_for_state(
+                await wait_for_receipt(
                     parts.doorbell, ring["id"], "accepted",
                 )
-                await self.wait_for_state(
+                await wait_for_receipt(
                     parts.doorbell, new["notification"]["id"], "accepted",
                 )
                 rows = self.manual_rows(parts.store, auto_ref[0])
@@ -4596,7 +4570,7 @@ class HubDeliveryAcceptanceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(release.is_set())
                 self.assertFalse(finished.is_set())
                 release.set()
-                await self.wait_for_state(parts.doorbell, rows[0]["id"], "accepted")
+                await wait_for_receipt(parts.doorbell, rows[0]["id"], "accepted")
                 self.assertEqual(self.attempt_count(parts.store, rows[0]["id"]), 1)
             finally:
                 release.set()
