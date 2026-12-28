@@ -1474,6 +1474,18 @@ class HubLockAndProtectionTests(unittest.TestCase):
         self.assertFalse(hub_instance.hub_state_path(self.config).exists())
         self.assertTrue(hub_instance.hub_lock_path(self.config).exists())
 
+    def test_symlinked_database_shares_one_instance(self):
+        listen = {"mode": "ingress", "trusted_upstream": True, "host": "127.0.0.1", "port": self.port}
+        alias = self._hub_config("alias", listen=listen)
+        Path(alias.database).symlink_to(self.config.database)
+        with hub_instance.own(self.config) as lease:
+            lease.mark_listening()
+            self.assertTrue(hub_instance.status(alias)["ready"])
+            with self.assertRaises(BridgeError) as caught:
+                with hub_instance.own(alias):
+                    pass
+        self.assertEqual(caught.exception.code, "HUB_ALREADY_RUNNING")
+
     def test_start_reports_busy_for_stalled_shared_reader(self):
         with hub_instance.own(self.config):
             pass
