@@ -76,7 +76,7 @@ jobs:
           which age age-keygen nginx openssl sftp ssh ssh-keygen sshd
 
       - name: Test
-        run: python -B -m unittest discover -s tests -v
+        run: python -B scripts/run_unittests.py discover -s tests -v
 
       - name: Check the installed wheel
         shell: bash
