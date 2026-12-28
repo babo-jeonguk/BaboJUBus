@@ -62,6 +62,7 @@ EMPTY_MARKER = "empty"
 EMPTY_MARKER_BYTES = b"v1\n"
 CAPTURE_INITIALIZED = "initialized"
 CAPTURE_INITIALIZED_BYTES = b"v1\n"
+CLOSED_DELIVERY_STATES = ("accepted", "failed", "uncertain", "disabled")
 _RECIPIENT = re.compile(r"age1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{58}\Z")
 _KEY_TYPE = re.compile(
     r"(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh.com)\Z"
@@ -1694,12 +1695,9 @@ def _preflight_database(database: Path, now: float) -> None:
             "SELECT EXISTS(SELECT 1 FROM tasks WHERE state = 'claimed' AND lease_until > ?)",
             (int(now),),
         ),
-        (
-            "SELECT EXISTS(SELECT 1 FROM notifications "
-            "WHERE state IN ('pending', 'sending', 'uncertain'))",
-            (),
-        ),
-        ("SELECT EXISTS(SELECT 1 FROM deliveries WHERE state IN ('sending', 'uncertain'))", ()),
+        # Nothing sends a closed notice again, so waiting would not settle an `uncertain` one.
+        ("SELECT EXISTS(SELECT 1 FROM notifications WHERE state IN ('pending', 'sending'))", ()),
+        ("SELECT EXISTS(SELECT 1 FROM deliveries WHERE state = 'sending')", ()),
     )
     try:
         connection.execute("PRAGMA query_only = ON")
@@ -1919,6 +1917,14 @@ def _publish_capture(
     _finish_marker(stage_root)
 
 
+def _settled_unknown(entry: object) -> bool:
+    """Tell whether a reported delivery is closed at both levels, with an unknown outcome."""
+    if not isinstance(entry, dict) or not isinstance(entry.get("attempt_states"), list):
+        return False
+    states = [entry.get("state"), *entry["attempt_states"]]
+    return "uncertain" in states and all(state in CLOSED_DELIVERY_STATES for state in states)
+
+
 def _capture_hub(
     *,
     policy_path: Path,
@@ -1973,9 +1979,11 @@ def _capture_hub(
                 or report.get("key_outside_backup") is not True
             ):
                 raise _fail("capture", "invalid", EXIT_INVALID)
+            deliveries = report.get("uncertain_deliveries")
             if (
                 report.get("active_claims") != []
-                or report.get("uncertain_deliveries") != []
+                or not isinstance(deliveries, list)
+                or not all(map(_settled_unknown, deliveries))
                 or report.get("pending_notifications") != 0
             ):
                 raise _fail("capture", "deferred", EXIT_DEFERRED)

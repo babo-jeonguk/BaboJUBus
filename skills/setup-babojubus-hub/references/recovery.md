@@ -254,6 +254,10 @@ systemctl start bb-hub-window.service
 
 The window runs preflight first, then stops the Hub, runs capture, restores only the previously active Hub and waits for real `hub status` readiness. The first successful capture writes sequence `00000000000000000001` and `/srv/bb-stage/hub/initialized`. Do not reset a missing or corrupt initialized head; keep old objects for approved retention.
 
+The window defers while a claim is live, a notice is `pending` or `sending`, or a delivery attempt is `sending`. It checks this before it stops the Hub, and then exits 3 without stopping it. Capture checks the backup again. If work arrived in between, the capture unit logs `result=deferred`, and the window restarts the Hub and exits 4. Either way the last published backup stays current.
+
+A closed notice does not defer the window, even if it or one of its attempts is `uncertain`, because nothing sends it again. Exit 0 therefore means a good backup and a ready Hub, not that every message was delivered. The backup keeps such an entry as stored, so the same one can appear under `uncertain_deliveries` in every later report. Before the first Hub start on a restored copy, [review these entries](recovery.md#verify-and-activate-either-stage).
+
 ### Install on the Dispatcher host
 
 Install the Dispatcher policy, capture unit, timer and rendered drop-in from the verified kit. On a managed Dispatcher host, create the stable launcher and `/usr/local/libexec/bb/archive.py` links with the commands under [Stable launchers and helpers](releases.md#stable-launchers-and-helpers) instead of installing a copy. Only on a host without managed releases, install the local helper copy instead:
