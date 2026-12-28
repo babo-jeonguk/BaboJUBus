@@ -131,11 +131,11 @@ class HubDelivery:
             except Exception:
                 pass
             try:
-                await asyncio.wait_for(self._wake_event.wait(), timeout=_HUB_DRAIN_INTERVAL)
-            except asyncio.TimeoutError:
+                # On Python 3.11 wait_for() can swallow a cancellation that meets a wake.
+                async with asyncio.timeout(_HUB_DRAIN_INTERVAL):
+                    await self._wake_event.wait()
+            except TimeoutError:
                 pass
-            except asyncio.CancelledError:
-                raise
             self._wake_event.clear()
 
     async def _automatic_loop(self) -> None:

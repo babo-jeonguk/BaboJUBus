@@ -37,6 +37,17 @@ Ask which product defect would make the test fail and which harmless refactor co
 - Count internal calls only when the count protects a specific cost or side effect. One representative test can protect against repeated serialization of a large task. Use behavior checks for the remaining input cases.
 - Keep fixtures small. Before adding tests for a helper, simplify it or use an existing tool. Separate coverage is justified when a faulty helper could silently invalidate independent checks. Remove helpers and their tests when the last consumer disappears.
 
+## Tests that depend on time
+
+Let events decide the verdict and let time only bound the wait. For every wait, ask what a much slower machine would change. The answer must be only the duration.
+
+- **Wait for the fact.** Wait for the signal, result or stored state that the assertion needs. Without a signal, poll that state and name what was missing when the wait fails.
+- **Prove absence through opportunity.** Show that the responsible code began a pass after the input and finished it, and that this pass could have acted on the input. Then assert that the effect is absent.
+- **Test a limit by crossing it.** Control the clock where the code interprets time, move it past the limit and assert the outcome. A controlled clock moves only the code that reads it. Keep a real case where a thread, database or other process owns the time.
+- **Reserve real time for guards.** A guard is a bound that only a broken run reaches, and reaching it fails the test. Set it far above the slowest healthy run and make it independent of the mechanism under test. Keep every fallback that could produce the awaited effect beyond the guard.
+- **Own every gate.** Work that the test blocks continues only when the test releases it. Release it in cleanup before joining it, then surface its errors.
+- **Force the order of a race.** Hold each side at an observed point and release them in the order that fails. Repetition and scheduler step counts vary with the machine and runtime.
+
 ## Documentation and review scope
 
 Check user-visible changes against the [documentation checklist](docs/development.md#review-checklist) and the affected [reference](docs/reference.md) or [architecture](docs/architecture.md) section. Verify that examples and installed skills still lead to the documented outcome. Review prose and layout directly. Reserve automated checks for concrete contracts such as working links, valid configuration and executable examples.
