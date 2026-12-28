@@ -1006,7 +1006,7 @@ class ResidualReminderTests(unittest.IsolatedAsyncioTestCase):
             data = payload.get("data", {})
             if data.get("batch_id") == auto_ref and data.get("kind") == "manual":
                 started.set()
-                release.wait(5)
+                release.wait(3600)  # Beyond the wait limit, so the other notices cannot wait it out.
                 finished.set()
             return 202, b""
 
@@ -1125,7 +1125,8 @@ class ResidualReminderTests(unittest.IsolatedAsyncioTestCase):
             for index in range(25)
         ]
         delivery = self.recovery()
-        with patch("babojubus.notify.hub_delivery._HUB_DRAIN_INTERVAL", 5.0):
+        # Beyond the wait limit, so only wake() can start the second pass.
+        with patch("babojubus.notify.hub_delivery._HUB_DRAIN_INTERVAL", 3600.0):
             async with self.observe_recovery_passes(
                 delivery, lanes=("ordinary",),
             ) as wait_for_passes:
@@ -1231,7 +1232,7 @@ class ResidualReminderTests(unittest.IsolatedAsyncioTestCase):
             return selected
 
         with patch("babojubus.notify._notifications.DRAIN_PAGE_SIZE", 1), patch(
-            "babojubus.notify.hub_delivery._HUB_DRAIN_INTERVAL", 5.0,
+            "babojubus.notify.hub_delivery._HUB_DRAIN_INTERVAL", 3600.0,
         ), patch("babojubus.notify.hub_delivery.next_drain_ids", new=observe_next_drain_ids):
             async with delivery.running():
                 await asyncio.wait_for(first_scans.wait(), 2)
@@ -1617,7 +1618,7 @@ class ResidualReminderRuntimeTests(unittest.IsolatedAsyncioTestCase):
             data = payload.get("data", {})
             if data.get("batch_id") == ref and data.get("kind") == "manual":
                 started.set()
-                release.wait(5)
+                release.wait(3600)  # Beyond the wait limit, so the other notices cannot wait it out.
                 finished.set()
             return 202, b""
 
