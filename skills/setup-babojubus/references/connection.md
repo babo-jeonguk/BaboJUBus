@@ -132,7 +132,7 @@ Use literal absolute paths. For standalone Dot Mail, supply the sender variable 
 
 ### Install the operational Agent Skill (optional)
 
-Install the review workflow separately.
+Install the task delegation skill separately.
 
 ```sh
 npx skills add babo-jeonguk/BaboJUBus --skill babojubus

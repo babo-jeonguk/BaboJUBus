@@ -45,7 +45,7 @@ Use this when the user or the Hub operator says that a Worker's account or token
    ```
 
 3. **Confirm** the marks with a new status lookup and report the affected batches.
-4. **Check independently.** Compare the findings with the approved snapshot and other trusted sources. Verify claimed runs outside the suspect account. A new review needs a new authorized batch.
+4. **Check independently.** Compare the findings with the approved snapshot and other trusted sources. Verify claimed runs outside the suspect account. Repeating a task needs a new authorized batch.
 5. **Clear** a mark only when the user decides to. Use the current `generation` and `epoch`.
 
    ```bash

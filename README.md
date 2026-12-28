@@ -1,6 +1,8 @@
 # BaboJUBus
 
-Send selected files from a Git repository to ChatGPT Dot for a read-only review or design check. Read the answer from your terminal or a local coding agent.
+BaboJUBus lets you delegate tasks to ChatGPT Dot, track progress, and retrieve results from your terminal or a local coding agent.
+
+You define the task and choose which files from your Git repository to share. For example, you can ask Dot to explain how a feature works, review a code change, or evaluate a design.
 
 Choose where the queue will run.
 
@@ -118,7 +120,7 @@ Back in the first terminal, choose a Git worktree with a committed, nonsensitive
 batch_id="test-none-1"
 channel="none"
 repo="/path/to/your-repo"
-request="/path/to/review-request.md"
+request="/path/to/task-request.md"
 
 "$cli" --config "$config" prepare --repo "$repo" --project quick-test \
   --profile reviewer --instruction-file "$request" \
@@ -177,7 +179,7 @@ Reuse the quick test with a new request, batch ID and file selection.
 | Choose a model | Replace `--profile reviewer` with `--model ID --effort LEVEL` from `"$cli" models`. |
 | Send several requests | Use the [ordered batch example](docs/reference.md#prepare). |
 
-Check the entire payload, including deleted diff lines and attachments, before sharing it. See [review access](docs/reference.md#review-access) for when Dot may check pinned files on GitHub.
+Check the entire payload, including deleted diff lines and attachments, before sharing it. See [task access](docs/reference.md#task-access) for when Dot may check pinned files on GitHub.
 
 ## Connect a local coding agent (optional)
 
@@ -226,7 +228,7 @@ Keep the worker and HTTPS proxy or tunnel running while Dot works. Once the test
 ## Known limits
 
 - A batch holds up to six tasks. Snapshots above 512 KiB use indexed reads automatically. See [task size limits](docs/reference.md#prepare) before sending large files.
-- Read-only review is a policy. The bridge cannot restrict Dot's independent access or scan your files for secrets.
+- Repository access is read-only by policy. The bridge cannot restrict Dot's independent access or scan your files for secrets.
 - Model availability depends on Dot. Check runtime records for independent confirmation of execution.
 
 ## Documentation

@@ -38,7 +38,7 @@ Once the return window ends at step 8 or a managed exchange completes, a Phase 1
 - Split administrative, node, transfer, service and recovery accounts.
 - In the blank private checklist, record launchers and config paths; independently checked N (`hub.origin`), W (`oauth.resource_url`), protocol and Hub ID; node IDs and generations; per-node batch and task IDs, revisions, claims, outcomes and queued or uncertain notices; configured shared profile catalog and retention; ingress, socket and route inventory; live-key generation and escrow custodians or contacts, not key bytes; SSH host pins and fingerprints; current authorities; and the retained-copy-to-recovery map.
 - Confirm a prior recoverable backup, test an isolated restore, identify every writer and supervisor, and drain or fence capture activity. Record independent revocations, including later changes.
-- Until the CLI, Worker, Dispatcher sessions and installed skills run the same version, use only supplied snapshots for review work and do not start the cutover.
+- Until the CLI, Worker, Dispatcher sessions and installed skills run the same version, use only supplied snapshots for delegated tasks and do not start the cutover.
 - Run later steps on isolated copies first; do not expose production publicly or notify real people during the drill.
 
 **Verification.** Every checklist field has positive evidence; backup, restore and writer inventory agree. Unsupported versions, unknown inventory or missing escrow means stop with the original unchanged.

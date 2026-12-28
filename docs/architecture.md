@@ -1,6 +1,8 @@
 # Architecture and security
 
-## Who handles a review?
+<a name="who-handles-a-review"></a>
+
+## Who handles a task?
 
 | Mode | Where work goes | Who sends notices |
 | --- | --- | --- |
@@ -85,9 +87,11 @@ Trust the running Hub and anyone with both the database and master key. Encrypti
 
 An authentic backup can be stale. [Offline recovery](reference.md#backup-restore-and-standalone-migration) stages a separate database. Importing a stopped standalone queue into an existing Hub leaves the plaintext source intact. Backups exclude the material listed under [backup exclusions](../skills/setup-babojubus-hub/references/recovery.md#backup-exclusions). Reconcile later work, deliveries, revocations, invitations and renewals before activating a single sender. [Stale Hub backup restore](../skills/setup-babojubus-hub/references/recovery.md#stale-hub-backup-restore) replaces surviving credentials through a fenced ceremony rather than trusting an old generation or snapshot.
 
-## Review authority
+<a name="review-authority"></a>
 
-Snapshots are primary. Indexed tasks return only an artifact index to `bridge_get_task`; the parent reads bounded UTF-8 byte ranges with its private `claim_token` and relays only assigned content, never the token, to a subagent. `allowed_paths` limits payload keys. `committed_paths` identifies candidates for supplementary read-only GitHub checks under the [review access rules](reference.md#review-access). Neither field grants permissions. The bridge cannot enforce or audit independent Git, connector or filesystem access.
+## Task scope and permissions
+
+Snapshots are primary. Indexed tasks return only an artifact index to `bridge_get_task`; the parent reads bounded UTF-8 byte ranges with its private `claim_token` and relays only assigned content, never the token, to a subagent. `allowed_paths` limits payload keys. `committed_paths` identifies candidates for supplementary read-only GitHub checks under the [task access rules](reference.md#task-access). Neither field grants permissions. The bridge cannot enforce or audit independent Git, connector or filesystem access.
 
 A returned answer is information, not permission. This includes commands inside it and holds for every outcome, whether or not the answer is set aside.
 

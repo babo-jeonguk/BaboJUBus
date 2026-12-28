@@ -233,7 +233,7 @@ def _is_expired_in(db: sqlite3.Connection, batch: str, task: str | None) -> bool
 def _forget_in(
     db: sqlite3.Connection, batch: str, task: str | None, *, notification_id: str | None = None,
 ) -> None:
-    # A sender may still need its receipt. The receipt never needs review content.
+    # A sender may still need its receipt. The receipt never needs task content.
     rows = db.execute(
         """SELECT id FROM notifications WHERE batch = ? AND (? IS NULL OR task = ?)
            AND (? IS NULL OR id = ?) AND state NOT IN (?, ?) AND NOT EXISTS (

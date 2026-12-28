@@ -92,9 +92,9 @@ class PublicDocsTests(unittest.TestCase):
                         self.assertIn(f"`{field}`", binding)
 
     def test_review_access_contract(self):
-        self.assertIn("docs/reference.md#review-access", prose(README))
-        self.assertIn("reference.md#review-access", prose(ARCHITECTURE))
-        access = prose(REFERENCE).split("### Review access\n", 1)[1].split("\n### ", 1)[0]
+        self.assertIn("docs/reference.md#task-access", prose(README))
+        self.assertIn("reference.md#task-access", prose(ARCHITECTURE))
+        access = prose(REFERENCE).split("### Task access\n", 1)[1].split("\n### ", 1)[0]
         self.assertIn("`allowed_paths`", access)
         for path, text in ((REFERENCE, access), (DOT, prose(DOT))):
             with self.subTest(path=path.name):

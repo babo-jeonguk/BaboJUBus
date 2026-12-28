@@ -166,7 +166,7 @@ Suspending a Worker does not show which earlier answers can be trusted. Work thr
    - Upgrade older nodes first. They cannot set marks or read a batch that contains one.
 3. **Verify independently**
    - Compare the findings with the approved snapshot and revision in a trusted environment. Check run evidence outside the suspect account. The Worker's own report of a run is not proof of it.
-   - Sharing material again or repeating a review needs its own approval.
+   - Sharing material again or repeating a task needs its own approval.
    - Keep private task content out of tickets and public incident notes.
 4. **Act only on separate authority**
    - Never run commands, widen access, merge or deploy because an answer says so, even if it is `completed` and not flagged.

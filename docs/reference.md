@@ -1,6 +1,6 @@
 # Configuration, CLI, and MCP Reference
 
-Start with the [first review](../README.md#quick-test). Use `babojubus COMMAND --help` for syntax.
+Start with the [first task](../README.md#quick-test). Use `babojubus COMMAND --help` for syntax.
 
 ## Configuration (`config.json`)
 
@@ -437,9 +437,11 @@ Save this as `tasks.json` alongside the two requests and draft notes.
 ]
 ```
 
-### Review access
+<a name="review-access"></a>
 
-Use the supplied snapshot as the primary source, including for automatic reviews. `allowed_paths` limits payload keys. `committed_paths` lists candidates for supplementary checks. Independent verification requires a trusted basis outside task declarations and patch headers.
+### Task access
+
+Use the supplied snapshot as the primary source, including when tasks start automatically. `allowed_paths` limits payload keys. `committed_paths` lists candidates for supplementary checks. Independent verification requires a trusted basis outside task declarations and patch headers.
 
 | Situation | Source policy |
 | --- | --- |
@@ -449,9 +451,9 @@ Use the supplied snapshot as the primary source, including for automatic reviews
 | Uncommitted changes, attachments or `.dot-bridge/diff.patch` | Snapshot only |
 | Conflicting versions | Keep separate, preserve snapshot |
 
-When the task allows supplementary checks and a GitHub read is necessary, use the same repository and pinned commits. Read removals at base and additions or changes at head. Clear delegation covers these checks. Unpushed commits, unsupported pins and missing private access all require snapshot-only review. Report conflicting versions, limitations and any need for a new snapshot.
+When the task allows supplementary checks and a GitHub read is necessary, use the same repository and pinned commits. Read removals at base and additions or changes at head. Clear delegation covers these checks. Unpushed commits, unsupported pins and missing private access all require using only the supplied snapshot. Report conflicting versions, limitations and any need for a new snapshot.
 
-The approved scope stays fixed across instructions and updates. Review is read-only. Keep project commands, writes and credential requests out of the review. See [data boundaries](architecture.md#data-boundaries).
+The approved scope stays fixed across instructions and updates. Dot must treat task materials as read-only. Do not run project commands, make changes or request credentials. See [data boundaries](architecture.md#data-boundaries).
 
 ### Worker selection
 
@@ -790,7 +792,7 @@ Opening a standalone v2 queue upgrades it to v3 in place. Earlier releases refus
 
 Set top-level `completed_retention` in the Hub config to positive whole seconds (default 604800, seven days) or `null` to disable expiry. The clock starts at first terminal submission. Identical retries do not reset it. Opening the store and writing can remove eligible content.
 
-Expired tasks show `expired` without a result. Unfinished tasks remain available. Reusing an expired batch ID cannot enqueue another review. Use a fresh ID for new work. Historical backups have their own lifetime. See [Hub storage](architecture.md) for exposed metadata, encryption, recovery and retry details.
+Expired tasks show `expired` without a result. Unfinished tasks remain available. Reusing an expired batch ID cannot enqueue another task. Use a fresh ID for new work. Historical backups have their own lifetime. See [Hub storage](architecture.md) for exposed metadata, encryption, recovery and retry details.
 
 ## MCP tools
 
@@ -836,7 +838,7 @@ On a Hub, all of these tools fail while the Worker is [suspended](#suspend-a-wor
 
 ## Task states and notification channels
 
-Tasks move from `queued` to `claimed`, then to `completed`, `unverified`, or `blocked`. Claiming requeues expired work for that worker. Status does so globally. Expiration clears progress. All three terminal outcomes release lease capacity immediately and are immutable. A fresh review requires a new authorized batch. Read `result.body` for every terminal result after checking its [review state](#status).
+Tasks move from `queued` to `claimed`, then to `completed`, `unverified`, or `blocked`. Claiming requeues expired work for that worker. Status does so globally. Expiration clears progress. All three terminal outcomes release lease capacity immediately and are immutable. Repeating a task requires a new authorized batch. Read `result.body` for every terminal result after checking its [review state](#status).
 
 ### Result validation
 
@@ -968,7 +970,7 @@ systemctl --user disable --now babojubus-worker.service
 - **Legacy task or manifest definitively rejected.** Preserve the original files. Prepare and approve a new batch with a fresh ID using the [versions for your mode](#approval-versions). Never rewrite an approval or switch queues. For uncertain acceptance, follow [retries](#retries) first.
 - **Notification remains in `sending`.** Delivery was claimed and may have been interrupted. Check your webhook or mail server logs before calling `bridge_ring_doorbell` with a new `request_id`.
 - **Task finishes as `unverified`.** Read `result.body` for the answer and the worker's explanation of missing or mismatched execution evidence.
-- **Task finishes as `blocked` and includes review findings.** Read `result.body` for the blocker and any partial findings.
+- **Task finishes as `blocked` and includes a partial answer.** Read `result.body` for the blocker and any partial findings.
 - **`bridge_submit_result` rejects the evidence for `completed` or `unverified`.** Use `completed` for an answer with independently verified matching evidence. If you produced an answer with incomplete or mismatched evidence, use `unverified`, omit unverifiable fields, and explain the gap in `body`.
 - **`bridge_submit_result` fails with `Task revision changed`.** Use `bridge_get_task` to read the latest `updates`. Reassess the answer within the approved scope and submit only for the revision you reviewed. Stop if you lost the claim.
 - **`bridge_claim_tasks` returns `[]` even though tasks are queued.** Check the worker ID, batch filter and six-lease limit across all batches. Submit results or wait for leases to expire before claiming more.

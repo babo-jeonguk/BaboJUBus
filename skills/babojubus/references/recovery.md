@@ -24,7 +24,7 @@ A notice failure never requires resubmission. Check [task status](status.md) bef
 | `failed` | Resolve the transport error, then remind only if still queued. Check missing SMTP variables in the standalone Dispatcher or Hub process. |
 | `disabled` | For `none`, ask Dot directly to claim. Otherwise check SMTP configuration or the MCP Events subscription. |
 
-If work stays queued, check worker and tunnel availability and the limit of 6 active leases per worker. Terminal tasks are ineligible for follow-ups. A fresh review requires a new authorized batch.
+If work stays queued, check worker and tunnel availability and the limit of 6 active leases per worker. Terminal tasks are ineligible for follow-ups. Repeating a task requires a new authorized batch.
 
 ## Set-aside marks
 

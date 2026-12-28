@@ -16,4 +16,4 @@ Obtain explicit approval for authentication or access changes, public exposure, 
 
 On a managed (unattended) host, install only an independently approved, verified release and its operations kit. `pipx`, `uv`, `git+` and a checkout at a pinned ref are not enough, and there is no in-place upgrade. A Dispatcher host without the verified operations kit must stop and ask the operator for the verified kit; never fall back to `pipx` or another local install.
 
-Report mode, changed paths, identities, passed checks and unverified steps. Leave ordinary reviews to a separate request.
+Report mode, changed paths, identities, passed checks and unverified steps. Wait for a separate request before delegating user tasks.

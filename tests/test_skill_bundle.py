@@ -358,7 +358,7 @@ class SkillBundleTests(unittest.TestCase):
                     filenames=("README.md", "src/app.py", "tests/test_app.py"),
                     commits=1 if doc_name == "README.md" else 2,
                 )
-                request_file = tmp_path / "review-request.md"
+                request_file = tmp_path / "task-request.md"
                 request_file.write_text("Review the changes.\n", encoding="utf-8")
                 specs = json.loads(re.search(r"```json\n(\[\n.*?\n\])\n```", ref_text, re.DOTALL).group(1))
                 spec = _write_task_specs(tmp_path, specs)
@@ -379,7 +379,7 @@ class SkillBundleTests(unittest.TestCase):
                         .replace("/absolute/private/path/to/config.json", str(cfg))
                         .replace("/path/to/your-repo", str(repo))
                         .replace("/path/to/repo", str(repo))
-                        .replace("/path/to/review-request.md", str(request_file))
+                        .replace("/path/to/task-request.md", str(request_file))
                         .replace("/path/to/private/requests/tasks.json", str(spec))
                     )
 

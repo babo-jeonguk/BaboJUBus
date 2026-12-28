@@ -95,7 +95,7 @@ class _EnrollmentResponse:
 def trust_notice(origin: str) -> str:
     return (
         f"Hub destination: {origin}\n"
-        "Trust boundary: the Hub stores review content and worker credentials in its protected store. "
+        "Trust boundary: the Hub stores task content and worker credentials in its protected store. "
         "Continue only for the intended self-hosted Hub whose HTTPS certificate and hostname verify. "
         "The invitation grants one Dispatcher node identity and is sent only in a request header; "
         "it is never saved in configuration, logs or command-line arguments.\n"

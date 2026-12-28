@@ -30,7 +30,7 @@ After editing, review the rendered changes against the applicable questions belo
 - Are permissions, approvals and consequences clear before a command shares data or changes state?
 - Can someone follow the skill with only its installed files and the documented prerequisites?
 
-When changing access guidance, review the installed skills alongside [review access](reference.md#review-access). Walk through two upgrades separately, one with mixed versions and one with unknown rollout status. In each case the instructions must keep the review within the supplied snapshot. Also check that preparing a snapshot alone never implies approval to share it or switch workers.
+When changing access guidance, review the installed skills alongside [task access](reference.md#task-access). Walk through two upgrades separately, one with mixed versions and one with unknown rollout status. In each case, verify that every delegated task stays within the supplied snapshot. Include a task such as summarizing a README. Also check that preparing a snapshot alone never implies approval to share it or switch workers.
 
 When changing Worker selection, walk through a node with a Hub that lacks the lookup, and through a config with new keys read by an earlier release. The suite uses synthetic Workers and cannot show that two real accounts stay apart. Follow [two accounts](../skills/setup-babojubus/references/verification.md#two-accounts) with operator approval, and report the result as unverified until then.
 

@@ -43,7 +43,7 @@ from ..core.errors import BridgeRejection
 
 EVENT_DEFINITION = {
     "name": EVENT,
-    "description": "A review task is available or has changed in the authenticated worker's queue.",
+    "description": "A task is available or has changed in the authenticated worker's queue.",
     "delivery": ["webhook"],
     "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     "payloadSchema": {

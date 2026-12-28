@@ -1,6 +1,6 @@
 # Deploy a fresh Hub
 
-The running Hub reads review content and hosts the encrypted queue, Worker MCP and notification sender. Give only its service account and trusted operators access to state. Nodes submit over HTTPS, including a Dispatcher on this host.
+The running Hub reads task content and hosts the encrypted queue, Worker MCP and notification sender. Give only its service account and trusted operators access to state. Nodes submit over HTTPS, including a Dispatcher on this host.
 
 ## Private storage
 

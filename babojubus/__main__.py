@@ -184,7 +184,7 @@ def _add_window_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def main():
-    parser = Parser(description="MCP task bridge and doorbell for read-only code reviews and design checks")
+    parser = Parser(description="Delegate tasks to ChatGPT Dot, track progress, and retrieve results.")
     parser.add_argument(
         "--config", default=None, metavar="PATH",
         help="Config file path (defaults to BABOJUBUS_CONFIG or the platform's per-user config path)",
@@ -359,7 +359,7 @@ def main():
         help="Notification channel: auto (default), smtp, events, or none",
     )
     status_help = (
-        "Read a batch's delivery state, progress, and review results "
+        "Read a batch's delivery state, progress, and task results "
         "(also expires stale claims globally and clears their progress)"
     )
     status = commands.add_parser("status", help=status_help, description=status_help)
@@ -381,7 +381,7 @@ def main():
         review.add_argument("--expected-epoch", required=True, metavar="EPOCH", help="review.epoch as last read")
     for private in (results, results_find, results_flag, results_clear):
         private.fixed_error = "Invalid arguments."
-    prepare = commands.add_parser("prepare", help="Prepare one or more local review tasks from selected committed Git files")
+    prepare = commands.add_parser("prepare", help="Prepare one or more local tasks from selected committed Git files")
     prepare.add_argument("--output-workspace", action="store_true", help="Save private POSIX task files and print their paths as JSON")
     prepare.add_argument("--indexed", action="store_true", help="Force indexed artifact reads even when artifacts fit 512 KiB; larger prepared snapshots index automatically within the 2 MiB serialized task limit")
     prepare.add_argument("--repo", type=Path, required=True)
@@ -397,7 +397,7 @@ def main():
     prepare.add_argument("--include", action="append", metavar="FILE")
     prepare.add_argument(
         "--artifact", action="append", metavar="ARTIFACT_PATH=LOCAL_FILE",
-        help="Attach an explicitly selected UTF-8 file, including an uncommitted review document",
+        help="Attach an explicitly selected UTF-8 file, including an uncommitted draft",
     )
     manifest_cmd = commands.add_parser("manifest", help="Record approved bindings and task SHA-256 digests in a work manifest")
     manifest_cmd.add_argument("--work", type=Path, required=True)

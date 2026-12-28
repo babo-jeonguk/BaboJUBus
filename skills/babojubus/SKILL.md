@@ -1,15 +1,15 @@
 ---
 name: babojubus
-description: Prepare or delegate reviews and design checks to ChatGPT Dot via BaboJUBus, inspect results, or manage active tasks.
+description: Prepare tasks locally, delegate them to ChatGPT Dot via BaboJUBus, track progress, retrieve results, or manage active tasks.
 ---
 
 # Operate BaboJUBus
 
 ## Principles
 
-- Use an existing bridge for explicit Dot delegation. Local review alone stays local.
-- Share only the authorized snapshot with the intended worker. Keep review access read-only and screen for secrets.
-- Preserve requested settings and original files. Report worker findings separately from execution evidence. Never substitute another model or run through Codex as a fallback.
+- Keep preparation local. Delegate through an existing bridge only on explicit request.
+- Share only the authorized snapshot with the intended worker. Keep repository access read-only and screen for secrets.
+- Preserve requested settings and original files. Report the worker’s answer separately from execution evidence. Never substitute another model or run through Codex as a fallback.
 
 ## Workflow
 
