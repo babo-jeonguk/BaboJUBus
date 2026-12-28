@@ -244,7 +244,7 @@ While a Worker is suspended:
 | Who | What they see |
 | --- | --- |
 | The Worker | Every task tool and event method fails with `Worker access is suspended.` This includes repeating a result that was already accepted. Connecting and listing tools still work. |
-| Task owners | A new submission fails with `WORKER_SUSPENDED` and leaves nothing in the queue. A new reassignment to the Worker fails with the same code and leaves the task as it was. Repeating a submission or reassignment that the Hub already accepted still returns its receipt. Reminders and instructions for work that the Worker already holds still succeed. Existing work stays `queued` with its last reported progress and no lease. New notices are `disabled` with `Notification suppressed while Worker access was suspended.` |
+| Task owners | A new submission fails with `WORKER_SUSPENDED` and leaves nothing in the queue. Moving a task to the Worker fails with the same code and leaves the task as it was. Repeating a submission or reassignment that the Hub already accepted still returns its receipt. Reminders and instructions for work that the Worker already holds still succeed. Existing work stays `queued` with its last reported progress and no lease. New notices are `disabled` with `Notification suppressed while Worker access was suspended.` |
 | Other Workers | Nothing changes. |
 
 A delivery attempt that had already started becomes `uncertain`. Its notice becomes `accepted` if another of its attempts was acknowledged, otherwise `uncertain`. Check the attempts of each notice to find every send with an unknown outcome. Accepted answers stay available to their owner. An owner can reassign held work to another Worker. The Hub never does that on its own.
