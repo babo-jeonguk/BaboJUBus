@@ -1060,7 +1060,7 @@ class EnvironmentBackupTests(unittest.TestCase):
     def add_settled_unknowns(self, hub: dict) -> dict[str, tuple[str, list[str]]]:
         """Store closed notices with an unknown outcome at either level."""
         notices = {
-            self.enqueue(hub, "lost-reply"): ("uncertain", ["disabled", "uncertain"]),
+            self.enqueue(hub, "lost-reply"): ("uncertain", ["disabled"]),
             self.enqueue(hub, "partly-acknowledged"): ("accepted", ["accepted", "uncertain"]),
         }
         with closing(sqlite3.connect(hub["database"])) as db, db:
