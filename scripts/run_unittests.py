@@ -1,4 +1,8 @@
-"""Run the ordinary unittest suite with a process-level stall guard."""
+"""Run the ordinary unittest suite with a process-level stall guard.
+
+The last printed case is context, not always the one that stalled. The exit
+skips cleanup, so a Hub started by a test can keep running.
+"""
 
 import faulthandler
 import sys
