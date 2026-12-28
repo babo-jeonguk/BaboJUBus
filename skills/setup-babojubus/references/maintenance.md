@@ -1,4 +1,4 @@
-# Background Services, Upgrades, Migration, and Removal
+# Background Services, Upgrades, Backup, and Removal
 
 ## 1. Background services (worker + HTTPS proxy/tunnel)
 
@@ -46,32 +46,22 @@ Register both the absolute `.exe` launcher with `--config` and the HTTPS proxy/t
 
 ## 2. Upgrades and rollout order
 
-On a managed (unattended) host, never upgrade in place and do not use `uv`, `pipx`, `git+` or a checkout as the update path. Use the independently approved release verify, install, switch and rollback procedure from the verified operations kit supplied by the operator. If the verified operations kit is absent, stop and ask the operator for it; do not install from `pipx` as a fallback. Keep the previous release usable if a candidate is refused.
+Before replacing an installation, pause submissions, account for active work and [back up](maintenance.md#3-back-up). A newer release can upgrade the queue's format when it first opens it, and earlier releases then refuse it. Stop every Dispatcher, Worker and CLI process before that.
 
-Before replacing a local or development installation, pause submissions, account for active work and verify a private backup as in section 3. A newer release can upgrade the queue's format when it first opens it, and earlier releases then refuse it. Stop every earlier Dispatcher, Worker and CLI process before that.
-
-- For a pinned local tool install, repeat the [installation](installation.md) with the new reviewed ref and `uv tool install --reinstall` or `pipx install --force`.
-- For a clean development checkout, fetch the target, detach at the reviewed SHA, verify HEAD and reinstall in its existing environment.
-- Update the CLI, worker, dispatcher sessions, installed skills and authorized Dot instructions together. Reconnect clients and renew subscriptions. When versions are mixed or rollout is uncertain, keep to supplied snapshots.
+- For a pinned tool install, repeat the [installation](installation.md) with the new reviewed ref and `uv tool install --reinstall` or `pipx install --force`.
+- For a clean checkout, fetch the target, detach at the reviewed SHA, verify HEAD and reinstall in its existing environment.
+- Update the CLI, worker, dispatcher sessions, installed skills and authorized Dot instructions together. Reconnect clients and renew subscriptions.
 - Run an authorized [snapshot round trip](verification.md) before enabling notifications.
-- On a managed Dispatcher, `remote maintain` and the daily timer renew the node credential without an operator sign-in. Check `remote credential-health`, warnings and recovery steps in [remote](remote.md).
 
-If the database format is unsupported, reconcile or drain work on the original release. Stop writers, senders and automatic restarts. Verify the private backup including sidecars. Use a separate fresh database and new IDs. Never edit or overwrite old state. Reconnect subscriptions and test manual processing before automatic delivery.
+If the database format is unsupported, finish its work on the original release, back up, then start with a separate fresh database and new batch IDs.
 
-## 3. Migrating a checkout-local config/DB (only when needed)
+## 3. Back up
 
-Bare commands use the platform per-user default instead of `./.babojubus/config.json`. Choose one option only when migrating an older checkout-local setup:
-
-- **Option 1 (pin in place):** Keep existing files where they are and pin literal absolute `--config` (or `BABOJUBUS_CONFIG`) in scripts, `dot-bridge-dispatcher` MCP config, and service units.
-- **Option 2 (relocate safely):**
-  1. Inspect `config.json`, resolved `database` path, and worker IDs first.
-  2. Stop **all** writers (`babojubus worker`, `dot-bridge-dispatcher`, active CLI `dispatch`/`status` runs).
-  3. Back up `config.json`, the SQLite database file, and any existing `-wal` and `-shm` sidecar files together into a private directory (`0700`) outside the checkout and verify the backup.
-  4. Move them together to the new private user directory (`0700`/`0600` or Windows user-only ACL) or keep an explicit absolute `database` path, update all pinned `--config` references, and verify before deleting backups.
+Stop **all** writers (`babojubus worker`, `dot-bridge-dispatcher`, active CLI `dispatch`/`status` runs). Copy `config.json`, the SQLite database file, and any existing `-wal` and `-shm` sidecar files together into a private directory (`0700`) outside the checkout and verify the backup.
 
 ## 4. Clean removal (protect state first)
 
 1. Identify checkout changes and private state. Unsubscribe from events if used, disconnect the plugin and dispatcher, then stop and disable the worker and proxy.
-2. Verify the backup in section 3 before uninstalling.
+2. [Back up](maintenance.md#3-back-up) and verify before uninstalling.
 3. Remove the requested integrations. Use `uv tool uninstall babojubus` or `pipx uninstall babojubus` for tool installs. For source installs remove only the dedicated environment, preserving the checkout itself.
 4. Delete private state, backups or the checkout only with explicit approval for those paths.

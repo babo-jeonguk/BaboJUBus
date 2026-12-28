@@ -44,7 +44,7 @@ When no worker service is already running for `$config`, start the OAuth worker.
 
 ### Optional connected GitHub access (separate from worker OAuth)
 
-Worker OAuth authenticates the bridge. GitHub permissions are independent. Leave them unchanged. Supplement snapshots only with necessary read-only checks of `committed_paths` when an independent trusted basis confirms the same repository, pinned commit SHAs and exact paths. Attachments and tasks without committed paths stay snapshot-only. If uncertain, use the snapshot and report the limitation.
+Worker OAuth authenticates the bridge. GitHub permissions are independent. Leave them unchanged. The [Dot template](dot-instructions.md) covers when Dot may use them.
 
 ## 2. Local bearer-token mode (offline / local testing only)
 
