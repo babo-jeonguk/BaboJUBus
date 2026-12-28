@@ -4031,6 +4031,10 @@ class RemoteWorkClientTests(unittest.TestCase):
         self.assertEqual(credential_path.read_bytes(), primary_before)
 
 
+# Failure containment, not a product latency requirement.
+_SHUTDOWN_PROBE_LIMIT = 90
+
+
 class HubDeliveryLifecycleTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -4082,6 +4086,48 @@ class HubDeliveryLifecycleTests(unittest.IsolatedAsyncioTestCase):
             receipt = doorbell.notification_receipt(notification_id)
             return receipt if receipt["state"] == state else None
         return await self.wait_for(current, timeout=timeout)
+
+    def test_wake_immediately_before_shutdown_returns(self):
+        # The child fixture creates its own SQLite database inside our temp tree.
+        env = dict(os.environ, TMPDIR=str(self.root), TMP=str(self.root),
+                   TEMP=str(self.root))
+        command = [
+            sys.executable, "-B", "-c",
+            "import sys, unittest; sys.path.insert(0, 'tests'); "
+            "unittest.main(module=None)",
+            "test_hub_remote.HubDeliveryLifecycleTests.exercise_wake_then_exit",
+        ]
+        try:
+            child = subprocess.run(
+                command, cwd=Path(__file__).resolve().parents[1], env=env,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                timeout=_SHUTDOWN_PROBE_LIMIT,
+            )
+        except subprocess.TimeoutExpired as error:
+            stage = (error.stdout or b"").decode(errors="replace")
+            self.fail(f"Hub wake/stop probe did not finish. Child output:\n{stage}")
+        output = child.stdout.decode(errors="replace")
+        self.assertEqual(child.returncode, 0, output)
+        self.assertIn("Hub shutdown returned", output)  # A skipped probe isn't a pass.
+
+    async def exercise_wake_then_exit(self):
+        delivery = self.recovery()
+        parked = asyncio.Event()
+        wait = delivery._wake_event.wait
+
+        async def observed_wait():
+            parked.set()
+            return await wait()
+
+        # A periodic wake must not create the interleaving we intend to control.
+        with patch("babojubus.notify.hub_delivery._HUB_DRAIN_INTERVAL",
+                   2 * _SHUTDOWN_PROBE_LIMIT), \
+             patch.object(delivery._wake_event, "wait", new=observed_wait):
+            async with delivery.running():
+                await parked.wait()
+                print("Idle wait armed; waking and leaving", flush=True)
+                delivery.wake()
+            print("Hub shutdown returned", flush=True)
 
     async def test_removed_worker_cannot_starve_later_notifications(self):
         await self.subscribe()
