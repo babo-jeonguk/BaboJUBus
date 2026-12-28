@@ -102,7 +102,7 @@ Repository writers with administrator or settings authority are outside a YAML-o
 
 ## Evidence tiers
 
-The ordinary test suite covers pure parsing, role and inventory allowlists, temporary-directory atomicity, real CLI commands and in-process or local transport with temporary keys. Where the tools exist on `PATH`, it also exercises real age, real unprivileged nginx on loopback high ports and unprivileged OpenSSH positive paths. Those checks do not establish a different-UID boundary, service capabilities, systemd units, timers, chroot or host isolation.
+The ordinary test suite covers pure parsing, role and inventory allowlists, temporary-directory atomicity, real CLI commands and in-process or local transport with temporary keys. Where the tools exist on `PATH`, it also exercises real age, real unprivileged nginx on loopback high ports and unprivileged OpenSSH positive paths. CI installs age, so the encrypted backup cases run on every pull request. Those checks do not establish a different-UID boundary, service capabilities, systemd units, timers, chroot or host isolation.
 
 The disposable root lane runs the same behavioral cases under `BB_PHASE1_DISPOSABLE=required` on a throwaway host only:
 
