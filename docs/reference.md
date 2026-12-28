@@ -609,6 +609,7 @@ Inspect task states, progress, results, and notification delivery attempts. Like
 
 - `--wait SECONDS` polls until every task in the batch reaches `completed`, `unverified`, or `blocked`, or the timeout expires and returns the latest snapshot. `0` returns immediately and negative values are rejected.
 - Remote Hub status includes the latest 100 notifications for the resolved batch in chronological order, with the latest 20 delivery attempts per notification; older history is omitted from that projection but retained in the store for delivery and replay. Task states, progress and complete results are always returned within the remote response limit. Responses exceeding those cardinalities or containing invalid progress, result or receipt text are rejected as invalid Hub responses; valid multiline progress is preserved. Standalone status keeps the full notification history.
+- In remote mode, a lookup without a readable reply fails with `REMOTE_UNAVAILABLE`, and you can repeat it. This also ends `--wait` early. An invalid status document fails with `REMOTE_HUB_ERROR`.
 - Completed status results include the reported `model`, `effort` and `run_reference`; incomplete completed projections are rejected as invalid Hub responses.
 
 - Every task has a `review` field, and `review_support` shows whether the queue can report it. Check both before relying on an answer.
