@@ -10,7 +10,7 @@ from . import _notifications
 from ..core._delivery import DeliveryReceipt
 from ._notifications import DrainCursor, next_drain_ids
 from ..storage._storage import _Store
-from ..core.config import Config
+from ..configuration.settings import Config
 from .doorbell import Doorbell
 from .residual_reminder import RESIDUAL_REMINDER_SCAN_LIMIT, ResidualReminderScanner
 

@@ -20,7 +20,7 @@ import uvicorn
 from cryptography.hazmat.primitives.asymmetric import rsa
 
 from babojubus import runtime
-from babojubus.core.config import Config
+from babojubus.configuration.settings import Config
 from babojubus.core._node_protocol import ENROLL_PATH, WHOAMI_PATH
 from babojubus.dispatch.remote import WORK_PATHS
 from babojubus.storage._hub_storage import generate_hub_key

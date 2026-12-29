@@ -17,7 +17,7 @@ from mcp import Client
 
 from babojubus import __main__ as cli
 from babojubus import runtime
-from babojubus.core.config import MAX_CONFIG_BYTES, Config
+from babojubus.configuration.settings import MAX_CONFIG_BYTES, Config
 from babojubus.core.errors import BridgeError
 from babojubus.prepare.manifest import (
     MANIFEST_NAME,
@@ -28,7 +28,7 @@ from babojubus.prepare.manifest import (
 )
 from babojubus.dispatch._dispatch_target import standalone_destination
 from babojubus.core.task_snapshot import Task
-from babojubus.hub.server import dispatcher_server
+from babojubus.hub.dispatcher_mcp import dispatcher_server
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent

@@ -18,25 +18,31 @@ ROOT_MODULES = {"__main__", "approved_submit", "doctor", "runtime"}
 # Folders each folder may import from, besides itself. Lower folders never import higher ones or the root.
 FOLDER_IMPORTS = {
     "core": set(),
+    "configuration": {"core"},
     "storage": {"core"},
-    "notify": {"core", "storage"},
+    "notify": {"configuration", "core", "storage"},
     "queue": {"core", "notify", "storage"},
-    "dispatch": {"core", "notify", "queue"},
-    "prepare": {"core", "dispatch"},
-    "hub": {"core", "dispatch", "notify", "queue", "storage"},
-    "maintenance": {"core", "hub", "notify", "storage"},
+    "dispatch": {"configuration", "core", "notify", "queue"},
+    "prepare": {"configuration", "core", "dispatch"},
+    "hub": {"configuration", "core", "dispatch", "notify", "queue", "storage"},
+    "maintenance": {"configuration", "core", "hub", "notify", "storage"},
 }
 
 # Contracts and owners shared by several modules. Each may import only what is listed.
 ALLOWED_IMPORTS = {
-    "core._batch_admission": {"core.config", "core.errors", "core.task_snapshot"},
+    "configuration.settings": {
+        "core._encoding", "core._node_protocol", "core._retention_policy", "core._wire_rules", "core.errors",
+    },
+    "core._batch_admission": {"core._wire_rules", "core.errors", "core.task_snapshot"},
+    "core._certificate_dates": set(),
     "core._delivery": {"core._wire_rules"},
-    "core._expiry": set(),
+    "core._expiry": {"core._node_protocol"},
+    "core._model_ids": set(),
     "core._node_protocol": set(),
     "core._profile_contract": set(),
     "core._retention_policy": set(),
-    "core._task_outcome": {"core.model_catalog"},
-    "core._wire_rules": {"core._encoding"},
+    "core._task_outcome": {"core._model_ids"},
+    "core._wire_rules": {"core._encoding", "core.errors"},
     "core._work_protocol": {
         "core._encoding", "core._hub_status", "core._incident_review", "core._profile_contract", "core._wire_rules",
         "core.errors",
@@ -46,7 +52,17 @@ ALLOWED_IMPORTS = {
         "core._batch_admission", "core._delivery", "core._hub_status", "core._incident_review", "core._task_outcome",
         "core._work_protocol", "core.task_snapshot", "dispatch._destination",
     },
+    "dispatch._node_credential": {
+        "configuration.settings", "core._encoding", "core._node_protocol", "core.errors", "dispatch._destination",
+        "dispatch._renewal_state",
+    },
+    "dispatch._node_https": {
+        "configuration.settings", "core._certificate_dates", "core._encoding", "core._node_protocol", "core.errors",
+    },
+    "dispatch._renewal_state": {"core._encoding", "core._node_protocol"},
+    "hub._mcp_tools": {"core.errors"},
     "maintenance._maintenance_publication": {"maintenance._maintenance_errors"},
+    "prepare.model_catalog": {"core._encoding", "core._model_ids"},
 }
 
 _ASSEMBLY = {"__main__", "runtime"}
@@ -54,23 +70,37 @@ _LOCAL_HUB = {
     "dispatch.dispatcher", "hub._hub_nodes", "notify.doorbell", "queue.queue",
     "storage._hub_storage", "storage._storage",
 }
+# One module per protocol the servers speak. None may reach another.
+_PROTOCOLS = {"hub.dispatcher_mcp", "hub.server", "hub.worker_mcp"}
+
+# The remote connection: node credential, HTTPS exchange, identity and the operations that use them.
+_REMOTE = {"dispatch._node_credential", "dispatch._node_https", "dispatch._remote_identity", "dispatch.remote"}
 
 # Modules that must not reach another one, directly or through any chain.
 UNREACHABLE = {
-    "core.config": {"storage._hub_storage", "storage._storage"},
+    "approved_submit": {"prepare.model_catalog"},  # the approved task already holds its model and effort
+    "configuration.settings": {"storage._hub_storage", "storage._storage"},
+    "core._batch_admission": {"configuration.settings"},
     "core._hub_status": {"notify._notifications", "storage._storage"},
-    "core.task_snapshot": {*_LOCAL_HUB, "dispatch.profiles", "dispatch.remote"},
+    "core.task_snapshot": {*_LOCAL_HUB, *_REMOTE, "dispatch.profiles"},
     "dispatch._remote_dispatcher": {*_ASSEMBLY, *_LOCAL_HUB},
-    "dispatch.remote": {*_ASSEMBLY, *_LOCAL_HUB, "dispatch._dispatch_target", "dispatch.profiles"},
-    "hub._hub_operator": {*_ASSEMBLY, "hub.server", "queue.queue", "storage._storage"},
-    "hub.server": {*_ASSEMBLY, "dispatch._remote_dispatcher", "dispatch.dispatcher", "notify.doorbell"},
-    "maintenance._image_inspection": {*_ASSEMBLY, "hub.server", "queue.queue"},
-    "maintenance.hub_maintenance": {*_ASSEMBLY, "hub.server"},
-    "notify.hub_delivery": {*_ASSEMBLY, "hub.server"},
+    **{
+        module: {*_ASSEMBLY, *_LOCAL_HUB, "dispatch._dispatch_target", "dispatch.profiles"} for module in _REMOTE
+    },
+    "hub._hub_operator": {*_ASSEMBLY, *_PROTOCOLS, "queue.queue", "storage._storage"},
+    **{
+        module: {
+            *_ASSEMBLY, *_PROTOCOLS - {module}, "dispatch._remote_dispatcher", "dispatch.dispatcher", "notify.doorbell",
+        }
+        for module in _PROTOCOLS
+    },
+    "maintenance._image_inspection": {*_ASSEMBLY, *_PROTOCOLS, "queue.queue"},
+    "maintenance.hub_maintenance": {*_ASSEMBLY, *_PROTOCOLS},
+    "notify.hub_delivery": {*_ASSEMBLY, *_PROTOCOLS},
     "prepare.prepare": _LOCAL_HUB,
     "queue._hub_replay": {"queue.queue"},
     "storage._storage": {
-        *_ASSEMBLY, "core.config", "core.task_snapshot", "hub.server", "maintenance._image_inspection",
+        *_ASSEMBLY, *_PROTOCOLS, "configuration.settings", "core.task_snapshot", "maintenance._image_inspection",
         "maintenance._offline_migration", "maintenance.hub_maintenance", "notify._notifications", "queue.queue",
     },
 }

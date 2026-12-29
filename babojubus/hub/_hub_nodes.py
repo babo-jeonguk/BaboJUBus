@@ -18,7 +18,7 @@ from typing import Any
 from urllib.parse import quote
 
 from ..storage._hub_storage import HubStorageError, RecordAccessor
-from ..core import _expiry
+from ..core import _certificate_dates, _expiry
 from ..core._node_protocol import (
     CREDENTIAL_LIFETIME_DEFAULT_DAYS,
     CREDENTIAL_LIFETIME_MAX_DAYS,
@@ -28,7 +28,7 @@ from ..core._node_protocol import (
     valid_node_credential_lease,
 )
 from ..storage._storage import StoreMode, _Store
-from ..core.config import Config, canonical_https_origin
+from ..configuration.settings import Config, canonical_https_origin
 from ..core.errors import BridgeError, BridgeRejection
 
 
@@ -832,8 +832,8 @@ def hub_credential_health(
 
     def certificate_check(subject: str, path: str | os.PathLike[str]) -> dict[str, Any]:
         try:
-            expires_at = _expiry.public_certificate_expiry(path)
-        except _expiry.CertificateError:
+            expires_at = _certificate_dates.public_certificate_expiry(path)
+        except _certificate_dates.CertificateError:
             return _expiry.make_check(subject, "TLS_UNVERIFIED", "unverified")
         return _expiry.tls_check(subject, expires_at, now)
 

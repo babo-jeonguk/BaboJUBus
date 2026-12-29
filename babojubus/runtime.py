@@ -28,13 +28,14 @@ from .storage._notice_settlement import settle_interrupted_in
 from .storage._storage import _Store, open_hub
 from .storage._worker_access import suspended_ids_in
 from .notify._subscriptions import EventSubscriptions
-from .core.config import Config
+from .configuration.settings import Config
 from .dispatch.dispatcher import Dispatcher
 from .notify.doorbell import Doorbell
 from .core.errors import BridgeError, BridgeRejection
 from .notify.hub_delivery import HubDelivery
 from .queue.queue import Queue
-from .hub.server import HubASGIErrorShield, hub_node_routes, hub_work_routes, worker_server
+from .hub.server import HubASGIErrorShield, hub_node_routes, hub_work_routes
+from .hub.worker_mcp import worker_server
 
 
 logger = logging.getLogger(__name__)

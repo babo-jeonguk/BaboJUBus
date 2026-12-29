@@ -19,19 +19,19 @@ from unittest.mock import Mock, patch
 from babojubus.__main__ import dispatch, main
 from babojubus.storage._storage import _Store
 from babojubus.notify._subscriptions import EventSubscriptions
-from babojubus.core.config import MAX_CONFIG_BYTES, Config
+from babojubus.configuration.settings import MAX_CONFIG_BYTES, Config
 from babojubus.dispatch._dispatch_target import standalone_destination
 from babojubus.dispatch.dispatcher import Dispatcher
-from babojubus.dispatch.remote import _persist_credential
+from babojubus.dispatch import _node_credential
 from babojubus.notify.doorbell import Doorbell
 from babojubus.prepare.manifest import MAX_TASK_BYTES
 from babojubus.core._incident_review import format_utc
 from babojubus.core._task_outcome import Result
-from babojubus.core.model_catalog import parse_model_catalog
+from babojubus.prepare.model_catalog import parse_model_catalog
 from babojubus.prepare.prepare import DIFF_ARTIFACT, prepare_task, save_workspace
 from babojubus.queue.queue import Queue
 from babojubus.core.task_snapshot import Task
-from babojubus.hub.server import OAuthVerifier
+from babojubus.hub.worker_mcp import OAuthVerifier
 from tests.test_skill_bundle import _init_tiny_repo, _isolated_git_env
 
 
@@ -974,7 +974,8 @@ class CliScenarios(unittest.TestCase):
         ] + [{**common, "model": "gpt-6.2-astra"}]))
         args = ("prepare", "--repo", repo, "--at", "HEAD", "--tasks-file", spec, "--output-workspace")
         shared = {"model": "shared-custom", "effort": "medium"}
-        with patch("babojubus.dispatch.remote.bound_destination"), patch("babojubus.dispatch.remote.work_call") as call, \
+        with patch("babojubus.dispatch._node_credential.bound_destination"), \
+                patch("babojubus.dispatch.remote.work_call") as call, \
                 patch.object(tempfile, "tempdir", str(self.root)):
             call.return_value = {"version": 2, "profiles": {
                 "reviewer": shared, "analyst": shared, "extra": shared,
@@ -1083,7 +1084,9 @@ class CliScenarios(unittest.TestCase):
         profiles_path.chmod(0o600)
         submit = ("submit", "profile-batch", *common, "--approved-sha256", receipt["sha256"])
         with patch("babojubus.dispatch.profiles.load_catalog", side_effect=AssertionError("Read catalog during submit")), \
-                patch("babojubus.core.model_catalog.load_bundled_catalog",
+                patch("babojubus.prepare._task_selection.load_bundled_catalog",
+                      side_effect=AssertionError("Read model catalog during submit")), \
+                patch("babojubus.__main__.load_bundled_catalog",
                       side_effect=AssertionError("Read model catalog during submit")):
             dry = self.cli(*submit, "--dry-run")
             self.assertEqual(dry["tasks"][0]["model"], "custom-model-v2")
@@ -1108,6 +1111,12 @@ class CliScenarios(unittest.TestCase):
         hidden = self.cli("models", "--json", "--include-hidden")
         self.assertEqual(len(hidden["models"]), 4)
         self.assertIn("codex-auto-review", [model["id"] for model in hidden["models"]])
+        for flags, listed in (((), report), (("--include-hidden",), hidden)):
+            text = io.StringIO()
+            with patch.object(sys, "argv", ["babojubus", "models", *flags]), redirect_stdout(text):
+                main()
+            shown = [line.partition("\t")[0] for line in text.getvalue().splitlines() if "\t" in line]
+            self.assertEqual(shown, [model["id"] for model in listed["models"]])
         self.assertFalse(self.config.exists())
         self.assertFalse(self.database.exists())
 
@@ -1341,7 +1350,7 @@ class CliScenarios(unittest.TestCase):
             "origin": "https://hub.example.test", "credential_file": "credential.json", **settings,
         })
         if enrolled:
-            _persist_credential(
+            _node_credential.persist_credential(
                 Config.load(self.config), self.config, origin="https://hub.example.test",
                 hub_id="hub_one", node_id="node_one", credential="cred_" + "A" * 43,
                 replacing=(self.root / "credential.json").exists(),
@@ -1432,7 +1441,7 @@ class CliScenarios(unittest.TestCase):
         os.chmod(self.root, 0o700)
         with patch("babojubus.runtime._Store", side_effect=AssertionError), \
                 patch("socket.socket.connect", side_effect=AssertionError), \
-                patch("babojubus.dispatch.remote._read_credential", side_effect=AssertionError):
+                patch("babojubus.dispatch._node_credential.read_credential", side_effect=AssertionError):
             for settings, expected in (({}, None), ({"default_worker": None}, None), ({"default_worker": "dot"}, "dot")):
                 with self.subTest(settings=settings):
                     self.write_remote(enrolled=False, **settings)

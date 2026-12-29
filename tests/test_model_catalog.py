@@ -11,8 +11,8 @@ from unittest.mock import patch
 
 from pydantic import ValidationError
 
-from babojubus.core import model_catalog
-from babojubus.core.model_catalog import (
+from babojubus.prepare import model_catalog
+from babojubus.prepare.model_catalog import (
     MAX_CATALOG_BYTES,
     CatalogSource,
     ModelCatalog,
@@ -180,7 +180,7 @@ class ModelCatalogTests(unittest.TestCase):
         ):
             with self.subTest(data=data), self.assertRaisesRegex(ValueError, message):
                 parse_model_catalog(data)
-        with patch("babojubus.core.model_catalog.MAX_CATALOG_BYTES", 10), \
+        with patch("babojubus.prepare.model_catalog.MAX_CATALOG_BYTES", 10), \
                 self.assertRaisesRegex(ValueError, "allowed size"):
             parse_model_catalog(b"x" * 11)
         with self.assertRaisesRegex(ValueError, "duplicate JSON key"):
@@ -225,10 +225,10 @@ class ModelCatalogTests(unittest.TestCase):
                 normalize_codex_catalog(bad, codex_version="9.9.9")
 
         with self.assertRaisesRegex(ValueError, "missing or unreadable"):
-            with patch("babojubus.core.model_catalog._bundled_catalog_bytes", side_effect=OSError):
+            with patch("babojubus.prepare.model_catalog._bundled_catalog_bytes", side_effect=OSError):
                 load_bundled_catalog()
         with self.assertRaisesRegex(ValueError, "bundled Codex model catalog is invalid"):
-            with patch("babojubus.core.model_catalog._bundled_catalog_bytes", return_value=b"not json"):
+            with patch("babojubus.prepare.model_catalog._bundled_catalog_bytes", return_value=b"not json"):
                 load_bundled_catalog()
         class Resource:
             def joinpath(self, name):
@@ -240,8 +240,8 @@ class ModelCatalogTests(unittest.TestCase):
                 return io.BytesIO(b"x" * 11)
 
         resource = Resource()
-        with patch("babojubus.core.model_catalog.files", return_value=resource), \
-                patch("babojubus.core.model_catalog.MAX_CATALOG_BYTES", 10), \
+        with patch("babojubus.prepare.model_catalog.files", return_value=resource), \
+                patch("babojubus.prepare.model_catalog.MAX_CATALOG_BYTES", 10), \
                 self.assertRaisesRegex(ValueError, "allowed size of 10 bytes"):
             load_bundled_catalog()
         self.assertEqual(resource.mode, "rb")
@@ -314,10 +314,48 @@ class ModelCatalogTests(unittest.TestCase):
             path.write_bytes(b"x" * 100)
             with self.assertRaisesRegex(ValueError, "allowed size of 10 bytes"):
                 read_bounded_file(path, limit=10)
-        with patch("babojubus.core.model_catalog.MAX_CATALOG_BYTES", 10), \
+        with patch("babojubus.prepare.model_catalog.MAX_CATALOG_BYTES", 10), \
                 self.assertRaisesRegex(ValueError, "allowed size of 10 bytes"):
             read_bounded_stream(TrackingStream(b"x" * 11))
         self.assertGreater(MAX_CATALOG_BYTES, 10)
+
+    def test_catalog_limits_accept_the_maximum_and_reject_one_more(self):
+        def entry(name="m", efforts=1, priority=0):
+            levels = [f"e{index}" for index in range(efforts)]
+            return {"id": name, "visibility": "list", "default_effort": "e0", "supported_efforts": levels,
+                    "priority": priority}
+
+        def raw(entry):
+            return {"slug": entry["id"], "visibility": entry["visibility"], "priority": entry["priority"],
+                    "default_reasoning_level": entry["default_effort"],
+                    "supported_reasoning_levels": [{"effort": effort} for effort in entry["supported_efforts"]]}
+
+        def readers(models):
+            yield lambda: parse_model_catalog(json.dumps(_catalog(models)).encode("utf-8"))
+            yield lambda: normalize_codex_catalog(_raw([raw(model) for model in models]), codex_version="9.9.9")
+
+        for limit, at, over in (
+            ("models", *([entry(f"m{index}") for index in range(count)] for count in (512, 513))),
+            ("efforts", [entry(efforts=64)], [entry(efforts=65)]),
+            ("priority", [entry(priority=10000)], [entry(priority=10001)]),
+        ):
+            with self.subTest(limit=limit):
+                for read in readers(at):
+                    self.assertEqual(len(read().models), len(at))
+                for read in readers(over):
+                    self.assertRaises(ValueError, read)
+
+        size = 8 * 1024 * 1024
+        document = json.dumps(_catalog()).encode("utf-8")
+        self.assertEqual(len(parse_model_catalog(read_bounded_stream(io.BytesIO(document.ljust(size)))).models), 2)
+        self.assertEqual(len(normalize_codex_catalog(_raw().ljust(size), codex_version="9.9.9").models), 2)
+        for read in (
+            lambda: read_bounded_stream(io.BytesIO(document.ljust(size + 1))),
+            lambda: parse_model_catalog(document.ljust(size + 1)),
+            lambda: normalize_codex_catalog(_raw().ljust(size + 1), codex_version="9.9.9"),
+        ):
+            with self.assertRaisesRegex(ValueError, "exceeds the allowed size"):
+                read()
 
     def test_update_script_semantic_noop_check_and_failure_safety(self):
         with tempfile.TemporaryDirectory() as tmp:

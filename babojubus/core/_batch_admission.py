@@ -8,7 +8,7 @@ from collections.abc import Iterable, Iterator
 from dataclasses import InitVar, dataclass, field
 from typing import Any, Final, Literal
 
-from .config import identifier
+from ._wire_rules import identifier
 from .errors import BridgeRejection
 from .task_snapshot import LEGACY_TASK_ERROR, Task, freeze_task, parse_task_json
 

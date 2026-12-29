@@ -1,11 +1,11 @@
 import asyncio
 import os
-import time
 
 from pydantic import TypeAdapter
 
 from ..core._batch_admission import AdmittedBatch, admit_submitted_tasks
 from ..core._delivery import Channel, DeliveryReceipt
+from ._batch_poll import poll_batch_status
 from ._destination import Destination, Standalone
 from ._dispatch_target import (
     list_workers,
@@ -17,8 +17,8 @@ from ._dispatch_target import (
 from ._dispatcher_contract import BatchSubmission, ChangeDelivery, WorkerDirectory, WorkerSelection
 from ..core._hub_status import BatchStatus
 from ..core._incident_review import DEFAULT_PAGE_LIMIT, ResultPage, ReviewReceipt
-from ..core._task_outcome import Instruction, TERMINAL_STATES
-from ..core.config import Config
+from ..core._task_outcome import Instruction
+from ..configuration.settings import Config
 from ..notify.doorbell import Doorbell
 from ..core.errors import BridgeRejection
 from ..queue.queue import DispatcherQueue
@@ -103,15 +103,7 @@ class Dispatcher:
     def batch_status(self, batch_id: str, *, wait: int = 0) -> BatchStatus:
         if wait < 0:
             raise BridgeRejection("--wait must be zero or a positive number of seconds.")
-        deadline = time.monotonic() + wait
-        while True:
-            status = self.queue.status(batch_id)
-            if wait == 0 or all(task["state"] in TERMINAL_STATES for task in status["tasks"]):
-                return status
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return status
-            time.sleep(min(2, remaining))
+        return poll_batch_status(lambda: self.queue.status(batch_id), wait=wait)
 
     def find_results(
         self, worker: str, start: str, until: str, *, limit: int = DEFAULT_PAGE_LIMIT, cursor: str | None = None,

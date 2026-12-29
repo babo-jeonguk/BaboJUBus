@@ -1,6 +1,8 @@
 import errno
 import json
 import os
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -33,7 +35,7 @@ def failing_sync(directory: Path, *, when=lambda: True):
     real_fsync = os.fsync
 
     def fsync(descriptor):
-        if os.path.samestat(os.fstat(descriptor), directory.stat()) and when():
+        if when() and os.path.samestat(os.fstat(descriptor), directory.stat()):
             raise OSError(errno.EIO, "simulated sync failure")
         return real_fsync(descriptor)
 
@@ -186,6 +188,75 @@ class MaintenancePublicationTests(unittest.TestCase):
         self.assertFalse(output.exists())
         self.assert_no_hidden_publications()
 
+    def test_failed_parent_creation_removes_only_what_it_created(self):
+        config_path, *_ = self.make_hub("parents")
+        area = self.root / "area"
+        area.mkdir()
+        fresh = area / "fresh"
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        real_mkdir = os.mkdir
+
+        def backup(competitor, *, before=fresh):
+            def racing_mkdir(path, *args, **kwargs):
+                if Path(path) == before:
+                    competitor()
+                return real_mkdir(path, *args, **kwargs)
+
+            # Syncing the first new directory fails after the second one was created in it.
+            with patch.object(os, "mkdir", racing_mkdir), failing_sync(fresh, when=fresh.exists):
+                with self.assertRaises(BridgeError) as caught:
+                    hub_maintenance.backup(
+                        config_path, fresh / "nested" / "bundle", stopped=True, clock=self.clock,
+                    )
+            return caught.exception.code
+
+        self.assertEqual(backup(lambda: None), "MAINTENANCE_IO")
+        self.assertEqual(list(area.iterdir()), [])
+        self.assertEqual(backup(lambda: real_mkdir(fresh)), "MAINTENANCE_IO")
+        self.assertEqual(list(area.rglob("*")), [fresh])
+        fresh.rmdir()
+
+        moved = area / "moved"
+
+        def replace_fresh():
+            fresh.rename(moved)  # Keeps its inode in use, so the replacement cannot reuse it.
+            real_mkdir(fresh)
+
+        self.assertEqual(backup(replace_fresh, before=fresh / "nested"), "MAINTENANCE_IO")
+        self.assertEqual(sorted(area.rglob("*")), [fresh, moved])
+        fresh.rmdir()
+        self.assertEqual(backup(lambda: fresh.symlink_to(elsewhere)), "MAINTENANCE_UNSAFE_PATH")
+        self.assertTrue(fresh.is_symlink())
+        self.assertEqual(list(elsewhere.iterdir()), [])
+
+    @unittest.skipUnless(os.name == "posix", "POSIX modes")
+    def test_everything_maintenance_creates_is_owner_only(self):
+        config_path, _database, _store, node = self.make_hub("modes")
+        source_config, source_db = standalone_config(self.root, "modes-source")
+        Queue(str(source_db), 1800, clock=self.clock).enqueue("legacy", "dot", [task()], "none")
+        made = self.root / "made"
+        self.addCleanup(os.umask, os.umask(0))
+        bundle = made / "backup" / "bundle"
+        hub_maintenance.backup(
+            config_path, bundle, config_out=made / "config" / "copy.json", stopped=True, clock=self.clock,
+        )
+        hub_maintenance.stage_restore(config_path, bundle, made / "restore" / "stage", clock=self.clock)
+        hub_maintenance.stage_migration(
+            config_path, source_config, json.dumps({"legacy": node.node_id}), made / "migration" / "stage",
+            stopped=True, clock=self.clock,
+        )
+        created = [made, *made.rglob("*")]
+        required = {
+            bundle / "hub.sqlite3", bundle / "manifest.json", made / "config" / "copy.json",
+            made / "restore" / "stage" / "hub.sqlite3", made / "restore" / "stage" / "maintenance.json",
+            made / "migration" / "stage" / "hub.sqlite3", made / "migration" / "stage" / "maintenance.json",
+        }
+        self.assertEqual(required - {path for path in created if path.is_file()}, set())
+        for path in created:
+            with self.subTest(path=path.relative_to(self.root)):
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o700 if path.is_dir() else 0o600)
+
     def test_oversized_migration_receipt_is_rejected_before_publication(self):
         hub_cfg, _hub_db, _hub_store, node = self.make_hub("receipthub")
         source_cfg, source_db = standalone_config(self.root, "receiptsource")
@@ -222,7 +293,8 @@ class MaintenancePublicationTests(unittest.TestCase):
             )
 
         real_rename = publication._rename_no_replace
-        for publish in (restore, migrate):
+        # A restore binds the Hub config's bytes; a migration binds those of the standalone config.
+        for publish, bound_config in ((restore, config), (migrate, source_config)):
             with self.subTest(operation=publish.__name__):
                 stage = self.root / publish.__name__
                 self.assertEqual(publish(stage)["status"], "staged")
@@ -230,12 +302,29 @@ class MaintenancePublicationTests(unittest.TestCase):
                 original = [item.read_bytes() for item in files]
                 self.assertEqual(publish(stage)["status"], "replayed")
                 self.assertEqual([item.read_bytes() for item in files], original)
-                files[0].write_bytes(original[0] + b"changed")
-                with self.assertRaises(BridgeError) as caught:
-                    publish(stage)
-                self.assertEqual(caught.exception.code, "MAINTENANCE_CONFLICT")
-                self.assertEqual(files[0].read_bytes(), original[0] + b"changed")
-                self.assertEqual(files[1].read_bytes(), original[1])
+                receipt = json.loads(original[1])
+                receipt["published_at"] += 1
+                forged = json.dumps(receipt).encode("utf-8")
+                for changed in ([original[0] + b"changed", original[1]], [original[0], forged]):
+                    for item, data in zip(files, changed):
+                        item.write_bytes(data)
+                    with self.assertRaises(BridgeError) as caught:
+                        publish(stage)
+                    self.assertEqual(caught.exception.code, "MAINTENANCE_CONFLICT")
+                    self.assertEqual([item.read_bytes() for item in files], changed)
+                for item, data in zip(files, original):
+                    item.write_bytes(data)
+                for reformatted in (config, source_config):
+                    raw = reformatted.read_bytes()
+                    reformatted.write_bytes(raw + b"\n")
+                    if reformatted == bound_config:
+                        with self.assertRaises(BridgeError) as caught:
+                            publish(stage)
+                        self.assertEqual(caught.exception.code, "MAINTENANCE_CONFLICT")
+                    else:
+                        self.assertEqual(publish(stage)["status"], "replayed")
+                    self.assertEqual([item.read_bytes() for item in files], original)
+                    reformatted.write_bytes(raw)
 
                 race = self.root / f"{publish.__name__}-race"
 
@@ -260,6 +349,23 @@ class MaintenancePublicationTests(unittest.TestCase):
                 self.assertFalse(failed.exists())
                 self.assert_no_hidden_publications()
 
+                # Cleanup removes only the directory it made, not one that took its name.
+                moved = self.root / f"{publish.__name__}-moved"
+
+                def replace_work(source, _target):
+                    source.rename(moved)
+                    source.mkdir()
+                    (source / "other").write_text("replacement")
+                    raise OSError(errno.EIO, "rename")
+
+                with patch.object(publication, "_rename_no_replace", side_effect=replace_work):
+                    with self.assertRaises(BridgeError) as caught:
+                        publish(failed)
+                self.assertEqual(caught.exception.code, "MAINTENANCE_IO")
+                replacement, = self.root.glob(f".{failed.name}.tmp-*")
+                self.assertEqual((replacement / "other").read_text(), "replacement")
+                shutil.rmtree(replacement)
+
                 with failing_sync(self.root, when=failed.exists):
                     with self.assertRaises(BridgeError) as caught:
                         publish(failed)
@@ -271,13 +377,13 @@ class MaintenancePublicationTests(unittest.TestCase):
                 # Cleanup errors preserve the publication error and leave the competitor alone.
                 conflict = publication.MaintenanceError("MAINTENANCE_CONFLICT", "competitor")
                 with patch.object(publication, "publish_no_clobber", side_effect=conflict), \
-                        patch.object(hub_maintenance.shutil, "rmtree", side_effect=OSError("cleanup failed")):
+                        patch.object(shutil, "rmtree", side_effect=OSError("cleanup failed")):
                     with self.assertRaises(BridgeError) as caught:
                         publish(failed)
                 self.assertEqual(caught.exception.code, "MAINTENANCE_CONFLICT")
                 self.assertFalse(failed.exists())
                 unfinished, = self.root.glob(f".{failed.name}.tmp-*")
-                hub_maintenance.shutil.rmtree(unfinished)
+                shutil.rmtree(unfinished)
                 self.assert_no_hidden_publications()
 
     def test_cli_removed_aliases_and_restore_stopped_option(self):

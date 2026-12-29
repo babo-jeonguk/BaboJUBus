@@ -48,9 +48,9 @@ from mcp.client.streamable_http import streamable_http_client
 
 from babojubus.__main__ import main as cli_main
 from babojubus.core._node_protocol import WHOAMI_PATH
-from babojubus.core.config import Config
+from babojubus.configuration.settings import Config
 from babojubus.core.task_snapshot import Task
-from babojubus.dispatch import remote
+from babojubus.dispatch import _node_credential, _remote_identity, remote
 from babojubus.hub._hub_nodes import HubNodes
 from babojubus.queue.queue import HubQueue, Queue
 from babojubus.storage._hub_storage import generate_hub_key
@@ -974,9 +974,9 @@ def _dispatcher_ready_script(
 ) -> str:
     bound = os.path.normpath(os.path.abspath(os.fspath(config_path)))
     return (
-        "from pathlib import Path\nfrom babojubus.dispatch import remote\n"
-        f"remote.write_renewal_state(Path({str(credential_path)!r}), "
-        f"remote.RenewalReady(config={bound!r}, origin={origin!r}, hub_id={hub_id!r}, "
+        "from pathlib import Path\nfrom babojubus.dispatch import _renewal_state\n"
+        f"_renewal_state.write_renewal_state(Path({str(credential_path)!r}), "
+        f"_renewal_state.RenewalReady(config={bound!r}, origin={origin!r}, hub_id={hub_id!r}, "
         f"node_id={node_id!r}, generation={generation}, expires_at={expires_at}))\n"
     )
 
@@ -984,12 +984,13 @@ def _dispatcher_ready_script(
 def _dispatcher_interrupted_renewal_script(config_path: Path) -> str:
     bound = os.path.normpath(os.path.abspath(os.fspath(config_path)))
     return (
-        "import os\nfrom pathlib import Path\nfrom babojubus.dispatch import remote\n"
-        "from babojubus.core.config import Config\n"
+        "import os\nfrom pathlib import Path\n"
+        "from babojubus.dispatch import _node_credential, _remote_identity\n"
+        "from babojubus.configuration.settings import Config\n"
         f"config_path = Path({bound!r})\nconfig = Config.load(config_path)\n"
-        "destination = remote.bound_destination(config, config_path)\n"
-        "def cut(*args, **kwargs):\n    os._exit(9)\n" "remote._promote_candidate_locked = cut\n"
-        "remote.ensure_remote_identity(config_path, destination, maintain=True)\n"
+        "destination = _node_credential.bound_destination(config, config_path)\n"
+        "def cut(*args, **kwargs):\n    os._exit(9)\n" "_remote_identity._promote_candidate_locked = cut\n"
+        "_remote_identity.ensure_remote_identity(config_path, destination, maintain=True)\n"
     )
 
 
@@ -2846,8 +2847,8 @@ class ReleaseFixtureHelperTests(unittest.TestCase):
             )
             connected = remote.connect(Config.load(config_path), config_path, hub.invite())
             self.assertTrue(connected["server_confirmed"])
-            destination = remote.bound_destination(Config.load(config_path), config_path)
-            upgraded = remote.ensure_remote_identity(config_path, destination, maintain=True)
+            destination = _node_credential.bound_destination(Config.load(config_path), config_path)
+            upgraded = _remote_identity.ensure_remote_identity(config_path, destination, maintain=True)
             self.assertEqual((upgraded.generation, upgraded.renewed), (2, True))
             old_secret = json.loads(credential_path.read_text(encoding="utf-8"))["credential"]
             self.assertEqual(_whoami(hub.origin, hub.ca_cert, old_secret).status_code, 200)
@@ -5683,7 +5684,7 @@ if len(claims) != 1:
             status = remote.work_call(
                 config,
                 paths[name][0],
-                remote.bound_destination(config, paths[name][0]),
+                _node_credential.bound_destination(config, paths[name][0]),
                 "status",
                 {"batch_id": batch_id}
             )
@@ -5865,7 +5866,7 @@ if len(claims) != 1:
                 "seed later work"
             )
             old_a = credential("a")
-            renewed = remote.ensure_remote_identity(paths["a"][0], destinations["a"], maintain=True)
+            renewed = _remote_identity.ensure_remote_identity(paths["a"][0], destinations["a"], maintain=True)
             self.assertEqual((renewed.renewed, renewed.generation), (True, 3))
             new_a = credential("a")
             self.assertNotEqual(new_a, old_a)

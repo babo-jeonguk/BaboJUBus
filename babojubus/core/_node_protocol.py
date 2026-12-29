@@ -7,6 +7,7 @@ from typing import Any, Final
 
 PROTOCOL_VERSION: Final[int] = 1
 CREDENTIAL_PATTERN: Final = re.compile(r"cred_[A-Za-z0-9_-]{43}\Z")
+IDENTITY_PATTERN: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")  # Hub and node IDs
 ENROLL_PATH: Final = "/hub/v1/nodes/enroll"
 WHOAMI_PATH: Final = "/hub/v1/nodes/whoami"
 RENEW_PATH: Final = "/hub/v1/nodes/renew"

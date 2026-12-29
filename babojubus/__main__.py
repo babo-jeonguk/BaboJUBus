@@ -25,15 +25,15 @@ from .dispatch._dispatch_target import cli_expected_destination, list_workers, r
 from .dispatch._dispatcher_contract import DispatcherOperations, WorkerDirectory
 from .core._encoding import MAX_TASK_BYTES
 from .core._incident_review import DEFAULT_PAGE_LIMIT
-from .core.config import Config, resolve_config_path
+from .configuration.settings import Config, resolve_config_path
 from .doctor import diagnose, render_text
 from .core.errors import BridgeError, RemoteOutcomeUnknown
 from .prepare.manifest import create_manifest
-from .core.model_catalog import load_bundled_catalog, visible_models
+from .prepare.model_catalog import load_bundled_catalog, visible_models
 from .prepare.prepare import prepare_tasks, require_private_workspace, save_workspace
 from .prepare.prepare_inputs import git_source, load_task_specs, selector_fields, single_spec
 from .dispatch.profiles import resolve_profiles
-from .hub.server import dispatcher_server
+from .hub.dispatcher_mcp import dispatcher_server
 from .core.task_snapshot import Task, parse_task_json
 
 
@@ -143,16 +143,142 @@ def error_json(code: str, **details: str) -> str:
     return json.dumps({"error": {"code": code, "retryable": code in _RETRYABLE_CODES, **details}})
 
 
+_DIAGNOSTIC_TEXT = {
+    "OK": "OK.",
+    "NODE_DUE": "Node credential is nearing expiry. Bring the private path online and run remote maintain.",
+    "NODE_LEGACY": "Automatic expiry is not verified. Upgrade both the Hub and this Dispatcher; then run remote maintain.",
+    "RENEWAL_PENDING": "Renewal was interrupted. Keep the credential files; restore the original private path and run remote maintain.",
+    "NODE_AUTH_REQUIRED": (
+        "Node access was rejected. Check hub nodes with the operator. If active, issue a same-node replacement "
+        "with hub rotate NODE_ID --output FILE and use remote connect. If revoked, stop."
+    ),
+    "NODE_EXPIRED": "The recorded expiry has passed; confirm with the operator.",
+    "GENERATION_CONFLICT": (
+        "The recorded node generation changed unexpectedly. Stop and verify it with the operator; "
+        "revoke the node and tunnel if compromise is suspected."
+    ),
+    "TLS_EXPIRING": (
+        "The checked certificate expires in {days} days. Renew it at its terminator, reload it, "
+        "and repeat the verified check."
+    ),
+    "TLS_UNVERIFIED": (
+        "The certificate or hostname could not be verified. Check the original hostname, CA, clock and tunnel. "
+        "Do not disable verification."
+    ),
+    "CERT_NOT_CHECKED": (
+        "No verified certificate date is available. Check the configured terminator certificate "
+        "before relying on this report."
+    ),
+    "DESTINATION_CHANGED": "The Hub or node is not the approved destination. Restore the original binding; no work was sent.",
+    "NODE_REVOKED": "The node is revoked.",
+    "NODE_CREDENTIAL_MISSING": "No local node credential is available. Restore the approved private binding.",
+    "NODE_STATE_UNVERIFIED": (
+        "Local credential files or their lock could not be verified. "
+        "Keep them; check owner, mode and directory, then repeat."
+    ),
+    "HUB_UNREACHABLE": (
+        "The Hub could not be reached over verified HTTPS. Check the private path, tunnel and Hub, then retry."
+    ),
+    "HUB_BUSY": "The credential lock or Hub is busy. Retry later.",
+    "HUB_RESPONSE_INVALID": "The Hub returned an invalid response. Check the Hub and tunnel, then retry.",
+    "HUB_STORAGE_UNVERIFIED": (
+        "The Hub storage inventory could not be verified. Check the database, key and WAL state without changing them."
+    ),
+}
+
+# A later check may succeed without any change here.
+_HEALTH_RETRY_CODES = frozenset({"HUB_UNREACHABLE", "HUB_BUSY"})
+
+_STATUS_WARNINGS = {
+    "REMOTE_AUTH_REJECTED": "NODE_AUTH_REQUIRED",
+    "REMOTE_TLS_UNVERIFIED": "TLS_UNVERIFIED",
+    "REMOTE_TLS_CONFIG": "TLS_UNVERIFIED",
+    "REMOTE_UNREACHABLE": "HUB_UNREACHABLE",
+    "REMOTE_HUB_ERROR": "HUB_RESPONSE_INVALID",
+    "REMOTE_REDIRECTED": "HUB_RESPONSE_INVALID",
+    "REMOTE_IDENTITY_MISMATCH": "DESTINATION_CHANGED",
+    "REMOTE_CREDENTIAL_INVALID": "NODE_CREDENTIAL_MISSING",
+    "REMOTE_DISCONNECTED": "NODE_CREDENTIAL_MISSING",
+}
+
+
+def _status_warning(report: dict) -> str | None:
+    """Return one fixed redacted warning for a known status error, if any."""
+    code = _STATUS_WARNINGS.get(report.get("error"))
+    return None if code is None else _DIAGNOSTIC_TEXT[code]
+
+
+def _health_exit_code(report: dict) -> int:
+    outcome = report["outcome"]
+    if outcome == "ok":
+        return 0
+    if outcome == "failed":
+        return 1
+    if outcome == "warning":
+        return 3
+    if any(check["code"] in _HEALTH_RETRY_CODES for check in report["checks"]):
+        return 5
+    return 4
+
+
+def _guidance_lines(report: dict) -> list[str]:
+    lines: list[str] = []
+    seen: set[str] = set()
+    for check in report["checks"]:
+        code = check["code"]
+        if code == "OK":
+            continue
+        template = _DIAGNOSTIC_TEXT[code]
+        if code == "TLS_EXPIRING":
+            days = check["days_left"] if check["days_left"] is not None else 0
+            template = template.format(days=days)
+        if template in seen:
+            continue
+        seen.add(template)
+        lines.append(template)
+    return lines
+
+
+def _health_summary(report: dict) -> dict:
+    grouped: dict[str, dict] = {}
+    for check in report["checks"]:
+        code = check["code"]
+        entry = grouped.get(code)
+        if entry is None:
+            grouped[code] = {
+                "code": code,
+                "severity": check["severity"],
+                "days_left": check["days_left"],
+                "count": 1,
+            }
+            continue
+        entry["count"] += 1
+        if _expiry.SEVERITY_RANK[check["severity"]] > _expiry.SEVERITY_RANK[entry["severity"]]:
+            entry["severity"] = check["severity"]
+        if check["days_left"] is not None and (
+            entry["days_left"] is None or check["days_left"] < entry["days_left"]
+        ):
+            entry["days_left"] = check["days_left"]
+    return {
+        "version": _expiry.REPORT_VERSION,
+        "role": report["role"],
+        "outcome": report["outcome"],
+        "checks": [grouped[code] for code in sorted(grouped)],
+    }
+
+
 def _print_diagnostic(
     report: dict, *, summary: bool, renewed_generation: int | None = None,
-) -> None:
-    rendered = _expiry.summary(report) if summary else report
+) -> int:
+    """Print a health report and return the command's exit status."""
+    rendered = _health_summary(report) if summary else report
     print(json.dumps(rendered, ensure_ascii=False, indent=2))
     if not summary:
-        for line in _expiry.guidance_lines(report):
+        for line in _guidance_lines(report):
             print(line, file=sys.stderr)
     if renewed_generation is not None:
         print(f"RENEWED generation={renewed_generation}", file=sys.stderr)
+    return _health_exit_code(report)
 
 
 class Parser(argparse.ArgumentParser):
@@ -464,8 +590,7 @@ def main():
                 report = _hub_nodes.hub_credential_health(
                     config, public_cert=args.public_cert,
                 )
-                _print_diagnostic(report, summary=args.summary)
-                status = _expiry.exit_code(report)
+                status = _print_diagnostic(report, summary=args.summary)
                 if status:
                     parser.exit(status)
                 return
@@ -535,24 +660,22 @@ def main():
                 report, renewed_generation = remote_client.maintain_report(
                     config, config_path,
                 )
-                _print_diagnostic(
+                status = _print_diagnostic(
                     report, summary=args.summary, renewed_generation=renewed_generation,
                 )
-                status = _expiry.exit_code(report)
                 if status:
                     parser.exit(status)
                 return
             if args.remote_command == "credential-health":
                 report = remote_client.credential_health(config, config_path)
-                _print_diagnostic(report, summary=args.summary)
-                status = _expiry.exit_code(report)
+                status = _print_diagnostic(report, summary=args.summary)
                 if status:
                     parser.exit(status)
                 return
             if args.remote_command == "status":
                 report = remote_client.status(config, config_path)
                 print(json.dumps(report, ensure_ascii=False, indent=2))
-                warning = remote_client.status_warning(report)
+                warning = _status_warning(report)
                 if warning is not None:
                     print(warning, file=sys.stderr)
                 if not report["server_confirmed"]:

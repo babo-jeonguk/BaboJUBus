@@ -18,8 +18,8 @@ import httpx
 
 from babojubus.__main__ import main
 from babojubus.core import _expiry
-from babojubus.core.config import Config
-from babojubus.dispatch import remote
+from babojubus.configuration.settings import Config
+from babojubus.dispatch import _node_credential, _remote_identity, remote
 from babojubus.runtime import open_hub_nodes
 
 from tests.test_hub_nodes import _LocalTlsHub, _write_config
@@ -57,7 +57,7 @@ def _run_guide_command(tokens: list[str], values: dict[str, str], stdin: str = "
 
 
 def _credential_secret(config_path: Path) -> str:
-    return remote._read_credential(Config.load(config_path), config_path).credential
+    return _node_credential.read_credential(Config.load(config_path), config_path).credential
 
 
 def _whoami_status(hub: _LocalTlsHub, secret: str) -> int:
@@ -178,20 +178,83 @@ class SetupModes(unittest.TestCase):
         rejected("HUB_DATABASE_EXISTS")
         self.assertFalse((root / "new.key").exists())
 
-    def test_health_exit_precedence_for_warning_and_unverified(self):
-        warning_and_unverified = _expiry.build_report("hub", [
-            _expiry.make_check("node", "NODE_LEGACY", "warning"),
-            _expiry.make_check("public_tls", "CERT_NOT_CHECKED", "unverified"),
-        ])
-        self.assertEqual(warning_and_unverified["outcome"], "unverified")
-        self.assertEqual(_expiry.exit_code(warning_and_unverified), 4)
+    def remote_cli(self, operation, result, *arguments):
+        """Run a remote command whose Dispatcher operation has the given outcome."""
+        config = Path(self.enterContext(tempfile.TemporaryDirectory())) / "config.json"
+        _write_config(config, {"mode": "remote", "remote": {
+            "origin": "https://hub.example.test", "credential_file": "credential.json",
+        }})
+        with patch.object(remote, operation, return_value=result):
+            return _run_guide_command(["--config", str(config), "remote", *arguments], {})
 
-        warning_and_retry = _expiry.build_report("dispatcher", [
-            _expiry.make_check("peer_tls", "TLS_EXPIRING", "warning", 20),
-            _expiry.make_check("node", "HUB_BUSY", "unverified"),
-        ])
-        self.assertEqual(warning_and_retry["outcome"], "unverified")
-        self.assertEqual(_expiry.exit_code(warning_and_retry), 5)
+    def test_health_exit_codes(self):
+        ok = _expiry.make_check("node", "OK", "ok", 40)
+        legacy = _expiry.make_check("node", "NODE_LEGACY", "warning")
+        busy = _expiry.make_check("node", "HUB_BUSY", "unverified")
+        unreachable = _expiry.make_check("node", "HUB_UNREACHABLE", "unverified")
+        fresh = _expiry.make_check("peer_tls", "OK", "ok", 40)
+        expiring = _expiry.make_check("peer_tls", "TLS_EXPIRING", "warning", 20)
+        expired = _expiry.make_check("peer_tls", "TLS_EXPIRING", "failed", 0)
+        undated = _expiry.make_check("peer_tls", "CERT_NOT_CHECKED", "unverified")
+        for node, peer, outcome, expected in (
+            (ok, fresh, "ok", 0), (ok, expiring, "warning", 3),
+            (ok, undated, "unverified", 4), (legacy, undated, "unverified", 4),
+            (unreachable, undated, "unverified", 5), (busy, expiring, "unverified", 5),
+            (busy, expired, "failed", 1),
+        ):
+            with self.subTest(node=node["code"], peer=peer["code"], severity=peer["severity"]):
+                report = _expiry.build_report("dispatcher", [node, peer])
+                code, out, _ = self.remote_cli("credential_health", report, "credential-health")
+                self.assertEqual((json.loads(out)["outcome"], code), (outcome, expected))
+
+    def test_each_dispatcher_diagnostic_prints_its_own_action(self):
+        actions = {
+            ("node", "NODE_DUE", "warning", 20): "Bring the private path online",
+            ("node", "NODE_LEGACY", "warning", None): "Upgrade both the Hub and this Dispatcher",
+            ("node", "RENEWAL_PENDING", "unverified", None): "Keep the credential files",
+            ("node", "NODE_AUTH_REQUIRED", "failed", None): "issue a same-node replacement with hub rotate",
+            ("node", "NODE_EXPIRED", "failed", 0): "confirm with the operator",
+            ("node", "GENERATION_CONFLICT", "failed", None): "Stop and verify it with the operator",
+            ("node", "DESTINATION_CHANGED", "failed", None): "Restore the original binding",
+            ("node", "NODE_CREDENTIAL_MISSING", "failed", None): "Restore the approved private binding",
+            ("node", "NODE_STATE_UNVERIFIED", "unverified", None): "check owner, mode and directory",
+            ("node", "HUB_UNREACHABLE", "unverified", None): "Check the private path, tunnel and Hub",
+            ("node", "HUB_BUSY", "unverified", None): "Retry later",
+            ("node", "HUB_RESPONSE_INVALID", "unverified", None): "Check the Hub and tunnel",
+            ("peer_tls", "TLS_EXPIRING", "warning", 20): "expires in 20 days. Renew it at its terminator",
+            ("peer_tls", "TLS_UNVERIFIED", "unverified", None): "Do not disable verification",
+            ("peer_tls", "CERT_NOT_CHECKED", "unverified", None): "Check the configured terminator certificate",
+        }
+        # The Hub health workflow in test_hub_nodes covers the two that only a Hub reports.
+        self.assertEqual(
+            {code for _, code, _, _ in actions} | {"OK", "NODE_REVOKED", "HUB_STORAGE_UNVERIFIED"}, _expiry.CODES,
+        )
+        for (subject, diagnostic, severity, days), action in actions.items():
+            with self.subTest(diagnostic):
+                checks = {name: _expiry.make_check(name, "OK", "ok", 40) for name in ("node", "peer_tls")}
+                checks[subject] = _expiry.make_check(subject, diagnostic, severity, days)
+                report = _expiry.build_report("dispatcher", list(checks.values()))
+                _, _, err = self.remote_cli("credential_health", report, "credential-health")
+                self.assertEqual(len(err.splitlines()), 1, err)
+                self.assertIn(action, err)
+
+    def test_remote_status_warns_only_about_known_errors(self):
+        for error, warning in (
+            ("REMOTE_AUTH_REJECTED", "Node access was rejected."),
+            ("REMOTE_TLS_CONFIG", "The certificate or hostname could not be verified."),
+            ("REMOTE_DISCONNECTED", "No local node credential is available."),
+            ("REMOTE_SOMETHING_ELSE", None),
+        ):
+            with self.subTest(error):
+                report = {"origin": "https://hub.example.test", "server_confirmed": False, "error": error}
+                code, out, err = self.remote_cli("status", report, "status")
+                self.assertEqual((json.loads(out), code), (report, 1))
+                if warning is None:
+                    self.assertEqual(err, "")
+                else:
+                    self.assertEqual(len(err.splitlines()), 1, err)
+                    self.assertIn(warning, err)
+                    self.assertNotIn("hub.example.test", err)
 
     @unittest.skipUnless(os.name == "posix", "Credential guide examples use POSIX permissions")
     def test_copied_guide_credential_health_and_maintain(self):
@@ -363,8 +426,8 @@ class SetupModes(unittest.TestCase):
         example["remote"]["credential_file"] = "hub-node-credential.json"
         _write_config(config_path, example)
         connected = remote.connect(Config.load(config_path), config_path, hub.invite())
-        destination = remote.bound_destination(Config.load(config_path), config_path)
-        upgraded = remote.ensure_remote_identity(config_path, destination, maintain=True)
+        destination = _node_credential.bound_destination(Config.load(config_path), config_path)
+        upgraded = _remote_identity.ensure_remote_identity(config_path, destination, maintain=True)
         self.assertEqual(upgraded.generation, 2)
         old_secret = _credential_secret(config_path)
 

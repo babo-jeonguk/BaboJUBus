@@ -11,7 +11,7 @@ from ..core._encoding import MAX_TASK_BYTES
 from ..core._task_outcome import Instruction
 from ._task_selection import PreparedSelection, resolve_batch_selections
 from .bounded_capture import MAX_GIT_STDERR_BYTES as MAX_GIT_STDERR_BYTES
-from ..core.model_catalog import ModelCatalog
+from .model_catalog import ModelCatalog
 from .prepare_inputs import (
     Attachment as Attachment,
     GitSource as GitSource,

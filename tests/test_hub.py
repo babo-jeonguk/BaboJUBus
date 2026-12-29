@@ -25,7 +25,7 @@ from babojubus.storage._worker_access import set_suspended_in
 from babojubus.storage._storage import (
     HUB_STORAGE_APPLICATION_ID, HUB_STORAGE_VERSION, STORAGE_APPLICATION_ID, _Store,
 )
-from babojubus.core.config import Config
+from babojubus.configuration.settings import Config
 from babojubus.dispatch.dispatcher import Dispatcher
 from babojubus.notify._notifications import RESIDUAL_REMINDER_IDLE_SECONDS, Delivery
 from babojubus.notify.doorbell import Doorbell
@@ -37,7 +37,8 @@ from babojubus.core._batch_admission import admit_batch
 from babojubus.core._task_outcome import Result
 from babojubus.core.task_snapshot import Task
 from babojubus.core._work_protocol import call_work
-from babojubus.hub.server import worker_server
+from babojubus.hub.worker_mcp import worker_server
+from hub_delivery_waits import wait_until
 from old_formats import rewrite_as
 from test_bridge import OTHER, TOKEN, sdk_http_client
 from test_doorbell import INBOX, PASSWORD_ENV, SENDER, TASK, ScriptedSMTPFactory
@@ -820,12 +821,25 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
             old, flagged=True, expected_generation=0, expected_epoch=review["epoch"],
         )["review"]["flagged"])
 
+        recent = [self.finished(self.a_queue, f"recent-{at}", at=at) for at in (11_400, 11_401)]
+        self.now = 11_402
+        stale = self.find(self.a_queue, 9_999, 11_402, limit=1)["next_cursor"]
+
         with self.store.transaction() as db:
             mark_restored_in(db)
         self.assertEqual(reasons(self.b_queue, 11_350, 11_400), ["restored_history"])
-        self.assertEqual(reasons(self.a_queue, 9_999, 11_400), [
-            "before_tracking", "restored_history", "unknown_submission_time", "result_expired",
-        ])
+        everything = ["before_tracking", "restored_history", "unknown_submission_time", "result_expired"]
+        self.assertEqual(reasons(self.a_queue, 9_999, 11_400), everything)
+        # Every page describes the whole window, and nothing read before the restore still applies.
+        first = self.find(self.a_queue, 9_999, 11_402, limit=1)
+        second = self.find(self.a_queue, 9_999, 11_402, limit=1, cursor=first["next_cursor"])
+        self.assertEqual([row["task_id"] for page in (first, second) for row in page["results"]], recent)
+        self.assertEqual([page["coverage"]["reasons"] for page in (first, second)], [everything] * 2)
+        self.assert_code("INVALID_INCIDENT_PAGE", self.find, self.a_queue, 9_999, 11_402, limit=1, cursor=stale)
+        self.assert_code(
+            "REVIEW_CONFLICT", self.a_queue.set_result_review, recent[0], flagged=True,
+            expected_generation=0, expected_epoch=review["epoch"],
+        )
         with self.store.transaction() as db:
             resume_review_lineage_in(db, 11_360)
         self.assertEqual(reasons(self.b_queue, 11_360, 11_400), ["restored_history"])
@@ -923,7 +937,7 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
             tasks["blocked"], flagged=False, expected_generation=3, expected_epoch=epoch,
         )
 
-    def test_competing_and_interrupted_reviews_leave_one_decision(self):
+    def test_competing_and_revoked_reviews_leave_one_decision(self):
         task = self.finished(self.a_queue, "done", at=10_100)
         self.now = 10_200
         epoch = self.find(self.a_queue, 10_100, 10_101)["results"][0]["review"]["epoch"]
@@ -960,17 +974,18 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         self.find(queue, 10_100, 10_101)
         revoked = True
         self.assert_code("NODE_REVOKED", self.find, queue, 10_100, 10_101)
+        # A search learns nothing before it is admitted. A malformed mark never opens a write.
+        self.assert_code("NODE_REVOKED", self.find, queue, 10_101, 10_100, worker="not a worker", limit=0)
+        self.assert_code(
+            "INVALID_REVIEW_REQUEST", queue.set_result_review, task, flagged=1, expected_generation=2,
+            expected_epoch=epoch,
+        )
         self.assert_code(
             "NODE_REVOKED", queue.set_result_review, task, flagged=True, expected_generation=2, expected_epoch=epoch,
         )
-        with patch("babojubus.queue.queue.review_value", side_effect=RuntimeError("simulated")), \
-                self.assertRaises(RuntimeError):
-            self.a_queue.set_result_review(task, flagged=True, expected_generation=2, expected_epoch=epoch)
-        # That reply was lost after its commit, so the same request reports the same decision.
-        self.assertEqual(
-            self.a_queue.set_result_review(task, flagged=True, expected_generation=2, expected_epoch=epoch)["review"],
-            {"flagged": True, "generation": 3, "epoch": epoch},
-        )
+        self.assertEqual(self.a_queue.status("done")["tasks"][0]["review"], {
+            "flagged": False, "generation": 2, "epoch": epoch,
+        })
 
     def access_history(self, *, since: int = 0) -> list[tuple]:
         """Read committed rows from a separate connection."""
@@ -1712,8 +1727,10 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
                     ), smtp_factory=factory)
                     batch = f"{point}-{channel}-{recovered}"
                     with (
-                        patch.object(EventSubscriptions, "_active_ids", before_first_attempt),
-                        patch.object(Delivery, "_begin_attempt", before_admission),
+                        patch.object(EventSubscriptions, "_active_ids", before_first_attempt)
+                        if point == "claimed" else nullcontext(),
+                        patch.object(Delivery, "_begin_attempt", before_admission)
+                        if point == "prepared" else nullcontext(),
                     ):
                         sent = await dispatcher.batch_send(batch, "dot", [TASK], channel=channel)
                     receipt = sent["notification"]
@@ -1745,22 +1762,27 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         await self.subscribe()
         await self.events.subscribe("dot", url=slow, secret=signing_secret())
         self.callback.calls.clear()
-        accepted = threading.Event()
-        finish = Delivery._finish_attempt
-
-        def finished(*args):
-            finish(*args)
-            accepted.set()
+        entered, release = threading.Event(), threading.Event()
 
         def respond(url, *_):
             if url == slow:
-                self.assertTrue(accepted.wait(5))
-                self.set_suspended("dot", True)
+                entered.set()
+                release.wait()
             return 202, b""
 
+        def sibling_accepted():
+            notice, = self.a_queue.status("fan-out")["notifications"]
+            return "accepted" in [attempt["state"] for attempt in notice["attempts"]]
+
         self.callback.delivery = respond
-        with patch.object(Delivery, "_finish_attempt", finished):
-            sent = await self.a.batch_send("fan-out", "dot", [TASK], channel="events")
+        sending = asyncio.create_task(self.a.batch_send("fan-out", "dot", [TASK], channel="events"))
+        try:
+            await wait_until(entered.is_set, description="the slow callback")
+            await wait_until(sibling_accepted, description="the sibling's committed accepted attempt")
+            self.set_suspended("dot", True)
+        finally:
+            release.set()
+            sent = await sending
         self.assertEqual(sent["notification"]["state"], "accepted")
         notice, = self.a_queue.status("fan-out")["notifications"]
         self.assertEqual(notice["state"], "accepted")

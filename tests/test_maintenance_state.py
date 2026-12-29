@@ -14,7 +14,7 @@ from babojubus.core._retention_policy import DISABLED_COMPLETED_RETENTION
 from babojubus.storage._storage import _Store, open_hub
 from babojubus.maintenance._image_inspection import inspect_hub_database
 from babojubus.notify._subscriptions import EventSubscriptions
-from babojubus.core.config import Config
+from babojubus.configuration.settings import Config
 from babojubus.notify.doorbell import Doorbell
 from babojubus.queue.queue import HubQueue, Queue
 from old_formats import rewrite_as

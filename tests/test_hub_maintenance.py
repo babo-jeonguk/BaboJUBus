@@ -26,7 +26,7 @@ from babojubus.storage._worker_access import set_suspended_in
 from babojubus.hub._hub_workers import HubWorkers
 from babojubus.notify._subscriptions import EventSubscriptions
 from babojubus.notify._webhook import PreparedEvent
-from babojubus.core.config import Config
+from babojubus.configuration.settings import Config
 from babojubus.notify.doorbell import Doorbell
 from babojubus.core.errors import BridgeError, PublicBridgeError
 from babojubus.core._delivery import Notice
@@ -34,6 +34,7 @@ from babojubus.notify.hub_delivery import HubDelivery
 from babojubus.queue.queue import HubQueue, Queue
 from babojubus.core._task_outcome import Result
 from babojubus.core.task_snapshot import Task
+from hub_delivery_waits import wait_for_receipt
 from old_formats import rewrite_as
 from test_hub_nodes import _invoke_cli
 
@@ -673,7 +674,7 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
         events = EventSubscriptions(source_store, clock=self.clock, callback=self.callback)
         await events.subscribe("dot", url=URL, secret=SECRET)
         self.callback.delivered.clear()
-        sq.enqueue("shared", "dot", [task(), task("SECOND")], "events")
+        uncertain_notice = sq.enqueue("shared", "dot", [task(), task("SECOND")], "events")
         # Mixed queue: reassign first task with instruction, finish second task.
         first = "shared:1"
         second = "shared:2"
@@ -689,19 +690,20 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
         sq.submit("dot", second, claim2["claim_token"], view2["revision"], completed("SECOND"))
         sq.ring("shared", "other", "ring-1", "events")
         # Add an uncertain delivery on a batch-wide notice without resending it.
-        pending_notice = sq.status("shared")["notifications"][0]["id"]
         sq_events = EventSubscriptions(source_store, clock=self.clock, callback=self.callback)
         # Mark one notice sending/uncertain directly in the source fixture with a safe detail.
         with closing(sqlite3.connect(str(source_db))) as db, db:
             db.execute(
                 "UPDATE notifications SET state = 'uncertain', detail = ? WHERE id = ?",
-                ("MCP event delivery was not acknowledged.", pending_notice),
+                ("MCP event delivery was not acknowledged.", uncertain_notice),
             )
             db.execute(
                 "INSERT INTO deliveries(notification, sequence, transport, state, detail, updated_at) "
                 "VALUES (?, 1, 'mcp-events', 'uncertain', ?, ?)",
-                (pending_notice, "MCP event delivery was not acknowledged.", self.now),
+                (uncertain_notice, "MCP event delivery was not acknowledged.", self.now),
             )
+        source_receipt, = [n for n in sq.status("shared")["notifications"] if n["id"] == uncertain_notice]
+        self.assertEqual([attempt["state"] for attempt in source_receipt["attempts"]], ["uncertain"])
         # Terminal completion timestamp map for zero-retention Hub policy compatibility.
         completed_at = self.root / "completed-at.json"
         write_private(completed_at, json.dumps({second: self.now}))
@@ -814,35 +816,46 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.callback.delivered[0][4], (SECRET_BYTES,))
         self.assertEqual(self.callback.delivered[0][0], URL)
 
-        # Uncertain source delivery stays uncertain; draining pending never resends it.
-        source_status = {n["id"]: n for n in sq.status("shared")["notifications"]}
-        self.assertEqual(source_status[pending_notice]["state"], "uncertain")
-        migrated_notices = {n["id"]: n for n in queue_a.status("shared")["notifications"]}
-        # ID conflict resolution may map notification IDs; every uncertain receipt is preserved once.
-        uncertain = [n for n in migrated_notices.values() if n["state"] == "uncertain"]
-        self.assertEqual(len(uncertain), 1)
-        self.assertEqual(uncertain[0]["state"], "uncertain")
-        pending_before = [n["id"] for n in migrated_notices.values() if n["state"] == "pending"]
+        # The uncertain source receipt arrives once and unchanged, except for the ID the staged receipt maps it to.
+        mapping = json.loads((stage / "maintenance.json").read_text())["mapping"]["notifications"]
+        migrated_receipt = {**source_receipt, "id": mapping[uncertain_notice]}
+
+        def uncertain_receipts():
+            return [n for n in queue_a.status("shared")["notifications"] if n["state"] == "uncertain"]
+
+        self.assertEqual(uncertain_receipts(), [migrated_receipt])
+
+        # Only Dot has a subscription and nobody has SMTP, so the route alone decides each pending notice.
+        expected = {
+            ("other", "new_assignment"): "disabled",
+            ("dot", "revoked"): "accepted",
+            ("other", "update"): "disabled",
+            ("other", "manual"): "disabled",
+            ("dot", "new"): "disabled",  # Node B queued this one with channel "none".
+        }
+        pending = [
+            notice for queue in (queue_a, queue_b) for notice in queue.status("shared")["notifications"]
+            if notice["state"] == "pending"
+        ]
+        self.assertCountEqual([(notice["worker"], notice["kind"]) for notice in pending], expected)
+        # Recovery scans in row order, so accepting this later ring shows that it passed every imported row.
+        witness = queue_b.ring("shared", "dot", "witness", "events")
         self.callback.delivered.clear()
+        self.now += 1  # Any rewrite of the uncertain history would carry a new time.
         hub_config = Config.model_validate(json.loads(hub_cfg.read_text()))
         doorbell = Doorbell(
             migrated_store, hub_config, clock=self.clock, events=migrated_events,
         )
-        delivery = HubDelivery(migrated_store, doorbell, hub_config, clock=self.clock)
-        with patch("babojubus.notify.hub_delivery._HUB_DRAIN_INTERVAL", 0.01):
-            async with delivery.running():
-                deadline = asyncio.get_running_loop().time() + 2
-                while True:
-                    after = {n["id"]: n for n in queue_a.status("shared")["notifications"]}
-                    if all(after[notice_id]["state"] != "pending" for notice_id in pending_before):
-                        break
-                    if asyncio.get_running_loop().time() >= deadline:
-                        self.fail("Hub delivery did not drain migrated pending notices")
-                    await asyncio.sleep(0.01)
-                self.assertLessEqual(len(self.callback.delivered), len(pending_before))
-                self.assertEqual(after[uncertain[0]["id"]]["state"], "uncertain")
-                for notice_id in pending_before:
-                    self.assertNotEqual(after[notice_id]["state"], "pending")
+        async with HubDelivery(migrated_store, doorbell, hub_config, clock=self.clock).running():
+            await wait_for_receipt(doorbell, witness, "accepted")
+            for notice in pending:
+                await wait_for_receipt(doorbell, notice["id"], expected[notice["worker"], notice["kind"]])
+        self.assertEqual(uncertain_receipts(), [migrated_receipt])
+        # Each eligible notice was sent once. Node A's uncertain "new" notice was not sent again.
+        self.assertCountEqual([call[3]["data"] for call in self.callback.delivered], [
+            {"batch_id": new_first.split(":")[0], "kind": "revoked", "task_id": new_first},
+            {"batch_id": status_b["tasks"][0]["task_id"].split(":")[0], "kind": "manual"},
+        ])
 
     def test_migration_blocks_active_lease_and_requeues_expired_claim(self):
         hub_cfg, hub_db, hub_store, hub_nodes, node = self.make_hub("leasehub")

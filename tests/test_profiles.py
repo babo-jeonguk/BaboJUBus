@@ -64,7 +64,8 @@ class ProfileTests(unittest.TestCase):
             "origin": "https://hub.example.test", "credential_file": "credential.json",
         }}))
         shared = {"model": "shared-model", "effort": "medium"}
-        with patch("babojubus.dispatch.remote.bound_destination"), patch("babojubus.dispatch.remote.work_call") as call:
+        with patch("babojubus.dispatch._node_credential.bound_destination"), \
+                patch("babojubus.dispatch.remote.work_call") as call:
             self.resolve("fast-review")
             call.assert_not_called()
             call.return_value = {"version": 2, "profiles": {"reviewer": shared, "fast-review": shared}}

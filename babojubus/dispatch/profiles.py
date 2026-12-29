@@ -13,15 +13,18 @@ from typing import Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from ..configuration.settings import Config, resolve_config_path
 from ..core._encoding import DuplicateJsonKeyError, load_unique_json
+from ..core._model_ids import EffortId, ModelId
 from ..core._profile_contract import MAX_PROFILES_BYTES
-from ..core.config import Config, IDENTIFIER, resolve_config_path
+from ..core._wire_rules import IDENTIFIER
 from ..core.errors import PublicBridgeError
-from ..core.model_catalog import DEFAULT_EFFORT, DEFAULT_MODEL, EffortId, ModelId
 
 
 Effort = EffortId
 
+DEFAULT_MODEL: Final = "gpt-6.3-astra"
+DEFAULT_EFFORT: Final = "high"
 MAX_PROFILES: Final = 100
 PROFILES_FILENAME: Final = "profiles.json"
 _BUILTIN_NAMES: Final = frozenset(("reviewer", "design-checker", "analyst"))
@@ -298,9 +301,9 @@ def _shared_profiles(path: Path, *, optional: bool) -> dict[str, ResolvedProfile
     if config.mode == "hub":
         document = shared_document(config.hub.shared_profiles_file)
     else:
-        from . import remote
+        from . import _node_credential, remote
 
-        destination = remote.bound_destination(config, path)
+        destination = _node_credential.bound_destination(config, path)
         document = remote.work_call(config, path, destination, "profiles", {})
     try:
         catalog = Catalog.model_validate(document, strict=True)

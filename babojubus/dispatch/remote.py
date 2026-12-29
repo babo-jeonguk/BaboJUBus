@@ -1,13 +1,9 @@
-"""Verified HTTPS client for Dispatcher node enrollment and identity status."""
+"""Dispatcher node enrollment, connection status and work delivery to a Hub over verified HTTPS."""
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
-import re
-import secrets
-import ssl
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -17,70 +13,21 @@ from typing import Any
 
 import httpx
 
-from ..core import _expiry, _work_protocol
+from . import _node_credential, _node_https, _remote_identity, _renewal_state
 from ._destination import Remote as RemoteDestination
-from ..core._encoding import MAX_WORK_REQUEST_BYTES, load_unique_json
-from ..core._node_protocol import (
-    CREDENTIAL_PATTERN,
-    ENROLL_PATH,
-    EXPIRES_AT_HEADER,
-    GENERATION_HEADER,
-    LEASE_HEADER,
-    PROTOCOL_VERSION,
-    RENEWAL_HEADER,
-    RENEW_PATH,
-    SERVER_TIME_HEADER,
-    WHOAMI_PATH,
-)
-from ..core.config import Config, canonical_https_origin
+from ._node_credential import NodeCredential
+from ._renewal_state import RenewalIntent, RenewalReady
+from ..core import _expiry, _work_protocol
+from ..core._encoding import MAX_WORK_REQUEST_BYTES
+from ..core._node_protocol import CREDENTIAL_PATTERN, ENROLL_PATH, IDENTITY_PATTERN, PROTOCOL_VERSION
+from ..configuration.settings import Config, canonical_https_origin
 from ..core.errors import BridgeError, PublicBridgeError
-from ._renewal_state import (
-    RenewalIntent,
-    RenewalReady,
-    _CredentialLockBusy,
-    _LocalCredentialError,
-    _credential_lock,
-    _credential_lock_path,
-    _credential_sibling_paths,
-    _private_file,
-    _private_parent,
-    _read_private_bytes,
-    _remove_private_file,
-    _renewal_state_path,
-    _reserved_credential_name,
-    _write_credential_file,
-    read_renewal_state,
-    remove_renewal_state,
-    write_renewal_state,
-)
 
 
 # Compatibility alias; the shared v1 contract owns the path table.
 WORK_PATHS = _work_protocol.WORK_PATHS
-_MAX_RESPONSE_BYTES = 16 * 1024
 _MAX_INVITATION_CHARS = 1024
 _REDIRECTED_READ_LIMIT = _MAX_INVITATION_CHARS + 2 + 1
-_CREDENTIAL_KEYS = frozenset({"version", "config", "origin", "hub_id", "node_id", "credential"})
-_WHOAMI_KEYS = frozenset({"hub_id", "origin", "node_id", "protocol_version"})
-_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
-_HEADER_DECIMALS = re.compile(r"(?:0|[1-9][0-9]{0,18})\Z")
-_HEADER_POSITIVE = re.compile(r"[1-9][0-9]{0,18}\Z")
-_MAX_HEADER_INT = 10**19 - 1
-_NODE_TIMEOUT = httpx.Timeout(15.0, connect=5.0)
-
-
-class _IncompleteEnrollment(Exception):
-    def __init__(self, node_id: str | None = None):
-        self.node_id = node_id
-
-
-@dataclass(frozen=True)
-class _RemoteCredential:
-    config: str
-    origin: str
-    hub_id: str
-    node_id: str
-    credential: str = field(repr=False)
 
 
 @dataclass(frozen=True)
@@ -143,170 +90,6 @@ def read_invitation(stdin, *, prompt_input=None) -> str:
     return value
 
 
-def _require_remote(config: Config, *, public: bool = False):
-    if config.mode != "remote" or config.remote is None:
-        error_type = PublicBridgeError if public else BridgeError
-        raise error_type("REMOTE_MODE_REQUIRED", "Remote mode configuration is required.")
-    return config.remote
-
-
-def _bound_config_path(config_path: str | os.PathLike[str]) -> str:
-    return os.path.normpath(os.path.abspath(os.fspath(config_path)))
-
-
-def _tls_context(ca_file: str | None) -> ssl.SSLContext:
-    try:
-        if ca_file is not None:
-            context = ssl.create_default_context(cafile=ca_file)
-        else:
-            context = ssl.create_default_context()
-    except (OSError, ssl.SSLError, ValueError):
-        raise BridgeError(
-            "REMOTE_TLS_CONFIG", "Could not load the configured Hub CA trust for HTTPS verification.",
-        ) from None
-    context.check_hostname = True
-    context.verify_mode = ssl.CERT_REQUIRED
-    return context
-
-
-def _checked_tls_context(config: Config) -> tuple[ssl.SSLContext, tuple[int, int, int, int] | None]:
-    remote = _require_remote(config)
-    fingerprint = _ca_fingerprint(config)
-    context = _tls_context(remote.ca_file)
-    if _ca_fingerprint(config) != fingerprint:
-        raise PublicBridgeError(
-            "REMOTE_TLS_CONFIG",
-            "Configured Hub CA trust changed during the identity check; no work was sent.",
-        )
-    return context, fingerprint
-
-
-def _is_tls_failure(error: BaseException) -> bool:
-    seen: set[int] = set()
-    current: BaseException | None = error
-    while current is not None and id(current) not in seen:
-        seen.add(id(current))
-        if isinstance(current, ssl.SSLError):
-            return True
-        current = current.__cause__ or current.__context__
-    return False
-
-
-def _bounded_body(response: httpx.Response) -> bytes:
-    chunks: list[bytes] = []
-    total = 0
-    for chunk in response.iter_bytes():
-        total += len(chunk)
-        if total > _MAX_RESPONSE_BYTES:
-            raise _LocalCredentialError("Remote response too large")
-        chunks.append(chunk)
-    return b"".join(chunks)
-
-
-_LEASE_HEADER_NAMES = {
-    RENEWAL_HEADER.lower(): "renewal",
-    GENERATION_HEADER.lower(): "generation",
-    LEASE_HEADER.lower(): "lease",
-    SERVER_TIME_HEADER.lower(): "server_time",
-    EXPIRES_AT_HEADER.lower(): "expires_at",
-}
-
-
-@dataclass(frozen=True)
-class _NodeLease:
-    generation: int
-    lease: str
-    server_time: int
-    expires_at: int | None = None
-
-
-@dataclass(frozen=True)
-class RemoteIdentity:
-    destination: RemoteDestination
-    credential: str = field(repr=False)
-    generation: int | None
-    lease: str
-    server_time: int | None
-    expires_at: int | None
-    renewed: bool
-    context: ssl.SSLContext = field(repr=False, compare=False)
-    blocked_secrets: tuple[str, ...] = field(default=(), repr=False)
-
-
-def _response_peer_expiry(response: httpx.Response) -> int | None:
-    try:
-        network_stream = response.extensions.get("network_stream")
-        if network_stream is None:
-            return None
-        ssl_object = network_stream.get_extra_info("ssl_object")
-        if ssl_object is None:
-            return None
-        return _expiry.der_certificate_expiry(ssl_object.getpeercert(True))
-    except Exception:
-        return None
-
-
-def _http_call(
-    client: httpx.Client, method: str, origin: str, path: str, bearer: str, *, enroll: bool,
-    content: bytes | None = None, peer_dates: list[int | None] | None = None,
-) -> tuple[int, dict[str, Any] | None, tuple[tuple[str, str], ...]]:
-    url = origin + path
-    try:
-        headers = {
-            "Authorization": f"Bearer {bearer}",
-            "Accept": "application/json",
-            "Cache-Control": "no-store",
-        }
-        if content is not None:
-            headers["Content-Type"] = "application/json"
-        with client.stream(method, url, headers=headers, content=content) as response:
-            if peer_dates is not None:
-                peer_dates.append(_response_peer_expiry(response))
-            status = response.status_code
-            response_headers = tuple(response.headers.multi_items())
-            if 300 <= status < 400:
-                raise BridgeError("REMOTE_REDIRECTED", "Hub redirects are not accepted; use the canonical HTTPS origin.")
-            if status != 200:
-                return status, None, response_headers
-            try:
-                body = _bounded_body(response)
-            except (httpx.HTTPError, _LocalCredentialError):
-                if enroll:
-                    raise _IncompleteEnrollment() from None
-                raise BridgeError("REMOTE_UNREACHABLE", "Could not read a response from the Hub.") from None
-    except BridgeError:
-        raise
-    except _IncompleteEnrollment:
-        raise
-    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.UnsupportedProtocol, httpx.InvalidURL) as error:
-        if _is_tls_failure(error):
-            raise BridgeError(
-                "REMOTE_TLS_UNVERIFIED", "Hub HTTPS certificate or hostname could not be verified.",
-            ) from None
-        raise BridgeError("REMOTE_UNREACHABLE", "Could not reach the Hub over verified HTTPS.") from None
-    except httpx.HTTPError as error:
-        if _is_tls_failure(error):
-            raise BridgeError(
-                "REMOTE_TLS_UNVERIFIED", "Hub HTTPS certificate or hostname could not be verified.",
-            ) from None
-        if enroll:
-            raise _IncompleteEnrollment() from None
-        raise BridgeError("REMOTE_UNREACHABLE", "Could not complete the request to the Hub.") from None
-    except (UnicodeError, ValueError, TypeError):
-        if enroll:
-            raise _IncompleteEnrollment() from None
-        raise BridgeError("REMOTE_UNREACHABLE", "Could not complete the request to the Hub.") from None
-    try:
-        document = load_unique_json(body.decode("utf-8"), document="Hub response")
-    except (UnicodeError, ValueError):
-        if enroll:
-            raise _IncompleteEnrollment() from None
-        raise BridgeError("REMOTE_HUB_ERROR", "Hub returned an invalid response.") from None
-    if not isinstance(document, dict):
-        if enroll:
-            raise _IncompleteEnrollment() from None
-        raise BridgeError("REMOTE_HUB_ERROR", "Hub returned an invalid response.")
-    return status, document, response_headers
 
 
 def _parse_enrollment(document: dict[str, Any], expected_origin: str) -> _EnrollmentResponse:
@@ -316,703 +99,24 @@ def _parse_enrollment(document: dict[str, Any], expected_origin: str) -> _Enroll
     origin = document.get("origin")
     protocol_version = document.get("protocol_version")
     if (
-        not isinstance(node_id, str) or not _ID_PATTERN.fullmatch(node_id)
+        not isinstance(node_id, str) or not IDENTITY_PATTERN.fullmatch(node_id)
         or not isinstance(credential, str) or not CREDENTIAL_PATTERN.fullmatch(credential)
-        or not isinstance(hub_id, str) or not _ID_PATTERN.fullmatch(hub_id)
+        or not isinstance(hub_id, str) or not IDENTITY_PATTERN.fullmatch(hub_id)
         or not isinstance(origin, str)
         or isinstance(protocol_version, bool) or protocol_version != PROTOCOL_VERSION
     ):
-        raise _IncompleteEnrollment()
+        raise _node_https.IncompleteEnrollment()
     try:
         canonical = canonical_https_origin(origin)
     except ValueError:
-        raise _IncompleteEnrollment() from None
+        raise _node_https.IncompleteEnrollment() from None
     if canonical != expected_origin:
-        raise _IncompleteEnrollment()
+        raise _node_https.IncompleteEnrollment()
     return _EnrollmentResponse(node_id, credential, hub_id, canonical, protocol_version)
-
-
-def _verify_whoami(
-    document: dict[str, Any], *, origin: str, hub_id: str | None = None,
-    node_id: str | None = None,
-) -> dict[str, Any]:
-    if set(document) != _WHOAMI_KEYS:
-        raise BridgeError("REMOTE_HUB_ERROR", "Hub returned an invalid identity response.")
-    returned_hub = document.get("hub_id")
-    returned_node = document.get("node_id")
-    returned_origin = document.get("origin")
-    protocol_version = document.get("protocol_version")
-    if (
-        not isinstance(returned_hub, str) or not _ID_PATTERN.fullmatch(returned_hub)
-        or not isinstance(returned_node, str) or not _ID_PATTERN.fullmatch(returned_node)
-        or not isinstance(returned_origin, str)
-        or isinstance(protocol_version, bool) or protocol_version != PROTOCOL_VERSION
-    ):
-        raise BridgeError("REMOTE_HUB_ERROR", "Hub returned an invalid identity response.")
-    try:
-        canonical = canonical_https_origin(returned_origin)
-    except ValueError:
-        raise BridgeError("REMOTE_HUB_ERROR", "Hub returned an invalid identity response.") from None
-    if (
-        canonical != origin
-        or (hub_id is not None and returned_hub != hub_id)
-        or (node_id is not None and returned_node != node_id)
-    ):
-        raise BridgeError(
-            "REMOTE_IDENTITY_MISMATCH",
-            "Hub identity does not match this remote connection's origin, Hub ID or node ID.",
-        )
-    return {
-        "hub_id": returned_hub,
-        "origin": canonical,
-        "node_id": returned_node,
-        "protocol_version": protocol_version,
-    }
-
-
-def _whoami(client: httpx.Client, origin: str, credential: str) -> dict[str, Any]:
-    status, document, _headers = _http_call(client, "GET", origin, WHOAMI_PATH, credential, enroll=False)
-    if status in (401, 403):
-        raise BridgeError("REMOTE_AUTH_REJECTED", "Hub rejected this node credential.")
-    if status != 200 or document is None:
-        raise BridgeError("REMOTE_HUB_ERROR", "Hub identity request failed.")
-    return _verify_whoami(document, origin=origin)
-
-
-def _parse_lease_headers(headers: tuple[tuple[str, str], ...]) -> _NodeLease | None:
-    found: dict[str, list[str]] = {name: [] for name in _LEASE_HEADER_NAMES.values()}
-    observed = False
-    for raw_name, value in headers:
-        name = raw_name.lower()
-        if not name.startswith("bb-"):
-            continue
-        key = _LEASE_HEADER_NAMES.get(name)
-        if key is None:
-            continue
-        observed = True
-        found[key].append(value)
-    if not observed:
-        return None
-    if any(
-        len(found[name]) != 1
-        for name in ("renewal", "generation", "lease", "server_time")
-    ) or len(found["expires_at"]) > 1:
-        raise BridgeError("REMOTE_HUB_ERROR", "Hub returned invalid lease metadata.")
-    renewal = found["renewal"][0]
-    generation_text = found["generation"][0]
-    lease = found["lease"][0]
-    server_text = found["server_time"][0]
-    expires_values = found["expires_at"]
-    if (
-        renewal != "1" or not _HEADER_POSITIVE.fullmatch(generation_text)
-        or lease not in ("legacy", "fresh", "due")
-        or not _HEADER_DECIMALS.fullmatch(server_text)
-    ):
-        raise BridgeError("REMOTE_HUB_ERROR", "Hub returned invalid lease metadata.")
-    generation = int(generation_text)
-    server_time = int(server_text)
-    if lease == "legacy":
-        if expires_values:
-            raise BridgeError("REMOTE_HUB_ERROR", "Hub returned invalid lease metadata.")
-        return _NodeLease(generation, lease, server_time)
-    if len(expires_values) != 1 or not _HEADER_DECIMALS.fullmatch(expires_values[0]):
-        raise BridgeError("REMOTE_HUB_ERROR", "Hub returned invalid lease metadata.")
-    expires_at = int(expires_values[0])
-    if expires_at <= server_time or expires_at > _MAX_HEADER_INT:
-        raise BridgeError("REMOTE_HUB_ERROR", "Hub returned invalid lease metadata.")
-    return _NodeLease(generation, lease, server_time, expires_at)
-
-
-def _whoami_with_lease(
-    client: httpx.Client, origin: str, credential: str, *,
-    hub_id: str | None = None, node_id: str | None = None,
-    peer_dates: list[int | None] | None = None,
-) -> tuple[dict[str, Any], _NodeLease | None]:
-    status, document, headers = _http_call(
-        client, "GET", origin, WHOAMI_PATH, credential, enroll=False, peer_dates=peer_dates,
-    )
-    if status in (401, 403):
-        raise BridgeError("REMOTE_AUTH_REJECTED", "Hub rejected this node credential.")
-    if status != 200 or document is None:
-        raise BridgeError("REMOTE_HUB_ERROR", "Hub identity request failed.")
-    identity = _verify_whoami(
-        document, origin=origin, hub_id=hub_id, node_id=node_id,
-    )
-    return identity, _parse_lease_headers(headers)
-
-
-def _persist_credential(
-    config: Config, config_path: str | os.PathLike[str], *, origin: str, hub_id: str,
-    node_id: str, credential: str, replacing: bool = True,
-) -> None:
-    remote = _require_remote(config)
-    target = Path(remote.credential_file)
-    _private_parent(target)
-    if not isinstance(credential, str) or not CREDENTIAL_PATTERN.fullmatch(credential):
-        raise _LocalCredentialError("Local credential is invalid.")
-    document = {
-        "version": 1,
-        "config": _bound_config_path(config_path),
-        "origin": origin,
-        "hub_id": hub_id,
-        "node_id": node_id,
-        "credential": credential,
-    }
-    payload = json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    if replacing:
-        try:
-            existing = _read_credential(config, config_path)
-        except _LocalCredentialError:
-            existing = None
-        if existing is None:
-            raise _LocalCredentialError(
-                "Existing local credential binding changed before replacement; refusing to overwrite it.",
-            )
-    _write_credential_file(target, payload, replacing=replacing)
-    _private_file(target)
-
-
-def _read_credential(config: Config, config_path: str | os.PathLike[str]) -> _RemoteCredential | None:
-    remote = _require_remote(config)
-    target = Path(remote.credential_file)
-    try:
-        os.lstat(target)
-    except FileNotFoundError:
-        return None
-    except OSError:
-        raise _LocalCredentialError("Local credential file is inaccessible.") from None
-    _private_parent(target)
-    raw = _read_private_bytes(target, max_bytes=16 * 1024)
-    if raw is None:
-        return None
-    try:
-        document = load_unique_json(raw.decode("utf-8"), document="Local remote credential")
-    except (UnicodeError, ValueError):
-        raise _LocalCredentialError("Local credential file is invalid.") from None
-    if (
-        not isinstance(document, dict) or set(document) != _CREDENTIAL_KEYS
-        or document.get("version") != 1
-        or document.get("config") != _bound_config_path(config_path)
-        or document.get("origin") != remote.origin
-        or not isinstance(document.get("hub_id"), str) or not _ID_PATTERN.fullmatch(document["hub_id"])
-        or not isinstance(document.get("node_id"), str) or not _ID_PATTERN.fullmatch(document["node_id"])
-        or not isinstance(document.get("credential"), str)
-        or not CREDENTIAL_PATTERN.fullmatch(document["credential"])
-    ):
-        raise _LocalCredentialError("Local credential does not match this remote configuration.")
-    return _RemoteCredential(
-        config=document["config"], origin=document["origin"], hub_id=document["hub_id"],
-        node_id=document["node_id"], credential=document["credential"],
-    )
 
 
 class _RemoteBodyError(Exception):
     pass
-
-
-def _bound_credential(
-    config: Config, config_path: str | os.PathLike[str], *,
-    expected: RemoteDestination | None = None, pinned: bool = False,
-) -> tuple[RemoteDestination, _RemoteCredential]:
-    remote = _require_remote(config)
-    try:
-        credential = _read_credential(config, config_path)
-    except _LocalCredentialError:
-        credential = None
-    if credential is None:
-        raise PublicBridgeError(
-            "REMOTE_DISPATCH_UNAVAILABLE",
-            "Remote Hub Dispatcher work operations are unavailable; connect this node and keep its credential protected. No work was sent.",
-        )
-    if (expected is None or pinned) and credential.origin != remote.origin:
-        raise PublicBridgeError(
-            "REMOTE_CREDENTIAL_PROTECTION",
-            "Local credential does not match this remote configuration; no work was sent.",
-        )
-    destination = RemoteDestination(credential.origin, credential.hub_id, credential.node_id, PROTOCOL_VERSION)
-    if expected is not None and destination != expected:
-        label = "pinned" if pinned else "approved"
-        raise PublicBridgeError(
-            "REMOTE_DESTINATION_MISMATCH",
-            f"The current enrolled node identity does not match the {label} destination; no work was sent.",
-        )
-    if credential.origin != remote.origin:
-        raise PublicBridgeError(
-            "REMOTE_DESTINATION_MISMATCH",
-            "The local credential binding does not match this remote configuration; no work was sent.",
-        )
-    return destination, credential
-
-
-def bound_destination(config: Config, config_path: str | os.PathLike[str]) -> RemoteDestination:
-    """Resolve the enrolled destination offline from the path-bound local credential."""
-    destination, _ = _bound_credential(config, config_path)
-    return destination
-
-
-def _path_forms(path: str | os.PathLike[str]) -> set[str]:
-    value = os.path.normpath(os.path.abspath(os.fspath(path)))
-    forms = {value}
-    try:
-        forms.add(os.path.realpath(value))
-    except OSError:
-        pass
-    return forms
-
-
-def _same_file(first: Path, second: Path) -> bool:
-    try:
-        return os.stat(first).st_ino == os.stat(second).st_ino \
-            and os.stat(first).st_dev == os.stat(second).st_dev
-    except OSError:
-        return False
-
-
-def _credential_target(
-    config: Config, config_path: str | os.PathLike[str], *, suffix: str = "no invitation was redeemed",
-) -> Path:
-    remote = _require_remote(config)
-    target = Path(remote.credential_file)
-    config_abs = Path(_bound_config_path(config_path))
-    if _same_path(target, config_abs):
-        raise PublicBridgeError(
-            "REMOTE_CREDENTIAL_CONFLICT",
-            f"Remote credential_file must not be the configuration file; {suffix}.",
-        )
-    if remote.ca_file is not None and _same_path(target, remote.ca_file):
-        raise PublicBridgeError(
-            "REMOTE_CREDENTIAL_CONFLICT",
-            f"Remote credential_file must not be the configured CA file; {suffix}.",
-        )
-    lock_path, state_path = _credential_sibling_paths(target)
-    if not target.name or _reserved_credential_name(target.name):
-        raise PublicBridgeError(
-            "REMOTE_CREDENTIAL_CONFLICT",
-            f"Remote credential_file uses a reserved local name; {suffix}.",
-        )
-    candidates: list[tuple[str, Path]] = [
-        ("credential", target), ("lock", lock_path), ("renewal state", state_path),
-        ("configuration", config_abs),
-    ]
-    if remote.ca_file is not None:
-        candidates.append(("CA file", Path(remote.ca_file)))
-    candidates.append(("profiles file", config_abs.parent / "profiles.json"))
-    for index, (first_label, first) in enumerate(candidates):
-        first_forms = _path_forms(first)
-        for second_label, second in candidates[index + 1:]:
-            if first_forms & _path_forms(second) or _same_file(first, second):
-                raise PublicBridgeError(
-                    "REMOTE_CREDENTIAL_CONFLICT",
-                    f"Remote credential paths collide ({first_label} and {second_label}); {suffix}.",
-                )
-    return target
-
-
-def _ca_fingerprint(config: Config) -> tuple[int, int, int, int] | None:
-    remote = _require_remote(config)
-    if remote.ca_file is None:
-        return None
-    try:
-        info = os.stat(remote.ca_file)
-    except OSError:
-        raise BridgeError(
-            "REMOTE_TLS_CONFIG", "Could not load the configured Hub CA trust for HTTPS verification.",
-        ) from None
-    if not os.path.isfile(remote.ca_file):
-        raise BridgeError(
-            "REMOTE_TLS_CONFIG", "Could not load the configured Hub CA trust for HTTPS verification.",
-        )
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
-
-
-def _pending_error(message: str | None = None) -> PublicBridgeError:
-    return PublicBridgeError(
-        "REMOTE_RENEWAL_PENDING",
-        message or "Renewal is incomplete or uncertain; credential files were kept and no work was sent.",
-    )
-
-
-def _conflict_error(message: str) -> PublicBridgeError:
-    return PublicBridgeError("REMOTE_RENEWAL_CONFLICT", message + " no work was sent.")
-
-
-def _new_candidate(current: str) -> str:
-    for _ in range(5):
-        candidate = "cred_" + secrets.token_urlsafe(32)
-        if CREDENTIAL_PATTERN.fullmatch(candidate) and candidate != current:
-            return candidate
-    raise _pending_error()
-
-
-def _validate_state_binding(
-    state: RenewalReady | RenewalIntent, primary: _RemoteCredential,
-    config: Config, config_path: str | os.PathLike[str],
-) -> None:
-    remote = _require_remote(config)
-    if (
-        state.config != _bound_config_path(config_path)
-        or state.origin != remote.origin or state.origin != primary.origin
-        or state.hub_id != primary.hub_id or state.node_id != primary.node_id
-    ):
-        raise _conflict_error("Local renewal state does not match the enrolled node binding;")
-
-
-def _probe_bearer(
-    client: httpx.Client, origin: str, expected: RemoteDestination, credential: str,
-    *, peer_dates: list[int | None] | None = None,
-) -> tuple[str, _NodeLease | None]:
-    try:
-        status, document, headers = _http_call(
-            client, "GET", origin, WHOAMI_PATH, credential, enroll=False, peer_dates=peer_dates,
-        )
-    except BridgeError:
-        return "uncertain", None
-    if status == 401:
-        return "rejected", None
-    if status == 403:
-        return "denied", None
-    if status != 200 or document is None:
-        return "uncertain", None
-    try:
-        _verify_whoami(
-            document, origin=origin, hub_id=expected.hub_id, node_id=expected.node_id,
-        )
-        lease = _parse_lease_headers(headers)
-    except BridgeError:
-        return "uncertain", None
-    return "ok", lease
-
-
-def _valid_candidate_lease(lease: _NodeLease | None, intent: RenewalIntent) -> bool:
-    return (
-        lease is not None and lease.lease in ("fresh", "due")
-        and lease.generation == intent.from_generation + 1
-        and lease.expires_at is not None
-    )
-
-
-def _promote_candidate_locked(
-    config: Config, config_path: str | os.PathLike[str], target: Path,
-    primary: _RemoteCredential, intent: RenewalIntent, lease: _NodeLease,
-    context: ssl.SSLContext,
-) -> RemoteIdentity:
-    remote = _require_remote(config)
-    if primary.credential == intent.candidate:
-        current = _read_credential(config, config_path)
-        if current is None or current.credential != intent.candidate:
-            raise _pending_error()
-    else:
-        _persist_credential(
-            config, config_path, origin=primary.origin, hub_id=primary.hub_id,
-            node_id=primary.node_id, credential=intent.candidate, replacing=True,
-        )
-    write_renewal_state(
-        target,
-        RenewalReady(
-            config=_bound_config_path(config_path), origin=remote.origin,
-            hub_id=primary.hub_id, node_id=primary.node_id,
-            generation=lease.generation, expires_at=lease.expires_at,
-        ),
-    )
-    destination = RemoteDestination(
-        primary.origin, primary.hub_id, primary.node_id, PROTOCOL_VERSION,
-    )
-    return RemoteIdentity(
-        destination=destination, credential=intent.candidate, generation=lease.generation,
-        lease=lease.lease, server_time=lease.server_time, expires_at=lease.expires_at,
-        renewed=True, context=context,
-        blocked_secrets=(primary.credential, intent.candidate),
-    )
-
-
-def _resolve_intent_locked(
-    config: Config, config_path: str | os.PathLike[str], target: Path,
-    expected: RemoteDestination, primary: _RemoteCredential, intent: RenewalIntent,
-    context: ssl.SSLContext, client: httpx.Client,
-    peer_dates: list[int | None] | None = None,
-) -> RemoteIdentity:
-    remote = _require_remote(config)
-    _validate_state_binding(intent, primary, config, config_path)
-    primary_is_candidate = primary.credential == intent.candidate
-    if not primary_is_candidate:
-        old_tag = hashlib.sha256(primary.credential.encode("utf-8")).hexdigest()
-        if old_tag != intent.old_tag:
-            raise _conflict_error(
-                "Local credential does not match the pending renewal;",
-            )
-    kind, lease = _probe_bearer(
-        client, remote.origin, expected, intent.candidate, peer_dates=peer_dates,
-    )
-    if kind == "ok":
-        if not _valid_candidate_lease(lease, intent):
-            raise _pending_error()
-        return _promote_candidate_locked(
-            config, config_path, target, primary, intent, lease, context,
-        )
-    if kind != "rejected" or primary_is_candidate:
-        raise _pending_error()
-    kind_old, old_lease = _probe_bearer(
-        client, remote.origin, expected, primary.credential, peer_dates=peer_dates,
-    )
-    if kind_old != "ok" or old_lease is None:
-        raise _pending_error()
-    if (
-        old_lease.generation != intent.from_generation
-        or old_lease.lease not in ("legacy", "due")
-    ):
-        raise _pending_error()
-    body = {
-        "destination": expected.public(),
-        "generation": intent.from_generation,
-        "next_credential": intent.candidate,
-    }
-    try:
-        payload = json.dumps(
-            body, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
-        ).encode("utf-8")
-        _http_call(
-            client, "POST", remote.origin, RENEW_PATH, primary.credential,
-            enroll=False, content=payload,
-        )
-    except (BridgeError, UnicodeError, ValueError, TypeError):
-        pass
-    kind, lease = _probe_bearer(
-        client, remote.origin, expected, intent.candidate, peer_dates=peer_dates,
-    )
-    if kind == "ok" and _valid_candidate_lease(lease, intent):
-        return _promote_candidate_locked(
-            config, config_path, target, primary, intent, lease, context,
-        )
-    raise _pending_error()
-
-
-def _begin_renewal_locked(
-    config: Config, config_path: str | os.PathLike[str], target: Path,
-    expected: RemoteDestination, primary: _RemoteCredential, lease: _NodeLease,
-    state: RenewalReady | RenewalIntent | None, context: ssl.SSLContext,
-    client: httpx.Client, peer_dates: list[int | None] | None = None,
-) -> RemoteIdentity:
-    remote = _require_remote(config)
-    if isinstance(state, RenewalIntent):
-        raise _pending_error()
-    candidate = _new_candidate(primary.credential)
-    old_tag = hashlib.sha256(primary.credential.encode("utf-8")).hexdigest()
-    intent = RenewalIntent(
-        config=_bound_config_path(config_path), origin=remote.origin,
-        hub_id=primary.hub_id, node_id=primary.node_id,
-        from_generation=lease.generation, old_tag=old_tag, candidate=candidate,
-    )
-    write_renewal_state(target, intent)
-    return _resolve_intent_locked(
-        config, config_path, target, expected, primary, intent, context, client,
-        peer_dates=peer_dates,
-    )
-
-
-def _check_release_binding(
-    config: Config, config_path: str | os.PathLike[str], target: Path,
-    expected: RemoteDestination, result: RemoteIdentity, *, maintain: bool,
-    ca_fingerprint: tuple[int, int, int, int] | None,
-) -> None:
-    try:
-        current = Config.load_verified(Path(config_path))
-    except BridgeError:
-        raise _conflict_error("Remote configuration changed during the identity check;") from None
-    if current != config:
-        raise _conflict_error("Remote configuration changed during the identity check;")
-    current_target = _credential_target(current, config_path, suffix="no work was sent")
-    if current_target != target:
-        raise _conflict_error("Remote credential path changed during the identity check;")
-    if _ca_fingerprint(current) != ca_fingerprint:
-        raise PublicBridgeError(
-            "REMOTE_TLS_CONFIG",
-            "Configured Hub CA trust changed during the identity check; no work was sent.",
-        )
-    remote = _require_remote(current)
-    try:
-        primary = _read_credential(current, config_path)
-    except _LocalCredentialError:
-        raise _conflict_error("Local credential changed during the identity check;") from None
-    if (
-        primary is None or primary.credential != result.credential
-        or primary.origin != expected.origin or primary.hub_id != expected.hub_id
-        or primary.node_id != expected.node_id
-    ):
-        raise _conflict_error("Local credential changed during the identity check;")
-    try:
-        state = read_renewal_state(
-            target, config=_bound_config_path(config_path), origin=remote.origin,
-        )
-    except _LocalCredentialError:
-        raise _conflict_error("Local renewal state changed during the identity check;") from None
-    if isinstance(state, RenewalIntent):
-        raise _pending_error()
-    if state is not None:
-        _validate_state_binding(state, primary, current, config_path)
-        if (
-            result.generation is None or result.expires_at is None
-            or state.generation != result.generation or state.expires_at != result.expires_at
-        ):
-            raise _conflict_error("Local renewal state does not match the selected credential;")
-    elif maintain and result.generation is not None and result.lease in ("fresh", "due"):
-        raise _conflict_error("Managed renewal state is missing after confirmation;")
-
-
-def _normal_identity_flow(
-    config: Config, config_path: str | os.PathLike[str], target: Path,
-    expected: RemoteDestination, primary: _RemoteCredential,
-    state: RenewalReady | RenewalIntent | None, context: ssl.SSLContext,
-    client: httpx.Client, *, maintain: bool,
-    peer_dates: list[int | None] | None = None,
-) -> RemoteIdentity:
-    remote = _require_remote(config)
-    try:
-        identity, lease = _whoami_with_lease(
-            client, remote.origin, primary.credential,
-            hub_id=expected.hub_id, node_id=expected.node_id, peer_dates=peer_dates,
-        )
-    except BridgeError as error:
-        raise PublicBridgeError(error.code, str(error) + " No work was sent.") from None
-    if (
-        identity["origin"], identity["hub_id"], identity["node_id"],
-        identity["protocol_version"],
-    ) != (
-        expected.origin, expected.hub_id, expected.node_id, expected.protocol_version,
-    ):
-        raise PublicBridgeError(
-            "REMOTE_IDENTITY_MISMATCH",
-            "Hub identity does not match the expected destination; no work was sent.",
-        )
-    blocked = (primary.credential,)
-    if lease is None:
-        if isinstance(state, RenewalReady):
-            raise _conflict_error(
-                "Hub omitted lease capability for a managed node; refusing a downgrade;",
-            )
-        return RemoteIdentity(
-            destination=expected, credential=primary.credential, generation=None,
-            lease="legacy", server_time=None, expires_at=None, renewed=False,
-            context=context, blocked_secrets=blocked,
-        )
-    if lease.lease == "legacy":
-        if isinstance(state, RenewalReady):
-            raise _conflict_error(
-                "Hub returned a legacy lease for a managed node; refusing a downgrade;",
-            )
-        if not maintain:
-            return RemoteIdentity(
-                destination=expected, credential=primary.credential,
-                generation=lease.generation, lease="legacy",
-                server_time=lease.server_time, expires_at=None, renewed=False,
-                context=context, blocked_secrets=blocked,
-            )
-        return _begin_renewal_locked(
-            config, config_path, target, expected, primary, lease, state, context, client,
-            peer_dates=peer_dates,
-        )
-    if isinstance(state, RenewalReady):
-        if lease.generation < state.generation:
-            raise _conflict_error("Hub node generation regressed below the local renewal state;")
-        if lease.generation > state.generation:
-            raise _conflict_error(
-                "Hub node generation advanced without a matching local renewal;",
-            )
-    elif maintain and lease.lease == "fresh":
-        write_renewal_state(
-            target,
-            RenewalReady(
-                config=_bound_config_path(config_path), origin=remote.origin,
-                hub_id=primary.hub_id, node_id=primary.node_id,
-                generation=lease.generation, expires_at=lease.expires_at,
-            ),
-        )
-    if lease.lease == "due" and maintain:
-        return _begin_renewal_locked(
-            config, config_path, target, expected, primary, lease, state, context, client,
-            peer_dates=peer_dates,
-        )
-    return RemoteIdentity(
-        destination=expected, credential=primary.credential,
-        generation=lease.generation, lease=lease.lease,
-        server_time=lease.server_time, expires_at=lease.expires_at, renewed=False,
-        context=context, blocked_secrets=blocked,
-    )
-
-
-def ensure_remote_identity(
-    config_path: str | os.PathLike[str], expected_destination: RemoteDestination, *,
-    maintain: bool, peer_dates: list[int | None] | None = None,
-) -> RemoteIdentity:
-    """Verify or durably renew one node identity under the credential lock."""
-    if not isinstance(expected_destination, RemoteDestination):
-        raise PublicBridgeError("REMOTE_DESTINATION_REQUIRED", "A verified remote destination is required.")
-    path = Path(config_path)
-    config = Config.load_verified(path)
-    remote = _require_remote(config)
-    target = _credential_target(config, path, suffix="no work was sent")
-    destination, primary = _bound_credential(
-        config, path, expected=expected_destination, pinned=False,
-    )
-    try:
-        if not maintain:
-            context, _fingerprint = _checked_tls_context(config)
-            state = read_renewal_state(
-                target, config=_bound_config_path(path), origin=remote.origin,
-            )
-            if state is not None:
-                _validate_state_binding(state, primary, config, path)
-            if isinstance(state, RenewalIntent):
-                raise _pending_error()
-            with httpx.Client(
-                verify=context, follow_redirects=False, trust_env=False, timeout=_NODE_TIMEOUT,
-            ) as client:
-                return _normal_identity_flow(
-                    config, path, target, destination, primary, state, context, client,
-                    maintain=False, peer_dates=peer_dates,
-                )
-        with _credential_lock(target):
-            current = Config.load_verified(path)
-            if current != config:
-                raise _conflict_error("Remote configuration changed during the identity check;")
-            config = current
-            remote = _require_remote(config)
-            target = _credential_target(config, path, suffix="no work was sent")
-            destination, primary = _bound_credential(
-                config, path, expected=expected_destination, pinned=False,
-            )
-            state = read_renewal_state(
-                target, config=_bound_config_path(path), origin=remote.origin,
-            )
-            if state is not None:
-                _validate_state_binding(state, primary, config, path)
-            context, fingerprint = _checked_tls_context(config)
-            with httpx.Client(
-                verify=context, follow_redirects=False, trust_env=False, timeout=_NODE_TIMEOUT,
-            ) as client:
-                if isinstance(state, RenewalIntent):
-                    result = _resolve_intent_locked(
-                        config, path, target, destination, primary, state, context, client,
-                        peer_dates=peer_dates,
-                    )
-                else:
-                    result = _normal_identity_flow(
-                        config, path, target, destination, primary, state, context, client,
-                        maintain=True, peer_dates=peer_dates,
-                    )
-            _check_release_binding(
-                config, path, target, destination, result, maintain=True,
-                ca_fingerprint=fingerprint,
-            )
-            return result
-    except _LocalCredentialError as error:
-        error_type = _CredentialBusyError if isinstance(error, _CredentialLockBusy) else PublicBridgeError
-        raise error_type(
-            "REMOTE_CREDENTIAL_PROTECTION", str(error) + " No work was sent.",
-        ) from None
-
-
-class _CredentialBusyError(PublicBridgeError):
-    """The local credential lock was busy when bounded waiting expired."""
 
 
 def _latest_peer_expiry(peer_dates: list[int | None]) -> int | None:
@@ -1027,16 +131,16 @@ def _diagnostic_node_check(
 ) -> dict[str, Any]:
     code = error.code
     if code == "REMOTE_AUTH_REJECTED":
-        remote = _require_remote(config)
+        remote = _node_credential.require_remote(config)
         ready = None
         try:
-            state = read_renewal_state(
+            state = _renewal_state.read_renewal_state(
                 Path(remote.credential_file),
-                config=_bound_config_path(config_path), origin=remote.origin,
+                config=_node_credential.bound_config_path(config_path), origin=remote.origin,
             )
             if isinstance(state, RenewalReady):
                 ready = state
-        except (_LocalCredentialError, OSError):
+        except (_renewal_state._LocalCredentialError, OSError):
             ready = None
         if ready is not None and ready.expires_at <= now:
             return _expiry.make_check("node", "NODE_EXPIRED", "failed", 0)
@@ -1048,7 +152,7 @@ def _diagnostic_node_check(
     if code == "REMOTE_IDENTITY_MISMATCH":
         return _expiry.make_check("node", "DESTINATION_CHANGED", "failed")
     if code == "REMOTE_DISPATCH_UNAVAILABLE":
-        target = Path(_require_remote(config).credential_file)
+        target = Path(_node_credential.require_remote(config).credential_file)
         try:
             os.lstat(target)
         except FileNotFoundError:
@@ -1057,7 +161,7 @@ def _diagnostic_node_check(
             pass
         return _expiry.make_check("node", "NODE_STATE_UNVERIFIED", "unverified")
     if code == "REMOTE_CREDENTIAL_PROTECTION":
-        if isinstance(error, _CredentialBusyError):
+        if isinstance(error, _remote_identity.CredentialBusyError):
             return _expiry.make_check("node", "HUB_BUSY", "unverified")
         return _expiry.make_check("node", "NODE_STATE_UNVERIFIED", "unverified")
     if code == "REMOTE_CREDENTIAL_CONFLICT":
@@ -1084,10 +188,10 @@ def _connection_report(
 ) -> tuple[dict[str, Any], int | None]:
     peer_dates: list[int | None] = []
     failure: BridgeError | None = None
-    identity: RemoteIdentity | None = None
+    identity: _remote_identity.RemoteIdentity | None = None
     try:
-        destination = bound_destination(config, config_path)
-        identity = ensure_remote_identity(
+        destination = _node_credential.bound_destination(config, config_path)
+        identity = _remote_identity.ensure_remote_identity(
             config_path, destination, maintain=maintain, peer_dates=peer_dates,
         )
     except BridgeError as error:
@@ -1147,7 +251,7 @@ def work_call(
     expected_destination: RemoteDestination, operation: str, body: dict[str, Any], *, pinned: bool = False,
 ) -> dict[str, Any]:
     """Send one bounded Dispatcher work request after local binding and live identity checks."""
-    remote = _require_remote(config, public=pinned)
+    remote = _node_credential.require_remote(config, public=pinned)
     path, protocol_headers = _work_protocol.request_metadata(operation)
     try:
         _work_protocol.check_fields(operation, body, enveloped=False)
@@ -1165,13 +269,13 @@ def work_call(
         raise PublicBridgeError("REMOTE_BODY_INVALID", "Remote work request body is invalid.") from None
     if len(payload) > MAX_WORK_REQUEST_BYTES:
         raise PublicBridgeError("REMOTE_BODY_INVALID", "Remote work request body is too large.")
-    _, current_credential = _bound_credential(
+    _, current_credential = _node_credential.bound_credential(
         config, config_path, expected=expected_destination, pinned=pinned,
     )
     if current_credential.credential in payload_text:
         raise PublicBridgeError("REMOTE_BODY_INVALID", "Remote work request body must not contain credentials.")
     try:
-        identity_context = ensure_remote_identity(
+        identity_context = _remote_identity.ensure_remote_identity(
             config_path, expected_destination, maintain=True,
         )
     except BridgeError as error:
@@ -1182,10 +286,7 @@ def work_call(
     context = identity_context.context
     origin = identity_context.destination.origin
     try:
-        with httpx.Client(
-            verify=context, follow_redirects=False, trust_env=False,
-            timeout=httpx.Timeout(30.0, connect=5.0),
-        ) as client:
+        with _node_https.open_client(context, timeout=httpx.Timeout(30.0, connect=5.0)) as client:
             headers = {
                 "Authorization": f"Bearer {credential_secret}",
                 "Content-Type": "application/json",
@@ -1208,7 +309,7 @@ def work_call(
     except BridgeError as error:
         raise PublicBridgeError(error.code, str(error)) from None
     except httpx.HTTPError as error:
-        if _is_tls_failure(error):
+        if _node_https.is_tls_failure(error):
             raise PublicBridgeError(
                 "REMOTE_TLS_UNVERIFIED", "Hub HTTPS certificate or hostname could not be verified.",
             ) from None
@@ -1246,20 +347,16 @@ class PinnedWorkCall:
             )
 
 
-def _same_path(first: str | os.PathLike[str], second: str | os.PathLike[str]) -> bool:
-    return _bound_config_path(first) == _bound_config_path(second)
-
-
 def _preflight_connect(
     config: Config, config_path: str | os.PathLike[str], target: Path, *,
     restore_node: str | None = None, expect_hub_id: str | None = None,
-) -> tuple[bool, _RemoteCredential | None, RenewalReady | RenewalIntent | None]:
-    remote = _require_remote(config)
+) -> tuple[bool, NodeCredential | None, RenewalReady | RenewalIntent | None]:
+    remote = _node_credential.require_remote(config)
     existing = None
     if os.path.lexists(target):
         try:
-            existing = _read_credential(config, config_path)
-        except _LocalCredentialError:
+            existing = _node_credential.read_credential(config, config_path)
+        except _renewal_state._LocalCredentialError:
             existing = None
         if existing is None:
             raise PublicBridgeError(
@@ -1269,10 +366,10 @@ def _preflight_connect(
             )
     replacing = existing is not None
     try:
-        state = read_renewal_state(
-            target, config=_bound_config_path(config_path), origin=remote.origin,
+        state = _renewal_state.read_renewal_state(
+            target, config=_node_credential.bound_config_path(config_path), origin=remote.origin,
         ) if target.parent.exists() else None
-    except _LocalCredentialError:
+    except _renewal_state._LocalCredentialError:
         raise PublicBridgeError(
             "REMOTE_CREDENTIAL_CONFLICT",
             "Existing local renewal state is invalid; refusing to overwrite it and no invitation was redeemed.",
@@ -1297,7 +394,7 @@ def _preflight_connect(
             )
     elif existing is not None and state is not None:
         try:
-            _validate_state_binding(state, existing, config, config_path)
+            _node_credential.validate_state_binding(state, existing, config, config_path)
         except PublicBridgeError:
             raise PublicBridgeError(
                 "REMOTE_CREDENTIAL_CONFLICT",
@@ -1317,41 +414,38 @@ def connect(
     config: Config, config_path: str | os.PathLike[str], invitation: str, *,
     restore_node: str | None = None, expect_hub_id: str | None = None,
 ) -> dict[str, Any]:
-    remote = _require_remote(config)
+    remote = _node_credential.require_remote(config)
     origin = remote.origin
     if (restore_node is None) != (expect_hub_id is None):
         raise PublicBridgeError(
             "INVALID_ARGUMENTS", "--restore-node and --expect-hub-id must be used together.",
         )
     if restore_node is not None and (
-        not isinstance(restore_node, str) or not _ID_PATTERN.fullmatch(restore_node)
-        or not isinstance(expect_hub_id, str) or not _ID_PATTERN.fullmatch(expect_hub_id)
+        not isinstance(restore_node, str) or not IDENTITY_PATTERN.fullmatch(restore_node)
+        or not isinstance(expect_hub_id, str) or not IDENTITY_PATTERN.fullmatch(expect_hub_id)
     ):
         raise PublicBridgeError("INVALID_ARGUMENTS", "Restore node and Hub IDs are invalid.")
     if not isinstance(invitation, str) or not invitation.strip() or len(invitation) > 1024:
         raise PublicBridgeError("INVITATION_REQUIRED", "A Hub invitation is required on hidden input.")
-    target = _credential_target(config, config_path)
+    target = _node_credential.credential_target(config, config_path)
     try:
-        _private_parent(target)
-    except _LocalCredentialError:
+        _renewal_state._private_parent(target)
+    except _renewal_state._LocalCredentialError:
         raise PublicBridgeError(
             "REMOTE_CREDENTIAL_PROTECTION",
             "Local credential protection cannot be assured; no invitation was redeemed.",
         ) from None
     try:
-        with _credential_lock(target):
+        with _renewal_state._credential_lock(target):
             replacing, existing, stored_state = _preflight_connect(
                 config, config_path, target,
                 restore_node=restore_node, expect_hub_id=expect_hub_id,
             )
-            context, _fingerprint = _checked_tls_context(config)
+            context, _fingerprint = _node_https.checked_tls_context(remote.ca_file)
             try:
-                with httpx.Client(
-                    verify=context, follow_redirects=False, trust_env=False,
-                    timeout=httpx.Timeout(10.0, connect=5.0),
-                ) as client:
+                with _node_https.open_client(context, timeout=httpx.Timeout(10.0, connect=5.0)) as client:
                     try:
-                        status, document, _headers = _http_call(
+                        status, document, _headers = _node_https.exchange(
                             client, "POST", origin, ENROLL_PATH, invitation, enroll=True,
                         )
                         if status in (401, 403):
@@ -1360,13 +454,13 @@ def connect(
                                 "Hub rejected the invitation; it may be expired or already used. No credential was saved.",
                             )
                         if status != 200 or document is None:
-                            raise _IncompleteEnrollment()
+                            raise _node_https.IncompleteEnrollment()
                         enrollment = _parse_enrollment(document, origin)
                         if restore_node is not None and (
                             enrollment.node_id != restore_node
                             or enrollment.hub_id != expect_hub_id
                         ):
-                            raise _IncompleteEnrollment()
+                            raise _node_https.IncompleteEnrollment()
                         # Confirm the freshly issued credential and identity before persisting it locally.
                         try:
                             whoami_expected_hub = (
@@ -1375,17 +469,17 @@ def connect(
                             whoami_expected_node = (
                                 restore_node if restore_node is not None else enrollment.node_id
                             )
-                            verified, lease = _whoami_with_lease(
+                            verified, lease = _node_https.whoami_with_lease(
                                 client, origin, enrollment.credential,
                                 hub_id=whoami_expected_hub, node_id=whoami_expected_node,
                             )
-                        except (BridgeError, _LocalCredentialError):
-                            raise _IncompleteEnrollment() from None
-                    except _IncompleteEnrollment as error:
+                        except (BridgeError, _renewal_state._LocalCredentialError):
+                            raise _node_https.IncompleteEnrollment() from None
+                    except _node_https.IncompleteEnrollment as error:
                         raise PublicBridgeError("ENROLLMENT_INCOMPLETE", _incomplete_message(error.node_id)) from None
             except BridgeError:
                 raise
-            except _LocalCredentialError:
+            except _renewal_state._LocalCredentialError:
                 raise PublicBridgeError("ENROLLMENT_INCOMPLETE", _incomplete_message(None)) from None
             if (
                 existing is not None and restore_node is None
@@ -1436,45 +530,37 @@ def connect(
                         ),
                     )
             try:
-                _persist_credential(
+                _node_credential.persist_credential(
                     config, config_path, origin=origin, hub_id=enrollment.hub_id,
                     node_id=enrollment.node_id, credential=enrollment.credential,
                     replacing=replacing,
                 )
                 if lease is not None and lease.lease in ("fresh", "due"):
-                    write_renewal_state(
+                    _renewal_state.write_renewal_state(
                         target,
                         RenewalReady(
-                            config=_bound_config_path(config_path), origin=origin,
+                            config=_node_credential.bound_config_path(config_path), origin=origin,
                             hub_id=enrollment.hub_id, node_id=enrollment.node_id,
                             generation=lease.generation, expires_at=lease.expires_at,
                         ),
                     )
                 elif restore_node is not None:
                     if lease is None or lease.lease != "legacy":
-                        raise _LocalCredentialError("Local renewal state is invalid.")
-                    remove_renewal_state(target)
-                    restored_primary = _RemoteCredential(
-                        config=_bound_config_path(config_path), origin=origin,
+                        raise _renewal_state._LocalCredentialError("Local renewal state is invalid.")
+                    _renewal_state.remove_renewal_state(target)
+                    restored_primary = NodeCredential(
+                        config=_node_credential.bound_config_path(config_path), origin=origin,
                         hub_id=enrollment.hub_id, node_id=enrollment.node_id,
                         credential=enrollment.credential,
                     )
-                    destination = RemoteDestination(
-                        origin, enrollment.hub_id, enrollment.node_id, PROTOCOL_VERSION,
+                    _remote_identity.renew_restored_locked(
+                        config, config_path, target, restored_primary, lease, context,
                     )
-                    with httpx.Client(
-                        verify=context, follow_redirects=False, trust_env=False,
-                        timeout=_NODE_TIMEOUT,
-                    ) as exchange_client:
-                        _begin_renewal_locked(
-                            config, config_path, target, destination, restored_primary,
-                            lease, None, context, exchange_client,
-                        )
                 else:
-                    remove_renewal_state(target)
-            except _LocalCredentialError:
+                    _renewal_state.remove_renewal_state(target)
+            except _renewal_state._LocalCredentialError:
                 raise PublicBridgeError("ENROLLMENT_INCOMPLETE", _incomplete_message(enrollment.node_id)) from None
-    except _LocalCredentialError:
+    except _renewal_state._LocalCredentialError:
         raise PublicBridgeError(
             "REMOTE_CREDENTIAL_PROTECTION",
             "Local credential protection or lock could not be established; no invitation was redeemed.",
@@ -1491,7 +577,7 @@ def connect(
 
 
 def _replacement_refused_message(node_id: str | None, reason: str) -> str:
-    target = node_id if isinstance(node_id, str) and _ID_PATTERN.fullmatch(node_id) else "NODE_ID"
+    target = node_id if isinstance(node_id, str) and IDENTITY_PATTERN.fullmatch(node_id) else "NODE_ID"
     return (
         f"The invitation was used, but the issued node credential was not saved because {reason}. "
         "Do not reuse the invitation. On the Hub host run "
@@ -1500,7 +586,7 @@ def _replacement_refused_message(node_id: str | None, reason: str) -> str:
 
 
 def _incomplete_message(node_id: str | None) -> str:
-    if isinstance(node_id, str) and _ID_PATTERN.fullmatch(node_id):
+    if isinstance(node_id, str) and IDENTITY_PATTERN.fullmatch(node_id):
         return (
             "Enrollment is incomplete: the Hub may have issued a node credential that was not saved or "
             f"confirmed for node {node_id}. Do not reuse the invitation. On the Hub host run "
@@ -1514,7 +600,7 @@ def _incomplete_message(node_id: str | None) -> str:
 
 
 def status(config: Config, config_path: str | os.PathLike[str]) -> dict[str, Any]:
-    remote = _require_remote(config)
+    remote = _node_credential.require_remote(config)
     report: dict[str, Any] = {
         "origin": remote.origin,
         "local_credential": "missing",
@@ -1525,8 +611,8 @@ def status(config: Config, config_path: str | os.PathLike[str]) -> dict[str, Any
         "error": None,
     }
     try:
-        credential = _read_credential(config, config_path)
-    except _LocalCredentialError:
+        credential = _node_credential.read_credential(config, config_path)
+    except _renewal_state._LocalCredentialError:
         report["local_credential"] = "invalid"
         report["error"] = "REMOTE_CREDENTIAL_INVALID"
         return report
@@ -1537,14 +623,11 @@ def status(config: Config, config_path: str | os.PathLike[str]) -> dict[str, Any
     report["hub_id"] = credential.hub_id
     report["node_id"] = credential.node_id
     try:
-        context = _tls_context(remote.ca_file)
-        with httpx.Client(
-            verify=context, follow_redirects=False, trust_env=False,
-            timeout=httpx.Timeout(10.0, connect=5.0),
-        ) as client:
-            identity = _whoami(client, remote.origin, credential.credential)
-            identity = _verify_whoami(
-                identity, origin=remote.origin, hub_id=credential.hub_id, node_id=credential.node_id,
+        context = _node_https.tls_context(remote.ca_file)
+        with _node_https.open_client(context, timeout=httpx.Timeout(10.0, connect=5.0)) as client:
+            identity = _node_https.whoami(
+                client, remote.origin, credential.credential,
+                hub_id=credential.hub_id, node_id=credential.node_id,
             )
     except BridgeError as error:
         report["error"] = error.code
@@ -1556,40 +639,21 @@ def status(config: Config, config_path: str | os.PathLike[str]) -> dict[str, Any
     return report
 
 
-_STATUS_WARNINGS = {
-    "REMOTE_AUTH_REJECTED": "NODE_AUTH_REQUIRED",
-    "REMOTE_TLS_UNVERIFIED": "TLS_UNVERIFIED",
-    "REMOTE_TLS_CONFIG": "TLS_UNVERIFIED",
-    "REMOTE_UNREACHABLE": "HUB_UNREACHABLE",
-    "REMOTE_HUB_ERROR": "HUB_RESPONSE_INVALID",
-    "REMOTE_REDIRECTED": "HUB_RESPONSE_INVALID",
-    "REMOTE_IDENTITY_MISMATCH": "DESTINATION_CHANGED",
-    "REMOTE_CREDENTIAL_INVALID": "NODE_CREDENTIAL_MISSING",
-    "REMOTE_DISCONNECTED": "NODE_CREDENTIAL_MISSING",
-}
-
-
-def status_warning(report: dict[str, Any]) -> str | None:
-    """Return one fixed redacted warning for a known status error, if any."""
-    code = _STATUS_WARNINGS.get(report.get("error"))
-    return None if code is None else _expiry.MESSAGES[code]
-
-
 def disconnect(config: Config, config_path: str | os.PathLike[str]) -> dict[str, Any]:
-    remote = _require_remote(config)
+    remote = _node_credential.require_remote(config)
     target = Path(remote.credential_file)
-    if _same_path(target, config_path):
+    if _node_credential.same_path(target, config_path):
         raise PublicBridgeError(
             "REMOTE_DISCONNECT_REFUSED",
             "Remote credential_file must not be the configuration file; refusing to remove it.",
         )
-    if remote.ca_file is not None and _same_path(target, remote.ca_file):
+    if remote.ca_file is not None and _node_credential.same_path(target, remote.ca_file):
         raise PublicBridgeError(
             "REMOTE_DISCONNECT_REFUSED",
             "Remote credential_file must not be the configured CA file; refusing to remove it.",
         )
     try:
-        _credential_target(config, config_path, suffix="refusing to remove it")
+        _node_credential.credential_target(config, config_path, suffix="refusing to remove it")
     except PublicBridgeError:
         raise PublicBridgeError(
             "REMOTE_DISCONNECT_REFUSED",
@@ -1600,8 +664,8 @@ def disconnect(config: Config, config_path: str | os.PathLike[str]) -> dict[str,
             "disconnected": True, "credential_removed": False, "origin": remote.origin,
         }
     try:
-        _private_parent(target)
-    except _LocalCredentialError:
+        _renewal_state._private_parent(target)
+    except _renewal_state._LocalCredentialError:
         if not os.path.lexists(target):
             return {
                 "disconnected": True, "credential_removed": False, "origin": remote.origin,
@@ -1611,7 +675,7 @@ def disconnect(config: Config, config_path: str | os.PathLike[str]) -> dict[str,
             "Local credential path protection cannot be verified; refusing to remove it.",
         ) from None
     try:
-        with _credential_lock(target):
+        with _renewal_state._credential_lock(target):
             try:
                 target.lstat()
                 target_exists = True
@@ -1620,21 +684,21 @@ def disconnect(config: Config, config_path: str | os.PathLike[str]) -> dict[str,
             except OSError:
                 raise PublicBridgeError("REMOTE_DISCONNECT_FAILED", "Could not inspect the local remote credential file.") from None
             try:
-                state_path = _renewal_state_path(target)
+                state_path = _renewal_state._renewal_state_path(target)
             except FileNotFoundError:
                 state_path = None
             if state_path is not None and os.path.lexists(state_path):
                 try:
-                    _private_file(state_path)
-                except _LocalCredentialError:
+                    _renewal_state._private_file(state_path)
+                except _renewal_state._LocalCredentialError:
                     raise PublicBridgeError(
                         "REMOTE_DISCONNECT_REFUSED",
                         "Local renewal state protection cannot be verified; refusing to remove credentials.",
                     ) from None
             if not target_exists:
                 try:
-                    remove_renewal_state(target)
-                except _LocalCredentialError:
+                    _renewal_state.remove_renewal_state(target)
+                except _renewal_state._LocalCredentialError:
                     raise PublicBridgeError(
                         "REMOTE_DISCONNECT_FAILED", "Could not remove local renewal state.",
                     ) from None
@@ -1642,8 +706,8 @@ def disconnect(config: Config, config_path: str | os.PathLike[str]) -> dict[str,
                     "disconnected": True, "credential_removed": False, "origin": remote.origin,
                 }
             try:
-                existing = _read_credential(config, config_path)
-            except _LocalCredentialError:
+                existing = _node_credential.read_credential(config, config_path)
+            except _renewal_state._LocalCredentialError:
                 existing = None
             if existing is None:
                 raise PublicBridgeError(
@@ -1651,21 +715,21 @@ def disconnect(config: Config, config_path: str | os.PathLike[str]) -> dict[str,
                     "Local credential path is not a valid credential bound to this configuration; refusing to remove it.",
                 )
             try:
-                removed = _remove_private_file(target)
-            except _LocalCredentialError:
+                removed = _renewal_state._remove_private_file(target)
+            except _renewal_state._LocalCredentialError:
                 raise PublicBridgeError(
                     "REMOTE_DISCONNECT_FAILED", "Could not remove the local remote credential file.",
                 ) from None
             try:
-                remove_renewal_state(target)
-            except _LocalCredentialError:
+                _renewal_state.remove_renewal_state(target)
+            except _renewal_state._LocalCredentialError:
                 raise PublicBridgeError(
                     "REMOTE_DISCONNECT_FAILED", "Could not remove local renewal state.",
                 ) from None
             return {
                 "disconnected": True, "credential_removed": removed, "origin": remote.origin,
             }
-    except _LocalCredentialError:
+    except _renewal_state._LocalCredentialError:
         raise PublicBridgeError(
             "REMOTE_DISCONNECT_FAILED", "Local credential lock could not be established.",
         ) from None

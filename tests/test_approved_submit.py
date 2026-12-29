@@ -11,9 +11,9 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from babojubus import __main__ as cli
 from babojubus import approved_submit, runtime
-from babojubus.dispatch import remote
+from babojubus.dispatch import _node_credential, remote
 from babojubus.core._node_protocol import PROTOCOL_VERSION
-from babojubus.core.config import Config
+from babojubus.configuration.settings import Config
 from babojubus.core.errors import BridgeError
 from babojubus.prepare.manifest import create_manifest
 from babojubus.dispatch._destination import Remote
@@ -156,7 +156,7 @@ class ApprovedSubmitTests(unittest.TestCase):
             },
         }))
         config = Config.load(self.config)
-        remote._persist_credential(
+        _node_credential.persist_credential(
             config, self.config, origin="https://hub.example.test",
             hub_id="hub_one", node_id="node_one", credential=_credential("A"),
             replacing=False,
@@ -344,14 +344,14 @@ class ApprovedSubmitTests(unittest.TestCase):
             },
         }))
         config = Config.load(self.config)
-        remote._persist_credential(
+        _node_credential.persist_credential(
             config, self.config, origin="https://hub.example.test",
             hub_id="hub_one", node_id="node_one", credential=_credential("A"),
             replacing=False,
         )
         created = self.create()
         verified = self.verify(created["sha256"])
-        remote._persist_credential(
+        _node_credential.persist_credential(
             config, self.config, origin="https://hub.example.test",
             hub_id="hub_one", node_id="node_two", credential=_credential("B"),
             replacing=True,
@@ -374,7 +374,7 @@ class ApprovedSubmitTests(unittest.TestCase):
 
     def enroll(self) -> None:
         self.write_remote()
-        remote._persist_credential(
+        _node_credential.persist_credential(
             Config.load(self.config), self.config, origin="https://hub.example.test",
             hub_id="hub_one", node_id="node_one", credential=_credential("A"), replacing=False,
         )
@@ -490,7 +490,7 @@ class ApprovedSubmitTests(unittest.TestCase):
             },
         }))
         config = Config.load(self.config)
-        remote._persist_credential(
+        _node_credential.persist_credential(
             config, self.config, origin="https://hub.example.test",
             hub_id="hub_one", node_id="node_one", credential=_credential("A"),
             replacing=False,

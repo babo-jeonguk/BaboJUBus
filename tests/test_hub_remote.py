@@ -25,7 +25,7 @@ from mcp.client.streamable_http import streamable_http_client
 
 from babojubus.__main__ import main as cli_main
 from babojubus.notify import _notifications
-from babojubus.dispatch import remote
+from babojubus.dispatch import _node_credential, _remote_identity, _renewal_state, remote
 from babojubus import runtime
 from babojubus.core._encoding import MAX_WORK_RESPONSE_BYTES, bounded_utf8, load_unique_json
 from babojubus.hub._hub_nodes import HubNodes
@@ -33,7 +33,7 @@ from babojubus.core._node_protocol import PROTOCOL_VERSION
 from babojubus.storage._hub_storage import generate_hub_key
 from babojubus.dispatch._remote_dispatcher import RemoteDispatcher
 from babojubus.storage._storage import open_hub
-from babojubus.core.config import Config
+from babojubus.configuration.settings import Config
 from babojubus.dispatch.dispatcher import Dispatcher
 from babojubus.notify.doorbell import Doorbell
 from babojubus.core.errors import BridgeError, BridgeRejection, PublicBridgeError, RemoteOutcomeUnknown
@@ -51,6 +51,7 @@ from babojubus.core._task_outcome import Result
 from babojubus.core.task_snapshot import Task
 from babojubus.notify.residual_reminder import RESIDUAL_REMINDER_IDLE_SECONDS
 
+from batch_poll_clock import PollClock
 from hub_delivery_waits import wait_for_receipt, wait_until
 from test_hub_nodes import (
     ROOT, WORKER_TOKEN, _LocalTlsHub, _certificates, _credential, _free_port,
@@ -149,7 +150,7 @@ class RemoteManifestTests(unittest.TestCase):
             },
         })
         self.config = Config.load(self.config_path)
-        remote._persist_credential(
+        _node_credential.persist_credential(
             self.config, self.config_path, origin="https://hub.example.test",
             hub_id="hub_one", node_id="node_one", credential=_credential("A"),
             replacing=False,
@@ -183,7 +184,7 @@ class RemoteManifestTests(unittest.TestCase):
         self.assertEqual(len(approved.tasks), 1)
 
         # Rotation for the same Hub/node changes only the bearer, not the destination.
-        remote._persist_credential(
+        _node_credential.persist_credential(
             self.config, self.config_path, origin="https://hub.example.test",
             hub_id="hub_one", node_id="node_one", credential=_credential("B"),
             replacing=True,
@@ -194,7 +195,7 @@ class RemoteManifestTests(unittest.TestCase):
         ).bindings.destination, approved.bindings.destination)
 
         # Reenrollment under another node ID at the same path changes the destination.
-        remote._persist_credential(
+        _node_credential.persist_credential(
             self.config, self.config_path, origin="https://hub.example.test",
             hub_id="hub_one", node_id="node_two", credential=_credential("C"),
             replacing=True,
@@ -251,7 +252,7 @@ class RemoteManifestTests(unittest.TestCase):
         self.assertEqual(bad.returncode, 2)
         self.assertIn("Approved manifest SHA-256 does not match", bad.stderr)
 
-        remote._persist_credential(
+        _node_credential.persist_credential(
             self.config, self.config_path, origin="https://hub.example.test",
             hub_id="hub_one", node_id="node_two", credential=_credential("D"),
             replacing=True,
@@ -1248,8 +1249,8 @@ class RemoteHubIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
         # Forged owner fields and destination mismatches have no effects.
         ssl_context = ssl.create_default_context(cafile=str(self.root / "ca.crt"))
-        credential_a = remote._read_credential(Config.load(config_a), config_a).credential
-        destination_a = remote.bound_destination(Config.load(config_a), config_a)
+        credential_a = _node_credential.read_credential(Config.load(config_a), config_a).credential
+        destination_a = _node_credential.bound_destination(Config.load(config_a), config_a)
         forged_task = make_task("forged")
         forged_body = {
             "destination": destination_a.public(), "batch_id": "forged",
@@ -1515,9 +1516,9 @@ class RemoteHubIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(flag_b["tasks"][0]["review"], marked)
         self.assertEqual(_run_cli_data(config_a, "status", "shared"), original_a)
 
-        credential = remote._read_credential(Config.load(config_a), config_a).credential
+        credential = _node_credential.read_credential(Config.load(config_a), config_a).credential
         secrets.append(credential)
-        destination = remote.bound_destination(Config.load(config_a), config_a).public()
+        destination = _node_credential.bound_destination(Config.load(config_a), config_a).public()
         flag_body = {
             "destination": destination, "task_id": kept_a, "flagged": True,
             "expected_generation": 0, "expected_epoch": epoch,
@@ -1969,7 +1970,7 @@ class RemoteHubIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 names = {tool.name for tool in (await client.list_tools()).tools}
                 self.assertFalse([name for name in names if "suspend" in name or "resume" in name])
                 self.assertTrue((await client.call_tool("bridge_resume_worker", {"worker_id": "dot"})).is_error)
-            credential = remote._read_credential(Config.load(config_a), config_a).credential
+            credential = _node_credential.read_credential(Config.load(config_a), config_a).credential
             async with httpx2.AsyncClient(
                 verify=ssl.create_default_context(cafile=str(self.root / "ca.crt")),
                 trust_env=False, follow_redirects=False, timeout=15,
@@ -2114,8 +2115,8 @@ class RemoteHubIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(owner_status["tasks"][0]["state"], "queued")
         self.assertEqual([item["state"] for item in owner_status["notifications"]], ["disabled"])
 
-        credential_b = remote._read_credential(Config.load(config_b), config_b).credential
-        destination_b = remote.bound_destination(Config.load(config_b), config_b).public()
+        credential_b = _node_credential.read_credential(Config.load(config_b), config_b).credential
+        destination_b = _node_credential.bound_destination(Config.load(config_b), config_b).public()
         async with httpx2.AsyncClient(
             verify=ssl.create_default_context(cafile=str(self.root / "ca.crt")),
             trust_env=False, follow_redirects=False, timeout=15,
@@ -2355,12 +2356,12 @@ class RemoteWorkClientTests(unittest.TestCase):
         self.config_path = self.root / "remote.json"
         self._write_remote_config("ca.crt")
         self.config = Config.load(self.config_path)
-        remote._persist_credential(
+        _node_credential.persist_credential(
             self.config, self.config_path, origin=self.server.origin,
             hub_id="hub_one", node_id="node_one", credential=_credential("W"),
             replacing=False,
         )
-        self.destination = remote.bound_destination(self.config, self.config_path)
+        self.destination = _node_credential.bound_destination(self.config, self.config_path)
         self.batch = admit_batch("b", [make_task("client")])
         self.body = {
             "batch_id": "b", "worker": "dot", "channel": "none",
@@ -2998,7 +2999,7 @@ class RemoteWorkClientTests(unittest.TestCase):
         self.server.requests.clear()
         self._write_remote_config("ca.crt")
         for node, default in (("node_two", None), ("node_two", "dot")):
-            remote._persist_credential(
+            _node_credential.persist_credential(
                 self.config, self.config_path, origin=self.server.origin,
                 hub_id="hub_one", node_id=node, credential=_credential("X"), replacing=True,
             )
@@ -3012,7 +3013,7 @@ class RemoteWorkClientTests(unittest.TestCase):
                 self.assertEqual(caught.exception.code, "REMOTE_DESTINATION_MISMATCH")
         self.assertEqual(self.server.requests, [])
 
-        remote._persist_credential(
+        _node_credential.persist_credential(
             self.config, self.config_path, origin=self.server.origin,
             hub_id="hub_one", node_id="node_one", credential=_credential("W"), replacing=True,
         )
@@ -3068,14 +3069,16 @@ class RemoteWorkClientTests(unittest.TestCase):
                 self.assertEqual(set(body), {"destination", "batch_id", "worker", "channel", "tasks"})
 
         # The default is no part of the credential binding, and disconnecting leaves the config alone.
-        self.assertEqual(remote.bound_destination(Config.load(self.config_path), self.config_path), self.destination)
+        self.assertEqual(
+            _node_credential.bound_destination(Config.load(self.config_path), self.config_path), self.destination,
+        )
         before = self.config_path.read_bytes()
         self.assertEqual(run("remote", "disconnect")[0], 0)
         self.assertEqual(self.config_path.read_bytes(), before)
         self.assertFalse((self.root / "credential.json").exists())
 
     def test_remote_mcp_batch_send_schema_and_destination_check(self):
-        from babojubus.hub.server import dispatcher_server
+        from babojubus.hub.dispatcher_mcp import dispatcher_server
 
         # Follow-ups stay explicit even when the config names a default worker.
         _write_config(self.config_path, {"mode": "remote", "remote": {
@@ -3131,7 +3134,7 @@ class RemoteWorkClientTests(unittest.TestCase):
         asyncio.run(exercise())
 
     def test_running_mcp_reports_an_unusable_config_without_its_path(self):
-        from babojubus.hub.server import dispatcher_server
+        from babojubus.hub.dispatcher_mcp import dispatcher_server
 
         dispatcher = RemoteDispatcher(Config.load(self.config_path), self.config_path, self.destination)
         submission = {"batch_id": "b", "tasks": [make_task("client").model_dump(mode="json")], "channel": "none"}
@@ -3181,7 +3184,7 @@ class RemoteWorkClientTests(unittest.TestCase):
         asyncio.run(exercise())
 
     def test_standalone_approved_handoff_is_rejected_by_remote_tool_before_transport(self):
-        from babojubus.hub.server import dispatcher_server
+        from babojubus.hub.dispatcher_mcp import dispatcher_server
 
         standalone_dir = self.root / "handoff"
         standalone_dir.mkdir(mode=0o700)
@@ -3211,12 +3214,12 @@ class RemoteWorkClientTests(unittest.TestCase):
             },
         })
         remote_config = Config.load(config_path)
-        remote._persist_credential(
+        _node_credential.persist_credential(
             remote_config, config_path, origin=self.server.origin,
             hub_id="hub_one", node_id="node_one", credential=_credential("W"),
             replacing=False,
         )
-        destination = remote.bound_destination(remote_config, config_path)
+        destination = _node_credential.bound_destination(remote_config, config_path)
         dispatcher = RemoteDispatcher(remote_config, config_path, destination)
         self.server.requests.clear()
 
@@ -3414,30 +3417,95 @@ class RemoteWorkClientTests(unittest.TestCase):
         for index, document in enumerate(invalid):
             with self.subTest(index=index):
                 dispatcher = self._answering("status", document)
-                with patch("babojubus.dispatch._remote_dispatcher.time.sleep") as sleep:
-                    with self.assertRaises(PublicBridgeError) as caught:
-                        dispatcher.batch_status("b", wait=1)
+                with self.assertRaises(PublicBridgeError) as caught:
+                    dispatcher.batch_status("b", wait=1)
                 self.assertEqual(caught.exception.code, "REMOTE_HUB_ERROR")
-                sleep.assert_not_called()
 
-    def test_status_wait_asks_again_until_every_task_is_terminal(self):
-        def status_document(state, result):
+    def test_status_wait_asks_the_same_hub_until_every_task_is_terminal(self):
+        def status_document(*tasks):
             return {
                 "batch_id": "b",
                 "tasks": [{
-                    "task_id": "b:1", "worker": "dot", "state": state, "revision": 1,
+                    "task_id": f"b:{index}", "worker": "dot", "state": state, "revision": 1,
                     "claimed_at": None, "lease_until": None, "progress": None, "result": result,
-                }],
+                } for index, (state, result) in enumerate(tasks, 1)],
                 "notifications": [],
             }
 
-        finished = status_document("completed", make_result("wait").model_dump(mode="json"))
-        dispatcher = self._answering(
-            "status", status_document("queued", None), status_document("claimed", None), finished,
+        completed = ("completed", make_result("wait").model_dump(mode="json"))
+        finished = status_document(completed, ("expired", None))
+        replies = iter((
+            status_document(("queued", None), ("queued", None)),
+            status_document(completed, ("claimed", None)),
+            finished,
+        ))
+
+        def answer():
+            self.server.reply = 200, next(replies), []
+
+        clock = PollClock(self)
+        clock.on_wake = answer
+        self.server.mode = "scripted"
+        answer()
+        # Only the real work call shows that every poll asks the original Hub and node for status.
+        dispatcher = RemoteDispatcher(self.config, self.config_path, self.destination)
+        self.assertEqual(dispatcher.batch_status("b", wait=60), status_without_review(finished))
+        self.assertEqual(clock.wakes, [2, 4])
+        self.assertEqual(
+            [(path, json.loads(body)) for method, path, _, body in self.server.requests if method == "POST"],
+            [("/hub/v1/work/status", {"batch_id": "b", "destination": self.destination.public()})] * 3,
         )
-        with patch("babojubus.dispatch._remote_dispatcher.time.sleep") as sleep:
-            self.assertEqual(dispatcher.batch_status("b", wait=60), status_without_review(finished))
-        self.assertEqual([call.args for call in sleep.call_args_list], [(2,), (2,)])
+
+    def test_status_wait_never_follows_a_changed_node_identity(self):
+        self.server.mode = "v1_ok"
+        dispatcher = RemoteDispatcher(self.config, self.config_path, self.destination)
+        clock = PollClock(self)
+        clock.on_wake = lambda: _node_credential.persist_credential(
+            self.config, self.config_path, origin=self.server.origin,
+            hub_id="hub_one", node_id="node_two", credential=_credential("X"),
+            replacing=True,
+        )
+        with self.assertRaises(PublicBridgeError) as caught:
+            dispatcher.batch_status("b", wait=5)
+        self.assertEqual((caught.exception.code, clock.wakes), ("REMOTE_DESTINATION_MISMATCH", [2]))
+        self.assertEqual(
+            [request[:2] for request in self.server.requests],
+            [("GET", "/hub/v1/nodes/whoami"), ("POST", "/hub/v1/work/status")],
+        )
+
+    def test_status_wait_ends_at_the_first_invalid_reply(self):
+        queued = WorkProtocolFixtureTests.status_document
+        invalid = {**queued, "batch_id": "other"}
+        for replies, wakes in (((invalid,), []), ((queued, invalid), [2])):
+            with self.subTest(replies=len(replies)):
+                clock = PollClock(self)
+                with self.assertRaises(PublicBridgeError) as caught:
+                    self._answering("status", *replies).batch_status("b", wait=5)
+                self.assertEqual((caught.exception.code, clock.wakes), ("REMOTE_HUB_ERROR", wakes))
+
+    def test_status_reads_once_when_the_first_read_leaves_no_time(self):
+        queued = WorkProtocolFixtureTests.status_document
+        for wait, read_seconds in ((0, 0), (5, 6)):
+            with self.subTest(wait=wait):
+                clock, script = PollClock(self), ScriptedWorkCall("status", queued)
+
+                def call(operation, body):
+                    clock.now += read_seconds
+                    return script(operation, body)
+
+                dispatcher = RemoteDispatcher(self.config, self.config_path, self.destination, work_call=call)
+                self.assertEqual(dispatcher.batch_status("b", wait=wait), status_without_review(queued))
+                self.assertEqual(clock.wakes, [])
+
+    def test_status_checks_wait_before_batch_id_without_asking_the_hub(self):
+        dispatcher = self._answering("status")
+        for batch_id in (None, "not a batch"):
+            for wait in (True, 1.5, -1):
+                with self.subTest(batch_id=batch_id, wait=wait):
+                    with self.assertRaisesRegex(BridgeRejection, "positive number"):
+                        dispatcher.batch_status(batch_id, wait=wait)
+            with self.subTest(batch_id=batch_id), self.assertRaises(BridgeRejection):
+                dispatcher.batch_status(batch_id, wait=1)
 
     def test_status_projection_enforces_hub_cardinality_limits(self):
         from babojubus.core._hub_status import HUB_STATUS_ATTEMPT_LIMIT, HUB_STATUS_NOTIFICATION_LIMIT
@@ -3482,11 +3550,9 @@ class RemoteWorkClientTests(unittest.TestCase):
         for document in invalid:
             with self.subTest(valid=False):
                 dispatcher = self._answering("status", document)
-                with patch("babojubus.dispatch._remote_dispatcher.time.sleep") as sleep:
-                    with self.assertRaises(PublicBridgeError) as caught:
-                        dispatcher.batch_status("b", wait=1)
+                with self.assertRaises(PublicBridgeError) as caught:
+                    dispatcher.batch_status("b", wait=1)
                 self.assertEqual(caught.exception.code, "REMOTE_HUB_ERROR")
-                sleep.assert_not_called()
 
     def test_status_projection_rejects_duplicate_task_ids_before_terminal_state(self):
         task = {
@@ -3496,11 +3562,9 @@ class RemoteWorkClientTests(unittest.TestCase):
         }
         document = {"batch_id": "b", "tasks": [task, task], "notifications": []}
         dispatcher = self._answering("status", document)
-        with patch("babojubus.dispatch._remote_dispatcher.time.sleep") as sleep:
-            with self.assertRaises(PublicBridgeError) as caught:
-                dispatcher.batch_status("b", wait=1)
+        with self.assertRaises(PublicBridgeError) as caught:
+            dispatcher.batch_status("b", wait=1)
         self.assertEqual(caught.exception.code, "REMOTE_HUB_ERROR")
-        sleep.assert_not_called()
 
     def test_status_projection_requires_distinct_notice_ids_and_listed_task_references(self):
         def status_document(notifications):
@@ -3529,11 +3593,9 @@ class RemoteWorkClientTests(unittest.TestCase):
         for document in invalid:
             with self.subTest(document=document):
                 dispatcher = self._answering("status", document)
-                with patch("babojubus.dispatch._remote_dispatcher.time.sleep") as sleep:
-                    with self.assertRaises(PublicBridgeError) as caught:
-                        dispatcher.batch_status("b", wait=1)
+                with self.assertRaises(PublicBridgeError) as caught:
+                    dispatcher.batch_status("b", wait=1)
                 self.assertEqual(caught.exception.code, "REMOTE_HUB_ERROR")
-                sleep.assert_not_called()
 
     def test_status_projection_validates_terminal_result_and_outcome(self):
         results = {
@@ -3585,11 +3647,9 @@ class RemoteWorkClientTests(unittest.TestCase):
             with self.subTest(invalid=(state, result)):
                 document = status_document(state, result)
                 dispatcher = self._answering("status", document)
-                with patch("babojubus.dispatch._remote_dispatcher.time.sleep") as sleep:
-                    with self.assertRaises(PublicBridgeError) as caught:
-                        dispatcher.batch_status("b", wait=1)
+                with self.assertRaises(PublicBridgeError) as caught:
+                    dispatcher.batch_status("b", wait=1)
                 self.assertEqual(caught.exception.code, "REMOTE_HUB_ERROR")
-                sleep.assert_not_called()
 
     def test_completed_status_projection_requires_execution_evidence(self):
         completed = make_result("evidence").model_dump(mode="json")
@@ -3606,11 +3666,9 @@ class RemoteWorkClientTests(unittest.TestCase):
                     "notifications": [],
                 }
                 dispatcher = self._answering("status", document)
-                with patch("babojubus.dispatch._remote_dispatcher.time.sleep") as sleep:
-                    with self.assertRaises(PublicBridgeError) as caught:
-                        dispatcher.batch_status("b", wait=1)
+                with self.assertRaises(PublicBridgeError) as caught:
+                    dispatcher.batch_status("b", wait=1)
                 self.assertEqual(caught.exception.code, "REMOTE_HUB_ERROR")
-                sleep.assert_not_called()
 
     def test_bounded_status_fits_worst_case_valid_projection(self):
         from babojubus.core._hub_status import HUB_STATUS_ATTEMPT_LIMIT, HUB_STATUS_NOTIFICATION_LIMIT
@@ -3669,7 +3727,7 @@ class RemoteWorkClientTests(unittest.TestCase):
         )
         self._write_remote_config("ca.crt", "alternate.json")
         alternate = Config.load(self.config_path)
-        remote._persist_credential(
+        _node_credential.persist_credential(
             alternate, self.config_path, origin=self.server.origin,
             hub_id="hub_one", node_id="node_two", credential=_credential("X"),
             replacing=False,
@@ -3680,7 +3738,7 @@ class RemoteWorkClientTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "REMOTE_DESTINATION_MISMATCH")
         self.assertEqual(self.server.requests, [])
 
-        remote._persist_credential(
+        _node_credential.persist_credential(
             alternate, self.config_path, origin=self.server.origin,
             hub_id="hub_one", node_id="node_one", credential=_credential("R"),
             replacing=True,
@@ -3721,7 +3779,7 @@ class RemoteWorkClientTests(unittest.TestCase):
 
         self._write_remote_config("ca.crt")
         good = Config.load(self.config_path)
-        remote._persist_credential(
+        _node_credential.persist_credential(
             good, self.config_path, origin=self.server.origin,
             hub_id="hub_one", node_id="node_one", credential=_credential("W"),
             replacing=True,
@@ -3730,7 +3788,7 @@ class RemoteWorkClientTests(unittest.TestCase):
             good, config_path=self.config_path, expected_destination=self.destination,
         )
         # Changing the enrolled identity at the same credential path never redirects work.
-        remote._persist_credential(
+        _node_credential.persist_credential(
             good, self.config_path, origin=self.server.origin,
             hub_id="hub_one", node_id="node_two", credential=_credential("X"),
             replacing=True,
@@ -3754,24 +3812,24 @@ class RemoteWorkClientTests(unittest.TestCase):
         }})
         connected = remote.connect(Config.load(config_path), config_path, hub.invite())
         self.assertTrue(connected["server_confirmed"])
-        destination = remote.bound_destination(Config.load(config_path), config_path)
-        upgraded = remote.ensure_remote_identity(config_path, destination, maintain=True)
+        destination = _node_credential.bound_destination(Config.load(config_path), config_path)
+        upgraded = _remote_identity.ensure_remote_identity(config_path, destination, maintain=True)
         self.assertEqual(
             (upgraded.generation, upgraded.lease, upgraded.renewed), (2, "fresh", True),
         )
-        managed_secret = remote._read_credential(Config.load(config_path), config_path).credential
+        managed_secret = _node_credential.read_credential(Config.load(config_path), config_path).credential
         hub.now += 61 * 86400
-        renewed = remote.ensure_remote_identity(config_path, destination, maintain=True)
+        renewed = _remote_identity.ensure_remote_identity(config_path, destination, maintain=True)
         self.assertEqual(
             (renewed.generation, renewed.lease, renewed.renewed), (3, "fresh", True),
         )
-        renewed_secret = remote._read_credential(Config.load(config_path), config_path).credential
+        renewed_secret = _node_credential.read_credential(Config.load(config_path), config_path).credential
         self.assertNotEqual(renewed_secret, managed_secret)
-        ready = remote.read_renewal_state(
-            credential_path, config=remote._bound_config_path(config_path),
+        ready = _renewal_state.read_renewal_state(
+            credential_path, config=_node_credential.bound_config_path(config_path),
             origin=hub.origin,
         )
-        self.assertIsInstance(ready, remote.RenewalReady)
+        self.assertIsInstance(ready, _renewal_state.RenewalReady)
         self.assertEqual(ready.generation, 3)
 
         hub_id = connected["hub_id"]
@@ -3827,7 +3885,7 @@ class RemoteWorkClientTests(unittest.TestCase):
             }})
             config = Config.load(path)
             credential_origin = config_origin if credential_origin is None else credential_origin
-            remote._persist_credential(
+            _node_credential.persist_credential(
                 config, path, origin=credential_origin, hub_id=hub_value,
                 node_id=node_value, credential=renewed_secret, replacing=False,
             )
@@ -3938,7 +3996,7 @@ class RemoteWorkClientTests(unittest.TestCase):
                 "credential_file": "alternate-credential.json",
             }})
             alternate_config = Config.load(config_path)
-            remote._persist_credential(
+            _node_credential.persist_credential(
                 alternate_config, config_path, origin=hub.origin,
                 hub_id=hub_id, node_id="node_other", credential=renewed_secret,
                 replacing=False,
@@ -3957,14 +4015,14 @@ class RemoteWorkClientTests(unittest.TestCase):
 
         # A pending candidate is never sent to an unapproved or untrusted endpoint.
         hub.now += 61 * 86400
-        with patch.object(remote, "_resolve_intent_locked", side_effect=RuntimeError("cut after intent")):
+        with patch.object(_remote_identity, "_resolve_intent_locked", side_effect=RuntimeError("cut after intent")):
             with self.assertRaises(RuntimeError):
-                remote.ensure_remote_identity(config_path, destination, maintain=True)
-        intent = remote.read_renewal_state(
-            credential_path, config=remote._bound_config_path(config_path),
+                _remote_identity.ensure_remote_identity(config_path, destination, maintain=True)
+        intent = _renewal_state.read_renewal_state(
+            credential_path, config=_node_credential.bound_config_path(config_path),
             origin=hub.origin,
         )
-        self.assertIsInstance(intent, remote.RenewalIntent)
+        self.assertIsInstance(intent, _renewal_state.RenewalIntent)
         candidate = intent.candidate
         self.assertNotEqual(candidate, renewed_secret)
         primary_before = credential_path.read_bytes()
@@ -3976,7 +4034,7 @@ class RemoteWorkClientTests(unittest.TestCase):
                 "credential_file": "credential.json",
             }})
             with self.assertRaises(PublicBridgeError) as caught:
-                remote.ensure_remote_identity(config_path, destination, maintain=True)
+                _remote_identity.ensure_remote_identity(config_path, destination, maintain=True)
             self.assertEqual(caught.exception.code, "REMOTE_RENEWAL_PENDING")
             self.assertIn("no work was sent", str(caught.exception).lower())
             self.assertNotIn(candidate, str(caught.exception))
@@ -3986,8 +4044,8 @@ class RemoteWorkClientTests(unittest.TestCase):
         assert_no_recorded_requests()
         self.assertEqual(credential_path.read_bytes(), primary_before)
         self.assertEqual(
-            remote.read_renewal_state(
-                credential_path, config=remote._bound_config_path(config_path),
+            _renewal_state.read_renewal_state(
+                credential_path, config=_node_credential.bound_config_path(config_path),
                 origin=hub.origin,
             ).candidate,
             candidate,
@@ -4000,7 +4058,7 @@ class RemoteWorkClientTests(unittest.TestCase):
                 "credential_file": "credential.json",
             }})
             with self.assertRaises(PublicBridgeError) as caught:
-                remote.ensure_remote_identity(config_path, destination, maintain=True)
+                _remote_identity.ensure_remote_identity(config_path, destination, maintain=True)
             self.assertIn(
                 caught.exception.code,
                 ("REMOTE_DISPATCH_UNAVAILABLE", "REMOTE_DESTINATION_MISMATCH"),

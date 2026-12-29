@@ -4,7 +4,7 @@ from typing import Annotated, Final, Literal, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-from .model_catalog import EffortId, ModelId
+from ._model_ids import EffortId, ModelId
 
 
 Instruction = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=16000)]
@@ -39,3 +39,25 @@ class Result(BaseModel):
     run_reference: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)] | None = Field(
         default=None, description="Verifiable completed-run reference, not a task ID or claim token; omit if unavailable.",
     )
+
+    def evidence_error(self, *, requested_model: ModelId, requested_effort: EffortId) -> str | None:
+        """Explain, safely for callers, why the reported evidence contradicts the outcome, or return None.
+
+        This checks consistency with the request only. It does not verify that the run happened.
+        """
+        matching = (
+            self.model == requested_model
+            and self.effort == requested_effort
+            and bool(self.run_reference)
+        )
+        if self.outcome == "completed" and not matching:
+            return (
+                "Completed reviews need the requested model, effort and a run reference. "
+                "Report unverified if an answer was produced, or blocked if not."
+            )
+        if self.outcome == "unverified" and matching:
+            return (
+                "Unverified reviews cannot include complete matching execution evidence. "
+                "Report completed if verified, or omit unverifiable fields."
+            )
+        return None

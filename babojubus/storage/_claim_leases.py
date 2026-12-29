@@ -18,9 +18,9 @@ from ._hub_storage import RecordAccessor
 from ..core._encoding import encoded
 from ..core._hub_status import TaskStatus
 from ..core._incident_review import review_value
+from ..core._model_ids import EffortId, ModelId
 from ..core._task_outcome import Result, TERMINAL_STATES, TerminalOutcome
 from ..core.errors import BridgeRejection
-from ..core.model_catalog import EffortId, ModelId
 from ..core.task_snapshot import (
     ArtifactChunk,
     ArtifactIndexEntry,
@@ -195,21 +195,9 @@ class ClaimLeases:
             if body == existing:
                 return {"task_id": task_id, "state": task["state"]}
             raise BridgeRejection("A different result was already submitted.")
-        matching = (
-            result.model == requested.model
-            and result.effort == requested.effort
-            and bool(result.run_reference)
-        )
-        if result.outcome == "completed" and not matching:
-            raise BridgeRejection(
-                "Completed reviews need the requested model, effort and a run reference. "
-                "Report unverified if an answer was produced, or blocked if not."
-            )
-        if result.outcome == "unverified" and matching:
-            raise BridgeRejection(
-                "Unverified reviews cannot include complete matching execution evidence. "
-                "Report completed if verified, or omit unverifiable fields."
-            )
+        evidence_error = result.evidence_error(requested_model=requested.model, requested_effort=requested.effort)
+        if evidence_error is not None:
+            raise BridgeRejection(evidence_error)
         stored_result = records.seal_task_result(task_id, body)
         self._db.execute(
             "UPDATE tasks SET state = ?, result = ?, lease_until = NULL, terminal_at = ? WHERE id = ?",

@@ -19,14 +19,10 @@ from pydantic import (
     model_validator,
 )
 
-from ._encoding import load_unique_json
+from ..core._encoding import load_unique_json
+from ..core._model_ids import EffortId, ModelId
 
 
-ModelId = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")]
-EffortId = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_-]{0,31}$")]
-
-DEFAULT_MODEL: Final = "gpt-6.3-astra"
-DEFAULT_EFFORT: Final = "high"
 EFFORT_ORDER: Final = ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 CATALOG_RESOURCE: Final = "codex_models.json"
 MAX_CATALOG_BYTES: Final = 8 * 1024 * 1024

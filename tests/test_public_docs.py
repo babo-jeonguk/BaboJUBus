@@ -8,7 +8,7 @@ import unittest
 from pydantic import TypeAdapter
 
 from babojubus.core._incident_review import AuditPage, validate_result_page
-from babojubus.core.config import Config
+from babojubus.configuration.settings import Config
 from babojubus.dispatch._dispatcher_contract import WorkerDirectory
 from babojubus.prepare.manifest import DESTINATION_MANIFEST_VERSION
 from babojubus.dispatch.profiles import Catalog
