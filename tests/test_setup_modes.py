@@ -478,13 +478,13 @@ class SetupModes(unittest.TestCase):
         # The backup is older than the suspension, so the restore has to apply it again.
         tokens = _guide_command(recovery, [
             "$cli", "--config", "$isolated_config", "hub", "restore",
-            "--from", "$recovered_hub/snapshot", "--stage", "$stage",
+            "--from", "$snapshot", "--stage", "$stage",
             "--expected-hub-id", "$hub_id", "--expected-origin", "$origin",
             "--revoke-node", "NODE_ID", "--suspend-worker", "WORKER_ID",
         ])
         at = tokens.index("--revoke-node")  # This Hub has no enrolled node to revoke.
         code, out, err = _run_guide_command(tokens[:at] + tokens[at + 2:], {
-            **values, "$isolated_config": values["$config"], "$recovered_hub/snapshot": values["$snapshot"],
+            **values, "$isolated_config": values["$config"],
             "$hub_id": backup["hub_id"], "$origin": backup["origin"], "WORKER_ID": worker,
         })
         self.assertEqual(code, 0, err)

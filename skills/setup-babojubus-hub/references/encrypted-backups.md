@@ -2,7 +2,7 @@
 
 A daily timer on the [hardened host](hardened-host.md) stops the Hub briefly, writes an `age`-encrypted backup and starts it again. Nodes back up their settings the same way. A separate mirror machine fetches the encrypted files and cannot read them.
 
-Install `age` on every machine. Commands run as root. Set `$kit` as for the hardened host and replace every `<placeholder>`. On a host with [signed releases](signed-releases.md), skip the copies into `/usr/local/libexec/bb`. Its links provide them.
+Install `age` on every machine. Commands run as root. Set `$kit` as for the hardened host and replace every `<placeholder>`. On a host with [signed releases](signed-releases.md), skip the copies into `/usr/local/libexec/bb`.
 
 ## Keys
 
@@ -162,4 +162,4 @@ On exit 6 the output is complete but may not survive a power loss. Inspect it an
 - **Hub** — the output holds `snapshot/`, `hub-config.json` and any `shared-profiles.json`. Use a copy of the config with isolated database, key and listener paths and the separately kept storage key. Continue with [stale Hub backup restore](recovery.md#stale-hub-backup-restore).
 - **Node** — put the config, pinned host keys, profiles and CA back at their original paths. Create a new [tunnel key](hardened-host.md#node-tunnels) and install its public key on the Hub, then replace the node's credential with [`hub rotate`](operations.md#node-access).
 
-The checksum beside a backup detects transfer errors. It does not prove who made the backup, so compare the restored origin, host keys and CA with your own records before use.
+Compare the restored origin, host keys and CA with your own records before use. The checksum beside a backup only detects transfer errors.

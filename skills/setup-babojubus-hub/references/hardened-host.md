@@ -26,7 +26,7 @@ d /run/bb-release 0700 root root -
 f /run/lock/bb-ops.lock 0600 root root -
 ```
 
-On a node's machine, install the launcher in `/opt/bb` and `bb.conf` the same way. The node's expiry check and backup use them.
+On a node's machine, install the launcher in `/opt/bb` and `bb.conf` the same way.
 
 Create these files in `/etc/bb/hub`, owned by `bb-hub` with mode `0600`:
 
@@ -55,7 +55,7 @@ runuser -u bb-hub -- /opt/bb/bin/babojubus --config /etc/bb/hub/config.json hub 
 runuser -u bb-hub -- /opt/bb/bin/babojubus --config /etc/bb/hub/config.json hub nodes
 ```
 
-`SMTP_PASSWORD_MISSING` from `doctor` is expected here, because only the service has the password.
+`SMTP_PASSWORD_MISSING` from `doctor` is expected here.
 
 [Back up and verify the empty Hub](recovery.md#back-up) and keep a separate copy of the key. After approval, install and start the service:
 
@@ -137,7 +137,7 @@ hub_locked() {
 hub_locked runuser -u bb-hub -- /opt/bb/bin/babojubus --config /etc/bb/hub/config.json hub nodes
 ```
 
-Commands from the other guides work the same way with `$cli` set to `/opt/bb/bin/babojubus` and `$config` to `/etc/bb/hub/config.json`. Output files need a private directory that `bb-hub` can write to. Create restore stages under `/var/lib/bb-hub`, because the service can write only there.
+Commands from the other guides work the same way with `$cli` set to `/opt/bb/bin/babojubus` and `$config` to `/etc/bb/hub/config.json`. Output files need a private directory that `bb-hub` can write to. Create restore stages under `/var/lib/bb-hub`.
 
 ## Daily expiry check
 
@@ -176,4 +176,4 @@ If a check fails before step 8 and before any new writes or notices, return to t
 2. Restore the recorded startup settings and start the old Hub and its ingress.
 3. Restore the former route of each switched node and require `server_confirmed: true`.
 
-Otherwise keep the new database, because the old one may lack new work and node credentials, and repair the new Hub.
+Otherwise keep the new database and repair the new Hub.

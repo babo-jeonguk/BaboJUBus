@@ -22,7 +22,7 @@ print(f"{sys.argv[1]}-linux-{platform.machine()}-glibc{os.confstr('CS_GNU_LIBC_V
 PY
 ```
 
-Use a builder of the same platform, because the wheels are built for the machine that runs the commands. Export `role`, `target` (that label), `release_id` (lowercase name), `sequence`, `source_commit`, `source_tree` (a checkout of that commit), `builder_python` (with a reviewed `setuptools`) and `stage` (a new directory):
+Use a builder of the same platform. Export `role`, `target` (that label), `release_id` (lowercase name), `sequence`, `source_commit`, `source_tree` (a checkout of that commit), `builder_python` (with a reviewed `setuptools`) and `stage` (a new directory):
 
 ```sh
 "$builder_python" -m pip wheel --only-binary=:all: --wheel-dir "$stage/wheels" -r <locked-requirements>
@@ -133,7 +133,7 @@ On a Hub, also set `$release/bundle/kit/skills/setup-babojubus-hub/assets/harden
 | 3 `UNVERIFIED` | The signature, signer file or revocation list was not accepted. |
 | 4 `IO` | The stage could not be written. Retry with a new path. |
 
-The command stops if this release is already installed. After a failure delete only the directory that this attempt created. The running release is unchanged.
+After a failure delete only the directory that this attempt created.
 
 Then render this release's templates for the host and list them in `/etc/bb/release/renders/<id>.json`, mode `0600`. Include one entry for every unit file, every rendered drop-in and any other rendered host file:
 
@@ -157,7 +157,7 @@ bb-release-receipt "$id"
 
 ## First release
 
-On a Hub, first [test the release on an isolated copy](operations.md#upgrade-an-existing-hub), because it can upgrade the storage. Close the ingress, stop clients and hold the lock while you replace the unsigned installation. Keep copies of the launcher link and every file you replace.
+On a Hub, first [test the release on an isolated copy](operations.md#upgrade-an-existing-hub). Close the ingress, stop clients and hold the lock while you replace the unsigned installation. Keep copies of the launcher link and every file you replace.
 
 1. In one root shell, take the lock and stop the timers and the serving unit (`bb-hub.service` or `bb-tunnel.service`):
 
@@ -177,14 +177,14 @@ On a Hub, first [test the release on an isolated copy](operations.md#upgrade-an-
    ```
 
 3. Install the rendered files. Write `{"v":1,"role":"<role>","max":"<id>"}` to `/var/lib/bb-release/high-water` with mode `0600`.
-4. Run `systemctl daemon-reload` and start the serving unit. On a Hub, require `ready: true` from `hub status`, run with `runuser` alone because this shell already holds the lock. On a node, run `remote maintain` and require `server_confirmed: true` from `remote status`.
+4. Run `systemctl daemon-reload` and start the serving unit. On a Hub, require `ready: true` from `hub status`, run without `hub_locked`. On a node, run `remote maintain` and require `server_confirmed: true` from `remote status`.
 5. Release the lock with `exec 9>&-`, start the timers and reopen the ingress and clients.
 
 If step 4 fails, stop the serving unit. If the storage and node credentials are confirmed unchanged, restore the copies, run `systemctl daemon-reload`, start the previous installation and finish with step 5. Otherwise keep the current state and repair the new release.
 
 ## Switch releases
 
-Check first that the new release can hand back to the old one. A release can upgrade the database, and an older release then refuses it. Test the new release and the return on an [isolated copy](operations.md#upgrade-an-existing-hub).
+First test the new release and the return to the old one on an [isolated copy](operations.md#upgrade-an-existing-hub).
 
 Install the new release beside the running one. Its render list must name the same `dest` paths as the running release. Keep the rendered files of both releases, because going back needs the earlier ones. Write `/etc/bb/release/approval.json`, mode `0600`, from the signer's approval. For a return to an older release, use mode `rollback`:
 
@@ -201,7 +201,7 @@ bb-release-switch begin hub "$from" "$to"
 Use `rollback` in place of `begin` to return to an older release, and `dispatcher` in place of `hub` on a node. The program stops at two points with exit 6:
 
 - `stage=waiting result=render` — install the rendered files of the selected release, then run `bb-release-switch resume hub`.
-- `stage=waiting result=commit` — the new release is running. Check identity, queue and delivery with read-only commands, run with `runuser` alone because `hub_locked` refuses during a switch. Then run `bb-release-switch commit hub`, or `bb-release-switch reject hub` to go back. After `reject`, commit the old release the same way.
+- `stage=waiting result=commit` — the new release is running. Check identity, queue and delivery with read-only commands, run without `hub_locked`. Then run `bb-release-switch commit hub`, or `bb-release-switch reject hub` to go back. After `reject`, commit the old release the same way.
 
 After a crash or reboot, run `resume`. If it interrupted the installation of rendered files, finish installing them first. The program keeps its state in `/var/lib/bb-release`; leave those files, `/opt/bb/current` and the hold files to it. Reopen the ingress and clients after `stage=done`.
 

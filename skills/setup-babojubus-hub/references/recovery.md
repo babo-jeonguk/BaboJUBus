@@ -44,14 +44,14 @@ Without the release that wrote the backup, stop and tell the operator.
 
 A snapshot can bring back node credentials and invitations that were replaced or withdrawn since. This procedure gives every remaining node a fresh credential under its existing node ID before the Hub reopens.
 
-Make `$isolated_config` from the Hub config with the recovered Hub key and a `database` path outside `$stage`. Set `$recovered_hub`, `$hub_id` and `$origin` from operator records.
+Make `$isolated_config` from the Hub config with the recovered Hub key and a `database` path outside `$stage`. Set `$snapshot` to the backup directory, which is `$recovered_hub/snapshot` for an unpacked archive. Take `$hub_id` and `$origin` from operator records.
 
 1. **Isolate** the old Hub and the stage from nodes, Workers and outbound delivery, including after a reboot. Collect from independent records which nodes are authorized and which Workers were suspended or recovered since the snapshot. Without those records, keep the Hub offline.
 2. **Check, then stage.** Pass `--revoke-node` for every node in the snapshot without current authorization and `--suspend-worker` for every Worker on the list.
 
    ```sh
-   "$cli" --config "$isolated_config" hub restore --from "$recovered_hub/snapshot" --stage "$stage" --expected-hub-id "$hub_id" --expected-origin "$origin" --check-only
-   "$cli" --config "$isolated_config" hub restore --from "$recovered_hub/snapshot" --stage "$stage" --expected-hub-id "$hub_id" --expected-origin "$origin" --revoke-node NODE_ID --suspend-worker WORKER_ID
+   "$cli" --config "$isolated_config" hub restore --from "$snapshot" --stage "$stage" --expected-hub-id "$hub_id" --expected-origin "$origin" --check-only
+   "$cli" --config "$isolated_config" hub restore --from "$snapshot" --stage "$stage" --expected-hub-id "$hub_id" --expected-origin "$origin" --revoke-node NODE_ID --suspend-worker WORKER_ID
    ```
 
    Then set `database` in `$isolated_config` to `$stage/hub.sqlite3`.
@@ -62,7 +62,7 @@ Make `$isolated_config` from the Hub config with the recovered Hub key and a `da
    "$cli" --config "$isolated_config" hub credential-health
    ```
 
-4. **Replace each node credential.** Reconcile `inventory.uncertain_deliveries` in the stage's `maintenance.json` with the transport first, because the first start settles those entries. Start the staged Hub on a private path that only the recovery operator and the node being replaced can reach. Issue a rotation for each authorized node, then redeem it on that node with the invitation on stdin.
+4. **Replace each node credential.** First do step 2 of [verify and activate](recovery.md#verify-and-activate-either-stage). Then start the staged Hub on a private path that only the recovery operator and the node being replaced can reach. Issue a rotation for each authorized node, then redeem it on that node with the invitation on stdin.
 
    ```sh
    "$cli" --config "$isolated_config" hub rotate NODE_ID --output "$invitation"
@@ -70,7 +70,7 @@ Make `$isolated_config` from the Hub config with the recovered Hub key and a `da
    ```
 
    Here `$cli` and `$config` are the node's. Require `server_confirmed: true` with the expected Hub ID, node ID and owner. After an unclear result, repeat with a fresh rotation or revoke the node. A node enrolled after the snapshot is missing from the stage. [Enroll it](operations.md#node-access) as a new node with a new `credential_file` after reopening.
-5. **Reopen** once every node is confirmed or revoked. Resume a Worker only after its [account recovery](operations.md#worker-access). Stop the staged Hub and continue with step 3 of [verify and activate](recovery.md#verify-and-activate-either-stage) on this stage. Staging again would drop the new credentials.
+5. **Reopen** once every node is confirmed or revoked. Resume a Worker only after its [account recovery](operations.md#worker-access). Stop the staged Hub and continue with step 3 of [verify and activate](recovery.md#verify-and-activate-either-stage) on this stage.
 
 ## Migrate standalone v2
 
