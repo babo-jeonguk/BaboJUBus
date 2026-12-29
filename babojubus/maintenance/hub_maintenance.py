@@ -14,7 +14,6 @@ import hmac
 import json
 import os
 import re
-import shutil
 import sqlite3
 import stat
 import tempfile
@@ -24,6 +23,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
+from . import _maintenance_paths as paths
 from . import _maintenance_publication as publication
 from ..hub import hub_instance
 from ..core._encoding import DuplicateJsonKeyError, encoded, load_unique_json
@@ -147,262 +147,12 @@ def _no_ckpt_on_close_option() -> int | None:
     return option
 
 
-def _lexical(path: str | os.PathLike[str]) -> Path:
-    return Path(os.path.abspath(os.fspath(path)))
-
-
-def _reject_parent_traversal(path: str | os.PathLike[str], label: str) -> None:
-    if ".." in Path(os.fspath(path)).parts:
-        raise _fail("MAINTENANCE_UNSAFE_PATH", f"{label} path must not contain parent traversal.")
-
-
-def _reject_symlink_components(path: Path, label: str) -> None:
-    target = _lexical(path)
-    for component in reversed((target, *target.parents)):
-        try:
-            info = os.lstat(component)
-        except FileNotFoundError:
-            continue
-        except OSError:
-            raise _fail("MAINTENANCE_UNSAFE_PATH", f"{label} path is inaccessible.") from None
-        if stat.S_ISLNK(info.st_mode):
-            raise _fail("MAINTENANCE_UNSAFE_PATH", f"{label} path must not contain symbolic links.")
-
-
-def _require_regular(path: str | os.PathLike[str], label: str) -> Path:
-    target = _lexical(path)
-    _reject_symlink_components(target, label)
-    try:
-        info = os.lstat(target)
-    except FileNotFoundError:
-        raise _fail("MAINTENANCE_MISSING", f"{label} is missing.") from None
-    except OSError:
-        raise _fail("MAINTENANCE_IO", f"{label} is inaccessible.") from None
-    if not stat.S_ISREG(info.st_mode):
-        raise _fail("MAINTENANCE_UNSAFE_PATH", f"{label} must be a regular file.")
-    return target
-
-
-def _require_dir(path: str | os.PathLike[str], label: str) -> Path:
-    target = _lexical(path)
-    _reject_symlink_components(target, label)
-    try:
-        info = os.lstat(target)
-    except FileNotFoundError:
-        raise _fail("MAINTENANCE_MISSING", f"{label} is missing.") from None
-    except OSError:
-        raise _fail("MAINTENANCE_IO", f"{label} is inaccessible.") from None
-    if not stat.S_ISDIR(info.st_mode):
-        raise _fail("MAINTENANCE_UNSAFE_PATH", f"{label} must be a directory.")
-    return target
-
-
-def _read_bounded(path: Path, label: str, limit: int) -> bytes:
-    target = _require_regular(path, label)
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-    descriptor = -1
-    try:
-        descriptor = os.open(target, flags)
-        info = os.fstat(descriptor)
-        if not stat.S_ISREG(info.st_mode):
-            raise _fail("MAINTENANCE_UNSAFE_PATH", f"{label} must be a regular file.")
-        if info.st_size > limit:
-            raise _fail("MAINTENANCE_INVALID", f"{label} exceeds the allowed size.")
-        with os.fdopen(descriptor, "rb", closefd=False) as handle:
-            data = handle.read(limit + 1)
-        if len(data) > limit:
-            raise _fail("MAINTENANCE_INVALID", f"{label} exceeds the allowed size.")
-        return data
-    except MaintenanceError:
-        raise
-    except OSError:
-        raise _fail("MAINTENANCE_IO", f"{label} could not be read.") from None
-    finally:
-        if descriptor >= 0:
-            os.close(descriptor)
-
-
 def _parse_json_unique(raw: bytes, label: str) -> Any:
     try:
         text = raw.decode("utf-8")
         return load_unique_json(text, document=label)
     except (UnicodeDecodeError, DuplicateJsonKeyError, json.JSONDecodeError, RecursionError, ValueError):
         raise _fail("MAINTENANCE_INVALID", f"{label} is not valid unique-key UTF-8 JSON.") from None
-
-
-def _paths_overlap(first: Path, second: Path) -> bool:
-    left, right = _lexical(first), _lexical(second)
-    return left == right or left in right.parents or right in left.parents
-
-
-def _reserved_live_paths(config: Config) -> list[tuple[str, Path]]:
-    _reject_parent_traversal(config.database, "Hub database")
-    database = _lexical(config.database)
-    reserved = [
-        ("live Hub database", database),
-        ("live Hub instance lock", _lexical(hub_instance.hub_lock_path(config))),
-    ]
-    for sidecar in hub_instance.sidecar_paths(database):
-        reserved.append(("live Hub SQLite sidecar", _lexical(sidecar)))
-    for label, path in reserved:
-        _reject_symlink_components(path, label)
-    return reserved
-
-
-def _ensure_outputs_outside_reserved(outputs: list[tuple[str, Path]], config: Config) -> None:
-    reserved = _reserved_live_paths(config)
-    for label, raw in outputs:
-        output = _lexical(raw)
-        _reject_symlink_components(output, label)
-        for reserved_label, reserved_path in reserved:
-            if _paths_overlap(output, reserved_path):
-                raise _fail(
-                    "MAINTENANCE_CONFLICT",
-                    f"{label} overlaps the {reserved_label}; reserve live Hub paths and sidecars.",
-                )
-
-
-def _reject_unsafe_sidecars(database: Path, label: str) -> None:
-    for sidecar in hub_instance.sidecar_paths(database):
-        target = _lexical(sidecar)
-        _reject_symlink_components(target, f"{label} SQLite sidecar")
-        try:
-            info = os.lstat(target)
-        except FileNotFoundError:
-            continue
-        except OSError:
-            raise _fail("MAINTENANCE_UNSAFE_PATH", f"{label} SQLite sidecar path is inaccessible.") from None
-        if not stat.S_ISREG(info.st_mode):
-            raise _fail("MAINTENANCE_UNSAFE_PATH", f"{label} SQLite sidecar path must be a regular file.")
-        if info.st_nlink != 1:
-            raise _fail("MAINTENANCE_UNSAFE_PATH", f"{label} SQLite sidecar path must not be a hardlink.")
-
-
-def _reject_output(path: Path, label: str) -> None:
-    target = _lexical(path)
-    _reject_symlink_components(target, label)
-    if os.path.lexists(target):
-        raise _fail("MAINTENANCE_CONFLICT", f"{label} already exists; refusing to overwrite it.")
-    for sidecar in hub_instance.sidecar_paths(target):
-        if os.path.lexists(sidecar):
-            raise _fail("MAINTENANCE_CONFLICT", f"{label} has a conflicting SQLite sidecar path.")
-
-
-def _ensure_distinct_inputs(entries: list[tuple[str, Path]]) -> None:
-    seen_paths: dict[Path, str] = {}
-    seen_inodes: dict[tuple[int, int], str] = {}
-    for label, raw in entries:
-        path = _require_regular(raw, label)
-        if path in seen_paths:
-            raise _fail("MAINTENANCE_CONFLICT", f"{label} aliases another maintenance input.")
-        seen_paths[path] = label
-        info = os.stat(path)
-        key = (info.st_dev, info.st_ino)
-        if key in seen_inodes and info.st_nlink > 1:
-            raise _fail("MAINTENANCE_CONFLICT", f"{label} is a hardlink alias of another maintenance input.")
-        seen_inodes[key] = label
-
-
-def _ensure_no_overlap(output: Path, inputs: list[tuple[str, Path]], *, input_dirs: list[tuple[str, Path]] = ()) -> None:
-    out = _lexical(output)
-    for _label, raw in inputs:
-        ip = _lexical(raw)
-        if out == ip or out in ip.parents:
-            raise _fail("MAINTENANCE_CONFLICT", "Output path overlaps a maintenance input.")
-    for _label, raw in input_dirs:
-        directory = _lexical(raw)
-        if out == directory or directory in out.parents:
-            raise _fail("MAINTENANCE_CONFLICT", "Output path overlaps a maintenance input directory.")
-
-
-def _ensure_parent(output: Path, *, create: bool) -> Path:
-    parent = _lexical(output).parent
-    _reject_symlink_components(parent, "Output parent")
-    if create:
-        missing: list[Path] = []
-        cursor = parent
-        while not os.path.lexists(cursor):
-            missing.append(cursor)
-            if cursor.parent == cursor:
-                break
-            cursor = cursor.parent
-        created: list[Path] = []
-        try:
-            for directory in reversed(missing):
-                try:
-                    os.mkdir(directory, 0o700)
-                    created.append(directory)
-                except FileExistsError:
-                    pass
-                except OSError:
-                    raise _fail("MAINTENANCE_IO", "Output parent directory is unavailable.") from None
-                try:
-                    info = os.lstat(directory)
-                except OSError:
-                    raise _fail("MAINTENANCE_IO", "Output parent directory is unavailable.") from None
-                if stat.S_ISLNK(info.st_mode):
-                    raise _fail(
-                        "MAINTENANCE_UNSAFE_PATH",
-                        "Output parent path must not contain symbolic links.",
-                    )
-                if not stat.S_ISDIR(info.st_mode):
-                    raise _fail("MAINTENANCE_IO", "Output parent directory is unavailable.")
-                publication.sync_path(directory.parent, directory=True)
-        except BaseException:
-            for directory in reversed(created):
-                try:
-                    os.rmdir(directory)
-                except OSError:
-                    pass
-            raise
-    if not parent.is_dir():
-        raise _fail("MAINTENANCE_MISSING", "Output parent directory is missing.")
-    _reject_symlink_components(parent, "Output parent")
-    return parent
-
-
-def _write_private_file(path: Path, data: bytes) -> None:
-    descriptor = -1
-    try:
-        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        os.fchmod(descriptor, 0o600)
-        with os.fdopen(descriptor, "wb") as handle:
-            descriptor = -1
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-    except FileExistsError:
-        raise _fail("MAINTENANCE_CONFLICT", "Publication target already exists; refusing to overwrite it.") from None
-    except OSError:
-        raise _fail("MAINTENANCE_IO", "Protected maintenance output could not be written.") from None
-    finally:
-        if descriptor >= 0:
-            os.close(descriptor)
-
-
-def _stage_private_file(parent: Path, prefix: str, data: bytes) -> Path:
-    descriptor = -1
-    path: Path | None = None
-    try:
-        descriptor, name = tempfile.mkstemp(prefix=prefix, dir=str(parent))
-        path = Path(name)
-        os.fchmod(descriptor, 0o600)
-        with os.fdopen(descriptor, "wb") as handle:
-            descriptor = -1
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        return path
-    except OSError:
-        if path is not None:
-            try:
-                path.unlink()
-            except OSError:
-                pass
-        raise _fail("MAINTENANCE_IO", "Protected maintenance output could not be written.") from None
-    finally:
-        if descriptor >= 0:
-            os.close(descriptor)
 
 
 def _bounded_json_bytes(document: Any, label: str) -> bytes:
@@ -412,44 +162,34 @@ def _bounded_json_bytes(document: Any, label: str) -> bytes:
     return raw
 
 
-def _remove_tree(path: Path) -> None:
-    try:
-        if path.is_dir() and not path.is_symlink():
-            shutil.rmtree(path)
-        elif os.path.lexists(path):
-            path.unlink()
-    except OSError:
-        pass
-
-
 def _load_hub_config(config_path: str | os.PathLike[str]) -> tuple[Config, Path, Path, bytes]:
-    path = _require_regular(config_path, "Hub config")
-    raw_config = _read_bounded(path, "Hub config", MAX_CONFIG_BYTES)
+    path = paths.regular(config_path, "Hub config")
+    raw_config = paths.read_bounded(path, "Hub config", MAX_CONFIG_BYTES)
     try:
         config = Config.parse_verified(raw_config, path)
     except BridgeError as error:
         raise _fail(error.code, str(error)) from None
     if config.mode != "hub" or config.hub is None:
         raise _fail("MAINTENANCE_HUB_MODE_REQUIRED", "Hub mode configuration is required for maintenance.")
-    _reject_parent_traversal(config.database, "Hub database")
+    paths.reject_parent_traversal(config.database, "Hub database")
     try:
         require_hub_operator(config)
     except BridgeError as error:
         raise _fail(error.code, str(error)) from None
-    key_path = _require_regular(config.hub.key_file, "Hub encryption key")
+    key_path = paths.regular(config.hub.key_file, "Hub encryption key")
     return config, path, key_path, raw_config
 
 
 def _load_standalone_config(source_config: str | os.PathLike[str]) -> tuple[Config, Path, bytes]:
-    path = _require_regular(source_config, "Source config")
-    raw_config = _read_bounded(path, "Source config", MAX_CONFIG_BYTES)
+    path = paths.regular(source_config, "Source config")
+    raw_config = paths.read_bounded(path, "Source config", MAX_CONFIG_BYTES)
     try:
         config = Config.parse_verified(raw_config, path)
     except BridgeError as error:
         raise _fail(error.code, str(error)) from None
     if config.mode != "standalone":
         raise _fail("MAINTENANCE_STANDALONE_MODE_REQUIRED", "A standalone v2 source configuration is required.")
-    _reject_parent_traversal(config.database, "Standalone database")
+    paths.reject_parent_traversal(config.database, "Standalone database")
     return config, path, raw_config
 
 
@@ -484,8 +224,8 @@ def _check_hub_not_running(config: Config) -> None:
 @contextmanager
 def _writer_lock(path: Path, label: str) -> Iterator[None]:
     """Acquire SQLite's writer lock and leave source bytes/sidecars unchanged."""
-    target = _require_regular(path, label)
-    _reject_unsafe_sidecars(target, label)
+    target = paths.regular(path, label)
+    paths.safe_sidecars(target, label)
     wal, shm, journal = hub_instance.sidecar_paths(target)
     if journal.exists():
         raise _fail(
@@ -529,7 +269,7 @@ def _writer_lock(path: Path, label: str) -> Iterator[None]:
 
 @contextmanager
 def _writer_locks(entries: list[tuple[str, Path]]) -> Iterator[None]:
-    ordered = sorted(entries, key=lambda item: _lexical(item[1]))
+    ordered = sorted(entries, key=lambda item: paths.lexical(item[1]))
     with ExitStack() as stack:
         for label, path in ordered:
             stack.enter_context(_writer_lock(path, label))
@@ -561,7 +301,7 @@ def _copy_verified_snapshot_image(
     source: Path, destination: Path, *, expected_sha256: str, expected_bytes: int,
 ) -> None:
     """Copy one snapshot image privately and verify the copy against its manifest."""
-    source_path = _require_regular(source, "Snapshot database")
+    source_path = paths.regular(source, "Snapshot database")
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     source_fd = -1
     destination_fd = -1
@@ -696,7 +436,7 @@ def _sign_receipt(receipt: dict[str, Any], key_path: Path) -> dict[str, Any]:
 
 
 def _read_manifest(path: Path, *, config: Config, key_path: Path) -> tuple[dict[str, Any], bytes]:
-    raw = _read_bounded(path, "Snapshot manifest", MAX_MANIFEST_BYTES)
+    raw = paths.read_bounded(path, "Snapshot manifest", MAX_MANIFEST_BYTES)
     document = _parse_json_unique(raw, "Snapshot manifest")
     if not isinstance(document, dict) or set(document) != _MANIFEST_KEYS:
         raise _fail("MAINTENANCE_SNAPSHOT_INVALID", "Snapshot manifest has an invalid shape.")
@@ -761,20 +501,20 @@ def _read_manifest(path: Path, *, config: Config, key_path: Path) -> tuple[dict[
 
 
 def _snapshot_layout(source: str | os.PathLike[str]) -> tuple[Path, Path, Path]:
-    src = _require_dir(source, "Snapshot")
+    src = paths.directory(source, "Snapshot")
     entries = sorted(entry.name for entry in src.iterdir())
     if entries != ["hub.sqlite3", "manifest.json"]:
         raise _fail(
             "MAINTENANCE_SNAPSHOT_INVALID",
             "Snapshot directory must contain only the Hub database image and manifest.",
         )
-    database = _require_regular(src / "hub.sqlite3", "Snapshot database")
-    manifest = _require_regular(src / "manifest.json", "Snapshot manifest")
+    database = paths.regular(src / "hub.sqlite3", "Snapshot database")
+    manifest = paths.regular(src / "manifest.json", "Snapshot manifest")
     return database, manifest, src
 
 
 def _bundle_layout(out: str | os.PathLike[str]) -> tuple[Path, Path]:
-    target = _lexical(out)
+    target = paths.lexical(out)
     return target / "hub.sqlite3", target / "manifest.json"
 
 
@@ -782,21 +522,21 @@ class _Stage:
     """Validate an existing generation or publish a private stage atomically."""
 
     def __init__(self, stage: str | os.PathLike[str]):
-        self.root = _lexical(stage)
-        _reject_symlink_components(self.root, "Stage")
+        self.root = paths.lexical(stage)
+        paths.reject_links(self.root, "Stage")
         self.database = self.root / "hub.sqlite3"
         self.receipt = self.root / "maintenance.json"
 
     def verify_existing(
         self, input_binding: str, read_receipt: Callable[[Path], dict[str, Any]],
     ) -> dict[str, Any]:
-        _reject_symlink_components(self.root, "Stage")
+        paths.reject_links(self.root, "Stage")
         if not self.root.is_dir() or sorted(entry.name for entry in self.root.iterdir()) != [
             "hub.sqlite3", "maintenance.json",
         ]:
             raise _fail("MAINTENANCE_CONFLICT", "Stage destination exists with unknown contents.")
-        database = _require_regular(self.database, "Staged database")
-        receipt_path = _require_regular(self.receipt, "Staged receipt")
+        database = paths.regular(self.database, "Staged database")
+        receipt_path = paths.regular(self.receipt, "Staged receipt")
         receipt = read_receipt(receipt_path)
         if receipt.get("input_binding_sha256") != input_binding:
             raise _fail(
@@ -817,10 +557,10 @@ class _Stage:
         if not check_only:
             if os.path.lexists(self.root):
                 return reuse()
-            _reject_output(self.root, "Stage output")
+            paths.absent_output(self.root, "Stage output")
             if any(os.path.lexists(path) for path in hub_instance.sidecar_paths(self.database)):
                 raise _fail("MAINTENANCE_CONFLICT", "Stage destination has a conflicting SQLite sidecar path.")
-        parent = _ensure_parent(self.root, create=not check_only)
+        parent = paths.output_parent(self.root, create=not check_only)
         work_parent = parent if parent.is_dir() else Path(tempfile.gettempdir())
         work = Path(tempfile.mkdtemp(prefix=f".{self.root.name}.tmp-", dir=str(work_parent)))
         original = work.lstat()
@@ -831,7 +571,7 @@ class _Stage:
             if not check_only:
                 assert receipt is not None
                 temp_receipt = work / self.receipt.name
-                _write_private_file(
+                paths.write_private(
                     temp_receipt,
                     _bounded_json_bytes(_sign_receipt(receipt, key_path), "Maintenance receipt"),
                 )
@@ -843,7 +583,7 @@ class _Stage:
         finally:
             try:
                 if os.path.samestat(original, work.lstat()):
-                    _remove_tree(work)
+                    paths.remove_tree(work)
             except OSError:
                 pass
 
@@ -865,7 +605,7 @@ def _read_existing_receipt(
     receipt_path: Path, *, key_path: Path, expected_kind: str, expected_version: int,
     expected_keys: frozenset[str], hub_id: str,
 ) -> dict[str, Any]:
-    raw = _read_bounded(receipt_path, "Maintenance receipt", MAX_MANIFEST_BYTES)
+    raw = paths.read_bounded(receipt_path, "Maintenance receipt", MAX_MANIFEST_BYTES)
     document = _parse_json_unique(raw, "Maintenance receipt")
     if (
         not isinstance(document, dict) or set(document) != expected_keys
@@ -899,27 +639,27 @@ def backup(
             "Confirm that all Hub writers and notification senders are stopped (--stopped) before backup.",
         )
     config, config_path_abs, key_path, raw_config = _load_hub_config(config_path)
-    database = _require_regular(config.database, "Hub database")
+    database = paths.regular(config.database, "Hub database")
     if database == key_path or database == config_path_abs:
         raise _fail("MAINTENANCE_CONFLICT", "Hub database aliases its config or key file.")
-    _ensure_distinct_inputs([
+    paths.distinct_inputs([
         ("Hub config", config_path_abs), ("Hub encryption key", key_path), ("Hub database", database),
     ])
     _check_hub_not_running(config)
-    out_path = _lexical(out)
+    out_path = paths.lexical(out)
     db_target, manifest_target = _bundle_layout(out_path)
-    _reject_output(out_path, "Backup output")
-    _ensure_no_overlap(out_path, [
+    paths.absent_output(out_path, "Backup output")
+    paths.outside_inputs(out_path, [
         ("Hub config", config_path_abs), ("Hub encryption key", key_path), ("Hub database", database),
     ])
     config_out_path: Path | None = None
     if config_out is not None:
-        config_out_path = _lexical(config_out)
-        _reject_output(config_out_path, "Config backup output")
-        _ensure_no_overlap(config_out_path, [
+        config_out_path = paths.lexical(config_out)
+        paths.absent_output(config_out_path, "Config backup output")
+        paths.outside_inputs(config_out_path, [
             ("Hub config", config_path_abs), ("Hub encryption key", key_path), ("Hub database", database),
         ])
-        if _paths_overlap(out_path, config_out_path):
+        if paths.overlaps(out_path, config_out_path):
             raise _fail("MAINTENANCE_CONFLICT", "Config backup must be stored outside the database bundle.")
     output_paths = [
         ("Backup output", out_path),
@@ -928,11 +668,11 @@ def backup(
     ]
     if config_out_path is not None:
         output_paths.append(("Config backup output", config_out_path))
-    _ensure_outputs_outside_reserved(output_paths, config)
-    parent = _ensure_parent(out_path, create=True)
+    paths.outside_live(output_paths, config)
+    parent = paths.output_parent(out_path, create=True)
     config_parent: Path | None = None
     if config_out_path is not None:
-        config_parent = _ensure_parent(config_out_path, create=True)
+        config_parent = paths.output_parent(config_out_path, create=True)
 
     work = Path(tempfile.mkdtemp(prefix=f".{out_path.name}.tmp-", dir=str(parent)))
     os.chmod(work, 0o700)
@@ -963,7 +703,7 @@ def backup(
             backup_meta = None
             if config_out_path is not None:
                 assert config_parent is not None
-                temp_config = _stage_private_file(
+                temp_config = paths.stage_private(
                     config_parent, f".{config_out_path.name}.tmp-", raw_config,
                 )
                 backup_meta = {
@@ -989,7 +729,7 @@ def backup(
                 "mac": "",
             }
             manifest = _sign_manifest(manifest, key_path)
-            _write_private_file(
+            paths.write_private(
                 temp_manifest,
                 _bounded_json_bytes(manifest, "Snapshot manifest"),
             )
@@ -1040,7 +780,7 @@ def backup(
                 temp_config.unlink()
             except OSError:
                 pass
-        _remove_tree(work)
+        paths.remove_tree(work)
 
 
 def stage_restore(
@@ -1081,10 +821,10 @@ def stage_restore(
         ("Hub config", config_path_abs), ("Hub encryption key", key_path),
         ("Snapshot database", snapshot_db), ("Snapshot manifest", manifest_path),
     ]
-    _ensure_distinct_inputs(inputs)
+    paths.distinct_inputs(inputs)
     input_dirs = [("Snapshot directory", snapshot_dir)] if snapshot_dir is not None else []
-    _ensure_no_overlap(stage_path, inputs, input_dirs=input_dirs)
-    _ensure_outputs_outside_reserved([
+    paths.outside_inputs(stage_path, inputs, input_dirs=input_dirs)
+    paths.outside_live([
         ("Stage output", stage_path),
         ("Staged database", database_path),
         ("Staged receipt", receipt_path),
@@ -1109,7 +849,7 @@ def stage_restore(
         try:
             inventory = validate_verified_copy(scratch / "hub.sqlite3")
         finally:
-            _remove_tree(scratch)
+            paths.remove_tree(scratch)
         return inventory
 
     if check_only:
@@ -1252,8 +992,8 @@ def _load_owners_map(argument: str | os.PathLike[str]) -> tuple[dict[str, str], 
         if len(raw) > MAX_METADATA_BYTES:
             raise _fail("MAINTENANCE_INVALID", "Owners map exceeds the allowed size.")
     else:
-        path_used = _require_regular(raw_arg, "Owners map")
-        raw = _read_bounded(path_used, "Owners map", MAX_METADATA_BYTES)
+        path_used = paths.regular(raw_arg, "Owners map")
+        raw = paths.read_bounded(path_used, "Owners map", MAX_METADATA_BYTES)
     document = _parse_json_unique(raw, "Owners map")
     if not isinstance(document, dict):
         raise _fail("MAINTENANCE_INVALID", "Owners map must be a JSON object from legacy batch ID to node ID.")
@@ -1268,8 +1008,8 @@ def _load_owners_map(argument: str | os.PathLike[str]) -> tuple[dict[str, str], 
 def _load_completed_at(path: str | os.PathLike[str] | None) -> tuple[dict[str, int], str | None, Path | None]:
     if path is None:
         return {}, None, None
-    target = _require_regular(path, "Completion timestamp map")
-    raw = _read_bounded(target, "Completion timestamp map", MAX_METADATA_BYTES)
+    target = paths.regular(path, "Completion timestamp map")
+    raw = paths.read_bounded(target, "Completion timestamp map", MAX_METADATA_BYTES)
     document = _parse_json_unique(raw, "Completion timestamp map")
     if not isinstance(document, dict):
         raise _fail("MAINTENANCE_INVALID", "Completion timestamp map must be a JSON object.")
@@ -1304,9 +1044,9 @@ def stage_migration(
         )
     policy = _normalize_policy(missing_timestamp_policy)
     config, config_path_abs, key_path, _raw_config = _load_hub_config(config_path)
-    target_database = _require_regular(config.database, "Destination Hub database")
+    target_database = paths.regular(config.database, "Destination Hub database")
     source_config_obj, source_config_path, source_config_raw = _load_standalone_config(source_config)
-    source_database = _require_regular(source_config_obj.database, "Standalone database")
+    source_database = paths.regular(source_config_obj.database, "Standalone database")
     owners_map, owners_sha, owners_path = _load_owners_map(owners)
     completion_map, completed_at_sha, completed_at_path = _load_completed_at(completed_at)
     input_entries: list[tuple[str, Path]] = [
@@ -1318,14 +1058,14 @@ def stage_migration(
         input_entries.append(("Owners map", owners_path))
     if completed_at_path is not None:
         input_entries.append(("Completion timestamp map", completed_at_path))
-    _ensure_distinct_inputs(input_entries)
+    paths.distinct_inputs(input_entries)
     _check_hub_not_running(config)
     output = _Stage(stage)
     stage_path, database_path, receipt_path = output.root, output.database, output.receipt
-    _ensure_no_overlap(stage_path, input_entries)
-    if any(_paths_overlap(stage_path, sidecar) for sidecar in hub_instance.sidecar_paths(source_database)):
+    paths.outside_inputs(stage_path, input_entries)
+    if any(paths.overlaps(stage_path, sidecar) for sidecar in hub_instance.sidecar_paths(source_database)):
         raise _fail("MAINTENANCE_CONFLICT", "Stage overlaps a standalone SQLite sidecar.")
-    _ensure_outputs_outside_reserved([
+    paths.outside_live([
         ("Stage output", stage_path),
         ("Staged database", database_path),
         ("Staged receipt", receipt_path),
@@ -1354,7 +1094,7 @@ def stage_migration(
     ]
 
     def read_migration_receipt(path: Path) -> dict[str, Any]:
-        raw = _read_bounded(path, "Staged receipt", MAX_MANIFEST_BYTES)
+        raw = paths.read_bounded(path, "Staged receipt", MAX_MANIFEST_BYTES)
         provisional = _parse_json_unique(raw, "Staged receipt")
         if not isinstance(provisional, dict) or not isinstance(provisional.get("hub_id"), str):
             raise _fail("MAINTENANCE_CONFLICT", "Stage destination has an unknown receipt.")
