@@ -38,6 +38,7 @@ from babojubus.core._task_outcome import Result
 from babojubus.core.task_snapshot import Task
 from babojubus.core._work_protocol import call_work
 from babojubus.hub.worker_mcp import worker_server
+from hub_delivery_waits import wait_until
 from old_formats import rewrite_as
 from test_bridge import OTHER, TOKEN, sdk_http_client
 from test_doorbell import INBOX, PASSWORD_ENV, SENDER, TASK, ScriptedSMTPFactory
@@ -1726,8 +1727,10 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
                     ), smtp_factory=factory)
                     batch = f"{point}-{channel}-{recovered}"
                     with (
-                        patch.object(EventSubscriptions, "_active_ids", before_first_attempt),
-                        patch.object(Delivery, "_begin_attempt", before_admission),
+                        patch.object(EventSubscriptions, "_active_ids", before_first_attempt)
+                        if point == "claimed" else nullcontext(),
+                        patch.object(Delivery, "_begin_attempt", before_admission)
+                        if point == "prepared" else nullcontext(),
                     ):
                         sent = await dispatcher.batch_send(batch, "dot", [TASK], channel=channel)
                     receipt = sent["notification"]
@@ -1759,22 +1762,27 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         await self.subscribe()
         await self.events.subscribe("dot", url=slow, secret=signing_secret())
         self.callback.calls.clear()
-        accepted = threading.Event()
-        finish = Delivery._finish_attempt
-
-        def finished(*args):
-            finish(*args)
-            accepted.set()
+        entered, release = threading.Event(), threading.Event()
 
         def respond(url, *_):
             if url == slow:
-                self.assertTrue(accepted.wait(5))
-                self.set_suspended("dot", True)
+                entered.set()
+                release.wait()
             return 202, b""
 
+        def sibling_accepted():
+            notice, = self.a_queue.status("fan-out")["notifications"]
+            return "accepted" in [attempt["state"] for attempt in notice["attempts"]]
+
         self.callback.delivery = respond
-        with patch.object(Delivery, "_finish_attempt", finished):
-            sent = await self.a.batch_send("fan-out", "dot", [TASK], channel="events")
+        sending = asyncio.create_task(self.a.batch_send("fan-out", "dot", [TASK], channel="events"))
+        try:
+            await wait_until(entered.is_set, description="the slow callback")
+            await wait_until(sibling_accepted, description="the sibling's committed accepted attempt")
+            self.set_suspended("dot", True)
+        finally:
+            release.set()
+            sent = await sending
         self.assertEqual(sent["notification"]["state"], "accepted")
         notice, = self.a_queue.status("fan-out")["notifications"]
         self.assertEqual(notice["state"], "accepted")
