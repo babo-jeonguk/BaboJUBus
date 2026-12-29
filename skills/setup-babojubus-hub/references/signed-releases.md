@@ -1,6 +1,6 @@
 # Signed releases
 
-Install only releases that someone outside the repository has signed, so that write access to the repository alone cannot change a running host. Hubs need a [hardened host](hardened-host.md) with [encrypted backups](encrypted-backups.md) first. Nodes need the same guides' node sections.
+Install only releases that someone outside the repository has signed. Hubs need a [hardened host](hardened-host.md) with [encrypted backups](encrypted-backups.md) first. Nodes need the same guides' node sections.
 
 Three roles take part:
 
@@ -186,13 +186,13 @@ If step 4 fails, stop the serving unit. If the storage and node credentials are 
 
 First test the new release and the return to the old one on an [isolated copy](operations.md#upgrade-an-existing-hub).
 
-Install the new release beside the running one. Its render list must name the same `dest` paths as the running release. Keep the rendered files of both releases, because going back needs the earlier ones. Write `/etc/bb/release/approval.json`, mode `0600`, from the signer's approval. For a return to an older release, use mode `rollback`:
+Install the new release beside the running one. Its render list must name the same `dest` paths as the running release. Keep the rendered files of both releases. Write `/etc/bb/release/approval.json`, mode `0600`, from the signer's approval. For a return to an older release, use mode `rollback`:
 
 ```json
 {"v": 1, "mode": "forward", "from": "<running-id>", "to": "<new-id>", "role": "hub", "target": "<platform-label>", "epoch": "lease-v1"}
 ```
 
-Close the ingress and stop clients until the switch is finished, because the program controls only its own units. Then start:
+Close the ingress and stop clients until the switch is finished. Then start:
 
 ```sh
 bb-release-switch begin hub "$from" "$to"
@@ -201,9 +201,9 @@ bb-release-switch begin hub "$from" "$to"
 Use `rollback` in place of `begin` to return to an older release, and `dispatcher` in place of `hub` on a node. The program stops at two points with exit 6:
 
 - `stage=waiting result=render` — install the rendered files of the selected release, then run `bb-release-switch resume hub`.
-- `stage=waiting result=commit` — the new release is running. Check identity, queue and delivery with read-only commands, run without `hub_locked`. Then run `bb-release-switch commit hub`, or `bb-release-switch reject hub` to go back. After `reject`, commit the old release the same way.
+- `stage=waiting result=commit` — check identity, queue and delivery with read-only commands, run without `hub_locked`. Then run `bb-release-switch commit hub`, or `bb-release-switch reject hub` to go back. After `reject`, commit the old release the same way.
 
-After a crash or reboot, run `resume`. If it interrupted the installation of rendered files, finish installing them first. The program keeps its state in `/var/lib/bb-release`; leave those files, `/opt/bb/current` and the hold files to it. Reopen the ingress and clients after `stage=done`.
+After a crash or reboot, run `resume`. If it interrupted the installation of rendered files, finish installing them first. Leave `/var/lib/bb-release`, `/opt/bb/current` and the hold files untouched. Reopen the ingress and clients after `stage=done`.
 
 | Exit | Meaning |
 | --- | --- |
@@ -218,7 +218,7 @@ After a crash or reboot, run `resume`. If it interrupted the installation of ren
 
 Get the new public key from the signer over a separate channel and add it to `allowed_signers`. For a planned change, remove the old key when the last release signed with it is retired.
 
-If the old key was lost or stolen, stop switching, remove it from `allowed_signers` and revoke it. `-u` keeps earlier revocations:
+If the old key was lost or stolen, stop switching, remove it from `allowed_signers` and revoke it. Keep `-u`:
 
 ```sh
 ssh-keygen -k -u -f /etc/bb/release/revoked.krl <old-public-key>

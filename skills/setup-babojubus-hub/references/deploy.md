@@ -1,6 +1,6 @@
 # Deploy a fresh Hub
 
-The running Hub reads task content and hosts the encrypted queue, Worker MCP and notification sender. Give only its service account and trusted operators access to its state. Nodes submit over HTTPS, including one on this host.
+Give only the Hub's service account and trusted operators access to its state. Nodes submit over HTTPS, including one on this host.
 
 ## Private storage
 
@@ -47,7 +47,7 @@ Save as `hub.json` and set `config="$PWD/hub.json"`. Substitute the public origi
 
 - **Direct TLS** — for a private network, forward TCP 443 to 8743 and serve a trusted certificate chain for the origin. Use a separate TLS private key.
 - **HTTPS ingress** — replace `hub.listen` with `{"mode":"ingress","trusted_upstream":true,"host":"127.0.0.1","port":8743}`. Isolate the upstream. Preserve the canonical Host and Authorization header for `/mcp`, `/.well-known/oauth-protected-resource/mcp` and `/hub/v1/*`. Keep headers and bodies out of logs.
-- **Exposure** — publish only `/mcp` and `/.well-known/oauth-protected-resource/mcp` to the internet, through the ingress. Nodes reach `/hub/v1/*` over a private network. Tell the operator which routes the ingress must block.
+- **Exposure** — publish only `/mcp` and `/.well-known/oauth-protected-resource/mcp` to the internet, through the ingress. Keep `/hub/v1/*` on a private network.
 - **Worker** — configure OAuth 2.1 authorization code with PKCE and RS256 access tokens. Match issuer, audience (resource URL), scope and subject to the config.
 - **Notifications** — for MCP Events subscribe Dot to `bridge.work_available` after connection. For SMTP add Worker fields `dot_email` (Dot Mail address) and `owner_email` (account sender). Merge this top-level setting and supply the named secret to the Hub service.
 

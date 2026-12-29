@@ -10,7 +10,7 @@ Drain active claims. Stop writers, Workers and notification senders on every aff
 "$cli" --config "$config" hub backup --out "$snapshot" --config-out "$saved_config" --stopped
 ```
 
-Keep the config outside the snapshot. Record the Hub ID, origin and redacted inventory. Keep the Hub key, TLS keys and service secrets in separate custody, because the backup does not contain them. For a partial output preserve the protected config and retry with fresh paths. Verify the snapshot with the restore check. Turn automatic restarts on again when the Hub returns to service.
+Keep the config outside the snapshot. Record the Hub ID, origin and redacted inventory. Keep the Hub key, TLS keys and service secrets in separate custody. For a partial output preserve the protected config and retry with fresh paths. Verify the snapshot with the restore check. Turn automatic restarts on again when the Hub returns to service.
 
 ## Restore
 
@@ -20,7 +20,7 @@ Use the matching configuration and recovered key. Pin the independently recorded
 "$cli" --config "$config" hub restore --from "$snapshot" --stage "$stage" --expected-hub-id "$hub_id" --expected-origin "$origin" --check-only
 ```
 
-The stage has the state of the snapshot. Bring it up to date from independent records:
+Bring the stage up to date from independent records:
 
 - Review claims, outstanding notices and retention due at first open. Use `--apply-retention` for approved staged expiry.
 - Repeat `--revoke-node ID` for each node revoked since the snapshot.
@@ -35,14 +35,14 @@ Then [verify and activate](recovery.md#verify-and-activate-either-stage) the sta
 Restore accepts only the current storage version. For an earlier backup, work on an isolated host with network access and senders blocked:
 
 1. Stage the backup with the release that wrote it. Keep the original unchanged.
-2. Copy the staged database, point an isolated config at the copy and open it with the current release, for example with `hub nodes`. This upgrades the copy.
+2. Copy the staged database, point an isolated config at the copy and open it with the current release, for example with `hub nodes`.
 3. Back up the upgraded copy with the current release and restore from that backup.
 
 Without the release that wrote the backup, stop and tell the operator.
 
 ## Stale Hub backup restore
 
-A snapshot can bring back node credentials and invitations that were replaced or withdrawn since. This procedure gives every remaining node a fresh credential under its existing node ID before the Hub reopens.
+Give every remaining node a fresh credential under its existing node ID before the Hub reopens.
 
 Make `$isolated_config` from the Hub config with the recovered Hub key and a `database` path outside `$stage`. Set `$snapshot` to the backup directory, which is `$recovered_hub/snapshot` for an unpacked archive. Take `$hub_id` and `$origin` from operator records.
 
@@ -86,7 +86,7 @@ For terminal tasks without a recorded time supply `--completed-at FILE` mapping 
 
 1. Repeat the selected check with final options, then remove `--check-only` to create `hub.sqlite3` and `maintenance.json` in the isolated stage. Compare source inventories and receipt mappings with staged work, revisions, results and expiry.
 2. Before the first start on the staged database, reconcile every entry of `inventory.uncertain_deliveries` in its `maintenance.json` with the transport and account for all post-snapshot changes.
-3. Test a disposable copy with outbound delivery and production access blocked **before startup**, because startup sends pending notices. Verify owner visibility and second-node isolation, Worker claims and routing with synthetic work.
+3. Test a disposable copy with outbound delivery and production access blocked **before startup**. Verify owner visibility and second-node isolation, Worker claims and routing with synthetic work.
 4. Keep both sides stopped until discrepancies are resolved. Present evidence for activation approval.
 5. Point the stopped Hub config at the verified staged database. Keep old services stopped, start one sender with automatic restarts on and verify identity, routing and outstanding work. Retain the protected originals.
 

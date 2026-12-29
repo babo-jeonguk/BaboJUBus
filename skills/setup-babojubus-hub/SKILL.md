@@ -20,5 +20,5 @@ disable-model-invocation: true
    - [Administer](references/operations.md) nodes, Workers, credentials, retention, upgrades or removal.
    - [Contain a compromised Worker account](references/operations.md#worker-access), then [review its answers](references/operations.md#suspect-answers). Revoking a node does not stop a Worker.
    - [Recover](references/recovery.md) from backup or migrate a standalone queue.
-   - Run the Hub under its own restricted account on a [hardened host](references/hardened-host.md), with [encrypted backups](references/encrypted-backups.md) or [signed releases](references/signed-releases.md) on request. A Hub with its config under `/etc/bb` already runs this way, so [run its commands](references/hardened-host.md#run-hub-commands) as that guide shows.
+   - Run the Hub under its own restricted account on a [hardened host](references/hardened-host.md), with [encrypted backups](references/encrypted-backups.md) or [signed releases](references/signed-releases.md) on request. For a Hub with its config under `/etc/bb`, [run its commands](references/hardened-host.md#run-hub-commands) as that guide shows.
 3. Report changed paths, sanitized identities, passed checks, failures and unverified steps.

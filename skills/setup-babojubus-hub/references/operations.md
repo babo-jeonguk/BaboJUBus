@@ -41,7 +41,7 @@ To label a Worker, set `display_name` in the Hub config:
 }
 ```
 
-Every enrolled node can read labels, so use an alias without personal data. Registrations and labels take effect when the Hub restarts. Compare `workers list` on a node with the config afterwards.
+Use an alias without personal data. Registrations and labels take effect when the Hub restarts. Compare `workers list` on a node with the config afterwards.
 
 ## Worker access
 
@@ -67,8 +67,8 @@ Suspend a Worker when its connected account, token, mailbox or webhook receiver 
    "$cli" --config "$config" hub workers resume "$worker"
    ```
 
-   Have the Worker subscribe again with a new signing secret. It claims unfinished work again. Notices are not resent.
-4. **Record** the Worker ID and both times privately. Restoring an older backup needs this record.
+   Have the Worker subscribe again with a new signing secret and claim unfinished work. Notices are not resent.
+4. **Record** the Worker ID and both times privately for later restores.
 
 ## Suspect answers
 

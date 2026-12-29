@@ -14,7 +14,7 @@ age-keygen -o /secure/offline/hub-identity.txt
 age-keygen -o /secure/offline/dispatcher-identity.txt
 ```
 
-Copy only the public `age1...` keys to the hosts. Keep the private keys offline and apart from each other. Restoring a Hub also needs its storage key (`hub.key_file`), so keep a separate offline copy of it.
+Copy only the public `age1...` keys to the hosts. Keep the private keys offline and apart from each other. Keep a separate offline copy of the Hub's storage key (`hub.key_file`).
 
 A backup does not contain the Hub storage key, TLS keys, SMTP secrets, node credentials, tunnel keys or release approvals.
 
@@ -75,8 +75,6 @@ Read the result with `systemctl show -p ExecMainStatus bb-hub-window.service`:
 | 3 | Skipped without stopping the Hub. Work or a notice is in progress, the Hub was not running, or the check in `bb-capture@hub-preflight.service` failed. |
 | 4 | The backup failed. Check that the Hub is ready. |
 | 6 | The Hub may not be ready. Repair the cause, run `/usr/local/libexec/bb/window resume-if-owned` and check the Hub. |
-
-The last published backup stays available after every failure.
 
 ## Node settings
 
@@ -162,4 +160,4 @@ On exit 6 the output is complete but may not survive a power loss. Inspect it an
 - **Hub** — the output holds `snapshot/`, `hub-config.json` and any `shared-profiles.json`. Use a copy of the config with isolated database, key and listener paths and the separately kept storage key. Continue with [stale Hub backup restore](recovery.md#stale-hub-backup-restore).
 - **Node** — put the config, pinned host keys, profiles and CA back at their original paths. Create a new [tunnel key](hardened-host.md#node-tunnels) and install its public key on the Hub, then replace the node's credential with [`hub rotate`](operations.md#node-access).
 
-Compare the restored origin, host keys and CA with your own records before use. The checksum beside a backup only detects transfer errors.
+Compare the restored origin, host keys and CA with your own records before use.

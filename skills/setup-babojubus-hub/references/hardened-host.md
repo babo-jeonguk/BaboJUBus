@@ -37,7 +37,7 @@ Put service secrets, such as Worker tokens and SMTP passwords, in a root-owned `
 
 ## Origins
 
-Nodes use `hub.origin`. Workers use `oauth.resource_url`. The two hosts may differ. Keep both unchanged on an existing Hub.
+Nodes use `hub.origin`. Workers use `oauth.resource_url`. Keep both unchanged on an existing Hub.
 
 | Node origin | On each node's machine | Backend certificate |
 | --- | --- | --- |
@@ -99,21 +99,19 @@ usermod -p '*' bb-tun-a
 install -d -m 0755 /etc/ssh/bb-authorized
 ```
 
-`usermod -p '*'` keeps passwords off while allowing key login.
-
 Save the node's public key as `/etc/ssh/bb-authorized/bb-tun-a`, owned by root with mode `0644`:
 
 ```text
 restrict,port-forwarding,permitopen="127.0.0.1:8743",command="/usr/bin/false" ssh-ed25519 <public-key> node-a
 ```
 
-Run a separate `sshd` service for each node so that you can cut off one node alone. Give it its own port, `UsePAM no`, `AllowUsers bb-tun-a`, `KillMode=control-group` and the rules in [tunnel.sshd.conf](../assets/hardened-host/tunnel.sshd.conf). Check it with `sshd -t -f <sshd-config>` and keep the administrator's own SSH access.
+Run a separate `sshd` service for each node. Give it its own port, `UsePAM no`, `AllowUsers bb-tun-a`, `KillMode=control-group` and the rules in [tunnel.sshd.conf](../assets/hardened-host/tunnel.sshd.conf). Check it with `sshd -t -f <sshd-config>` and keep the administrator's own SSH access.
 
 On the node's machine, create a `bb-tunnel` account and install [tunnel.ssh_config](../assets/hardened-host/tunnel.ssh_config) as `/etc/bb/tunnel/ssh_config` and [tunnel.service](../assets/hardened-host/tunnel.service) as `/etc/systemd/system/bb-tunnel.service`. Set the host, port, user and `LocalForward` for the chosen [origin](hardened-host.md#origins). Put the private key in `/etc/bb/tunnel/node-key`, owned by `bb-tunnel` with mode `0600`, and keep the directory at `0755`. Pin the server's host key, obtained separately, in `/etc/bb/tunnel/known_hosts` under the name `bb-hub-transport`. Enable and start both services, [enroll](operations.md#node-access) a new node, then require `server_confirmed: true` from `remote status`.
 
 ### Revoke a node
 
-Do both, because removing the SSH key leaves an open tunnel running:
+Do both:
 
 1. Remove its file from `/etc/ssh/bb-authorized` and stop and disable its `sshd` service.
 2. Run `hub revoke` through [`hub_locked`](hardened-host.md#run-hub-commands) and check the `revoked` state.
@@ -122,7 +120,7 @@ Confirm that the other nodes still connect.
 
 ## Run Hub commands
 
-Scheduled backups and release switches also stop or change the Hub. Run every manual Hub command through this function, which refuses while one of them is active:
+Run every manual Hub command through this function:
 
 ```sh
 hub_locked() {
