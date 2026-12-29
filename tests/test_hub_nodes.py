@@ -38,11 +38,11 @@ from starlette.applications import Starlette
 from babojubus.__main__ import main as cli_main
 from babojubus.hub import _hub_nodes, hub_instance
 from babojubus import runtime
-from babojubus.dispatch import remote
+from babojubus.dispatch import _node_credential, _node_https, _remote_identity, _renewal_state, remote
 from babojubus.core import _expiry
 from babojubus.dispatch._destination import Remote
 from babojubus.hub._hub_nodes import HubNodes, NodeAuthenticationError
-from babojubus.core._node_protocol import PROTOCOL_VERSION, WHOAMI_PATH
+from babojubus.core._node_protocol import PROTOCOL_VERSION, RENEW_PATH, WHOAMI_PATH
 from babojubus.hub._hub_operator import require_hub_operator
 from babojubus.hub.server import hub_node_routes
 from babojubus.maintenance import hub_maintenance
@@ -1048,7 +1048,7 @@ class RemoteSafetyTests(unittest.TestCase):
         ]
         for document in invalid_documents:
             with self.subTest(document=document):
-                with self.assertRaises(remote._IncompleteEnrollment) as caught:
+                with self.assertRaises(_node_https.IncompleteEnrollment) as caught:
                     remote._parse_enrollment(document, origin)
                 self.assertIsNone(caught.exception.node_id)
                 message = remote._incomplete_message(caught.exception.node_id)
@@ -1157,27 +1157,27 @@ class RemoteSafetyTests(unittest.TestCase):
         first_target = private / "credential.json"
         second_target = alias / "private" / "credential.json"
         self.assertEqual(
-            remote._credential_lock_path(first_target),
-            remote._credential_lock_path(second_target),
+            _renewal_state._credential_lock_path(first_target),
+            _renewal_state._credential_lock_path(second_target),
         )
         other_basename = private / "other-credential.json"
         self.assertEqual(
-            remote._credential_lock_path(first_target),
-            remote._credential_lock_path(other_basename),
+            _renewal_state._credential_lock_path(first_target),
+            _renewal_state._credential_lock_path(other_basename),
         )
         entered = threading.Event()
         release = threading.Event()
         order = []
 
         def holder():
-            with remote._credential_lock(first_target):
+            with _renewal_state._credential_lock(first_target):
                 order.append("holder")
                 entered.set()
                 release.wait(5)
 
         def waiter():
             entered.wait(5)
-            with remote._credential_lock(second_target):
+            with _renewal_state._credential_lock(second_target):
                 order.append("waiter")
 
         first = threading.Thread(target=holder)
@@ -1208,7 +1208,7 @@ class RemoteSafetyTests(unittest.TestCase):
             "cred_" + "A" * 42 + "!", "cred_" + "A" * 42 + "é", "cred_" + "A" * 42 + "\n",
         ):
             with self.subTest(credential=credential):
-                with self.assertRaises(remote._IncompleteEnrollment) as caught:
+                with self.assertRaises(_node_https.IncompleteEnrollment) as caught:
                     remote._parse_enrollment({**base, "credential": credential}, origin)
                 self.assertIsNone(caught.exception.node_id)
                 self.assertNotIn("node_ok", remote._incomplete_message(caught.exception.node_id))
@@ -1234,7 +1234,7 @@ class RemoteSafetyTests(unittest.TestCase):
         release = threading.Event()
 
         def holder():
-            with remote._credential_lock(target):
+            with _renewal_state._credential_lock(target):
                 order.append("holder-start")
                 entered.set()
                 release.wait(5)
@@ -1243,7 +1243,7 @@ class RemoteSafetyTests(unittest.TestCase):
         def waiter():
             entered.wait(5)
             attempted.set()
-            with remote._credential_lock(target):
+            with _renewal_state._credential_lock(target):
                 order.append("waiter")
 
         first = threading.Thread(target=holder)
@@ -1260,26 +1260,26 @@ class RemoteSafetyTests(unittest.TestCase):
         self.assertEqual(order, ["holder-start", "holder-end", "waiter"])
         self.assertFalse(first.is_alive() or second.is_alive())
 
-        remote._persist_credential(
+        _node_credential.persist_credential(
             config, config_path, origin=config.remote.origin, hub_id="hub_one",
             node_id="node_one", credential=_credential("1"), replacing=False,
         )
         first_bytes = target.read_bytes()
-        with self.assertRaises(remote._LocalCredentialError):
-            remote._persist_credential(
+        with self.assertRaises(_renewal_state._LocalCredentialError):
+            _node_credential.persist_credential(
                 config, config_path, origin=config.remote.origin, hub_id="hub_one",
                 node_id="node_one", credential=_credential("2"), replacing=False,
             )
         self.assertEqual(target.read_bytes(), first_bytes)
-        remote._persist_credential(
+        _node_credential.persist_credential(
             config, config_path, origin=config.remote.origin, hub_id="hub_one",
             node_id="node_two", credential=_credential("3"), replacing=True,
         )
-        self.assertEqual(remote._read_credential(config, config_path).node_id, "node_two")
+        self.assertEqual(_node_credential.read_credential(config, config_path).node_id, "node_two")
 
         _write_private(target, "unrelated-marker")
-        with self.assertRaises(remote._LocalCredentialError):
-            remote._persist_credential(
+        with self.assertRaises(_renewal_state._LocalCredentialError):
+            _node_credential.persist_credential(
                 config, config_path, origin=config.remote.origin, hub_id="hub_one",
                 node_id="node_three", credential=_credential("4"), replacing=True,
             )
@@ -1337,7 +1337,7 @@ class RemoteSafetyTests(unittest.TestCase):
         self.assertEqual(len(results), 2)
         self.assertEqual(server.max_active, 1)
         self.assertTrue(all(result["connected"] for result in results))
-        self.assertIsNotNone(remote._read_credential(config, config_path))
+        self.assertIsNotNone(_node_credential.read_credential(config, config_path))
 
 
 class HubLockAndProtectionTests(unittest.TestCase):
@@ -2124,12 +2124,12 @@ import json, sys
 from pathlib import Path
 from babojubus.core.config import Config
 from babojubus.core.errors import BridgeError
-from babojubus.dispatch import remote
+from babojubus.dispatch import _node_credential, _remote_identity
 path = Path(sys.argv[1])
 try:
     config = Config.load_verified(path)
-    destination = remote.bound_destination(config, path)
-    result = remote.ensure_remote_identity(path, destination, maintain=True)
+    destination = _node_credential.bound_destination(config, path)
+    result = _remote_identity.ensure_remote_identity(path, destination, maintain=True)
     print(json.dumps({
         "ok": True, "generation": result.generation,
         "lease": result.lease, "renewed": result.renewed,
@@ -2291,23 +2291,23 @@ class DispatcherRenewalTests(unittest.TestCase):
         config_path, credential_path = self._node_config(hub, root, name)
         result = remote.connect(Config.load(config_path), config_path, hub.invite())
         self.assertTrue(result["server_confirmed"])
-        destination = remote.bound_destination(Config.load(config_path), config_path)
+        destination = _node_credential.bound_destination(Config.load(config_path), config_path)
         return config_path, credential_path, destination, result
 
     def _connect_managed(self, hub: _LocalTlsHub, root: Path, name: str = "node"):
         config_path, credential_path, destination, result = self._connect_legacy(hub, root, name)
-        upgraded = remote.ensure_remote_identity(config_path, destination, maintain=True)
+        upgraded = _remote_identity.ensure_remote_identity(config_path, destination, maintain=True)
         self.assertEqual((upgraded.generation, upgraded.lease, upgraded.renewed), (2, "fresh", True))
         return config_path, credential_path, destination, result
 
     def _read_secret(self, config_path: Path) -> str:
-        return remote._read_credential(Config.load(config_path), config_path).credential
+        return _node_credential.read_credential(Config.load(config_path), config_path).credential
 
     def _state(self, config_path: Path):
         config = Config.load(config_path)
         target = Path(config.remote.credential_file)
-        return remote.read_renewal_state(
-            target, config=remote._bound_config_path(config_path), origin=config.remote.origin,
+        return _renewal_state.read_renewal_state(
+            target, config=_node_credential.bound_config_path(config_path), origin=config.remote.origin,
         )
 
     def _seed_batch(self, hub: _LocalTlsHub, node_id: str):
@@ -2390,24 +2390,24 @@ class DispatcherRenewalTests(unittest.TestCase):
 
     def _cut_after_intent(self, state):
         with patch.object(
-            remote, "_resolve_intent_locked", side_effect=RuntimeError("cut after intent"),
+            _remote_identity, "_resolve_intent_locked", side_effect=RuntimeError("cut after intent"),
         ):
             with self.assertRaises(RuntimeError):
-                remote.ensure_remote_identity(state["config"], state["destination"], maintain=True)
+                _remote_identity.ensure_remote_identity(state["config"], state["destination"], maintain=True)
         intent = self._state(state["config"])
-        self.assertIsInstance(intent, remote.RenewalIntent)
+        self.assertIsInstance(intent, _renewal_state.RenewalIntent)
         return intent
 
     def _cut_after_commit(self, state, *, lose_response):
-        real_http = remote._http_call
-        real_probe = remote._probe_bearer
+        real_http = _node_https.exchange
+        real_probe = _remote_identity._probe_bearer
         calls = {"probe": 0}
 
         def maybe_lost(*args, **kwargs):
             result = real_http(*args, **kwargs)
             if (
                 lose_response and len(args) > 3
-                and args[3] == remote.RENEW_PATH
+                and args[3] == RENEW_PATH
             ):
                 raise BridgeError("REMOTE_UNREACHABLE", "simulated lost response")
             return result
@@ -2418,21 +2418,21 @@ class DispatcherRenewalTests(unittest.TestCase):
                 raise RuntimeError("cut after commit")
             return real_probe(*args, **kwargs)
 
-        with patch.object(remote, "_probe_bearer", side_effect=crash_probe):
+        with patch.object(_remote_identity, "_probe_bearer", side_effect=crash_probe):
             if lose_response:
-                with patch.object(remote, "_http_call", side_effect=maybe_lost):
+                with patch.object(_node_https, "exchange", side_effect=maybe_lost):
                     with self.assertRaises(RuntimeError):
-                        remote.ensure_remote_identity(
+                        _remote_identity.ensure_remote_identity(
                             state["config"], state["destination"], maintain=True,
                         )
             else:
                 with self.assertRaises(RuntimeError):
-                    remote.ensure_remote_identity(
+                    _remote_identity.ensure_remote_identity(
                         state["config"], state["destination"], maintain=True,
                     )
         self.assertEqual(self._read_secret(state["config"]), state["old_secret"])
         intent = self._state(state["config"])
-        self.assertIsInstance(intent, remote.RenewalIntent)
+        self.assertIsInstance(intent, _renewal_state.RenewalIntent)
         return intent
 
     def _prepare_untrusted(self, hub, state, mode):
@@ -2445,7 +2445,7 @@ class DispatcherRenewalTests(unittest.TestCase):
             hub.nodes().revoke(state["node_id"])
             return intent, "REMOTE_RENEWAL_PENDING", 2
         config = Config.load(state["config"])
-        remote._persist_credential(
+        _node_credential.persist_credential(
             config, state["config"], origin=hub.origin,
             hub_id=state["hub_id"], node_id=state["node_id"],
             credential=_credential("Z"), replacing=True,
@@ -2454,18 +2454,18 @@ class DispatcherRenewalTests(unittest.TestCase):
 
     def test_lost_renewal_recovers_from_primary_or_intent(self):
         def row_before_intent(state):
-            real_write = remote.write_renewal_state
+            real_write = _renewal_state.write_renewal_state
 
             def cut(target, renewal_state):
-                if isinstance(renewal_state, remote.RenewalIntent):
+                if isinstance(renewal_state, _renewal_state.RenewalIntent):
                     raise RuntimeError("cut before durable intent")
                 return real_write(target, renewal_state)
 
-            with patch.object(remote, "write_renewal_state", side_effect=cut):
+            with patch.object(_renewal_state, "write_renewal_state", side_effect=cut):
                 with self.assertRaises(RuntimeError):
-                    remote.ensure_remote_identity(state["config"], state["destination"], maintain=True)
+                    _remote_identity.ensure_remote_identity(state["config"], state["destination"], maintain=True)
             current = self._state(state["config"])
-            self.assertIsInstance(current, remote.RenewalReady)
+            self.assertIsInstance(current, _renewal_state.RenewalReady)
             self.assertEqual(current.generation, 2)
             return None, True
 
@@ -2474,20 +2474,20 @@ class DispatcherRenewalTests(unittest.TestCase):
             return intent.candidate, True
 
         def row_request_failed_before_commit(state):
-            real_http = remote._http_call
+            real_http = _node_https.exchange
 
             def failed_renew(*args, **kwargs):
-                if len(args) > 3 and args[3] == remote.RENEW_PATH:
+                if len(args) > 3 and args[3] == RENEW_PATH:
                     raise BridgeError("REMOTE_UNREACHABLE", "simulated pre-commit failure")
                 return real_http(*args, **kwargs)
 
-            with patch.object(remote, "_http_call", side_effect=failed_renew):
+            with patch.object(_node_https, "exchange", side_effect=failed_renew):
                 with self.assertRaises(PublicBridgeError) as caught:
-                    remote.ensure_remote_identity(state["config"], state["destination"], maintain=True)
+                    _remote_identity.ensure_remote_identity(state["config"], state["destination"], maintain=True)
             self.assertEqual(caught.exception.code, "REMOTE_RENEWAL_PENDING")
             self.assertIn("no work was sent", str(caught.exception))
             intent = self._state(state["config"])
-            self.assertIsInstance(intent, remote.RenewalIntent)
+            self.assertIsInstance(intent, _renewal_state.RenewalIntent)
             self.assertEqual(self._read_secret(state["config"]), state["old_secret"])
             return intent.candidate, True
 
@@ -2500,29 +2500,29 @@ class DispatcherRenewalTests(unittest.TestCase):
             return intent.candidate, True
 
         def row_primary_replaced_ready_missing(state):
-            real_write = remote.write_renewal_state
+            real_write = _renewal_state.write_renewal_state
 
             def cut(target, renewal_state):
-                if isinstance(renewal_state, remote.RenewalReady):
+                if isinstance(renewal_state, _renewal_state.RenewalReady):
                     raise RuntimeError("cut before ready durable")
                 return real_write(target, renewal_state)
 
-            with patch.object(remote, "write_renewal_state", side_effect=cut):
+            with patch.object(_renewal_state, "write_renewal_state", side_effect=cut):
                 with self.assertRaises(RuntimeError):
-                    remote.ensure_remote_identity(state["config"], state["destination"], maintain=True)
+                    _remote_identity.ensure_remote_identity(state["config"], state["destination"], maintain=True)
             intent = self._state(state["config"])
-            self.assertIsInstance(intent, remote.RenewalIntent)
+            self.assertIsInstance(intent, _renewal_state.RenewalIntent)
             self.assertEqual(self._read_secret(state["config"]), intent.candidate)
             return intent.candidate, True
 
         def row_ready_replaced_released(state):
             with patch.object(
-                remote, "_check_release_binding", side_effect=RuntimeError("cut before lock release"),
+                _remote_identity, "_check_release_binding", side_effect=RuntimeError("cut before lock release"),
             ):
                 with self.assertRaises(RuntimeError):
-                    remote.ensure_remote_identity(state["config"], state["destination"], maintain=True)
+                    _remote_identity.ensure_remote_identity(state["config"], state["destination"], maintain=True)
             ready = self._state(state["config"])
-            self.assertIsInstance(ready, remote.RenewalReady)
+            self.assertIsInstance(ready, _renewal_state.RenewalReady)
             self.assertEqual(ready.generation, 3)
             return self._read_secret(state["config"]), False
 
@@ -2585,7 +2585,7 @@ class DispatcherRenewalTests(unittest.TestCase):
                     self.assertIn("no work was sent", report["message"].lower())
                     self.assertEqual(self._read_secret(state["config"]), before_primary)
                     after_intent = self._state(state["config"])
-                    self.assertIsInstance(after_intent, remote.RenewalIntent)
+                    self.assertIsInstance(after_intent, _renewal_state.RenewalIntent)
                     self.assertEqual(after_intent.candidate, intent.candidate)
                     if mode != "stale_primary":
                         self.assertEqual(self._whoami_status(hub, state["old_secret"]), 401)
@@ -2615,12 +2615,12 @@ class DispatcherRenewalTests(unittest.TestCase):
         self.assertEqual(credential_path.name, ".node-credential")
         connected = remote.connect(Config.load(config_path), config_path, hub.invite())
         self.assertTrue(connected["server_confirmed"])
-        destination = remote.bound_destination(Config.load(config_path), config_path)
+        destination = _node_credential.bound_destination(Config.load(config_path), config_path)
         old_secret = self._read_secret(config_path)
-        upgraded = remote.ensure_remote_identity(config_path, destination, maintain=True)
+        upgraded = _remote_identity.ensure_remote_identity(config_path, destination, maintain=True)
         self.assertEqual((upgraded.generation, upgraded.renewed), (2, True))
         hub.now += 61 * 86400
-        renewed = remote.ensure_remote_identity(config_path, destination, maintain=True)
+        renewed = _remote_identity.ensure_remote_identity(config_path, destination, maintain=True)
         self.assertEqual((renewed.generation, renewed.lease, renewed.renewed),
                          (3, "fresh", True))
         new_secret = self._read_secret(config_path)
@@ -2630,7 +2630,7 @@ class DispatcherRenewalTests(unittest.TestCase):
             credential_path.with_name(f".{credential_path.name}.renewal").name,
             "..node-credential.renewal",
         )
-        self.assertIsInstance(self._state(config_path), remote.RenewalReady)
+        self.assertIsInstance(self._state(config_path), _renewal_state.RenewalReady)
         disconnected = remote.disconnect(Config.load(config_path), config_path)
         self.assertEqual(
             (disconnected["disconnected"], disconnected["credential_removed"]), (True, True),
@@ -2660,10 +2660,10 @@ class DispatcherRenewalTests(unittest.TestCase):
             hub, row_root,
         )
         old_secret = self._read_secret(config_path)
-        remote.write_renewal_state(
+        _renewal_state.write_renewal_state(
             credential_path,
-            remote.RenewalIntent(
-                config=remote._bound_config_path(config_path), origin=hub.origin,
+            _renewal_state.RenewalIntent(
+                config=_node_credential.bound_config_path(config_path), origin=hub.origin,
                 hub_id=connected["hub_id"], node_id=connected["node_id"],
                 from_generation=1,
                 old_tag=hashlib.sha256(old_secret.encode()).hexdigest(),
@@ -2678,11 +2678,11 @@ class DispatcherRenewalTests(unittest.TestCase):
         self.assertNotEqual(replacement_secret, old_secret)
         self.assertIsNone(self._state(config_path))
         self.assertEqual(self._whoami_status(hub, old_secret), 401)
-        exchanged = remote.ensure_remote_identity(config_path, destination, maintain=True)
+        exchanged = _remote_identity.ensure_remote_identity(config_path, destination, maintain=True)
         self.assertEqual((exchanged.generation, exchanged.lease, exchanged.renewed),
                          (3, "fresh", True))
         ready = self._state(config_path)
-        self.assertIsInstance(ready, remote.RenewalReady)
+        self.assertIsInstance(ready, _renewal_state.RenewalReady)
         self.assertEqual(ready.generation, 3)
         self.assertEqual(self._whoami_status(hub, replacement_secret), 401)
 
@@ -2695,10 +2695,10 @@ class DispatcherRenewalTests(unittest.TestCase):
             ready_hub, ready_root,
         )
         ready_old = self._read_secret(ready_config)
-        remote.write_renewal_state(
+        _renewal_state.write_renewal_state(
             ready_path,
-            remote.RenewalReady(
-                config=remote._bound_config_path(ready_config), origin=ready_hub.origin,
+            _renewal_state.RenewalReady(
+                config=_node_credential.bound_config_path(ready_config), origin=ready_hub.origin,
                 hub_id=ready_connected["hub_id"], node_id=ready_connected["node_id"],
                 generation=2, expires_at=9_000_000,
             ),
@@ -2713,7 +2713,7 @@ class DispatcherRenewalTests(unittest.TestCase):
         self.assertIn("invitation was used", message)
         self.assertIn(f"hub rotate {ready_connected['node_id']} --output FILE", message)
         self.assertEqual(self._read_secret(ready_config), ready_old)
-        self.assertIsInstance(self._state(ready_config), remote.RenewalReady)
+        self.assertIsInstance(self._state(ready_config), _renewal_state.RenewalReady)
         self.assertEqual(self._generation(ready_hub, ready_connected["node_id"]), 2)
         with self.assertRaises(PublicBridgeError) as caught:
             remote.connect(Config.load(ready_config), ready_config, ready_invitation)
@@ -2730,15 +2730,15 @@ class DispatcherRenewalTests(unittest.TestCase):
             "credential_file": "credential.json",
         }})
         old_secret = _credential("H")
-        remote._persist_credential(
+        _node_credential.persist_credential(
             Config.load(config_path), config_path, origin=origin,
             hub_id="hub_x", node_id="node_x", credential=old_secret, replacing=False,
         )
         target = Path(Config.load(config_path).remote.credential_file)
-        remote.write_renewal_state(
+        _renewal_state.write_renewal_state(
             target,
-            remote.RenewalIntent(
-                config=remote._bound_config_path(config_path), origin=origin,
+            _renewal_state.RenewalIntent(
+                config=_node_credential.bound_config_path(config_path), origin=origin,
                 hub_id="hub_x", node_id="node_x", from_generation=1,
                 old_tag=hashlib.sha256(old_secret.encode()).hexdigest(),
                 candidate=_credential("C"),
@@ -2777,7 +2777,7 @@ class DispatcherRenewalTests(unittest.TestCase):
                 self.assertIn("invitation was used", message)
                 self.assertIn("hub rotate node_x --output FILE", message)
                 self.assertEqual(self._read_secret(config_path), old_secret)
-                self.assertIsInstance(self._state(config_path), remote.RenewalIntent)
+                self.assertIsInstance(self._state(config_path), _renewal_state.RenewalIntent)
 
     def test_ordinary_connect_requires_newer_recorded_generation(self):
         row_root = self.root / "connect-generation-floor"
@@ -2797,20 +2797,20 @@ class DispatcherRenewalTests(unittest.TestCase):
                 )
                 old_secret = self._read_secret(config_path)
                 if kind == "ready":
-                    remote.write_renewal_state(
+                    _renewal_state.write_renewal_state(
                         credential_path,
-                        remote.RenewalReady(
-                            config=remote._bound_config_path(config_path),
+                        _renewal_state.RenewalReady(
+                            config=_node_credential.bound_config_path(config_path),
                             origin=self.hub.origin, hub_id=connected["hub_id"],
                             node_id=connected["node_id"], generation=floor,
                             expires_at=9_000_000,
                         ),
                     )
                 else:
-                    remote.write_renewal_state(
+                    _renewal_state.write_renewal_state(
                         credential_path,
-                        remote.RenewalIntent(
-                            config=remote._bound_config_path(config_path),
+                        _renewal_state.RenewalIntent(
+                            config=_node_credential.bound_config_path(config_path),
                             origin=self.hub.origin, hub_id=connected["hub_id"],
                             node_id=connected["node_id"], from_generation=floor,
                             old_tag=hashlib.sha256(old_secret.encode()).hexdigest(),
@@ -2831,7 +2831,7 @@ class DispatcherRenewalTests(unittest.TestCase):
                     )
                     self.assertTrue(result["connected"])
                     state = self._state(config_path)
-                    self.assertIsInstance(state, remote.RenewalReady)
+                    self.assertIsInstance(state, _renewal_state.RenewalReady)
                     self.assertEqual(state.generation, 3)
                 else:
                     with self.assertRaises(PublicBridgeError) as caught:
@@ -2865,7 +2865,7 @@ class DispatcherRenewalTests(unittest.TestCase):
                 if mode == "while_lock_held":
                     holder_ready = threading.Event()
                     release_lock = threading.Event()
-                    real_lock = remote._credential_lock
+                    real_lock = _renewal_state._credential_lock
 
                     def hold_lock():
                         with real_lock(credential_path):
@@ -2887,13 +2887,13 @@ class DispatcherRenewalTests(unittest.TestCase):
 
                     def run_worker():
                         try:
-                            result["value"] = remote.ensure_remote_identity(
+                            result["value"] = _remote_identity.ensure_remote_identity(
                                 config_path, destination, maintain=True,
                             )
                         except BaseException as error:
                             result["error"] = error
 
-                    with patch.object(remote, "_credential_lock", observed_lock):
+                    with patch.object(_renewal_state, "_credential_lock", observed_lock):
                         worker = threading.Thread(target=run_worker)
                         worker.start()
                         self.assertTrue(waiting.wait(5))
@@ -2916,7 +2916,7 @@ class DispatcherRenewalTests(unittest.TestCase):
                         f".{credential_path.name}.renewal",
                     )
                     before_state = state_path.read_bytes()
-                    real_tls = remote._tls_context
+                    real_tls = _node_https.tls_context
                     swapped = {"done": False}
 
                     def swap_then_context(ca_file):
@@ -2926,9 +2926,9 @@ class DispatcherRenewalTests(unittest.TestCase):
                             swapped["done"] = True
                         return real_tls(ca_file)
 
-                    with patch.object(remote, "_tls_context", side_effect=swap_then_context):
+                    with patch.object(_node_https, "tls_context", side_effect=swap_then_context):
                         with self.assertRaises(PublicBridgeError) as caught:
-                            remote.ensure_remote_identity(
+                            _remote_identity.ensure_remote_identity(
                                 config_path, destination, maintain=True,
                             )
                     self.assertEqual(caught.exception.code, "REMOTE_TLS_CONFIG")
@@ -2944,8 +2944,7 @@ class DispatcherRenewalTests(unittest.TestCase):
             "import os, signal, sys\n"
             "from pathlib import Path\n"
             "from babojubus.core.config import Config\n"
-            "from babojubus.dispatch import remote\n"
-            "from babojubus.dispatch import _renewal_state\n"
+            "from babojubus.dispatch import _node_credential, _remote_identity, _renewal_state\n"
             "path = Path(sys.argv[1])\n"
             "mode = sys.argv[2]\n"
             "def die():\n"
@@ -2982,8 +2981,8 @@ class DispatcherRenewalTests(unittest.TestCase):
             "        die()\n"
             "    _renewal_state._sync_directory = cut_sync\n"
             "config = Config.load_verified(path)\n"
-            "destination = remote.bound_destination(config, path)\n"
-            "remote.ensure_remote_identity(path, destination, maintain=True)\n"
+            "destination = _node_credential.bound_destination(config, path)\n"
+            "_remote_identity.ensure_remote_identity(path, destination, maintain=True)\n"
         )
         for mode in ("before_publish", "after_publish", "after_dir_sync"):
             with self.subTest(case=mode):
@@ -3006,7 +3005,7 @@ class DispatcherRenewalTests(unittest.TestCase):
                 if mode in ("after_publish", "after_dir_sync"):
                     self.assertTrue(sidecar.exists())
                     self.assertEqual(sidecar.lstat().st_nlink, 1)
-                recovered = remote.ensure_remote_identity(
+                recovered = _remote_identity.ensure_remote_identity(
                     config_path, destination, maintain=True,
                 )
                 self.assertEqual(
@@ -3015,7 +3014,7 @@ class DispatcherRenewalTests(unittest.TestCase):
                 )
                 self.assertEqual(self._whoami_status(hub, old_secret), 401)
                 ready = self._state(config_path)
-                self.assertIsInstance(ready, remote.RenewalReady)
+                self.assertIsInstance(ready, _renewal_state.RenewalReady)
                 self.assertEqual(ready.generation, 2)
 
     def test_restore_connect_refuses_unreadable_renewal_state(self):
@@ -3092,7 +3091,7 @@ class DispatcherRenewalTests(unittest.TestCase):
                 )
                 self.assertTrue(restored["connected"])
                 state = self._state(config_path)
-                self.assertIsInstance(state, remote.RenewalReady)
+                self.assertIsInstance(state, _renewal_state.RenewalReady)
                 self.assertEqual(state.generation, 3)
 
     def test_fifo_credential_and_state_fail_closed_without_blocking(self):
@@ -3129,7 +3128,7 @@ class DispatcherRenewalTests(unittest.TestCase):
             "credential_file": "credential.json",
         }})
         config = Config.load(state_config)
-        remote._persist_credential(
+        _node_credential.persist_credential(
             config, state_config, origin=self.hub.origin,
             hub_id="hub_fifo", node_id="node_fifo",
             credential=_credential("F"), replacing=False,
@@ -3142,12 +3141,12 @@ class DispatcherRenewalTests(unittest.TestCase):
             "from pathlib import Path\n"
             "from babojubus.core.config import Config\n"
             "from babojubus.core.errors import BridgeError\n"
-            "from babojubus.dispatch import remote\n"
+            "from babojubus.dispatch import _node_credential, _remote_identity\n"
             "path = Path(sys.argv[1])\n"
             "try:\n"
             "    config = Config.load_verified(path)\n"
-            "    destination = remote.bound_destination(config, path)\n"
-            "    remote.ensure_remote_identity(path, destination, maintain=False)\n"
+            "    destination = _node_credential.bound_destination(config, path)\n"
+            "    _remote_identity.ensure_remote_identity(path, destination, maintain=False)\n"
             "except BridgeError as error:\n"
             "    print(error.code)\n"
             "    sys.exit(3)\n"
@@ -3228,14 +3227,14 @@ class DispatcherRenewalTests(unittest.TestCase):
             "credential_file": "credential.json",
         }})
         secret = _credential("A")
-        remote._persist_credential(
+        _node_credential.persist_credential(
             Config.load(config_path), config_path, origin=origin,
             hub_id="hub_script", node_id="node_script", credential=secret, replacing=False,
         )
-        destination = remote.bound_destination(Config.load(config_path), config_path)
+        destination = _node_credential.bound_destination(Config.load(config_path), config_path)
         target = Path(Config.load(config_path).remote.credential_file)
-        state = remote.RenewalReady(
-            config=remote._bound_config_path(config_path), origin=origin,
+        state = _renewal_state.RenewalReady(
+            config=_node_credential.bound_config_path(config_path), origin=origin,
             hub_id="hub_script", node_id="node_script",
             generation=5, expires_at=2_000_000,
         )
@@ -3263,7 +3262,7 @@ class DispatcherRenewalTests(unittest.TestCase):
         server.respond = respond
         # First use against an old Hub with no BB headers stays v1 and writes no sidecar.
         mode["name"] = "legacy_absent"
-        first = remote.ensure_remote_identity(config_path, destination, maintain=True)
+        first = _remote_identity.ensure_remote_identity(config_path, destination, maintain=True)
         self.assertEqual((first.lease, first.generation, first.renewed), ("legacy", None, False))
         result = remote.work_call(
             Config.load(config_path), config_path, destination, "profiles", {},
@@ -3271,7 +3270,7 @@ class DispatcherRenewalTests(unittest.TestCase):
         self.assertEqual(result, {"version": 2, "profiles": {}})
         self.assertFalse(target.with_name(f".{target.name}.renewal").exists())
         # Managed local state rejects missing, partial, duplicate and malformed metadata.
-        remote.write_renewal_state(target, state)
+        _renewal_state.write_renewal_state(target, state)
         server.requests.clear()
         cases = (
             ("managed_missing", [], "REMOTE_RENEWAL_CONFLICT"),
@@ -3354,17 +3353,88 @@ class DispatcherRenewalTests(unittest.TestCase):
                 }
                 self.assertEqual(generations[result["node_id"]], 2)
 
+    def _scripted_node(self, server, name: str, secret: str):
+        """Enroll a node with its own CA file at a scripted Hub."""
+        directory = self.root / name
+        directory.mkdir(mode=0o700)
+        config_path = directory / "config.json"
+        (directory / "ca.crt").write_bytes(self.hub.ca_cert.read_bytes())
+        _write_config(config_path, {"mode": "remote", "remote": {
+            "origin": server.origin, "ca_file": "ca.crt", "credential_file": "credential.json",
+        }})
+        config = Config.load(config_path)
+        _node_credential.persist_credential(
+            config, config_path, origin=server.origin,
+            hub_id="hub_script", node_id="node_script", credential=secret, replacing=False,
+        )
+        return config_path, _node_credential.bound_destination(config, config_path)
+
+    def test_forbidden_candidate_keeps_the_intent_and_stops(self):
+        old_secret, candidate = _credential("A"), _credential("C")
+
+        def respond(method, path, headers, body):
+            if headers["Authorization"] == f"Bearer {candidate}":
+                return 403, None, []
+            # The old bearer could still renew, so only the 403 stops the recovery.
+            return 200, {
+                "hub_id": "hub_script", "origin": server.origin, "node_id": "node_script",
+                "protocol_version": PROTOCOL_VERSION,
+            }, [("BB-Renewal", "1"), ("BB-Generation", "1"), ("BB-Lease", "legacy"), ("BB-Server-Time", "1500000")]
+
+        server = self._scripted_server(respond)
+        config_path, destination = self._scripted_node(server, "forbidden-candidate", old_secret)
+        target = Path(Config.load(config_path).remote.credential_file)
+        intent = _renewal_state.RenewalIntent(
+            config=_node_credential.bound_config_path(config_path), origin=server.origin,
+            hub_id="hub_script", node_id="node_script", from_generation=1,
+            old_tag=hashlib.sha256(old_secret.encode()).hexdigest(), candidate=candidate,
+        )
+        _renewal_state.write_renewal_state(target, intent)
+        with self.assertRaises(PublicBridgeError) as caught:
+            remote.work_call(Config.load(config_path), config_path, destination, "profiles", {})
+        self.assertEqual(caught.exception.code, "REMOTE_RENEWAL_PENDING")
+        self.assertEqual(
+            [(method, path, headers["Authorization"]) for method, path, headers, _ in server.requests],
+            [("GET", WHOAMI_PATH, f"Bearer {candidate}")],
+        )
+        self.assertEqual(self._state(config_path), intent)
+        self.assertEqual(self._read_secret(config_path), old_secret)
+
+    def test_config_or_ca_swap_during_whoami_sends_no_work(self):
+        for swapped, code in (("config", "REMOTE_RENEWAL_CONFLICT"), ("ca", "REMOTE_TLS_CONFIG")):
+            with self.subTest(swapped=swapped):
+                def respond(method, path, headers, body):
+                    if swapped == "ca":
+                        replacement = config_path.with_name("replacement-ca.crt")
+                        replacement.write_bytes((self.hub.root / "other-ca.crt").read_bytes())
+                        replacement.replace(config_path.with_name("ca.crt"))
+                    else:
+                        document = json.loads(config_path.read_text(encoding="utf-8"))
+                        document["remote"]["default_worker"] = "other"
+                        _write_config(config_path, document)
+                    return 200, {
+                        "hub_id": "hub_script", "origin": server.origin, "node_id": "node_script",
+                        "protocol_version": PROTOCOL_VERSION,
+                    }, []
+
+                server = self._scripted_server(respond)
+                config_path, destination = self._scripted_node(server, f"swap-{swapped}", _credential("A"))
+                with self.assertRaises(PublicBridgeError) as caught:
+                    remote.work_call(Config.load(config_path), config_path, destination, "profiles", {})
+                self.assertEqual(caught.exception.code, code)
+                self.assertEqual([request[:2] for request in server.requests], [("GET", WHOAMI_PATH)])
+
     def test_wrong_destination_sends_no_bearer_or_work(self):
         row_root = self.root / "wrong-dest"
         row_root.mkdir(mode=0o700)
         hub = _LocalTlsHub(row_root / "hub").start()
         self.addCleanup(hub.stop)
         state = self._prepare_due(hub, row_root)
-        with patch.object(remote, "_resolve_intent_locked", side_effect=RuntimeError("cut")):
+        with patch.object(_remote_identity, "_resolve_intent_locked", side_effect=RuntimeError("cut")):
             with self.assertRaises(RuntimeError):
-                remote.ensure_remote_identity(state["config"], state["destination"], maintain=True)
+                _remote_identity.ensure_remote_identity(state["config"], state["destination"], maintain=True)
         intent = self._state(state["config"])
-        self.assertIsInstance(intent, remote.RenewalIntent)
+        self.assertIsInstance(intent, _renewal_state.RenewalIntent)
         primary_before = state["credential"].read_bytes()
         sidecar = state["credential"].with_name(f".{state['credential'].name}.renewal")
         sidecar_before = sidecar.read_bytes()
@@ -3375,7 +3445,7 @@ class DispatcherRenewalTests(unittest.TestCase):
             "credential_file": "credential.json",
         }})
         with self.assertRaises(PublicBridgeError) as caught:
-            remote.ensure_remote_identity(state["config"], state["destination"], maintain=True)
+            _remote_identity.ensure_remote_identity(state["config"], state["destination"], maintain=True)
         self.assertIn(caught.exception.code, ("REMOTE_DISPATCH_UNAVAILABLE", "REMOTE_DESTINATION_MISMATCH"))
         self.assertEqual(alternate.requests, [])
         self.assertEqual(state["credential"].read_bytes(), primary_before)
@@ -3388,9 +3458,9 @@ class DispatcherRenewalTests(unittest.TestCase):
             "origin": hub.origin, "ca_file": str(hub.ca_cert),
             "credential_file": "credential.json",
         }})
-        with patch.object(remote, "_http_call", side_effect=AssertionError("sent bearer")):
+        with patch.object(_node_https, "exchange", side_effect=AssertionError("sent bearer")):
             with self.assertRaises(PublicBridgeError) as caught:
-                remote.ensure_remote_identity(
+                _remote_identity.ensure_remote_identity(
                     state["config"],
                     Remote(hub.origin, "hub_other", state["node_id"], PROTOCOL_VERSION),
                     maintain=True,
@@ -3404,7 +3474,7 @@ class DispatcherRenewalTests(unittest.TestCase):
             "credential_file": "credential.json",
         }})
         with self.assertRaises(PublicBridgeError) as caught:
-            remote.ensure_remote_identity(state["config"], state["destination"], maintain=True)
+            _remote_identity.ensure_remote_identity(state["config"], state["destination"], maintain=True)
         self.assertEqual(caught.exception.code, "REMOTE_RENEWAL_PENDING")
         self.assertIn("no work was sent", str(caught.exception).lower())
         self.assertEqual(self._read_secret(state["config"]), state["old_secret"])
@@ -3513,8 +3583,8 @@ class DispatcherRenewalTests(unittest.TestCase):
                             ("REMOTE_DISPATCH_UNAVAILABLE", "REMOTE_RENEWAL_PENDING"),
                         )
                     self.assertFalse(credential_path.exists())
-                    self.assertEqual(remote.read_renewal_state(
-                        credential_path, config=remote._bound_config_path(config_path),
+                    self.assertEqual(_renewal_state.read_renewal_state(
+                        credential_path, config=_node_credential.bound_config_path(config_path),
                         origin=hub.origin,
                     ) if credential_path.parent.exists() else None, None)
                     self.assertTrue((private / ".babojubus-credential.lock").exists())
@@ -3531,16 +3601,16 @@ class DispatcherRenewalTests(unittest.TestCase):
         directory = self.root / "disconnect-node"
         config_path, credential_path = self._node_config(self.hub, directory.parent, directory.name)
         secret = _credential("D")
-        remote._persist_credential(
+        _node_credential.persist_credential(
             Config.load(config_path), config_path, origin=self.hub.origin,
             hub_id=self.hub.nodes().hub_id, node_id="node_disconnect",
             credential=secret, replacing=False,
         )
         target = credential_path
-        remote.write_renewal_state(
+        _renewal_state.write_renewal_state(
             target,
-            remote.RenewalIntent(
-                config=remote._bound_config_path(config_path), origin=self.hub.origin,
+            _renewal_state.RenewalIntent(
+                config=_node_credential.bound_config_path(config_path), origin=self.hub.origin,
                 hub_id=self.hub.nodes().hub_id, node_id="node_disconnect",
                 from_generation=2,
                 old_tag=hashlib.sha256(secret.encode()).hexdigest(),
@@ -3549,7 +3619,7 @@ class DispatcherRenewalTests(unittest.TestCase):
         )
         state_path = target.with_name(f".{target.name}.renewal")
         lock_path = target.parent / ".babojubus-credential.lock"
-        with patch.object(remote, "remove_renewal_state", side_effect=RuntimeError("cut")):
+        with patch.object(_renewal_state, "remove_renewal_state", side_effect=RuntimeError("cut")):
             with self.assertRaises(RuntimeError):
                 remote.disconnect(Config.load(config_path), config_path)
         self.assertFalse(target.exists())
@@ -3582,14 +3652,14 @@ class DispatcherRenewalTests(unittest.TestCase):
         }})
         config = Config.load(config_path)
         target = Path(config.remote.credential_file)
-        remote._persist_credential(
+        _node_credential.persist_credential(
             config, config_path, origin=hub.origin, hub_id=nodes.hub_id,
             node_id=enrollment.node_id, credential=candidate, replacing=False,
         )
-        remote.write_renewal_state(
+        _renewal_state.write_renewal_state(
             target,
-            remote.RenewalReady(
-                config=remote._bound_config_path(config_path), origin=hub.origin,
+            _renewal_state.RenewalReady(
+                config=_node_credential.bound_config_path(config_path), origin=hub.origin,
                 hub_id=nodes.hub_id, node_id=enrollment.node_id,
                 generation=principal.generation, expires_at=principal.expires_at,
             ),
@@ -3604,15 +3674,15 @@ class DispatcherRenewalTests(unittest.TestCase):
         destination = Remote(hub.origin, nodes.hub_id, enrollment.node_id, PROTOCOL_VERSION)
         report = remote.status(config, config_path)
         self.assertTrue(report["server_confirmed"])
-        self.assertEqual(remote.bound_destination(config, config_path), destination)
-        read_only = remote.ensure_remote_identity(
+        self.assertEqual(_node_credential.bound_destination(config, config_path), destination)
+        read_only = _remote_identity.ensure_remote_identity(
             config_path, destination, maintain=False,
         )
         self.assertEqual(
             (read_only.generation, read_only.lease, read_only.renewed),
             (principal.generation, "due", False),
         )
-        read_only_again = remote.ensure_remote_identity(
+        read_only_again = _remote_identity.ensure_remote_identity(
             config_path, destination, maintain=False,
         )
         self.assertEqual(read_only_again.generation, principal.generation)
@@ -3640,7 +3710,7 @@ class DispatcherRenewalTests(unittest.TestCase):
             "missing",
         )
         with self.assertRaises(PublicBridgeError):
-            remote.bound_destination(Config.load(missing_config), missing_config)
+            _node_credential.bound_destination(Config.load(missing_config), missing_config)
         self.assertFalse((missing / "absent").exists())
         self.assertEqual(list(missing.iterdir()), [missing_config])
 
@@ -3667,22 +3737,22 @@ class DispatcherRenewalTests(unittest.TestCase):
                 target = credential_path
                 state_path = target.with_name(f".{target.name}.renewal")
                 if mode == "remembered_higher":
-                    remote.write_renewal_state(
+                    _renewal_state.write_renewal_state(
                         target,
-                        remote.RenewalReady(
-                            config=remote._bound_config_path(config_path), origin=hub.origin,
+                        _renewal_state.RenewalReady(
+                            config=_node_credential.bound_config_path(config_path), origin=hub.origin,
                             hub_id=connected["hub_id"], node_id=connected["node_id"],
                             generation=5, expires_at=9_000_000,
                         ),
                     )
                     with self.assertRaises(PublicBridgeError) as caught:
-                        remote.ensure_remote_identity(config_path, destination, maintain=True)
+                        _remote_identity.ensure_remote_identity(config_path, destination, maintain=True)
                     self.assertEqual(caught.exception.code, "REMOTE_RENEWAL_CONFLICT")
                 elif mode == "intent_contender":
-                    remote.write_renewal_state(
+                    _renewal_state.write_renewal_state(
                         target,
-                        remote.RenewalIntent(
-                            config=remote._bound_config_path(config_path), origin=hub.origin,
+                        _renewal_state.RenewalIntent(
+                            config=_node_credential.bound_config_path(config_path), origin=hub.origin,
                             hub_id=connected["hub_id"], node_id=connected["node_id"],
                             from_generation=2,
                             old_tag=hashlib.sha256(old_secret.encode()).hexdigest(),
@@ -3708,14 +3778,14 @@ class DispatcherRenewalTests(unittest.TestCase):
                     connected["node_id"], ttl=60,
                 ).invitation
                 if mode == "crash_then_repeat":
-                    real_write = remote.write_renewal_state
+                    real_write = _renewal_state.write_renewal_state
 
                     def cut(target_path, renewal_state):
-                        if isinstance(renewal_state, remote.RenewalReady):
+                        if isinstance(renewal_state, _renewal_state.RenewalReady):
                             raise RuntimeError("cut before ready")
                         return real_write(target_path, renewal_state)
 
-                    with patch.object(remote, "write_renewal_state", side_effect=cut):
+                    with patch.object(_renewal_state, "write_renewal_state", side_effect=cut):
                         with self.assertRaises(RuntimeError):
                             remote.connect(
                                 config, config_path, original_rotation,
@@ -3749,7 +3819,7 @@ class DispatcherRenewalTests(unittest.TestCase):
                 new_secret = self._read_secret(config_path)
                 self.assertNotEqual(new_secret, old_secret)
                 ready = self._state(config_path)
-                self.assertIsInstance(ready, remote.RenewalReady)
+                self.assertIsInstance(ready, _renewal_state.RenewalReady)
                 expected_generation = 4 if mode == "crash_then_repeat" else 3
                 self.assertEqual(ready.generation, expected_generation)
                 self.assertEqual(self._whoami_status(hub, old_secret), 401)
@@ -3947,7 +4017,7 @@ class DispatcherRenewalTests(unittest.TestCase):
             pending_root / "hub", leaf_seconds=60 * day, now=real_now,
         ).start()
         self.addCleanup(pending_hub.stop)
-        with patch.object(remote, "_new_candidate", return_value=SENTINEL_CREDENTIAL):
+        with patch.object(_remote_identity, "_new_candidate", return_value=SENTINEL_CREDENTIAL):
             pending_state = self._prepare_due(pending_hub, pending_root)
         self._cut_after_intent(pending_state)
         code, pending_report, pending_output = self._cli_report(
@@ -4011,7 +4081,7 @@ class DispatcherRenewalTests(unittest.TestCase):
             "credential_file": "credential.json",
         }})
         unreachable_object = Config.load(unreachable_config)
-        remote._persist_credential(
+        _node_credential.persist_credential(
             unreachable_object, unreachable_config, origin=unreachable_origin,
             hub_id="hub_unreachable", node_id="node_unreachable",
             credential=SENTINEL_CREDENTIAL, replacing=False,
@@ -4035,7 +4105,7 @@ class DispatcherRenewalTests(unittest.TestCase):
             "credential_file": "credential.json",
         }})
         bad_object = Config.load(bad_config)
-        remote._persist_credential(
+        _node_credential.persist_credential(
             bad_object, bad_config, origin=bad_hub.origin,
             hub_id="hub_bad", node_id="node_bad",
             credential=SENTINEL_CREDENTIAL, replacing=False,
@@ -4096,7 +4166,7 @@ class DispatcherRenewalTests(unittest.TestCase):
             "credential_file": "credential.json",
         }})
         malformed_object = Config.load(malformed_config)
-        remote._persist_credential(
+        _node_credential.persist_credential(
             malformed_object, malformed_config, origin=malformed_server.origin,
             hub_id="hub_malformed", node_id="node_malformed",
             credential=SENTINEL_CREDENTIAL, replacing=False,
@@ -4449,14 +4519,14 @@ class DispatcherRenewalTests(unittest.TestCase):
         }})
         manual_object = Config.load(manual_config)
         manual_target = Path(manual_object.remote.credential_file)
-        remote._persist_credential(
+        _node_credential.persist_credential(
             manual_object, manual_config, origin=hub.origin, hub_id=connected["hub_id"],
             node_id=connected["node_id"], credential=old_secret, replacing=False,
         )
-        remote.write_renewal_state(
+        _renewal_state.write_renewal_state(
             manual_target,
-            remote.RenewalReady(
-                config=remote._bound_config_path(manual_config), origin=hub.origin,
+            _renewal_state.RenewalReady(
+                config=_node_credential.bound_config_path(manual_config), origin=hub.origin,
                 hub_id=connected["hub_id"], node_id=connected["node_id"],
                 generation=2, expires_at=int(json.loads(before_state)["expires_at"]),
             ),
@@ -4492,7 +4562,7 @@ class DispatcherRenewalTests(unittest.TestCase):
         release_lock = threading.Event()
 
         def hold_credential_lock():
-            with remote._credential_lock(credential_path):
+            with _renewal_state._credential_lock(credential_path):
                 locks_started.set()
                 release_lock.wait(5)
 
@@ -4502,7 +4572,7 @@ class DispatcherRenewalTests(unittest.TestCase):
         try:
             with patch("babojubus.dispatch._renewal_state._LOCK_TIMEOUT_SECONDS", 0):
                 with self.assertRaises(PublicBridgeError) as caught:
-                    remote.ensure_remote_identity(config_path, destination, maintain=True)
+                    _remote_identity.ensure_remote_identity(config_path, destination, maintain=True)
                 self.assertEqual(caught.exception.code, "REMOTE_CREDENTIAL_PROTECTION")
                 self.assertEqual(
                     str(caught.exception), "Local credential lock is busy. No work was sent.",

@@ -19,7 +19,7 @@ import httpx
 from babojubus.__main__ import main
 from babojubus.core import _expiry
 from babojubus.core.config import Config
-from babojubus.dispatch import remote
+from babojubus.dispatch import _node_credential, _remote_identity, remote
 from babojubus.runtime import open_hub_nodes
 
 from tests.test_hub_nodes import _LocalTlsHub, _write_config
@@ -57,7 +57,7 @@ def _run_guide_command(tokens: list[str], values: dict[str, str], stdin: str = "
 
 
 def _credential_secret(config_path: Path) -> str:
-    return remote._read_credential(Config.load(config_path), config_path).credential
+    return _node_credential.read_credential(Config.load(config_path), config_path).credential
 
 
 def _whoami_status(hub: _LocalTlsHub, secret: str) -> int:
@@ -426,8 +426,8 @@ class SetupModes(unittest.TestCase):
         example["remote"]["credential_file"] = "hub-node-credential.json"
         _write_config(config_path, example)
         connected = remote.connect(Config.load(config_path), config_path, hub.invite())
-        destination = remote.bound_destination(Config.load(config_path), config_path)
-        upgraded = remote.ensure_remote_identity(config_path, destination, maintain=True)
+        destination = _node_credential.bound_destination(Config.load(config_path), config_path)
+        upgraded = _remote_identity.ensure_remote_identity(config_path, destination, maintain=True)
         self.assertEqual(upgraded.generation, 2)
         old_secret = _credential_secret(config_path)
 

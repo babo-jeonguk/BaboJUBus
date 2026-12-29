@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, get_args
 
+from . import _node_credential
 from ._destination import Destination, Remote, Standalone, require_supplied_destination
 from ._dispatcher_contract import WorkerDirectory, WorkerSelection
 from ..core import _work_protocol
@@ -43,15 +44,10 @@ def standalone_destination(
     return Standalone(identity)
 
 
-def _current_remote(config: Config, config_path: str | os.PathLike[str]) -> Remote:
-    from .remote import bound_destination
-    return bound_destination(config, config_path)
-
-
 def _confirm_remote(
     config: Config, config_path: str | os.PathLike[str], expected: Remote, mismatch: ValueError,
 ) -> Remote:
-    current = _current_remote(config, config_path)
+    current = _node_credential.bound_destination(config, config_path)
     if current != expected:
         raise mismatch
     return current
@@ -59,7 +55,7 @@ def _confirm_remote(
 
 def destination_for_manifest(config: Config, config_path: str) -> Destination:
     if config.mode == "remote":
-        return _current_remote(config, config_path)
+        return _node_credential.bound_destination(config, config_path)
     if config.mode != "standalone":
         raise ValueError("Hub mode configuration cannot approve a local Dispatcher manifest.")
     return standalone_destination(config_path, config)
@@ -204,7 +200,7 @@ def cli_expected_destination(
         )
     if config.mode == "remote":
         if expected is None:
-            return _current_remote(config, config_path)
+            return _node_credential.bound_destination(config, config_path)
         if not isinstance(expected, Remote):
             raise BridgeError(
                 "REMOTE_DESTINATION_REQUIRED",

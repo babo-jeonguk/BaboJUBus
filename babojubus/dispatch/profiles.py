@@ -299,9 +299,9 @@ def _shared_profiles(path: Path, *, optional: bool) -> dict[str, ResolvedProfile
     if config.mode == "hub":
         document = shared_document(config.hub.shared_profiles_file)
     else:
-        from . import remote
+        from . import _node_credential, remote
 
-        destination = remote.bound_destination(config, path)
+        destination = _node_credential.bound_destination(config, path)
         document = remote.work_call(config, path, destination, "profiles", {})
     try:
         catalog = Catalog.model_validate(document, strict=True)

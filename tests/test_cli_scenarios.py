@@ -22,7 +22,7 @@ from babojubus.notify._subscriptions import EventSubscriptions
 from babojubus.core.config import MAX_CONFIG_BYTES, Config
 from babojubus.dispatch._dispatch_target import standalone_destination
 from babojubus.dispatch.dispatcher import Dispatcher
-from babojubus.dispatch.remote import _persist_credential
+from babojubus.dispatch import _node_credential
 from babojubus.notify.doorbell import Doorbell
 from babojubus.prepare.manifest import MAX_TASK_BYTES
 from babojubus.core._incident_review import format_utc
@@ -974,7 +974,8 @@ class CliScenarios(unittest.TestCase):
         ] + [{**common, "model": "gpt-6.2-astra"}]))
         args = ("prepare", "--repo", repo, "--at", "HEAD", "--tasks-file", spec, "--output-workspace")
         shared = {"model": "shared-custom", "effort": "medium"}
-        with patch("babojubus.dispatch.remote.bound_destination"), patch("babojubus.dispatch.remote.work_call") as call, \
+        with patch("babojubus.dispatch._node_credential.bound_destination"), \
+                patch("babojubus.dispatch.remote.work_call") as call, \
                 patch.object(tempfile, "tempdir", str(self.root)):
             call.return_value = {"version": 2, "profiles": {
                 "reviewer": shared, "analyst": shared, "extra": shared,
@@ -1341,7 +1342,7 @@ class CliScenarios(unittest.TestCase):
             "origin": "https://hub.example.test", "credential_file": "credential.json", **settings,
         })
         if enrolled:
-            _persist_credential(
+            _node_credential.persist_credential(
                 Config.load(self.config), self.config, origin="https://hub.example.test",
                 hub_id="hub_one", node_id="node_one", credential="cred_" + "A" * 43,
                 replacing=(self.root / "credential.json").exists(),
@@ -1432,7 +1433,7 @@ class CliScenarios(unittest.TestCase):
         os.chmod(self.root, 0o700)
         with patch("babojubus.runtime._Store", side_effect=AssertionError), \
                 patch("socket.socket.connect", side_effect=AssertionError), \
-                patch("babojubus.dispatch.remote._read_credential", side_effect=AssertionError):
+                patch("babojubus.dispatch._node_credential.read_credential", side_effect=AssertionError):
             for settings, expected in (({}, None), ({"default_worker": None}, None), ({"default_worker": "dot"}, "dot")):
                 with self.subTest(settings=settings):
                     self.write_remote(enrolled=False, **settings)

@@ -47,6 +47,14 @@ ALLOWED_IMPORTS = {
         "core._batch_admission", "core._delivery", "core._hub_status", "core._incident_review", "core._task_outcome",
         "core._work_protocol", "core.task_snapshot", "dispatch._destination",
     },
+    "dispatch._node_credential": {
+        "core._encoding", "core._node_protocol", "core.config", "core.errors", "dispatch._destination",
+        "dispatch._renewal_state",
+    },
+    "dispatch._node_https": {
+        "core._certificate_dates", "core._encoding", "core._node_protocol", "core.config", "core.errors",
+    },
+    "dispatch._renewal_state": {"core._encoding", "core._node_protocol"},
     "hub._mcp_tools": {"core.errors"},
     "maintenance._maintenance_publication": {"maintenance._maintenance_errors"},
 }
@@ -59,14 +67,19 @@ _LOCAL_HUB = {
 # One module per protocol the servers speak. None may reach another.
 _PROTOCOLS = {"hub.dispatcher_mcp", "hub.server", "hub.worker_mcp"}
 
+# The remote connection: node credential, HTTPS exchange, identity and the operations that use them.
+_REMOTE = {"dispatch._node_credential", "dispatch._node_https", "dispatch._remote_identity", "dispatch.remote"}
+
 # Modules that must not reach another one, directly or through any chain.
 UNREACHABLE = {
     "core._batch_admission": {"core.config"},
     "core.config": {"storage._hub_storage", "storage._storage"},
     "core._hub_status": {"notify._notifications", "storage._storage"},
-    "core.task_snapshot": {*_LOCAL_HUB, "dispatch.profiles", "dispatch.remote"},
+    "core.task_snapshot": {*_LOCAL_HUB, *_REMOTE, "dispatch.profiles"},
     "dispatch._remote_dispatcher": {*_ASSEMBLY, *_LOCAL_HUB},
-    "dispatch.remote": {*_ASSEMBLY, *_LOCAL_HUB, "dispatch._dispatch_target", "dispatch.profiles"},
+    **{
+        module: {*_ASSEMBLY, *_LOCAL_HUB, "dispatch._dispatch_target", "dispatch.profiles"} for module in _REMOTE
+    },
     "hub._hub_operator": {*_ASSEMBLY, *_PROTOCOLS, "queue.queue", "storage._storage"},
     **{
         module: {

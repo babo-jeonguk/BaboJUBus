@@ -18,7 +18,7 @@ from starlette.testclient import TestClient
 
 from babojubus import __main__ as cli
 from babojubus.notify import _notifications
-from babojubus.dispatch import remote
+from babojubus.dispatch import _node_credential, remote
 from babojubus import runtime
 from babojubus.core._encoding import MAX_WORK_RESPONSE_BYTES
 from babojubus.hub._hub_nodes import HubNodes, NodeAuthenticationError
@@ -164,11 +164,11 @@ class WorkRecoveryTests(unittest.IsolatedAsyncioTestCase):
             "mode": "remote", "remote": {"origin": ORIGIN, "credential_file": "credential.json"},
         }))
         self.remote_config = Config.load(self.config_path)
-        remote._persist_credential(
+        _node_credential.persist_credential(
             self.remote_config, self.config_path, origin=ORIGIN, hub_id=enrollment.hub_id,
             node_id=enrollment.node_id, credential=enrollment.credential, replacing=False,
         )
-        destination = remote.bound_destination(self.remote_config, self.config_path)
+        destination = _node_credential.bound_destination(self.remote_config, self.config_path)
         self.dispatcher = RemoteDispatcher(self.remote_config, self.config_path, destination)
 
     def _open_parts(self):

@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from ..core._encoding import load_unique_json
-from ..core._node_protocol import CREDENTIAL_PATTERN
+from ..core._node_protocol import CREDENTIAL_PATTERN, IDENTITY_PATTERN
 
 try:
     import fcntl
@@ -25,7 +25,6 @@ except ImportError:  # pragma: no cover - non-POSIX
 _CREDENTIAL_LOCK_NAME = ".babojubus-credential.lock"
 _MAX_STATE_BYTES = 16 * 1024
 _LOCK_TIMEOUT_SECONDS = 15.0
-_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 _DIGEST_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
 _RESERVED_NAME_PATTERNS = (
     re.compile(r"\..+\.renewal\Z"),
@@ -346,8 +345,8 @@ def _checked_binding(
     node_id = document.get("node_id")
     if (
         binding_config != config or binding_origin != origin
-        or not isinstance(hub_id, str) or not _ID_PATTERN.fullmatch(hub_id)
-        or not isinstance(node_id, str) or not _ID_PATTERN.fullmatch(node_id)
+        or not isinstance(hub_id, str) or not IDENTITY_PATTERN.fullmatch(hub_id)
+        or not isinstance(node_id, str) or not IDENTITY_PATTERN.fullmatch(node_id)
     ):
         raise _LocalCredentialError("Local renewal state does not match this remote configuration.")
     return binding_config, binding_origin, hub_id, node_id

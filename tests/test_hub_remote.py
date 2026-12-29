@@ -25,7 +25,7 @@ from mcp.client.streamable_http import streamable_http_client
 
 from babojubus.__main__ import main as cli_main
 from babojubus.notify import _notifications
-from babojubus.dispatch import remote
+from babojubus.dispatch import _node_credential, _remote_identity, _renewal_state, remote
 from babojubus import runtime
 from babojubus.core._encoding import MAX_WORK_RESPONSE_BYTES, bounded_utf8, load_unique_json
 from babojubus.hub._hub_nodes import HubNodes
@@ -150,7 +150,7 @@ class RemoteManifestTests(unittest.TestCase):
             },
         })
         self.config = Config.load(self.config_path)
-        remote._persist_credential(
+        _node_credential.persist_credential(
             self.config, self.config_path, origin="https://hub.example.test",
             hub_id="hub_one", node_id="node_one", credential=_credential("A"),
             replacing=False,
@@ -184,7 +184,7 @@ class RemoteManifestTests(unittest.TestCase):
         self.assertEqual(len(approved.tasks), 1)
 
         # Rotation for the same Hub/node changes only the bearer, not the destination.
-        remote._persist_credential(
+        _node_credential.persist_credential(
             self.config, self.config_path, origin="https://hub.example.test",
             hub_id="hub_one", node_id="node_one", credential=_credential("B"),
             replacing=True,
@@ -195,7 +195,7 @@ class RemoteManifestTests(unittest.TestCase):
         ).bindings.destination, approved.bindings.destination)
 
         # Reenrollment under another node ID at the same path changes the destination.
-        remote._persist_credential(
+        _node_credential.persist_credential(
             self.config, self.config_path, origin="https://hub.example.test",
             hub_id="hub_one", node_id="node_two", credential=_credential("C"),
             replacing=True,
@@ -252,7 +252,7 @@ class RemoteManifestTests(unittest.TestCase):
         self.assertEqual(bad.returncode, 2)
         self.assertIn("Approved manifest SHA-256 does not match", bad.stderr)
 
-        remote._persist_credential(
+        _node_credential.persist_credential(
             self.config, self.config_path, origin="https://hub.example.test",
             hub_id="hub_one", node_id="node_two", credential=_credential("D"),
             replacing=True,
@@ -1249,8 +1249,8 @@ class RemoteHubIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
         # Forged owner fields and destination mismatches have no effects.
         ssl_context = ssl.create_default_context(cafile=str(self.root / "ca.crt"))
-        credential_a = remote._read_credential(Config.load(config_a), config_a).credential
-        destination_a = remote.bound_destination(Config.load(config_a), config_a)
+        credential_a = _node_credential.read_credential(Config.load(config_a), config_a).credential
+        destination_a = _node_credential.bound_destination(Config.load(config_a), config_a)
         forged_task = make_task("forged")
         forged_body = {
             "destination": destination_a.public(), "batch_id": "forged",
@@ -1516,9 +1516,9 @@ class RemoteHubIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(flag_b["tasks"][0]["review"], marked)
         self.assertEqual(_run_cli_data(config_a, "status", "shared"), original_a)
 
-        credential = remote._read_credential(Config.load(config_a), config_a).credential
+        credential = _node_credential.read_credential(Config.load(config_a), config_a).credential
         secrets.append(credential)
-        destination = remote.bound_destination(Config.load(config_a), config_a).public()
+        destination = _node_credential.bound_destination(Config.load(config_a), config_a).public()
         flag_body = {
             "destination": destination, "task_id": kept_a, "flagged": True,
             "expected_generation": 0, "expected_epoch": epoch,
@@ -1970,7 +1970,7 @@ class RemoteHubIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 names = {tool.name for tool in (await client.list_tools()).tools}
                 self.assertFalse([name for name in names if "suspend" in name or "resume" in name])
                 self.assertTrue((await client.call_tool("bridge_resume_worker", {"worker_id": "dot"})).is_error)
-            credential = remote._read_credential(Config.load(config_a), config_a).credential
+            credential = _node_credential.read_credential(Config.load(config_a), config_a).credential
             async with httpx2.AsyncClient(
                 verify=ssl.create_default_context(cafile=str(self.root / "ca.crt")),
                 trust_env=False, follow_redirects=False, timeout=15,
@@ -2115,8 +2115,8 @@ class RemoteHubIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(owner_status["tasks"][0]["state"], "queued")
         self.assertEqual([item["state"] for item in owner_status["notifications"]], ["disabled"])
 
-        credential_b = remote._read_credential(Config.load(config_b), config_b).credential
-        destination_b = remote.bound_destination(Config.load(config_b), config_b).public()
+        credential_b = _node_credential.read_credential(Config.load(config_b), config_b).credential
+        destination_b = _node_credential.bound_destination(Config.load(config_b), config_b).public()
         async with httpx2.AsyncClient(
             verify=ssl.create_default_context(cafile=str(self.root / "ca.crt")),
             trust_env=False, follow_redirects=False, timeout=15,
@@ -2356,12 +2356,12 @@ class RemoteWorkClientTests(unittest.TestCase):
         self.config_path = self.root / "remote.json"
         self._write_remote_config("ca.crt")
         self.config = Config.load(self.config_path)
-        remote._persist_credential(
+        _node_credential.persist_credential(
             self.config, self.config_path, origin=self.server.origin,
             hub_id="hub_one", node_id="node_one", credential=_credential("W"),
             replacing=False,
         )
-        self.destination = remote.bound_destination(self.config, self.config_path)
+        self.destination = _node_credential.bound_destination(self.config, self.config_path)
         self.batch = admit_batch("b", [make_task("client")])
         self.body = {
             "batch_id": "b", "worker": "dot", "channel": "none",
@@ -2999,7 +2999,7 @@ class RemoteWorkClientTests(unittest.TestCase):
         self.server.requests.clear()
         self._write_remote_config("ca.crt")
         for node, default in (("node_two", None), ("node_two", "dot")):
-            remote._persist_credential(
+            _node_credential.persist_credential(
                 self.config, self.config_path, origin=self.server.origin,
                 hub_id="hub_one", node_id=node, credential=_credential("X"), replacing=True,
             )
@@ -3013,7 +3013,7 @@ class RemoteWorkClientTests(unittest.TestCase):
                 self.assertEqual(caught.exception.code, "REMOTE_DESTINATION_MISMATCH")
         self.assertEqual(self.server.requests, [])
 
-        remote._persist_credential(
+        _node_credential.persist_credential(
             self.config, self.config_path, origin=self.server.origin,
             hub_id="hub_one", node_id="node_one", credential=_credential("W"), replacing=True,
         )
@@ -3069,7 +3069,9 @@ class RemoteWorkClientTests(unittest.TestCase):
                 self.assertEqual(set(body), {"destination", "batch_id", "worker", "channel", "tasks"})
 
         # The default is no part of the credential binding, and disconnecting leaves the config alone.
-        self.assertEqual(remote.bound_destination(Config.load(self.config_path), self.config_path), self.destination)
+        self.assertEqual(
+            _node_credential.bound_destination(Config.load(self.config_path), self.config_path), self.destination,
+        )
         before = self.config_path.read_bytes()
         self.assertEqual(run("remote", "disconnect")[0], 0)
         self.assertEqual(self.config_path.read_bytes(), before)
@@ -3212,12 +3214,12 @@ class RemoteWorkClientTests(unittest.TestCase):
             },
         })
         remote_config = Config.load(config_path)
-        remote._persist_credential(
+        _node_credential.persist_credential(
             remote_config, config_path, origin=self.server.origin,
             hub_id="hub_one", node_id="node_one", credential=_credential("W"),
             replacing=False,
         )
-        destination = remote.bound_destination(remote_config, config_path)
+        destination = _node_credential.bound_destination(remote_config, config_path)
         dispatcher = RemoteDispatcher(remote_config, config_path, destination)
         self.server.requests.clear()
 
@@ -3458,7 +3460,7 @@ class RemoteWorkClientTests(unittest.TestCase):
         self.server.mode = "v1_ok"
         dispatcher = RemoteDispatcher(self.config, self.config_path, self.destination)
         clock = PollClock(self)
-        clock.on_wake = lambda: remote._persist_credential(
+        clock.on_wake = lambda: _node_credential.persist_credential(
             self.config, self.config_path, origin=self.server.origin,
             hub_id="hub_one", node_id="node_two", credential=_credential("X"),
             replacing=True,
@@ -3725,7 +3727,7 @@ class RemoteWorkClientTests(unittest.TestCase):
         )
         self._write_remote_config("ca.crt", "alternate.json")
         alternate = Config.load(self.config_path)
-        remote._persist_credential(
+        _node_credential.persist_credential(
             alternate, self.config_path, origin=self.server.origin,
             hub_id="hub_one", node_id="node_two", credential=_credential("X"),
             replacing=False,
@@ -3736,7 +3738,7 @@ class RemoteWorkClientTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "REMOTE_DESTINATION_MISMATCH")
         self.assertEqual(self.server.requests, [])
 
-        remote._persist_credential(
+        _node_credential.persist_credential(
             alternate, self.config_path, origin=self.server.origin,
             hub_id="hub_one", node_id="node_one", credential=_credential("R"),
             replacing=True,
@@ -3777,7 +3779,7 @@ class RemoteWorkClientTests(unittest.TestCase):
 
         self._write_remote_config("ca.crt")
         good = Config.load(self.config_path)
-        remote._persist_credential(
+        _node_credential.persist_credential(
             good, self.config_path, origin=self.server.origin,
             hub_id="hub_one", node_id="node_one", credential=_credential("W"),
             replacing=True,
@@ -3786,7 +3788,7 @@ class RemoteWorkClientTests(unittest.TestCase):
             good, config_path=self.config_path, expected_destination=self.destination,
         )
         # Changing the enrolled identity at the same credential path never redirects work.
-        remote._persist_credential(
+        _node_credential.persist_credential(
             good, self.config_path, origin=self.server.origin,
             hub_id="hub_one", node_id="node_two", credential=_credential("X"),
             replacing=True,
@@ -3810,24 +3812,24 @@ class RemoteWorkClientTests(unittest.TestCase):
         }})
         connected = remote.connect(Config.load(config_path), config_path, hub.invite())
         self.assertTrue(connected["server_confirmed"])
-        destination = remote.bound_destination(Config.load(config_path), config_path)
-        upgraded = remote.ensure_remote_identity(config_path, destination, maintain=True)
+        destination = _node_credential.bound_destination(Config.load(config_path), config_path)
+        upgraded = _remote_identity.ensure_remote_identity(config_path, destination, maintain=True)
         self.assertEqual(
             (upgraded.generation, upgraded.lease, upgraded.renewed), (2, "fresh", True),
         )
-        managed_secret = remote._read_credential(Config.load(config_path), config_path).credential
+        managed_secret = _node_credential.read_credential(Config.load(config_path), config_path).credential
         hub.now += 61 * 86400
-        renewed = remote.ensure_remote_identity(config_path, destination, maintain=True)
+        renewed = _remote_identity.ensure_remote_identity(config_path, destination, maintain=True)
         self.assertEqual(
             (renewed.generation, renewed.lease, renewed.renewed), (3, "fresh", True),
         )
-        renewed_secret = remote._read_credential(Config.load(config_path), config_path).credential
+        renewed_secret = _node_credential.read_credential(Config.load(config_path), config_path).credential
         self.assertNotEqual(renewed_secret, managed_secret)
-        ready = remote.read_renewal_state(
-            credential_path, config=remote._bound_config_path(config_path),
+        ready = _renewal_state.read_renewal_state(
+            credential_path, config=_node_credential.bound_config_path(config_path),
             origin=hub.origin,
         )
-        self.assertIsInstance(ready, remote.RenewalReady)
+        self.assertIsInstance(ready, _renewal_state.RenewalReady)
         self.assertEqual(ready.generation, 3)
 
         hub_id = connected["hub_id"]
@@ -3883,7 +3885,7 @@ class RemoteWorkClientTests(unittest.TestCase):
             }})
             config = Config.load(path)
             credential_origin = config_origin if credential_origin is None else credential_origin
-            remote._persist_credential(
+            _node_credential.persist_credential(
                 config, path, origin=credential_origin, hub_id=hub_value,
                 node_id=node_value, credential=renewed_secret, replacing=False,
             )
@@ -3994,7 +3996,7 @@ class RemoteWorkClientTests(unittest.TestCase):
                 "credential_file": "alternate-credential.json",
             }})
             alternate_config = Config.load(config_path)
-            remote._persist_credential(
+            _node_credential.persist_credential(
                 alternate_config, config_path, origin=hub.origin,
                 hub_id=hub_id, node_id="node_other", credential=renewed_secret,
                 replacing=False,
@@ -4013,14 +4015,14 @@ class RemoteWorkClientTests(unittest.TestCase):
 
         # A pending candidate is never sent to an unapproved or untrusted endpoint.
         hub.now += 61 * 86400
-        with patch.object(remote, "_resolve_intent_locked", side_effect=RuntimeError("cut after intent")):
+        with patch.object(_remote_identity, "_resolve_intent_locked", side_effect=RuntimeError("cut after intent")):
             with self.assertRaises(RuntimeError):
-                remote.ensure_remote_identity(config_path, destination, maintain=True)
-        intent = remote.read_renewal_state(
-            credential_path, config=remote._bound_config_path(config_path),
+                _remote_identity.ensure_remote_identity(config_path, destination, maintain=True)
+        intent = _renewal_state.read_renewal_state(
+            credential_path, config=_node_credential.bound_config_path(config_path),
             origin=hub.origin,
         )
-        self.assertIsInstance(intent, remote.RenewalIntent)
+        self.assertIsInstance(intent, _renewal_state.RenewalIntent)
         candidate = intent.candidate
         self.assertNotEqual(candidate, renewed_secret)
         primary_before = credential_path.read_bytes()
@@ -4032,7 +4034,7 @@ class RemoteWorkClientTests(unittest.TestCase):
                 "credential_file": "credential.json",
             }})
             with self.assertRaises(PublicBridgeError) as caught:
-                remote.ensure_remote_identity(config_path, destination, maintain=True)
+                _remote_identity.ensure_remote_identity(config_path, destination, maintain=True)
             self.assertEqual(caught.exception.code, "REMOTE_RENEWAL_PENDING")
             self.assertIn("no work was sent", str(caught.exception).lower())
             self.assertNotIn(candidate, str(caught.exception))
@@ -4042,8 +4044,8 @@ class RemoteWorkClientTests(unittest.TestCase):
         assert_no_recorded_requests()
         self.assertEqual(credential_path.read_bytes(), primary_before)
         self.assertEqual(
-            remote.read_renewal_state(
-                credential_path, config=remote._bound_config_path(config_path),
+            _renewal_state.read_renewal_state(
+                credential_path, config=_node_credential.bound_config_path(config_path),
                 origin=hub.origin,
             ).candidate,
             candidate,
@@ -4056,7 +4058,7 @@ class RemoteWorkClientTests(unittest.TestCase):
                 "credential_file": "credential.json",
             }})
             with self.assertRaises(PublicBridgeError) as caught:
-                remote.ensure_remote_identity(config_path, destination, maintain=True)
+                _remote_identity.ensure_remote_identity(config_path, destination, maintain=True)
             self.assertIn(
                 caught.exception.code,
                 ("REMOTE_DISPATCH_UNAVAILABLE", "REMOTE_DESTINATION_MISMATCH"),
