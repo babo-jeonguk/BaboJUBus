@@ -33,7 +33,7 @@ from .core.model_catalog import load_bundled_catalog, visible_models
 from .prepare.prepare import prepare_tasks, require_private_workspace, save_workspace
 from .prepare.prepare_inputs import git_source, load_task_specs, selector_fields, single_spec
 from .dispatch.profiles import resolve_profiles
-from .hub.server import dispatcher_server
+from .hub.dispatcher_mcp import dispatcher_server
 from .core.task_snapshot import Task, parse_task_json
 
 

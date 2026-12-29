@@ -3076,7 +3076,7 @@ class RemoteWorkClientTests(unittest.TestCase):
         self.assertFalse((self.root / "credential.json").exists())
 
     def test_remote_mcp_batch_send_schema_and_destination_check(self):
-        from babojubus.hub.server import dispatcher_server
+        from babojubus.hub.dispatcher_mcp import dispatcher_server
 
         # Follow-ups stay explicit even when the config names a default worker.
         _write_config(self.config_path, {"mode": "remote", "remote": {
@@ -3132,7 +3132,7 @@ class RemoteWorkClientTests(unittest.TestCase):
         asyncio.run(exercise())
 
     def test_running_mcp_reports_an_unusable_config_without_its_path(self):
-        from babojubus.hub.server import dispatcher_server
+        from babojubus.hub.dispatcher_mcp import dispatcher_server
 
         dispatcher = RemoteDispatcher(Config.load(self.config_path), self.config_path, self.destination)
         submission = {"batch_id": "b", "tasks": [make_task("client").model_dump(mode="json")], "channel": "none"}
@@ -3182,7 +3182,7 @@ class RemoteWorkClientTests(unittest.TestCase):
         asyncio.run(exercise())
 
     def test_standalone_approved_handoff_is_rejected_by_remote_tool_before_transport(self):
-        from babojubus.hub.server import dispatcher_server
+        from babojubus.hub.dispatcher_mcp import dispatcher_server
 
         standalone_dir = self.root / "handoff"
         standalone_dir.mkdir(mode=0o700)

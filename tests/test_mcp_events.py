@@ -40,7 +40,7 @@ from babojubus.hub.mcp_events import (
 )
 from babojubus.queue.queue import Queue
 from babojubus.core._encoding import encoded
-from babojubus.hub.server import worker_server
+from babojubus.hub.worker_mcp import worker_server
 
 
 URL = "https://receiver.example.com/callback"

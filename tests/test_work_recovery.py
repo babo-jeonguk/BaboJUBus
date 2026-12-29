@@ -22,7 +22,7 @@ from babojubus.dispatch import remote
 from babojubus import runtime
 from babojubus.core._encoding import MAX_WORK_RESPONSE_BYTES
 from babojubus.hub._hub_nodes import HubNodes, NodeAuthenticationError
-from babojubus.hub.server import dispatcher_server
+from babojubus.hub.dispatcher_mcp import dispatcher_server
 from babojubus.core._node_protocol import PROTOCOL_VERSION
 from babojubus.storage._hub_storage import generate_hub_key
 from babojubus.dispatch._remote_dispatcher import RemoteDispatcher

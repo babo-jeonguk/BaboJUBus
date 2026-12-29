@@ -47,6 +47,7 @@ ALLOWED_IMPORTS = {
         "core._batch_admission", "core._delivery", "core._hub_status", "core._incident_review", "core._task_outcome",
         "core._work_protocol", "core.task_snapshot", "dispatch._destination",
     },
+    "hub._mcp_tools": {"core.errors"},
     "maintenance._maintenance_publication": {"maintenance._maintenance_errors"},
 }
 
@@ -55,6 +56,8 @@ _LOCAL_HUB = {
     "dispatch.dispatcher", "hub._hub_nodes", "notify.doorbell", "queue.queue",
     "storage._hub_storage", "storage._storage",
 }
+# One module per protocol the servers speak. None may reach another.
+_PROTOCOLS = {"hub.dispatcher_mcp", "hub.server", "hub.worker_mcp"}
 
 # Modules that must not reach another one, directly or through any chain.
 UNREACHABLE = {
@@ -64,15 +67,20 @@ UNREACHABLE = {
     "core.task_snapshot": {*_LOCAL_HUB, "dispatch.profiles", "dispatch.remote"},
     "dispatch._remote_dispatcher": {*_ASSEMBLY, *_LOCAL_HUB},
     "dispatch.remote": {*_ASSEMBLY, *_LOCAL_HUB, "dispatch._dispatch_target", "dispatch.profiles"},
-    "hub._hub_operator": {*_ASSEMBLY, "hub.server", "queue.queue", "storage._storage"},
-    "hub.server": {*_ASSEMBLY, "dispatch._remote_dispatcher", "dispatch.dispatcher", "notify.doorbell"},
-    "maintenance._image_inspection": {*_ASSEMBLY, "hub.server", "queue.queue"},
-    "maintenance.hub_maintenance": {*_ASSEMBLY, "hub.server"},
-    "notify.hub_delivery": {*_ASSEMBLY, "hub.server"},
+    "hub._hub_operator": {*_ASSEMBLY, *_PROTOCOLS, "queue.queue", "storage._storage"},
+    **{
+        module: {
+            *_ASSEMBLY, *_PROTOCOLS - {module}, "dispatch._remote_dispatcher", "dispatch.dispatcher", "notify.doorbell",
+        }
+        for module in _PROTOCOLS
+    },
+    "maintenance._image_inspection": {*_ASSEMBLY, *_PROTOCOLS, "queue.queue"},
+    "maintenance.hub_maintenance": {*_ASSEMBLY, *_PROTOCOLS},
+    "notify.hub_delivery": {*_ASSEMBLY, *_PROTOCOLS},
     "prepare.prepare": _LOCAL_HUB,
     "queue._hub_replay": {"queue.queue"},
     "storage._storage": {
-        *_ASSEMBLY, "core.config", "core.task_snapshot", "hub.server", "maintenance._image_inspection",
+        *_ASSEMBLY, *_PROTOCOLS, "core.config", "core.task_snapshot", "maintenance._image_inspection",
         "maintenance._offline_migration", "maintenance.hub_maintenance", "notify._notifications", "queue.queue",
     },
 }

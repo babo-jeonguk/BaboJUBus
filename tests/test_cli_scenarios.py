@@ -31,7 +31,7 @@ from babojubus.core.model_catalog import parse_model_catalog
 from babojubus.prepare.prepare import DIFF_ARTIFACT, prepare_task, save_workspace
 from babojubus.queue.queue import Queue
 from babojubus.core.task_snapshot import Task
-from babojubus.hub.server import OAuthVerifier
+from babojubus.hub.worker_mcp import OAuthVerifier
 from tests.test_skill_bundle import _init_tiny_repo, _isolated_git_env
 
 

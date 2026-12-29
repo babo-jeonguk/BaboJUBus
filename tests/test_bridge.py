@@ -21,7 +21,7 @@ from mcp.types import ToolAnnotations
 from mcp.types.version import LATEST_MODERN_VERSION
 
 from babojubus.prepare import bounded_capture
-from babojubus.hub import server as server_module
+from babojubus.hub import worker_mcp
 from babojubus.core._encoding import encoded
 from babojubus.storage._storage import _Store
 from babojubus.core.config import Config
@@ -33,7 +33,7 @@ from babojubus.prepare.prepare_inputs import TaskSpec, git_source
 from babojubus.queue.queue import Queue
 from babojubus.core._task_outcome import Result
 from babojubus.core.task_snapshot import Task, task_wire_payload
-from babojubus.hub.server import OAuthVerifier, _classify_bind_host, worker_server
+from babojubus.hub.worker_mcp import OAuthVerifier, worker_server
 from test_mcp_events import KEY, ScriptedCallback, during_reserved_write, params
 
 TOKEN = "a" * 40
@@ -644,38 +644,8 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
                         claim = await dot.call_tool("bridge_claim_tasks", {})
                         self.assertEqual(claim.structured_content, {"tasks": []})
 
-    def test_worker_host_classification(self):
-        for value, host, requires_oauth, authority in (
-            ("127.0.0.1", "127.0.0.1", False, "127.0.0.1:8731"),
-            ("localhost", "localhost", False, "localhost:8731"),
-            ("LOCALHOST", "localhost", False, "localhost:8731"),
-            ("::1", "::1", False, "[::1]:8731"),
-            ("0:0:0:0:0:0:0:1", "::1", False, "[::1]:8731"),
-            ("0.0.0.0", "0.0.0.0", True, None),
-            ("::", "::", True, None),
-            ("0:0:0:0:0:0:0:0", "::", True, None),
-            ("192.0.2.10", "192.0.2.10", True, "192.0.2.10:8731"),
-            ("127.0.0.2", "127.0.0.2", True, "127.0.0.2:8731"),
-            ("2001:0db8::1", "2001:db8::1", True, "[2001:db8::1]:8731"),
-            ("Worker.Example.COM", "worker.example.com", True, "worker.example.com:8731"),
-        ):
-            with self.subTest(host=value):
-                bind = _classify_bind_host(value, 8731)
-                self.assertEqual((bind.host, bind.requires_oauth, bind.authority), (host, requires_oauth, authority))
-        for value in (
-            "", " ", " a", "a b", "local\thost",
-            "-bad.example", "bad-.example", "bad..example", "bad.example.", "bad_label.example", "ex\u00e4mple.com",
-            "a" * 64 + ".example",
-            "http://example.com", "https://localhost", "localhost:8731", "[::1]", "[::1]:8731",
-            "fe80::1%eth0", "::ffff:127.0.0.1", "::ffff:7f00:1",
-            "127.1", "127.0.0.01", "0177.0.0.1", "0x7f000001", "2130706433", "1.2.3.4.5",
-        ):
-            with self.subTest(invalid=value):
-                with self.assertRaisesRegex(ValueError, "bare IP address or ASCII hostname"):
-                    _classify_bind_host(value, 8731)
-
     async def test_worker_host_binding(self):
-        real_events_server = server_module.EventsMCPServer
+        real_events_server = worker_mcp.EventsMCPServer
         captured = []
 
         def capture_server(*args, **kwargs):
@@ -683,14 +653,16 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
             return real_events_server(*args, **kwargs)
 
         with patch.dict(os.environ, {"DOT_TEST_TOKEN": TOKEN, "OTHER_TEST_TOKEN": OTHER}):
-            with patch.object(server_module, "EventsMCPServer", side_effect=capture_server):
+            with patch.object(worker_mcp, "EventsMCPServer", side_effect=capture_server):
                 worker_server(self.queue, self.config, 8731, events=self.events)
                 self.assertEqual(captured[-1]["host"], "127.0.0.1")
                 security = captured[-1]["transport_security"]
-                self.assertEqual(security.allowed_hosts, ["127.0.0.1:8731", "localhost:8731"])
+                self.assertCountEqual(security.allowed_hosts, ["127.0.0.1:8731", "localhost:8731"])
                 self.assertTrue(security.enable_dns_rebinding_protection)
                 self.assertEqual(security.allowed_origins, [])
-                for host in ("0.0.0.0", "::", "192.0.2.10", "127.0.0.2", "worker.example.com"):
+                for host in (
+                    "0.0.0.0", "::", "0:0:0:0:0:0:0:0", "192.0.2.10", "127.0.0.2", "2001:0db8::1", "Worker.Example.COM",
+                ):
                     with self.subTest(bearer_rejected=host):
                         with self.assertRaisesRegex(ValueError, "only in OAuth mode"):
                             worker_server(self.queue, self.config, 8731, events=self.events, host=host)
@@ -704,8 +676,15 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
                     with self.subTest(bearer_host=value):
                         worker_server(self.queue, self.config, 8731, events=self.events, host=value)
                         self.assertEqual(captured[-1]["host"], expected_host)
-                        self.assertEqual(captured[-1]["transport_security"].allowed_hosts, expected_hosts)
-                for value in ("", " ", "a b", "[::1]", "localhost:8731"):
+                        self.assertCountEqual(captured[-1]["transport_security"].allowed_hosts, expected_hosts)
+                for value in (
+                    "", " ", " a", "a b", "local\thost",
+                    "-bad.example", "bad-.example", "bad..example", "bad.example.", "bad_label.example", "ex\u00e4mple.com",
+                    "a" * 64 + ".example",
+                    "http://example.com", "https://localhost", "localhost:8731", "[::1]", "[::1]:8731",
+                    "fe80::1%eth0", "::ffff:127.0.0.1", "::ffff:7f00:1",
+                    "127.1", "127.0.0.01", "0177.0.0.1", "0x7f000001", "2130706433", "1.2.3.4.5",
+                ):
                     with self.subTest(invalid=value):
                         with self.assertRaisesRegex(ValueError, "bare IP address or ASCII hostname"):
                             worker_server(self.queue, self.config, 8731, events=self.events, host=value)
@@ -717,7 +696,7 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
                       "resource_url": "https://review.example.com:9443/mcp"},
         }).oauth
         expected_wildcard = ["127.0.0.1:8731", "localhost:8731", "review.example.com:9443"]
-        with patch.object(server_module, "EventsMCPServer", side_effect=capture_server):
+        with patch.object(worker_mcp, "EventsMCPServer", side_effect=capture_server):
             for value, expected_host, expected_hosts in (
                 ("0.0.0.0", "0.0.0.0", expected_wildcard),
                 ("::", "::", expected_wildcard),
@@ -727,6 +706,8 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
                 ("::1", "::1", ["127.0.0.1:8731", "localhost:8731", "[::1]:8731", "review.example.com:9443"]),
                 ("192.0.2.10", "192.0.2.10",
                  ["127.0.0.1:8731", "localhost:8731", "192.0.2.10:8731", "review.example.com:9443"]),
+                ("127.0.0.2", "127.0.0.2",
+                 ["127.0.0.1:8731", "localhost:8731", "127.0.0.2:8731", "review.example.com:9443"]),
                 ("2001:0db8::1", "2001:db8::1",
                  ["127.0.0.1:8731", "localhost:8731", "[2001:db8::1]:8731", "review.example.com:9443"]),
                 ("Worker.Example.COM", "worker.example.com",
@@ -735,15 +716,15 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
                 with self.subTest(oauth_host=value):
                     worker_server(self.queue, self.config, 8731, events=self.events, oauth=True, host=value)
                     self.assertEqual(captured[-1]["host"], expected_host)
-                    self.assertEqual(captured[-1]["transport_security"].allowed_hosts, expected_hosts)
+                    self.assertCountEqual(captured[-1]["transport_security"].allowed_hosts, expected_hosts)
         self.config.oauth = Config.model_validate({
             "workers": {"dot": {"oauth_subject": "test-dot"}},
             "oauth": {"issuer": "https://login.example.com", "jwks_url": "https://login.example.com/jwks",
                       "resource_url": "https://localhost:8731/mcp"},
         }).oauth
-        with patch.object(server_module, "EventsMCPServer", side_effect=capture_server):
+        with patch.object(worker_mcp, "EventsMCPServer", side_effect=capture_server):
             worker_server(self.queue, self.config, 8731, events=self.events, oauth=True)
-            self.assertEqual(captured[-1]["transport_security"].allowed_hosts, ["127.0.0.1:8731", "localhost:8731"])
+            self.assertCountEqual(captured[-1]["transport_security"].allowed_hosts, ["127.0.0.1:8731", "localhost:8731"])
 
     async def test_worker_host_asgi_authorities(self):
         headers = {"Authorization": f"Bearer {TOKEN}"}

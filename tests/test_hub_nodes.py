@@ -4538,7 +4538,7 @@ class DispatcherRenewalTests(unittest.TestCase):
                 self.assertNotIn(sentinel, output)
 
         # Remote stdio Dispatcher exposes the injected tool; standalone does not.
-        from babojubus.hub.server import dispatcher_server
+        from babojubus.hub.dispatcher_mcp import dispatcher_server
         from unittest.mock import Mock
 
         async def standalone_tools():

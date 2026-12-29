@@ -37,7 +37,7 @@ from babojubus.core._batch_admission import admit_batch
 from babojubus.core._task_outcome import Result
 from babojubus.core.task_snapshot import Task
 from babojubus.core._work_protocol import call_work
-from babojubus.hub.server import worker_server
+from babojubus.hub.worker_mcp import worker_server
 from old_formats import rewrite_as
 from test_bridge import OTHER, TOKEN, sdk_http_client
 from test_doorbell import INBOX, PASSWORD_ENV, SENDER, TASK, ScriptedSMTPFactory

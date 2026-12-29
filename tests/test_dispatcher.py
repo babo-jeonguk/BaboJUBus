@@ -30,7 +30,8 @@ from babojubus.core._task_outcome import Result
 from babojubus.core.task_snapshot import LEGACY_TASK_ERROR, Task
 from batch_poll_clock import PollClock
 from test_doorbell import INBOX, PASSWORD_ENV, SENDER, TASK, ScriptedSMTPFactory
-from babojubus.hub.server import bridge_call, dispatcher_server
+from babojubus.hub._mcp_tools import bridge_call
+from babojubus.hub.dispatcher_mcp import dispatcher_server
 from test_mcp_events import URL, ScriptedCallback, during_reserved_write, signing_secret
 
 
