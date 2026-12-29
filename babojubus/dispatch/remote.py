@@ -286,10 +286,7 @@ def work_call(
     context = identity_context.context
     origin = identity_context.destination.origin
     try:
-        with httpx.Client(
-            verify=context, follow_redirects=False, trust_env=False,
-            timeout=httpx.Timeout(30.0, connect=5.0),
-        ) as client:
+        with _node_https.open_client(context, timeout=httpx.Timeout(30.0, connect=5.0)) as client:
             headers = {
                 "Authorization": f"Bearer {credential_secret}",
                 "Content-Type": "application/json",
@@ -446,10 +443,7 @@ def connect(
             )
             context, _fingerprint = _node_https.checked_tls_context(remote.ca_file)
             try:
-                with httpx.Client(
-                    verify=context, follow_redirects=False, trust_env=False,
-                    timeout=httpx.Timeout(10.0, connect=5.0),
-                ) as client:
+                with _node_https.open_client(context, timeout=httpx.Timeout(10.0, connect=5.0)) as client:
                     try:
                         status, document, _headers = _node_https.exchange(
                             client, "POST", origin, ENROLL_PATH, invitation, enroll=True,
@@ -630,10 +624,7 @@ def status(config: Config, config_path: str | os.PathLike[str]) -> dict[str, Any
     report["node_id"] = credential.node_id
     try:
         context = _node_https.tls_context(remote.ca_file)
-        with httpx.Client(
-            verify=context, follow_redirects=False, trust_env=False,
-            timeout=httpx.Timeout(10.0, connect=5.0),
-        ) as client:
+        with _node_https.open_client(context, timeout=httpx.Timeout(10.0, connect=5.0)) as client:
             identity = _node_https.whoami(
                 client, remote.origin, credential.credential,
                 hub_id=credential.hub_id, node_id=credential.node_id,

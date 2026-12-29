@@ -104,6 +104,11 @@ def checked_tls_context(ca_file: str | None) -> tuple[ssl.SSLContext, tuple[int,
     return context, fingerprint
 
 
+def open_client(context: ssl.SSLContext, *, timeout: httpx.Timeout) -> httpx.Client:
+    """Open a client that verifies the Hub with this context and ignores redirects and proxy settings."""
+    return httpx.Client(verify=context, follow_redirects=False, trust_env=False, timeout=timeout)
+
+
 def is_tls_failure(error: BaseException) -> bool:
     seen: set[int] = set()
     current: BaseException | None = error

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-import re
 from typing import Any
+
+from ._node_protocol import IDENTITY_PATTERN
 
 
 REPORT_VERSION = 1
@@ -18,7 +19,6 @@ CODES = frozenset({
     "NODE_REVOKED", "NODE_CREDENTIAL_MISSING", "NODE_STATE_UNVERIFIED", "HUB_UNREACHABLE", "HUB_BUSY",
     "HUB_RESPONSE_INVALID", "HUB_STORAGE_UNVERIFIED",
 })
-_IDS = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 
 
 def make_check(
@@ -35,7 +35,7 @@ def make_check(
         raise ValueError("Expiry days must be a non-negative integer or null.")
     if subject != "node" and (node_id is not None or generation is not None):
         raise ValueError("Only node checks carry node identity.")
-    if node_id is not None and (not isinstance(node_id, str) or not _IDS.fullmatch(node_id)):
+    if node_id is not None and (not isinstance(node_id, str) or not IDENTITY_PATTERN.fullmatch(node_id)):
         raise ValueError("Invalid node identity.")
     if generation is not None and (
         isinstance(generation, bool) or not isinstance(generation, int) or generation < 1

@@ -22,7 +22,7 @@ from ..dispatch._dispatch_target import (
     standalone_destination,
 )
 from ..core._encoding import MAX_TASK_BYTES as MAX_TASK_BYTES, load_unique_json
-from ..core._node_protocol import PROTOCOL_VERSION
+from ..core._node_protocol import IDENTITY_PATTERN, PROTOCOL_VERSION
 from ..core._wire_rules import identifier
 from ..configuration.settings import Config, canonical_https_origin
 from .private_workspace import MANIFEST_NAME as MANIFEST_NAME, inspect_work
@@ -39,7 +39,6 @@ SHA256_PATTERN = re.compile(r"[0-9a-f]{64}")
 CHANNELS = ("auto", "smtp", "events", "none")
 MAX_MANIFEST_BYTES = 256 * 1024
 POSIX = os.name == "posix"
-_DESTINATION_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 
 
 @dataclass(frozen=True)
@@ -104,8 +103,8 @@ def _parse_destination(value: Any) -> Destination:
     if canonical_origin != origin:
         raise ValueError("Manifest remote destination origin is invalid.")
     if (
-        not isinstance(hub_id, str) or not _DESTINATION_ID_PATTERN.fullmatch(hub_id)
-        or not isinstance(node_id, str) or not _DESTINATION_ID_PATTERN.fullmatch(node_id)
+        not isinstance(hub_id, str) or not IDENTITY_PATTERN.fullmatch(hub_id)
+        or not isinstance(node_id, str) or not IDENTITY_PATTERN.fullmatch(node_id)
     ):
         raise ValueError("Manifest remote destination identity is invalid.")
     if type(protocol_version) is not int or protocol_version != PROTOCOL_VERSION:

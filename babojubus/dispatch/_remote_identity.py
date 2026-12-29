@@ -205,9 +205,7 @@ def renew_restored_locked(
     primary: NodeCredential, lease: NodeLease, context: ssl.SSLContext,
 ) -> None:
     """Renew a restored legacy credential. The caller holds the credential lock and has saved the credential."""
-    with httpx.Client(
-        verify=context, follow_redirects=False, trust_env=False, timeout=_NODE_TIMEOUT,
-    ) as client:
+    with _node_https.open_client(context, timeout=_NODE_TIMEOUT) as client:
         _begin_renewal_locked(
             config, config_path, target, primary.destination, primary, lease, None, context, client,
         )
@@ -367,9 +365,7 @@ def ensure_remote_identity(
                 _node_credential.validate_state_binding(state, primary, config, path)
             if isinstance(state, RenewalIntent):
                 raise _pending_error()
-            with httpx.Client(
-                verify=context, follow_redirects=False, trust_env=False, timeout=_NODE_TIMEOUT,
-            ) as client:
+            with _node_https.open_client(context, timeout=_NODE_TIMEOUT) as client:
                 return _normal_identity_flow(
                     config, path, target, destination, primary, state, context, client,
                     maintain=False, peer_dates=peer_dates,
@@ -390,9 +386,7 @@ def ensure_remote_identity(
             if state is not None:
                 _node_credential.validate_state_binding(state, primary, config, path)
             context, fingerprint = _node_https.checked_tls_context(remote.ca_file)
-            with httpx.Client(
-                verify=context, follow_redirects=False, trust_env=False, timeout=_NODE_TIMEOUT,
-            ) as client:
+            with _node_https.open_client(context, timeout=_NODE_TIMEOUT) as client:
                 if isinstance(state, RenewalIntent):
                     result = _resolve_intent_locked(
                         config, path, target, destination, primary, state, context, client,

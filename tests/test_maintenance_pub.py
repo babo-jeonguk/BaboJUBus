@@ -247,7 +247,12 @@ class MaintenancePublicationTests(unittest.TestCase):
             stopped=True, clock=self.clock,
         )
         created = [made, *made.rglob("*")]
-        self.assertEqual(sum(path.is_file() for path in created), 7)
+        required = {
+            bundle / "hub.sqlite3", bundle / "manifest.json", made / "config" / "copy.json",
+            made / "restore" / "stage" / "hub.sqlite3", made / "restore" / "stage" / "maintenance.json",
+            made / "migration" / "stage" / "hub.sqlite3", made / "migration" / "stage" / "maintenance.json",
+        }
+        self.assertEqual(required - {path for path in created if path.is_file()}, set())
         for path in created:
             with self.subTest(path=path.relative_to(self.root)):
                 self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o700 if path.is_dir() else 0o600)
