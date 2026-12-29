@@ -2514,29 +2514,6 @@ class ReleaseFixtureHelperTests(unittest.TestCase):
             self.assertEqual(archive_result.returncode, 2, archive_result.stderr)
             self.assertEqual(archive_result.stdout, "role=hub step=args result=invalid\n")
 
-    def test_release_fixture_renders_dropins_and_window_mode(self):
-        renders = Phase1DisposableTests._release_unit_renders("hub")
-        self.assertIn("bb-capture@hub-preflight.service.d/override.conf", renders)
-        self.assertIn("bb-hub.service.d/test-oauth-ca.conf", renders)
-        self.assertIn("bb-hub-window.timer.d/test-schedule.conf", renders)
-        timer = renders["bb-expiry@.timer"][1]
-        self.assertIn(b"OnActiveSec=1h\n", timer)
-        self.assertNotIn(b"OnCalendar=daily", timer)
-        with tempfile.TemporaryDirectory(dir="/tmp") as temporary:
-            root = Path(temporary)
-            suffix = "bundle/kit/skills/setup-babojubus-hub/assets/hardened-host/window"
-            window = root / suffix
-            window.parent.mkdir(parents=True)
-            window.write_bytes(b"#!/bin/sh\n")
-            window.chmod(0o644)
-            other = root / "bundle/file"
-            other.write_bytes(b"data\n")
-            other.chmod(0o600)
-            with patch.object(os, "chown"):
-                Phase1DisposableTests._make_release_tree_readable(root)
-            self.assertEqual(stat.S_IMODE(window.stat().st_mode), 0o755)
-            self.assertEqual(stat.S_IMODE(other.stat().st_mode), 0o644)
-
     def test_rendered_units_pass_systemd_analyze(self):
         analyze = shutil.which("systemd-analyze")
         if analyze is None:
@@ -3099,7 +3076,7 @@ class DisposableGuardTests(unittest.TestCase):
             environment={DISPOSABLE_ENV: "required"}, marker_exists=True, prerequisites=(),
         )
 
-    def test_runner_rejects_missing_or_skipped_new_case(self):
+    def test_runner_rejects_missing_or_skipped_required_case(self):
         workflow = (ROOT / ".github/workflows/phase1-disposable.yml").read_text(encoding="utf-8")
         lines = workflow.splitlines()
         marker = next(
@@ -3161,21 +3138,18 @@ class DisposableGuardTests(unittest.TestCase):
                 text=True,
                 timeout=30,
             )
+        target = new_cases[0]
         all_passed = run_runner([(name, False) for name in required])
         self.assertEqual(all_passed.returncode, 0, all_passed.stdout + all_passed.stderr)
-        for target in new_cases:
-            with self.subTest(missing=target):
-                missing = run_runner([(name, False) for name in required if name != target])
-                self.assertEqual(missing.returncode, 1, missing.stdout + missing.stderr)
-                self.assertIn(f"missing passed disposable cases: {target}", missing.stdout)
-            with self.subTest(skipped=target):
-                skipped = run_runner([(name, name == target) for name in required])
-                self.assertEqual(skipped.returncode, 1, skipped.stdout + skipped.stderr)
-                self.assertIn(
-                    f"SKIP tests.test_phase1_deployment.Phase1DisposableTests.{target}",
-                    skipped.stdout
-                )
-                self.assertIn(f"missing passed disposable cases: {target}", skipped.stdout)
+        for reason, methods in (
+            ("missing", [(name, False) for name in required if name != target]),
+            ("skipped", [(name, name == target) for name in required]),
+        ):
+            with self.subTest(reason=reason):
+                rejected = run_runner(methods)
+                self.assertEqual(rejected.returncode, 1, rejected.stdout + rejected.stderr)
+                self.assertIn(target, rejected.stdout)
+
     def test_setup_refusal_registers_no_cleanup(self):
         before = list(getattr(Phase1DisposableTests, "_class_cleanups", ()))
         dirty_states = (

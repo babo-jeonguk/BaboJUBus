@@ -5,15 +5,20 @@ import sqlite3
 import sys
 import tempfile
 import unittest
-from contextlib import ExitStack, closing, redirect_stderr, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
+from mcp.server.mcpserver import MCPServer
+
 from babojubus import __main__ as cli
 from babojubus import runtime
-from babojubus.core.config import Config, resolve_config_path
+from babojubus.core.config import Config
 from babojubus.core.errors import BridgeError
 from babojubus.core.task_snapshot import Task
+from babojubus.hub.mcp_events import EventsMCPServer
+from babojubus.queue.queue import Queue
+from babojubus.storage._storage import _Store
 
 
 OVERRIDE_HINT = "Pass --config PATH or set BABOJUBUS_CONFIG."
@@ -239,60 +244,71 @@ class CliConfigTests(unittest.TestCase):
                 self.assertIn("workers.<worker>.display_name", str(error.exception))
                 self.assertNotIn("secret", str(error.exception))
 
-    def test_config_commands_use_shared_resolver_before_opening_storage(self):
-        previous_cwd = os.getcwd()
-        for command in CONFIG_COMMANDS:
-            with self.subTest(command=command[0]), tempfile.TemporaryDirectory() as tmp:
-                tmp_path = Path(tmp)
-                config_name = " settings.json " if sys.platform != "win32" else " settings.json"
-                (tmp_path / config_name).write_text(
-                    '{"workers":{"dot":{}},"database":"selected.sqlite"}', encoding="utf-8",
-                )
-                os.chdir(tmp_path)
-                expected_database = Path.cwd() / "selected.sqlite"
-                resolver = Mock(wraps=resolve_config_path)
-                store = Mock(wraps=runtime._Store)
-                dispatcher_server = Mock()
-                worker_server = Mock()
-                deliver = AsyncMock(return_value={"state": "disabled"})
-                batch_status = Mock(return_value={"batch_id": "batch"})
-                try:
-                    with ExitStack() as stack:
-                        stack.enter_context(patch.dict(os.environ, {"BABOJUBUS_CONFIG": "relative/config.json"}))
-                        stack.enter_context(patch.object(cli, "resolve_config_path", resolver))
-                        stack.enter_context(patch.object(runtime, "_Store", store))
-                        stack.enter_context(patch.object(cli, "dispatcher_server", dispatcher_server))
-                        stack.enter_context(patch.object(runtime, "worker_server", worker_server))
-                        stack.enter_context(patch.object(runtime.Doorbell, "deliver", deliver))
-                        stack.enter_context(patch.object(runtime.Dispatcher, "batch_status", batch_status))
-                        stdin = b""
-                        if command[0] == "dispatch":
-                            stdin = json.dumps({
-                                "task_version": 2, "project": "Example", "instruction": "Review.",
-                                "model": "gpt-6.3-astra", "effort": "high",
-                                "allowed_paths": ["main.py"], "artifacts": {"main.py": "pass\n"},
-                            }).encode("utf-8")
-                        code, out, err = self._run_main(
-                            ["babojubus", "--config", config_name, *command], stdin=stdin,
-                        )
-                finally:
-                    os.chdir(previous_cwd)
+    def _enter_two_configs(self) -> tuple[str, Path, Path]:
+        """Enter a directory holding two valid configs and return the --config value and both databases."""
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(root)
+        # Neither config sits in the working directory, so a database resolved from there is a third place.
+        selected = " selected/settings.json " if sys.platform != "win32" else " selected/settings.json"
+        for name in (selected, "relative/config.json"):
+            path = root / name
+            path.parent.mkdir()
+            path.write_text(json.dumps({
+                "workers": {"dot": {"token_env": "DOT_TEST_TOKEN"}}, "database": "queue.sqlite",
+            }), encoding="utf-8")
+        return selected, root / " selected" / "queue.sqlite", root / "relative" / "queue.sqlite"
 
-                self.assertIsNone(code)
-                resolver.assert_called_once_with(config_name)
-                store.assert_called_once_with(str(expected_database))
-                self.assertEqual(err, "")
-                if command[0] == "dispatcher":
-                    dispatcher_server.return_value.run.assert_called_once_with(transport="stdio")
-                    self.assertEqual(out, "")
-                elif command[0] == "worker":
-                    worker_server.return_value.run.assert_called_once_with(transport="streamable-http")
-                    self.assertEqual(out, "")
-                elif command[0] == "dispatch":
-                    deliver.assert_awaited_once()
-                    self.assertEqual(json.loads(out), {"batch_id": "batch", "worker": "dot", "notification": {"state": "disabled"}})
-                else:
-                    self.assertEqual(json.loads(out), {"batch_id": "batch"})
+    def test_explicit_config_selects_the_queue_that_dispatch_writes_and_status_reads(self):
+        selected, database, other = self._enter_two_configs()
+        task = {
+            "task_version": 2, "project": "Example", "instruction": "Review.",
+            "model": "gpt-6.3-astra", "effort": "high",
+            "allowed_paths": ["main.py"], "artifacts": {"main.py": "pass\n"},
+        }
+        # The relative value is invalid as an override; the absolute one would silently select the other queue.
+        for batch, override in (("first", "relative/config.json"), ("second", str(other.with_name("config.json")))):
+            with self.subTest(override=override), patch.dict(os.environ, {"BABOJUBUS_CONFIG": override}):
+                code, out, err = self._run_main(
+                    ["babojubus", "--config", selected, "dispatch", batch, "--worker", "dot", "--channel", "none"],
+                    stdin=json.dumps(task).encode("utf-8"),
+                )
+                self.assertEqual((code, err), (None, ""))
+                sent = json.loads(out)
+
+                # Reopen the expected database directly, so a queue that both commands got wrong is caught.
+                stored = Queue(_Store(str(database)), 1800).status(batch)
+                self.assertEqual([(task["task_id"], task["worker"], task["state"]) for task in stored["tasks"]],
+                                 [(f"{batch}:1", "dot", "queued")])
+                notice, = stored["notifications"]
+                self.assertEqual(sent, {
+                    "batch_id": batch, "worker": "dot",
+                    "notification": {"id": notice["id"], "state": "disabled", "detail": notice["detail"]},
+                })
+                code, out, err = self._run_main(["babojubus", "--config", selected, "status", batch])
+                self.assertEqual((code, err), (None, ""))
+                self.assertEqual(json.loads(out), stored)
+                self.assertFalse(other.exists())
+                self.assertFalse(Path("queue.sqlite").exists())
+
+    def test_server_commands_open_the_explicit_config_and_start_their_transport(self):
+        for command, server, transport in (
+            ("dispatcher", MCPServer, "stdio"), ("worker", EventsMCPServer, "streamable-http"),
+        ):
+            with self.subTest(command=command):
+                selected, database, other = self._enter_two_configs()
+                with (
+                    patch.dict(os.environ, {
+                        "BABOJUBUS_CONFIG": str(other.with_name("config.json")), "DOT_TEST_TOKEN": "a" * 40,
+                    }),
+                    patch.object(server, "run") as run,
+                ):
+                    code, out, err = self._run_main(["babojubus", "--config", selected, command])
+                self.assertEqual((code, out, err), (None, "", ""))
+                run.assert_called_once_with(transport=transport)
+                self.assertTrue(database.exists())
+                self.assertFalse(other.exists())
+                self.assertFalse(Path("queue.sqlite").exists())
 
     def test_json_commands_use_utf8_with_legacy_stream_encodings(self):
         task = Task(

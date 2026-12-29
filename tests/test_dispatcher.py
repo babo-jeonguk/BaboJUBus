@@ -83,17 +83,21 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
     async def test_batch_send_preserves_order_shape_and_identity(self):
         second = TASK.model_copy(update={"project": "Second", "instruction": "Second instruction"})
         result = await self.submit(tasks=[TASK, second])
-        self.assertEqual(result, {
-            "batch_id": "batch", "worker": "dot", "notification": {
-                "id": result["notification"]["id"], "state": "disabled",
-                "detail": "Notification suppressed by channel=none.",
-            },
-        })
-        self.assertEqual(await self.submit(tasks=[TASK, second]), result)
+        stored = self.dispatcher.batch_status("batch")
+        notice, = stored["notifications"]
+        self.assertTrue(notice["id"])
+        expected = {
+            "batch_id": "batch", "worker": "dot",
+            "notification": {"id": notice["id"], "state": "disabled", "detail": notice["detail"]},
+        }
+        self.assertEqual(result, expected)
+        self.assertEqual([task["task_id"] for task in stored["tasks"]], ["batch:1", "batch:2"])
+
+        self.assertEqual(await self.submit(tasks=[TASK, second]), expected)
+        self.assertEqual(self.dispatcher.batch_status("batch"), stored)
         claims = self.queue.claim("dot", 2, "batch")
         self.assertEqual([(task["task_id"], task["project"]) for task in claims],
                          [("batch:1", "Example"), ("batch:2", "Second")])
-        self.assertEqual(len(self.dispatcher.batch_status("batch")["notifications"]), 1)
 
     async def test_submission_fingerprint_conflicts_do_not_mutate(self):
         second = TASK.model_copy(update={"instruction": "Something else."})
