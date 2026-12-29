@@ -1,10 +1,16 @@
 # Development
 
-Use the [coding standards](../CODING_STANDARDS.md) when implementing and reviewing changes. The [quality gates](#quality-gates) cover automated checks.
+Use the [coding standards](../CODING_STANDARDS.md) when designing, implementing and reviewing changes. The [quality gates](#quality-gates) cover automated checks.
 
 ## First setup
 
 Install Python 3.11+, Git and Bash. From the repository root run `./scripts/setup-dev.sh` on Linux or WSL, or `./scripts/setup-dev.ps1` in PowerShell. This installs an editable checkout in `.venv` and enables the commit hook. For the hook alone run `git config core.hooksPath .githooks`.
+
+## Delegated design and review
+
+When delegating architecture design or code review through BaboJUBus, include the [coding standards](../CODING_STANDARDS.md) from the revision being assessed and the `codebase-design` skill’s `SKILL.md` in the authorized snapshot. Ask the Worker to apply both. If either source cannot be shared or read, identify it and report the affected assessment as unverified.
+
+For design, ask which module owns each decision and how callers can observe its behavior through the interface. For review, include the diff and enough surrounding code to trace that behavior. For test changes, include the production paths that determine success and failure so the reviewer can check what the tests would actually catch.
 
 ## Documentation
 

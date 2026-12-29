@@ -1,8 +1,6 @@
 # Coding standards
 
-Apply each relevant section to the diff. For each finding, cite the heading and changed location, then explain the failure or maintenance cost. The [quality gates](docs/development.md#quality-gates) define the automated checks.
-
-For a delegated review, include this file from the revision under review when sharing it is authorized. If the reviewer cannot access it, report the standards check as unverified.
+Use these principles to judge design choices that [automated checks](docs/development.md#quality-gates) cannot settle. For each review finding, cite the relevant heading and changed location, then explain the failure or maintenance cost. See [delegated design and review](docs/development.md#delegated-design-and-review) for how to share the review context.
 
 ## One owner for each decision
 
@@ -30,12 +28,13 @@ Make decisions from structured outcomes. Wording changes in a human-readable dia
 
 ## Tests that catch regressions
 
-Ask which product defect would make the test fail and which harmless refactor could break it. Verify observable results through the public interface. For a bug fix, identify a case that fails with the old behavior. Reuse an existing case when it already demonstrates the failure.
+Ask what regression would go undetected if the test were removed and what harmless change could make it fail. For a bug fix, identify a case that fails with the old behavior. Reuse an existing case when it already demonstrates the failure.
 
-- Exercise the real parser, validation and local queue when testing a CLI workflow. Replace external effects at their boundary. A fake must preserve the response shape and failure behavior the caller relies on.
-- Avoid assertions that repeat an earlier assertion or check a value supplied entirely by the test. When testing a retry, verify the resulting work or receipt and whether a duplicate was created.
-- Count internal calls only when the count protects a specific cost or side effect. One representative test can protect against repeated serialization of a large task. Use behavior checks for the remaining input cases.
-- Keep fixtures small. Before adding tests for a helper, simplify it or use an existing tool. Separate coverage is justified when a faulty helper could silently invalidate independent checks. Remove helpers and their tests when the last consumer disappears.
+- Test through the interface callers use. Assert exact wording or representation only when callers depend on it. Count internal calls only when the count protects a specific cost or side effect.
+- Exercise the real local workflow. Replace external effects at the seam where they occur. A fake must preserve the response shape and failure behavior the caller relies on.
+- Derive expectations independently of the result under test. Choose evidence that distinguishes correct behavior from a plausible failure. For retries, verify both the resulting work and whether the operation duplicated an effect.
+- Each assertion should distinguish a failure that earlier checks would miss. Remove checks that only confirm the fixture was built as written.
+- Keep fixtures small. Before testing a helper, simplify it or use an existing tool. Test a helper separately only when a defect could silently invalidate independent checks. Remove helpers and their tests when the last consumer disappears.
 
 ## Tests that depend on time
 
