@@ -12,7 +12,7 @@ from ._destination import Remote as RemoteDestination
 from ._renewal_state import RenewalIntent, RenewalReady
 from ..core._encoding import load_unique_json
 from ..core._node_protocol import CREDENTIAL_PATTERN, IDENTITY_PATTERN, PROTOCOL_VERSION
-from ..core.config import Config
+from ..configuration.settings import Config
 from ..core.errors import BridgeError, PublicBridgeError
 
 

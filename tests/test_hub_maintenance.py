@@ -26,7 +26,7 @@ from babojubus.storage._worker_access import set_suspended_in
 from babojubus.hub._hub_workers import HubWorkers
 from babojubus.notify._subscriptions import EventSubscriptions
 from babojubus.notify._webhook import PreparedEvent
-from babojubus.core.config import Config
+from babojubus.configuration.settings import Config
 from babojubus.notify.doorbell import Doorbell
 from babojubus.core.errors import BridgeError, PublicBridgeError
 from babojubus.core._delivery import Notice

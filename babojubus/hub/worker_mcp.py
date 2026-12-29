@@ -2,6 +2,7 @@
 
 import asyncio
 import ipaddress
+import os
 import re
 from dataclasses import dataclass
 from hmac import compare_digest
@@ -15,8 +16,8 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import AnyHttpUrl, Field
 
+from ..configuration.settings import Config, oauth_workers
 from ..core._task_outcome import Instruction, Result
-from ..core.config import Config, oauth_workers, worker_tokens
 from ..core.errors import BridgeRejection
 from ..core.task_snapshot import MAX_ARTIFACT_READ_BYTES
 from ..notify._subscriptions import EventSubscriptions
@@ -50,6 +51,27 @@ WORKER_INSTRUCTIONS = (
 
 CLAIMED_TASK_ID = "Exact task ID from this claim."
 CLAIM_TOKEN = "Private token returned for this task; use only with the bridge."
+
+
+@dataclass(frozen=True)
+class WorkerToken:
+    worker_id: str
+    value: bytes
+
+
+def worker_tokens(config: Config, selected: list[str] | None = None) -> list[WorkerToken]:
+    tokens = []
+    for worker_id in selected or config.workers:
+        variable = config.worker(worker_id).token_env
+        if variable is None:
+            raise ValueError(f"Configure a token_env for worker {worker_id} in bearer mode.")
+        value = os.environ.get(variable, "")
+        if len(value) < 32 or not re.fullmatch(r"[A-Za-z0-9_~+./=-]+", value):
+            raise ValueError(f"Set {variable} to a random bearer token of at least 32 characters.")
+        tokens.append(WorkerToken(worker_id, value.encode("ascii")))
+    if len({token.value for token in tokens}) != len(tokens):
+        raise ValueError("Worker bearer tokens must be unique.")
+    return tokens
 
 
 class BearerVerifier:

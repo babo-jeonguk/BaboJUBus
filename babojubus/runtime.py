@@ -28,7 +28,7 @@ from .storage._notice_settlement import settle_interrupted_in
 from .storage._storage import _Store, open_hub
 from .storage._worker_access import suspended_ids_in
 from .notify._subscriptions import EventSubscriptions
-from .core.config import Config
+from .configuration.settings import Config
 from .dispatch.dispatcher import Dispatcher
 from .notify.doorbell import Doorbell
 from .core.errors import BridgeError, BridgeRejection

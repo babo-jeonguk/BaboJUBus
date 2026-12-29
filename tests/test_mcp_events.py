@@ -32,7 +32,7 @@ from babojubus.hub._identity import authenticated_worker
 from babojubus.notify import _subscriptions
 from babojubus.storage._storage import STORAGE_APPLICATION_ID, _Store
 from babojubus.storage._worker_access import set_suspended_in
-from babojubus.core.config import Config
+from babojubus.configuration.settings import Config
 from babojubus.core.errors import BridgeRejection, PublicBridgeError
 from babojubus.hub.mcp_events import (
     EVENT, EVENT_DEFINITION, CallbackError, EventRequests, EventSubscriptions, EventsMCPServer, PreparedEvent,

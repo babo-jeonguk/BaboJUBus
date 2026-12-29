@@ -18,9 +18,9 @@ from ._hub_storage import RecordAccessor
 from ..core._encoding import encoded
 from ..core._hub_status import TaskStatus
 from ..core._incident_review import review_value
+from ..core._model_ids import EffortId, ModelId
 from ..core._task_outcome import Result, TERMINAL_STATES, TerminalOutcome
 from ..core.errors import BridgeRejection
-from ..core.model_catalog import EffortId, ModelId
 from ..core.task_snapshot import (
     ArtifactChunk,
     ArtifactIndexEntry,

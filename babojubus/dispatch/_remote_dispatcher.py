@@ -33,7 +33,7 @@ from ..core._incident_review import (
 from ..core._task_outcome import Instruction
 from ..core._wire_rules import identifier, valid_text
 from ..core._work_protocol import RawWorkCall, call_work
-from ..core.config import Config
+from ..configuration.settings import Config
 from ..core.errors import BridgeError, BridgeRejection
 from .remote import PinnedWorkCall, public_config_errors
 from ..core.task_snapshot import Task

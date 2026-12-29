@@ -17,7 +17,7 @@ from mcp import Client, StdioServerParameters
 
 from babojubus.notify import _notifications
 from babojubus.storage._storage import _Store
-from babojubus.core.config import Config
+from babojubus.configuration.settings import Config
 from babojubus.dispatch._destination import Standalone
 from babojubus.dispatch.dispatcher import Dispatcher
 from babojubus.notify.doorbell import Doorbell

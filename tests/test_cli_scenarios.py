@@ -19,7 +19,7 @@ from unittest.mock import Mock, patch
 from babojubus.__main__ import dispatch, main
 from babojubus.storage._storage import _Store
 from babojubus.notify._subscriptions import EventSubscriptions
-from babojubus.core.config import MAX_CONFIG_BYTES, Config
+from babojubus.configuration.settings import MAX_CONFIG_BYTES, Config
 from babojubus.dispatch._dispatch_target import standalone_destination
 from babojubus.dispatch.dispatcher import Dispatcher
 from babojubus.dispatch import _node_credential
@@ -27,7 +27,7 @@ from babojubus.notify.doorbell import Doorbell
 from babojubus.prepare.manifest import MAX_TASK_BYTES
 from babojubus.core._incident_review import format_utc
 from babojubus.core._task_outcome import Result
-from babojubus.core.model_catalog import parse_model_catalog
+from babojubus.prepare.model_catalog import parse_model_catalog
 from babojubus.prepare.prepare import DIFF_ARTIFACT, prepare_task, save_workspace
 from babojubus.queue.queue import Queue
 from babojubus.core.task_snapshot import Task
@@ -1084,7 +1084,9 @@ class CliScenarios(unittest.TestCase):
         profiles_path.chmod(0o600)
         submit = ("submit", "profile-batch", *common, "--approved-sha256", receipt["sha256"])
         with patch("babojubus.dispatch.profiles.load_catalog", side_effect=AssertionError("Read catalog during submit")), \
-                patch("babojubus.core.model_catalog.load_bundled_catalog",
+                patch("babojubus.prepare._task_selection.load_bundled_catalog",
+                      side_effect=AssertionError("Read model catalog during submit")), \
+                patch("babojubus.__main__.load_bundled_catalog",
                       side_effect=AssertionError("Read model catalog during submit")):
             dry = self.cli(*submit, "--dry-run")
             self.assertEqual(dry["tasks"][0]["model"], "custom-model-v2")
@@ -1109,6 +1111,12 @@ class CliScenarios(unittest.TestCase):
         hidden = self.cli("models", "--json", "--include-hidden")
         self.assertEqual(len(hidden["models"]), 4)
         self.assertIn("codex-auto-review", [model["id"] for model in hidden["models"]])
+        for flags, listed in (((), report), (("--include-hidden",), hidden)):
+            text = io.StringIO()
+            with patch.object(sys, "argv", ["babojubus", "models", *flags]), redirect_stdout(text):
+                main()
+            shown = [line.partition("\t")[0] for line in text.getvalue().splitlines() if "\t" in line]
+            self.assertEqual(shown, [model["id"] for model in listed["models"]])
         self.assertFalse(self.config.exists())
         self.assertFalse(self.database.exists())
 

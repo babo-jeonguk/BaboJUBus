@@ -28,7 +28,7 @@ from babojubus.storage._hub_storage import generate_hub_key
 from babojubus.dispatch._remote_dispatcher import RemoteDispatcher
 from babojubus.storage._storage import open_hub
 from babojubus.notify._subscriptions import EventSubscriptions
-from babojubus.core.config import Config, Worker
+from babojubus.configuration.settings import Config, Worker
 from babojubus.notify.doorbell import Doorbell
 from babojubus.core.errors import PublicBridgeError, RemoteOutcomeUnknown
 from babojubus.notify.hub_delivery import HubDelivery

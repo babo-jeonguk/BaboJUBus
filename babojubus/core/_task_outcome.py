@@ -4,7 +4,7 @@ from typing import Annotated, Final, Literal, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-from .model_catalog import EffortId, ModelId
+from ._model_ids import EffortId, ModelId
 
 
 Instruction = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=16000)]

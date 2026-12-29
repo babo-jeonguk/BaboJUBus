@@ -18,7 +18,7 @@ from ._node_credential import NodeCredential
 from ._node_https import NodeLease
 from ._renewal_state import RenewalIntent, RenewalReady
 from ..core._node_protocol import CREDENTIAL_PATTERN, RENEW_PATH
-from ..core.config import Config
+from ..configuration.settings import Config
 from ..core.errors import BridgeError, PublicBridgeError
 
 

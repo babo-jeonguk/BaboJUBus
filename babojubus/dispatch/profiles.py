@@ -13,16 +13,18 @@ from typing import Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from ..configuration.settings import Config, resolve_config_path
 from ..core._encoding import DuplicateJsonKeyError, load_unique_json
+from ..core._model_ids import EffortId, ModelId
 from ..core._profile_contract import MAX_PROFILES_BYTES
 from ..core._wire_rules import IDENTIFIER
-from ..core.config import Config, resolve_config_path
 from ..core.errors import PublicBridgeError
-from ..core.model_catalog import DEFAULT_EFFORT, DEFAULT_MODEL, EffortId, ModelId
 
 
 Effort = EffortId
 
+DEFAULT_MODEL: Final = "gpt-6.3-astra"
+DEFAULT_EFFORT: Final = "high"
 MAX_PROFILES: Final = 100
 PROFILES_FILENAME: Final = "profiles.json"
 _BUILTIN_NAMES: Final = frozenset(("reviewer", "design-checker", "analyst"))

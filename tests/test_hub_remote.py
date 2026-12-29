@@ -33,7 +33,7 @@ from babojubus.core._node_protocol import PROTOCOL_VERSION
 from babojubus.storage._hub_storage import generate_hub_key
 from babojubus.dispatch._remote_dispatcher import RemoteDispatcher
 from babojubus.storage._storage import open_hub
-from babojubus.core.config import Config
+from babojubus.configuration.settings import Config
 from babojubus.dispatch.dispatcher import Dispatcher
 from babojubus.notify.doorbell import Doorbell
 from babojubus.core.errors import BridgeError, BridgeRejection, PublicBridgeError, RemoteOutcomeUnknown

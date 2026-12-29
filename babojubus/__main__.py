@@ -25,11 +25,11 @@ from .dispatch._dispatch_target import cli_expected_destination, list_workers, r
 from .dispatch._dispatcher_contract import DispatcherOperations, WorkerDirectory
 from .core._encoding import MAX_TASK_BYTES
 from .core._incident_review import DEFAULT_PAGE_LIMIT
-from .core.config import Config, resolve_config_path
+from .configuration.settings import Config, resolve_config_path
 from .doctor import diagnose, render_text
 from .core.errors import BridgeError, RemoteOutcomeUnknown
 from .prepare.manifest import create_manifest
-from .core.model_catalog import load_bundled_catalog, visible_models
+from .prepare.model_catalog import load_bundled_catalog, visible_models
 from .prepare.prepare import prepare_tasks, require_private_workspace, save_workspace
 from .prepare.prepare_inputs import git_source, load_task_specs, selector_fields, single_spec
 from .dispatch.profiles import resolve_profiles

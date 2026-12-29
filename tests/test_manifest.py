@@ -17,7 +17,7 @@ from mcp import Client
 
 from babojubus import __main__ as cli
 from babojubus import runtime
-from babojubus.core.config import MAX_CONFIG_BYTES, Config
+from babojubus.configuration.settings import MAX_CONFIG_BYTES, Config
 from babojubus.core.errors import BridgeError
 from babojubus.prepare.manifest import (
     MANIFEST_NAME,

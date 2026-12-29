@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
-from ..core.config import Config
+from ..configuration.settings import Config
 from ..core.errors import BridgeError
 
 try:

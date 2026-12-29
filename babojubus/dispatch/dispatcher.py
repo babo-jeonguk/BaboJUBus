@@ -18,7 +18,7 @@ from ._dispatcher_contract import BatchSubmission, ChangeDelivery, WorkerDirecto
 from ..core._hub_status import BatchStatus
 from ..core._incident_review import DEFAULT_PAGE_LIMIT, ResultPage, ReviewReceipt
 from ..core._task_outcome import Instruction
-from ..core.config import Config
+from ..configuration.settings import Config
 from ..notify.doorbell import Doorbell
 from ..core.errors import BridgeRejection
 from ..queue.queue import DispatcherQueue

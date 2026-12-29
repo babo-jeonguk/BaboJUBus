@@ -1,3 +1,5 @@
+"""The bridge's settings: which config file applies, how it is read and what its values mean."""
+
 import json
 import os
 import re
@@ -11,15 +13,15 @@ from urllib.parse import urlsplit
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
-from ._encoding import DuplicateJsonKeyError, load_unique_json
-from ._node_protocol import (
+from ..core._encoding import DuplicateJsonKeyError, load_unique_json
+from ..core._node_protocol import (
     CREDENTIAL_LIFETIME_DEFAULT_DAYS,
     CREDENTIAL_LIFETIME_MAX_DAYS,
     CREDENTIAL_LIFETIME_MIN_DAYS,
 )
-from ._retention_policy import DEFAULT_COMPLETED_RETENTION, valid_completed_retention
-from ._wire_rules import identifier, valid_display_name
-from .errors import BridgeError, PublicBridgeError
+from ..core._retention_policy import DEFAULT_COMPLETED_RETENTION, valid_completed_retention
+from ..core._wire_rules import identifier, valid_display_name
+from ..core.errors import BridgeError, PublicBridgeError
 
 
 CONFIG_OVERRIDE_HINT = "Pass --config PATH or set BABOJUBUS_CONFIG."
@@ -622,24 +624,3 @@ def smtp_facts(config: Config, worker: Worker) -> SmtpFacts:
     sender = worker.owner_email or None
     password_env = smtp.password_env_by_sender.get(sender.lower()) if smtp and sender else None
     return SmtpFacts(smtp, sender, worker.dot_email or None, password_env)
-
-
-@dataclass(frozen=True)
-class WorkerToken:
-    worker_id: str
-    value: bytes
-
-
-def worker_tokens(config: Config, selected: list[str] | None = None) -> list[WorkerToken]:
-    tokens = []
-    for worker_id in selected or config.workers:
-        variable = config.worker(worker_id).token_env
-        if variable is None:
-            raise ValueError(f"Configure a token_env for worker {worker_id} in bearer mode.")
-        value = os.environ.get(variable, "")
-        if len(value) < 32 or not re.fullmatch(r"[A-Za-z0-9_~+./=-]+", value):
-            raise ValueError(f"Set {variable} to a random bearer token of at least 32 characters.")
-        tokens.append(WorkerToken(worker_id, value.encode("ascii")))
-    if len({token.value for token in tokens}) != len(tokens):
-        raise ValueError("Worker bearer tokens must be unique.")
-    return tokens

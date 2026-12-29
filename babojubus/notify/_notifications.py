@@ -22,7 +22,7 @@ from ..core._delivery import (
 from ..storage._storage import _Store
 from ..storage._worker_access import is_suspended_in
 from ..core._task_outcome import TERMINAL_STATES
-from ..core.config import Worker
+from ..configuration.settings import Worker
 from ..core.errors import PublicBridgeError
 
 

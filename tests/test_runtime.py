@@ -14,7 +14,7 @@ from mcp import Client, StdioServerParameters
 from babojubus import runtime
 from babojubus.__main__ import main
 from babojubus.storage._storage import _Store
-from babojubus.core.config import Config
+from babojubus.configuration.settings import Config
 from babojubus.dispatch._dispatcher_contract import BatchSubmission, ChangeDelivery
 from babojubus.core._delivery import Channel, DeliveryReceipt
 from babojubus.core.errors import BridgeError, BridgeRejection

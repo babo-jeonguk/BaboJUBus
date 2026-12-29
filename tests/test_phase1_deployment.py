@@ -48,7 +48,7 @@ from mcp.client.streamable_http import streamable_http_client
 
 from babojubus.__main__ import main as cli_main
 from babojubus.core._node_protocol import WHOAMI_PATH
-from babojubus.core.config import Config
+from babojubus.configuration.settings import Config
 from babojubus.core.task_snapshot import Task
 from babojubus.dispatch import _node_credential, _remote_identity, remote
 from babojubus.hub._hub_nodes import HubNodes
@@ -986,7 +986,7 @@ def _dispatcher_interrupted_renewal_script(config_path: Path) -> str:
     return (
         "import os\nfrom pathlib import Path\n"
         "from babojubus.dispatch import _node_credential, _remote_identity\n"
-        "from babojubus.core.config import Config\n"
+        "from babojubus.configuration.settings import Config\n"
         f"config_path = Path({bound!r})\nconfig = Config.load(config_path)\n"
         "destination = _node_credential.bound_destination(config, config_path)\n"
         "def cut(*args, **kwargs):\n    os._exit(9)\n" "_remote_identity._promote_candidate_locked = cut\n"

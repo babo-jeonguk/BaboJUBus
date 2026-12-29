@@ -9,7 +9,7 @@ from typing import Any
 from .prepare import manifest
 from . import runtime
 from .dispatch._dispatch_target import cli_expected_destination
-from .core.config import Config
+from .configuration.settings import Config
 from .prepare.manifest import ApprovedSubmission
 
 

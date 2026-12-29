@@ -36,7 +36,7 @@ from ..storage._incident_audit import mark_restored_in, prune_audit_age_in
 from ..storage._storage import HUB_STORAGE_VERSION, StoreMode, _Store
 from ..storage._worker_access import set_suspended_in
 from ..core._wire_rules import identifier
-from ..core.config import Config, canonical_https_origin
+from ..configuration.settings import Config, canonical_https_origin
 from ..core.errors import BridgeError
 
 

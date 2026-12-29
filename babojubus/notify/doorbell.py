@@ -13,7 +13,7 @@ from ..storage._notice_settlement import expired_receipt
 from ..storage._storage import _Store
 from ._subscriptions import EventSubscriptions
 from ._webhook import Clock, PreparedEvent
-from ..core.config import Config, SmtpFacts, Worker, smtp_facts
+from ..configuration.settings import Config, SmtpFacts, Worker, smtp_facts
 
 
 class SMTPFactory(Protocol):

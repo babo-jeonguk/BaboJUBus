@@ -4,9 +4,9 @@ import os
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from ..core.model_catalog import (
-    EffortId, ModelCatalog, ModelId, load_bundled_catalog,
-    validate_model_selection, validate_profile_selection,
+from ..core._model_ids import EffortId, ModelId
+from .model_catalog import (
+    ModelCatalog, load_bundled_catalog, validate_model_selection, validate_profile_selection,
 )
 from .prepare_inputs import TaskSpec
 from ..dispatch.profiles import ResolvedProfile, resolve_profiles

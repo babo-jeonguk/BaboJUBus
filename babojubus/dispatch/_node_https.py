@@ -22,7 +22,7 @@ from ..core._node_protocol import (
     SERVER_TIME_HEADER,
     WHOAMI_PATH,
 )
-from ..core.config import canonical_https_origin
+from ..configuration.settings import canonical_https_origin
 from ..core.errors import BridgeError, PublicBridgeError
 
 

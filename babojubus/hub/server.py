@@ -43,7 +43,7 @@ from ..core._node_protocol import (
 )
 from ..core._task_outcome import Instruction
 from ..core._wire_rules import identifier
-from ..core.config import Config
+from ..configuration.settings import Config
 from ..core.errors import BridgeRejection, PublicBridgeError
 from ..dispatch.profiles import shared_document
 

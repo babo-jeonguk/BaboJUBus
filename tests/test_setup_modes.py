@@ -18,7 +18,7 @@ import httpx
 
 from babojubus.__main__ import main
 from babojubus.core import _expiry
-from babojubus.core.config import Config
+from babojubus.configuration.settings import Config
 from babojubus.dispatch import _node_credential, _remote_identity, remote
 from babojubus.runtime import open_hub_nodes
 

@@ -18,25 +18,30 @@ ROOT_MODULES = {"__main__", "approved_submit", "doctor", "runtime"}
 # Folders each folder may import from, besides itself. Lower folders never import higher ones or the root.
 FOLDER_IMPORTS = {
     "core": set(),
+    "configuration": {"core"},
     "storage": {"core"},
-    "notify": {"core", "storage"},
+    "notify": {"configuration", "core", "storage"},
     "queue": {"core", "notify", "storage"},
-    "dispatch": {"core", "notify", "queue"},
-    "prepare": {"core", "dispatch"},
-    "hub": {"core", "dispatch", "notify", "queue", "storage"},
-    "maintenance": {"core", "hub", "notify", "storage"},
+    "dispatch": {"configuration", "core", "notify", "queue"},
+    "prepare": {"configuration", "core", "dispatch"},
+    "hub": {"configuration", "core", "dispatch", "notify", "queue", "storage"},
+    "maintenance": {"configuration", "core", "hub", "notify", "storage"},
 }
 
 # Contracts and owners shared by several modules. Each may import only what is listed.
 ALLOWED_IMPORTS = {
+    "configuration.settings": {
+        "core._encoding", "core._node_protocol", "core._retention_policy", "core._wire_rules", "core.errors",
+    },
     "core._batch_admission": {"core._wire_rules", "core.errors", "core.task_snapshot"},
     "core._certificate_dates": set(),
     "core._delivery": {"core._wire_rules"},
     "core._expiry": set(),
+    "core._model_ids": set(),
     "core._node_protocol": set(),
     "core._profile_contract": set(),
     "core._retention_policy": set(),
-    "core._task_outcome": {"core.model_catalog"},
+    "core._task_outcome": {"core._model_ids"},
     "core._wire_rules": {"core._encoding", "core.errors"},
     "core._work_protocol": {
         "core._encoding", "core._hub_status", "core._incident_review", "core._profile_contract", "core._wire_rules",
@@ -48,15 +53,16 @@ ALLOWED_IMPORTS = {
         "core._work_protocol", "core.task_snapshot", "dispatch._destination",
     },
     "dispatch._node_credential": {
-        "core._encoding", "core._node_protocol", "core.config", "core.errors", "dispatch._destination",
+        "configuration.settings", "core._encoding", "core._node_protocol", "core.errors", "dispatch._destination",
         "dispatch._renewal_state",
     },
     "dispatch._node_https": {
-        "core._certificate_dates", "core._encoding", "core._node_protocol", "core.config", "core.errors",
+        "configuration.settings", "core._certificate_dates", "core._encoding", "core._node_protocol", "core.errors",
     },
     "dispatch._renewal_state": {"core._encoding", "core._node_protocol"},
     "hub._mcp_tools": {"core.errors"},
     "maintenance._maintenance_publication": {"maintenance._maintenance_errors"},
+    "prepare.model_catalog": {"core._encoding", "core._model_ids"},
 }
 
 _ASSEMBLY = {"__main__", "runtime"}
@@ -72,8 +78,9 @@ _REMOTE = {"dispatch._node_credential", "dispatch._node_https", "dispatch._remot
 
 # Modules that must not reach another one, directly or through any chain.
 UNREACHABLE = {
-    "core._batch_admission": {"core.config"},
-    "core.config": {"storage._hub_storage", "storage._storage"},
+    "approved_submit": {"prepare.model_catalog"},  # the approved task already holds its model and effort
+    "configuration.settings": {"storage._hub_storage", "storage._storage"},
+    "core._batch_admission": {"configuration.settings"},
     "core._hub_status": {"notify._notifications", "storage._storage"},
     "core.task_snapshot": {*_LOCAL_HUB, *_REMOTE, "dispatch.profiles"},
     "dispatch._remote_dispatcher": {*_ASSEMBLY, *_LOCAL_HUB},
@@ -93,7 +100,7 @@ UNREACHABLE = {
     "prepare.prepare": _LOCAL_HUB,
     "queue._hub_replay": {"queue.queue"},
     "storage._storage": {
-        *_ASSEMBLY, *_PROTOCOLS, "core.config", "core.task_snapshot", "maintenance._image_inspection",
+        *_ASSEMBLY, *_PROTOCOLS, "configuration.settings", "core.task_snapshot", "maintenance._image_inspection",
         "maintenance._offline_migration", "maintenance.hub_maintenance", "notify._notifications", "queue.queue",
     },
 }

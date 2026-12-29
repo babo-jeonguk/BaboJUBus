@@ -56,9 +56,11 @@ The disposable root lane covers service accounts, systemd units, timers and host
 
 ## Module dependencies
 
-Put each module in the folder that owns its job. From the bottom up they are `core` (shared contracts), `storage`, `notify`, `queue`, `dispatch` (destinations, profiles and Dispatchers), `prepare`, `hub` (servers and node access) and `maintenance`. Besides its own modules, a folder imports only the lower folders listed for it in `FOLDER_IMPORTS`. The package root keeps the modules that assemble and start the product.
+Put each module in the folder that owns its job. From the bottom up they are `core` (shared contracts), `configuration` (settings and config files), `storage`, `notify`, `queue`, `dispatch` (destinations, profiles and Dispatchers), `prepare` (task snapshots, manifests and the bundled model catalog), `hub` (servers and node access) and `maintenance`. Besides its own modules, a folder imports only the lower folders listed for it in `FOLDER_IMPORTS`. The package root keeps the modules that assemble and start the product.
 
 Imports inside `babojubus` form no cycles, and lower modules never reach the ones that assemble them. When `tests/test_import_boundaries.py` fails, move the shared rule to the module that owns it. Change a listed rule only for a real second user, and say why in the commit.
+
+Pass settings and model choices inward as values. `core`, `storage` and `queue` do not import `configuration`. A stored task needs only the ID syntax in `core/_model_ids.py`, so only preparation, the `models` command and the update scripts read the catalog.
 
 For [test design](../CODING_STANDARDS.md#tests-that-catch-regressions), pass a scripted work call to `RemoteDispatcher` for decoded Hub replies, and keep the HTTPS tests for identity, TLS and transport failures.
 

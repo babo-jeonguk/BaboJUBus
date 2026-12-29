@@ -7,7 +7,8 @@ import unittest
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from unittest.mock import patch
 
-from babojubus.core import config
+from babojubus.configuration import settings as config
+from babojubus.core.errors import BridgeError
 
 
 OVERRIDE_HINT = "Pass --config PATH or set BABOJUBUS_CONFIG."
@@ -338,6 +339,45 @@ class ConfigResolutionTests(unittest.TestCase):
                 "secret-extra-key", "secret-extra-value",
             ):
                 self.assertNotIn(secret, message)
+
+    def test_only_verified_reads_reject_duplicate_keys_and_oversized_files(self):
+        document = b'{"workers":{"dot":{}},"database":"secret-first.sqlite3","database":"last.sqlite3"}'
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            path.write_bytes(document)
+            self.assertEqual(config.Config.load(path).database, str(path.parent / "last.sqlite3"))
+            for read in (config.Config.load_verified, lambda path: config.Config.parse_verified(document, path)):
+                with self.assertRaises(BridgeError) as error:
+                    read(path)
+                self.assertEqual(error.exception.code, "CONFIG_INVALID")
+                self.assertIn("duplicate keys", str(error.exception))
+                self.assertNotIn("secret", str(error.exception))
+
+            valid, limit = b'{"workers":{"dot":{}}}', 1024 * 1024
+            path.write_bytes(valid.ljust(limit))
+            self.assertEqual(list(config.Config.load_verified(path).workers), ["dot"])
+            path.write_bytes(valid.ljust(limit + 1))
+            self.assertEqual(list(config.Config.load(path).workers), ["dot"])
+            with self.assertRaises(BridgeError) as error:
+                config.Config.load_verified(path)
+            self.assertEqual(error.exception.code, "CONFIG_INVALID")
+            self.assertIn("exceeds the allowed size", str(error.exception))
+
+    def test_verified_reads_reject_unusable_files_without_exposing_their_contents(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            for content, detail in (
+                (b"secret-contents\xff", "UTF-8"),
+                (b'{"secret-contents": ', "Invalid JSON"),
+                (b'{"workers":{"dot":{}},"secret-field":"secret-value"}', "extra_forbidden"),
+            ):
+                with self.subTest(detail=detail):
+                    path.write_bytes(content)
+                    with self.assertRaises(BridgeError) as error:
+                        config.Config.load_verified(path)
+                    self.assertEqual(error.exception.code, "CONFIG_INVALID")
+                    self.assertIn(detail, str(error.exception))
+                    self.assertNotIn("secret", str(error.exception))
 
 
 if __name__ == "__main__":

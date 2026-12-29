@@ -24,7 +24,7 @@ from babojubus.prepare import bounded_capture
 from babojubus.hub import worker_mcp
 from babojubus.core._encoding import encoded
 from babojubus.storage._storage import _Store
-from babojubus.core.config import Config
+from babojubus.configuration.settings import Config
 from babojubus.dispatch.dispatcher import Dispatcher
 from babojubus.notify.doorbell import Doorbell
 from babojubus.hub.mcp_events import EVENT, EventSubscriptions
@@ -643,6 +643,19 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
                         await self.assert_worker_contract(dot, scope=self.config.oauth.scope)
                         claim = await dot.call_tool("bridge_claim_tasks", {})
                         self.assertEqual(claim.structured_content, {"tasks": []})
+
+    async def test_bearer_verifier_signs_in_each_worker_and_rejects_weak_or_shared_tokens(self):
+        shortest = "aZ09_~+./=-".ljust(32, "x")
+        with patch.dict(os.environ, {"DOT_TEST_TOKEN": shortest, "OTHER_TEST_TOKEN": OTHER}):
+            verifier = worker_mcp.BearerVerifier(self.config)
+            for token, worker in ((shortest, "dot"), (OTHER, "other")):
+                self.assertEqual((await verifier.verify_token(token)).subject, worker)
+            self.assertIsNone(await verifier.verify_token(shortest + "x"))
+            # Empty, one character short, outside the alphabet twice, then the other Worker's token.
+            for value in ("", shortest[:-1], shortest[:-1] + " ", shortest[:-1] + "é", OTHER):
+                with self.subTest(value=value), patch.dict(os.environ, {"DOT_TEST_TOKEN": value}), \
+                        self.assertRaises(ValueError):
+                    worker_mcp.BearerVerifier(self.config)
 
     async def test_worker_host_binding(self):
         real_events_server = worker_mcp.EventsMCPServer

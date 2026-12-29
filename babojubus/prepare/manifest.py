@@ -24,7 +24,7 @@ from ..dispatch._dispatch_target import (
 from ..core._encoding import MAX_TASK_BYTES as MAX_TASK_BYTES, load_unique_json
 from ..core._node_protocol import PROTOCOL_VERSION
 from ..core._wire_rules import identifier
-from ..core.config import Config, canonical_https_origin
+from ..configuration.settings import Config, canonical_https_origin
 from .private_workspace import MANIFEST_NAME as MANIFEST_NAME, inspect_work
 from ..core.task_snapshot import Task, parse_task_json
 

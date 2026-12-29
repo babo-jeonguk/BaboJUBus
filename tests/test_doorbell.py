@@ -13,7 +13,7 @@ from unittest.mock import patch
 from babojubus.storage import _notice_settlement
 from babojubus.storage._storage import _Store
 from babojubus.core._delivery import Outcome
-from babojubus.core.config import Config
+from babojubus.configuration.settings import Config
 from babojubus.dispatch.dispatcher import Dispatcher
 from babojubus.doctor import diagnose
 from babojubus.notify.doorbell import Doorbell

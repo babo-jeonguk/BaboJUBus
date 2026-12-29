@@ -13,7 +13,7 @@ from typing import Any
 
 from ..core._incident_review import DEFAULT_PAGE_LIMIT, AuditPage, parse_window
 from ..core._wire_rules import identifier
-from ..core.config import Config
+from ..configuration.settings import Config
 from ..core.errors import BridgeError
 from ..storage._incident_audit import read_audit_in
 from ..storage._storage import existing_hub_transaction

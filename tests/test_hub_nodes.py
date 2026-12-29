@@ -48,7 +48,7 @@ from babojubus.hub.server import hub_node_routes
 from babojubus.maintenance import hub_maintenance
 from babojubus.storage._hub_storage import HubStorageError, generate_hub_key
 from babojubus.storage._storage import HUB_STORAGE_VERSION, _Store, open_hub
-from babojubus.core.config import Config
+from babojubus.configuration.settings import Config
 from babojubus.core.errors import BridgeError, BridgeRejection, PublicBridgeError
 from babojubus.queue.queue import HubQueue, Queue
 from babojubus.core._task_outcome import Result
@@ -2122,7 +2122,7 @@ class HubCliIntegrationTests(unittest.IsolatedAsyncioTestCase):
 _SCRIPTED_CODE = """
 import json, sys
 from pathlib import Path
-from babojubus.core.config import Config
+from babojubus.configuration.settings import Config
 from babojubus.core.errors import BridgeError
 from babojubus.dispatch import _node_credential, _remote_identity
 path = Path(sys.argv[1])
@@ -2943,7 +2943,7 @@ class DispatcherRenewalTests(unittest.TestCase):
         script = (
             "import os, signal, sys\n"
             "from pathlib import Path\n"
-            "from babojubus.core.config import Config\n"
+            "from babojubus.configuration.settings import Config\n"
             "from babojubus.dispatch import _node_credential, _remote_identity, _renewal_state\n"
             "path = Path(sys.argv[1])\n"
             "mode = sys.argv[2]\n"
@@ -3107,7 +3107,7 @@ class DispatcherRenewalTests(unittest.TestCase):
         status_script = (
             "import json, sys\n"
             "from pathlib import Path\n"
-            "from babojubus.core.config import Config\n"
+            "from babojubus.configuration.settings import Config\n"
             "from babojubus.dispatch import remote\n"
             "path = Path(sys.argv[1])\n"
             "print(json.dumps(remote.status(Config.load(path), path)))\n"
@@ -3139,7 +3139,7 @@ class DispatcherRenewalTests(unittest.TestCase):
         ensure_script = (
             "import sys\n"
             "from pathlib import Path\n"
-            "from babojubus.core.config import Config\n"
+            "from babojubus.configuration.settings import Config\n"
             "from babojubus.core.errors import BridgeError\n"
             "from babojubus.dispatch import _node_credential, _remote_identity\n"
             "path = Path(sys.argv[1])\n"
@@ -3548,7 +3548,7 @@ class DispatcherRenewalTests(unittest.TestCase):
                     disconnect_code = (
                         "import json, sys\n"
                         "from pathlib import Path\n"
-                        "from babojubus.core.config import Config\n"
+                        "from babojubus.configuration.settings import Config\n"
                         "from babojubus.core.errors import BridgeError\n"
                         "from babojubus.dispatch import remote\n"
                         "path = Path(sys.argv[1])\n"

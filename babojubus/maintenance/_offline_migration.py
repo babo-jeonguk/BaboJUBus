@@ -34,7 +34,7 @@ from ..notify._subscriptions import EVENT as SUBSCRIPTION_EVENT, VERIFY_CACHE_SE
 from ..core._task_outcome import ACTIVE_TASK_STATES, Instruction, RESULT_STATES, Result
 from ..notify._webhook import _callback_url
 from ..core._wire_rules import DELIVERY_STATES, NOTIFICATION_STATES, identifier
-from ..core.config import Config
+from ..configuration.settings import Config
 from ..core.errors import BridgeRejection
 from ..core.task_snapshot import parse_task_json, task_wire_payload
 

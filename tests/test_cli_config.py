@@ -13,7 +13,7 @@ from mcp.server.mcpserver import MCPServer
 
 from babojubus import __main__ as cli
 from babojubus import runtime
-from babojubus.core.config import Config
+from babojubus.configuration.settings import Config
 from babojubus.core.errors import BridgeError
 from babojubus.core.task_snapshot import Task
 from babojubus.hub.mcp_events import EventsMCPServer

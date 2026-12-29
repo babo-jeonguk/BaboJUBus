@@ -4,7 +4,7 @@ import stat
 from pathlib import Path
 from typing import Literal, NotRequired, TypedDict
 
-from .core.config import Config, oauth_workers, resolve_config_path, smtp_facts
+from .configuration.settings import Config, oauth_workers, resolve_config_path, smtp_facts
 from .dispatch.profiles import load_catalog, resolve_profiles_path
 
 

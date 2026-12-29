@@ -16,7 +16,7 @@ from babojubus.hub._hub_nodes import HubNodes
 from babojubus.storage._hub_storage import generate_hub_key
 from babojubus.core._retention_policy import DEFAULT_COMPLETED_RETENTION
 from babojubus.storage._storage import _Store, open_hub
-from babojubus.core.config import Config
+from babojubus.configuration.settings import Config
 from babojubus.core.errors import BridgeError
 from babojubus.queue.queue import HubQueue, Queue
 
@@ -108,6 +108,29 @@ class MaintenanceInputTests(unittest.TestCase):
                 hub_maintenance.stage_restore(config_path, clean_backup, stage, clock=self.clock)
         self.assertEqual(caught.exception.code, "MAINTENANCE_CONFIG_MISMATCH")
         self.assertFalse(stage.exists())
+
+    def test_backup_keeps_the_database_named_by_the_bytes_it_captured(self):
+        config_path, _database, store, _nodes, enrollment = self.make_hub("captured")
+        HubQueue(store, enrollment.node_id, clock=self.clock).enqueue("batch", "dot", [task("ONE")], "none")
+        other_path, *_ = self.make_hub("other")
+        original = config_path.read_bytes()
+        real_read = hub_maintenance._read_bounded
+
+        def read_then_replace(path, label, limit):
+            raw = real_read(path, label, limit)
+            if Path(path) == config_path and raw == original:
+                write_private(config_path, other_path.read_bytes())
+            return raw
+
+        config_copy = self.root / "captured-copy.json"
+        with patch("babojubus.maintenance.hub_maintenance._read_bounded", side_effect=read_then_replace):
+            hub_maintenance.backup(
+                config_path, self.root / "captured-backup", config_out=config_copy, stopped=True, clock=self.clock,
+            )
+        self.assertNotEqual(config_path.read_bytes(), original)
+        self.assertEqual(config_copy.read_bytes(), original)
+        with closing(sqlite3.connect(self.root / "captured-backup" / "hub.sqlite3")) as image:
+            self.assertEqual(image.execute("SELECT count(*) FROM tasks").fetchone(), (1,))
 
     def test_labels_do_not_change_what_a_backup_is_bound_to(self):
         config = Config.model_validate({

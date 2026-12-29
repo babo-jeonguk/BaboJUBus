@@ -20,7 +20,7 @@ from ._renewal_state import RenewalIntent, RenewalReady
 from ..core import _expiry, _work_protocol
 from ..core._encoding import MAX_WORK_REQUEST_BYTES
 from ..core._node_protocol import CREDENTIAL_PATTERN, ENROLL_PATH, IDENTITY_PATTERN, PROTOCOL_VERSION
-from ..core.config import Config, canonical_https_origin
+from ..configuration.settings import Config, canonical_https_origin
 from ..core.errors import BridgeError, PublicBridgeError
 
 

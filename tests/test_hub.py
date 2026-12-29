@@ -25,7 +25,7 @@ from babojubus.storage._worker_access import set_suspended_in
 from babojubus.storage._storage import (
     HUB_STORAGE_APPLICATION_ID, HUB_STORAGE_VERSION, STORAGE_APPLICATION_ID, _Store,
 )
-from babojubus.core.config import Config
+from babojubus.configuration.settings import Config
 from babojubus.dispatch.dispatcher import Dispatcher
 from babojubus.notify._notifications import RESIDUAL_REMINDER_IDLE_SECONDS, Delivery
 from babojubus.notify.doorbell import Doorbell

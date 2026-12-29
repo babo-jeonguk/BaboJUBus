@@ -28,7 +28,7 @@ from ..core._node_protocol import (
     valid_node_credential_lease,
 )
 from ..storage._storage import StoreMode, _Store
-from ..core.config import Config, canonical_https_origin
+from ..configuration.settings import Config, canonical_https_origin
 from ..core.errors import BridgeError, BridgeRejection
 
 

@@ -16,7 +16,7 @@ from babojubus.notify._notifications import DrainCursor, next_drain_ids
 from babojubus.storage._storage import _Store
 from babojubus.storage._worker_access import set_suspended_in
 from babojubus.notify._subscriptions import EventSubscriptions
-from babojubus.core.config import Config
+from babojubus.configuration.settings import Config
 from babojubus.core.errors import PublicBridgeError
 from babojubus.notify.doorbell import Doorbell
 from babojubus.notify.hub_delivery import HubDelivery

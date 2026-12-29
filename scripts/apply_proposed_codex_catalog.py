@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from babojubus.core.model_catalog import (  # noqa: E402
+from babojubus.prepare.model_catalog import (  # noqa: E402
     MAX_CATALOG_BYTES,
     load_bundled_catalog,
     parse_model_catalog,

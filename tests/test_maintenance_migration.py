@@ -22,7 +22,7 @@ from babojubus.maintenance._offline_migration import (
 from babojubus.storage._storage import _Store, open_hub
 from babojubus.storage._worker_access import set_suspended_in
 from babojubus.notify._subscriptions import EventSubscriptions, VERIFY_CACHE_SECONDS
-from babojubus.core.config import Config
+from babojubus.configuration.settings import Config
 from babojubus.core.errors import BridgeError, PublicBridgeError
 from babojubus.queue.queue import HubQueue, Queue
 from old_formats import rewrite_as

@@ -34,7 +34,7 @@ from mcp import Client, StdioServerParameters
 from mcp.client.streamable_http import streamable_http_client
 
 from babojubus import runtime
-from babojubus.core.config import Config
+from babojubus.configuration.settings import Config
 from babojubus.core.task_snapshot import Task
 from babojubus.dispatch import remote
 from babojubus.prepare.manifest import MANIFEST_NAME
@@ -121,7 +121,7 @@ import time
 from pathlib import Path
 
 from babojubus import runtime
-from babojubus.core.config import Config
+from babojubus.configuration.settings import Config
 
 
 config_path = Path(sys.argv[1])
