@@ -51,6 +51,7 @@ from babojubus.core._task_outcome import Result
 from babojubus.core.task_snapshot import Task
 from babojubus.notify.residual_reminder import RESIDUAL_REMINDER_IDLE_SECONDS
 
+from batch_poll_clock import PollClock
 from hub_delivery_waits import wait_for_receipt, wait_until
 from test_hub_nodes import (
     ROOT, WORKER_TOKEN, _LocalTlsHub, _certificates, _credential, _free_port,
@@ -3414,30 +3415,95 @@ class RemoteWorkClientTests(unittest.TestCase):
         for index, document in enumerate(invalid):
             with self.subTest(index=index):
                 dispatcher = self._answering("status", document)
-                with patch("babojubus.dispatch._remote_dispatcher.time.sleep") as sleep:
-                    with self.assertRaises(PublicBridgeError) as caught:
-                        dispatcher.batch_status("b", wait=1)
+                with self.assertRaises(PublicBridgeError) as caught:
+                    dispatcher.batch_status("b", wait=1)
                 self.assertEqual(caught.exception.code, "REMOTE_HUB_ERROR")
-                sleep.assert_not_called()
 
-    def test_status_wait_asks_again_until_every_task_is_terminal(self):
-        def status_document(state, result):
+    def test_status_wait_asks_the_same_hub_until_every_task_is_terminal(self):
+        def status_document(*tasks):
             return {
                 "batch_id": "b",
                 "tasks": [{
-                    "task_id": "b:1", "worker": "dot", "state": state, "revision": 1,
+                    "task_id": f"b:{index}", "worker": "dot", "state": state, "revision": 1,
                     "claimed_at": None, "lease_until": None, "progress": None, "result": result,
-                }],
+                } for index, (state, result) in enumerate(tasks, 1)],
                 "notifications": [],
             }
 
-        finished = status_document("completed", make_result("wait").model_dump(mode="json"))
-        dispatcher = self._answering(
-            "status", status_document("queued", None), status_document("claimed", None), finished,
+        completed = ("completed", make_result("wait").model_dump(mode="json"))
+        finished = status_document(completed, ("expired", None))
+        replies = iter((
+            status_document(("queued", None), ("queued", None)),
+            status_document(completed, ("claimed", None)),
+            finished,
+        ))
+
+        def answer():
+            self.server.reply = 200, next(replies), []
+
+        clock = PollClock(self)
+        clock.on_wake = answer
+        self.server.mode = "scripted"
+        answer()
+        # Only the real work call shows that every poll asks the original Hub and node for status.
+        dispatcher = RemoteDispatcher(self.config, self.config_path, self.destination)
+        self.assertEqual(dispatcher.batch_status("b", wait=60), status_without_review(finished))
+        self.assertEqual(clock.wakes, [2, 4])
+        self.assertEqual(
+            [(path, json.loads(body)) for method, path, _, body in self.server.requests if method == "POST"],
+            [("/hub/v1/work/status", {"batch_id": "b", "destination": self.destination.public()})] * 3,
         )
-        with patch("babojubus.dispatch._remote_dispatcher.time.sleep") as sleep:
-            self.assertEqual(dispatcher.batch_status("b", wait=60), status_without_review(finished))
-        self.assertEqual([call.args for call in sleep.call_args_list], [(2,), (2,)])
+
+    def test_status_wait_never_follows_a_changed_node_identity(self):
+        self.server.mode = "v1_ok"
+        dispatcher = RemoteDispatcher(self.config, self.config_path, self.destination)
+        clock = PollClock(self)
+        clock.on_wake = lambda: remote._persist_credential(
+            self.config, self.config_path, origin=self.server.origin,
+            hub_id="hub_one", node_id="node_two", credential=_credential("X"),
+            replacing=True,
+        )
+        with self.assertRaises(PublicBridgeError) as caught:
+            dispatcher.batch_status("b", wait=5)
+        self.assertEqual((caught.exception.code, clock.wakes), ("REMOTE_DESTINATION_MISMATCH", [2]))
+        self.assertEqual(
+            [request[:2] for request in self.server.requests],
+            [("GET", "/hub/v1/nodes/whoami"), ("POST", "/hub/v1/work/status")],
+        )
+
+    def test_status_wait_ends_at_the_first_invalid_reply(self):
+        queued = WorkProtocolFixtureTests.status_document
+        invalid = {**queued, "batch_id": "other"}
+        for replies, wakes in (((invalid,), []), ((queued, invalid), [2])):
+            with self.subTest(replies=len(replies)):
+                clock = PollClock(self)
+                with self.assertRaises(PublicBridgeError) as caught:
+                    self._answering("status", *replies).batch_status("b", wait=5)
+                self.assertEqual((caught.exception.code, clock.wakes), ("REMOTE_HUB_ERROR", wakes))
+
+    def test_status_reads_once_when_the_first_read_leaves_no_time(self):
+        queued = WorkProtocolFixtureTests.status_document
+        for wait, read_seconds in ((0, 0), (5, 6)):
+            with self.subTest(wait=wait):
+                clock, script = PollClock(self), ScriptedWorkCall("status", queued)
+
+                def call(operation, body):
+                    clock.now += read_seconds
+                    return script(operation, body)
+
+                dispatcher = RemoteDispatcher(self.config, self.config_path, self.destination, work_call=call)
+                self.assertEqual(dispatcher.batch_status("b", wait=wait), status_without_review(queued))
+                self.assertEqual(clock.wakes, [])
+
+    def test_status_checks_wait_before_batch_id_without_asking_the_hub(self):
+        dispatcher = self._answering("status")
+        for batch_id in (None, "not a batch"):
+            for wait in (True, 1.5, -1):
+                with self.subTest(batch_id=batch_id, wait=wait):
+                    with self.assertRaisesRegex(BridgeRejection, "positive number"):
+                        dispatcher.batch_status(batch_id, wait=wait)
+            with self.subTest(batch_id=batch_id), self.assertRaises(BridgeRejection):
+                dispatcher.batch_status(batch_id, wait=1)
 
     def test_status_projection_enforces_hub_cardinality_limits(self):
         from babojubus.core._hub_status import HUB_STATUS_ATTEMPT_LIMIT, HUB_STATUS_NOTIFICATION_LIMIT
@@ -3482,11 +3548,9 @@ class RemoteWorkClientTests(unittest.TestCase):
         for document in invalid:
             with self.subTest(valid=False):
                 dispatcher = self._answering("status", document)
-                with patch("babojubus.dispatch._remote_dispatcher.time.sleep") as sleep:
-                    with self.assertRaises(PublicBridgeError) as caught:
-                        dispatcher.batch_status("b", wait=1)
+                with self.assertRaises(PublicBridgeError) as caught:
+                    dispatcher.batch_status("b", wait=1)
                 self.assertEqual(caught.exception.code, "REMOTE_HUB_ERROR")
-                sleep.assert_not_called()
 
     def test_status_projection_rejects_duplicate_task_ids_before_terminal_state(self):
         task = {
@@ -3496,11 +3560,9 @@ class RemoteWorkClientTests(unittest.TestCase):
         }
         document = {"batch_id": "b", "tasks": [task, task], "notifications": []}
         dispatcher = self._answering("status", document)
-        with patch("babojubus.dispatch._remote_dispatcher.time.sleep") as sleep:
-            with self.assertRaises(PublicBridgeError) as caught:
-                dispatcher.batch_status("b", wait=1)
+        with self.assertRaises(PublicBridgeError) as caught:
+            dispatcher.batch_status("b", wait=1)
         self.assertEqual(caught.exception.code, "REMOTE_HUB_ERROR")
-        sleep.assert_not_called()
 
     def test_status_projection_requires_distinct_notice_ids_and_listed_task_references(self):
         def status_document(notifications):
@@ -3529,11 +3591,9 @@ class RemoteWorkClientTests(unittest.TestCase):
         for document in invalid:
             with self.subTest(document=document):
                 dispatcher = self._answering("status", document)
-                with patch("babojubus.dispatch._remote_dispatcher.time.sleep") as sleep:
-                    with self.assertRaises(PublicBridgeError) as caught:
-                        dispatcher.batch_status("b", wait=1)
+                with self.assertRaises(PublicBridgeError) as caught:
+                    dispatcher.batch_status("b", wait=1)
                 self.assertEqual(caught.exception.code, "REMOTE_HUB_ERROR")
-                sleep.assert_not_called()
 
     def test_status_projection_validates_terminal_result_and_outcome(self):
         results = {
@@ -3585,11 +3645,9 @@ class RemoteWorkClientTests(unittest.TestCase):
             with self.subTest(invalid=(state, result)):
                 document = status_document(state, result)
                 dispatcher = self._answering("status", document)
-                with patch("babojubus.dispatch._remote_dispatcher.time.sleep") as sleep:
-                    with self.assertRaises(PublicBridgeError) as caught:
-                        dispatcher.batch_status("b", wait=1)
+                with self.assertRaises(PublicBridgeError) as caught:
+                    dispatcher.batch_status("b", wait=1)
                 self.assertEqual(caught.exception.code, "REMOTE_HUB_ERROR")
-                sleep.assert_not_called()
 
     def test_completed_status_projection_requires_execution_evidence(self):
         completed = make_result("evidence").model_dump(mode="json")
@@ -3606,11 +3664,9 @@ class RemoteWorkClientTests(unittest.TestCase):
                     "notifications": [],
                 }
                 dispatcher = self._answering("status", document)
-                with patch("babojubus.dispatch._remote_dispatcher.time.sleep") as sleep:
-                    with self.assertRaises(PublicBridgeError) as caught:
-                        dispatcher.batch_status("b", wait=1)
+                with self.assertRaises(PublicBridgeError) as caught:
+                    dispatcher.batch_status("b", wait=1)
                 self.assertEqual(caught.exception.code, "REMOTE_HUB_ERROR")
-                sleep.assert_not_called()
 
     def test_bounded_status_fits_worst_case_valid_projection(self):
         from babojubus.core._hub_status import HUB_STATUS_ATTEMPT_LIMIT, HUB_STATUS_NOTIFICATION_LIMIT

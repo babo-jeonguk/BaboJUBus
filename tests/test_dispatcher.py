@@ -11,8 +11,7 @@ import unittest
 import warnings
 from contextlib import closing
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, patch
 
 from mcp import Client, StdioServerParameters
 
@@ -29,6 +28,7 @@ from babojubus.core._batch_admission import validate_batch_submission
 from babojubus.core._incident_review import format_utc
 from babojubus.core._task_outcome import Result
 from babojubus.core.task_snapshot import LEGACY_TASK_ERROR, Task
+from batch_poll_clock import PollClock
 from test_doorbell import INBOX, PASSWORD_ENV, SENDER, TASK, ScriptedSMTPFactory
 from babojubus.hub.server import bridge_call, dispatcher_server
 from test_mcp_events import URL, ScriptedCallback, during_reserved_write, signing_secret
@@ -778,38 +778,24 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len([call for call in callback.calls if not call[-1]]), 1)
 
     async def test_status_snapshot_and_wait(self):
-        await self.submit()
-        now = 0
-        sleeps = []
-
-        def sleep(seconds):
-            nonlocal now
-            sleeps.append(seconds)
-            now += seconds
-
-        fake_time = SimpleNamespace(monotonic=lambda: now, sleep=Mock(side_effect=sleep))
-        with patch("babojubus.dispatch.dispatcher.time", fake_time):
-            queued = self.dispatcher.batch_status("batch")
-            fake_time.sleep.assert_not_called()
-            self.assertEqual(self.dispatcher.batch_status("batch", wait=5), queued)
-            self.assertEqual(sleeps, [2, 2, 1])
-            with self.assertRaisesRegex(ValueError, "positive number"):
-                self.dispatcher.batch_status("missing", wait=-1)
-            with self.assertRaisesRegex(ValueError, "Unknown batch"):
-                self.dispatcher.batch_status("missing", wait=10)
-
-            def finish(seconds):
-                sleep(seconds)
-                claim, = self.queue.claim("dot", 1, "batch")
-                self.queue.submit("dot", claim["task_id"], claim["claim_token"], claim["revision"], UNVERIFIED)
-
-            fake_time.sleep.side_effect = finish
-            status = self.dispatcher.batch_status("batch", wait=10)
-            self.assertEqual((status["tasks"][0]["state"], status["tasks"][0]["result"]),
-                             ("unverified", UNVERIFIED.model_dump()))
-            self.assertEqual(sleeps, [2, 2, 1, 2])
-            self.assertEqual(self.dispatcher.batch_status("batch", wait=10), status)
-            self.assertEqual(sleeps, [2, 2, 1, 2])
+        for batch, wait, progress, wakes in (
+            ("none", 0, None, []), ("whole", 5, "At 5", [2, 4, 5]), ("fraction", 0.5, "At 0.5", [0.5]),
+        ):
+            with self.subTest(wait=wait):
+                await self.submit(batch)
+                claim, = self.queue.claim("dot", 1, batch)
+                clock = PollClock(self)
+                clock.on_wake = lambda: self.queue.progress(
+                    "dot", claim["task_id"], claim["claim_token"], f"At {clock.now}",
+                )
+                task, = self.dispatcher.batch_status(batch, wait=wait)["tasks"]
+                self.assertEqual((task["state"], task["progress"], clock.wakes), ("claimed", progress, wakes))
+        clock = PollClock(self)
+        with self.assertRaisesRegex(ValueError, "positive number"):
+            self.dispatcher.batch_status("missing", wait=-1)
+        with self.assertRaisesRegex(ValueError, "Unknown batch"):
+            self.dispatcher.batch_status("missing", wait=10)
+        self.assertEqual(clock.wakes, [])
 
     async def test_status_wait_for_last_task_in_mixed_terminal_batch(self):
         await self.submit(tasks=[TASK] * 3)
@@ -817,19 +803,17 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
         for claim, result in zip(claims[:2], (COMPLETED, UNVERIFIED)):
             self.queue.submit("dot", claim["task_id"], claim["claim_token"], claim["revision"], result)
 
-        def finish(seconds):
+        def finish():
             claim = claims[2]
             self.queue.submit("dot", claim["task_id"], claim["claim_token"], claim["revision"], BLOCKED)
 
-        fake_time = SimpleNamespace(monotonic=Mock(side_effect=[0, 0, 2]), sleep=Mock(side_effect=finish))
-        with patch("babojubus.dispatch.dispatcher.time", fake_time):
-            status = self.dispatcher.batch_status("batch", wait=10)
-            fake_time.sleep.assert_called_once_with(2)
-            self.assertEqual([task["state"] for task in status["tasks"]], ["completed", "unverified", "blocked"])
-            self.assertEqual(status["tasks"][2]["result"], BLOCKED.model_dump())
-            fake_time.sleep.reset_mock()
-            self.assertEqual(self.dispatcher.batch_status("batch", wait=10), status)
-            fake_time.sleep.assert_not_called()
+        clock = PollClock(self)
+        clock.on_wake = finish
+        status = self.dispatcher.batch_status("batch", wait=10)
+        self.assertEqual([task["state"] for task in status["tasks"]], ["completed", "unverified", "blocked"])
+        self.assertEqual(status["tasks"][2]["result"], BLOCKED.model_dump())
+        self.assertEqual(self.dispatcher.batch_status("batch", wait=10), status)
+        self.assertEqual(clock.wakes, [2])
 
     async def test_status_preserves_projection(self):
         submission = await self.submit()

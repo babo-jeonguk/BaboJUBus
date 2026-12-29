@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import time
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +11,7 @@ from pydantic import TypeAdapter
 
 from ..core._batch_admission import AdmittedBatch, admit_submitted_tasks
 from ..core._delivery import Channel, DeliveryReceipt
+from ._batch_poll import poll_batch_status
 from ._destination import Destination, Remote as RemoteDestination
 from ._dispatch_target import (
     bind_dispatch_target,
@@ -30,7 +30,7 @@ from ..core._incident_review import (
     validate_page_args,
     validate_review_request,
 )
-from ..core._task_outcome import Instruction, TERMINAL_STATES
+from ..core._task_outcome import Instruction
 from ..core._wire_rules import identifier, valid_text
 from ..core._work_protocol import RawWorkCall, call_work
 from ..core.config import Config
@@ -149,15 +149,9 @@ class RemoteDispatcher:
         if not isinstance(wait, int) or isinstance(wait, bool) or wait < 0:
             raise BridgeRejection("--wait must be zero or a positive number of seconds.")
         self._bounded_identifier(batch_id, "batch_id")
-        deadline = time.monotonic() + wait
-        while True:
-            status = call_work(self._work_call, "status", {"batch_id": batch_id})
-            if wait == 0 or all(task["state"] in TERMINAL_STATES for task in status["tasks"]):
-                return status
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return status
-            time.sleep(min(2, remaining))
+        return poll_batch_status(
+            lambda: call_work(self._work_call, "status", {"batch_id": batch_id}), wait=wait,
+        )
 
     def find_results(
         self, worker: str, start: str, until: str, *, limit: int = DEFAULT_PAGE_LIMIT, cursor: str | None = None,
