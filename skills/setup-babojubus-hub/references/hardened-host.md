@@ -157,7 +157,7 @@ Alert when `bb-expiry-hub-guard.service` or `bb-expiry@hub.service` fails. The g
 
 Keep the Hub ID, origins, key and enrolled nodes. Agree on a maintenance window and get approval for the switch.
 
-1. **Record** `hub nodes`, `hub workers list`, the Hub ID, origins, listeners and every service or timer that starts the old Hub.
+1. **Record** `hub nodes`, `hub workers list`, the Hub ID, origins, listeners, each node's route and every service or timer that starts the old Hub.
 2. **Prepare** the account, files, ingress and tunnels above without starting them. Copy the config with the new paths.
 3. **Stop** the old Hub and its public ingress and disable their automatic start. [Back up and check it](recovery.md#back-up).
 4. **Copy** the stopped database, with its `-wal` and `-shm` files if present, to `/var/lib/bb-hub` and the key to `/etc/bb/hub/store.key`. Set owner `bb-hub` and mode `0600`. Leave the originals unchanged.
@@ -166,4 +166,10 @@ Keep the Hub ID, origins, key and enrolled nodes. Agree on a maintenance window 
 7. **Switch each node** to its tunnel. Keep its config and credential. Require `server_confirmed: true` with the same Hub ID and node ID.
 8. **Remove** the old listener, routes and SSH access after every node and Worker works. Keep the old files until the operator approves deletion.
 
-If a check fails before any new writes or notices, stop the new Hub and its ingress, then start the old ones and enable their automatic start again. Afterwards keep the new database, because the old one lacks the new work and node credentials, and repair the new Hub.
+If a check fails before any new writes or notices, return to the old Hub:
+
+1. Stop and disable the new Hub, its ingress and the tunnel of each switched node.
+2. Start the old Hub and its ingress and enable their automatic start again.
+3. Restore the former route of each switched node and require `server_confirmed: true`.
+
+After new writes or notices keep the new database, because the old one lacks the new work and node credentials, and repair the new Hub.
