@@ -2,6 +2,7 @@ import asyncio
 import concurrent.futures
 import datetime
 import errno
+import functools
 import getpass
 import hashlib
 import io
@@ -167,10 +168,10 @@ def _free_port() -> int:
 
 def _expiry_certificates(
     root: Path, *, leaf_seconds: int, ca_seconds: int = 3650 * 86400,
-    leaf_cn: str = "Expiry leaf sentinel",
+    leaf_cn: str = "Expiry leaf sentinel", now: datetime.datetime | None = None,
 ):
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    now = datetime.datetime.now(datetime.UTC)
+    now = now or datetime.datetime.now(datetime.UTC)
     ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Long-lived Test CA")])
     ca = (
@@ -3802,6 +3803,7 @@ class DispatcherRenewalTests(unittest.TestCase):
             ("at_30", 1000 + 30 * day, 1000, ("TLS_EXPIRING", "warning", 30)),
             ("above_7", 1000 + 7 * day + 1, 1000, ("TLS_EXPIRING", "warning", 8)),
             ("at_7", 1000 + 7 * day, 1000, ("TLS_EXPIRING", "failed", 7)),
+            ("last_second", 1001, 1000, ("TLS_EXPIRING", "failed", 1)),
             ("expired", 1000, 1000, ("TLS_EXPIRING", "failed", 0)),
             ("overdue", 900, 1000, ("TLS_EXPIRING", "failed", 0)),
         ):
@@ -3822,20 +3824,11 @@ class DispatcherRenewalTests(unittest.TestCase):
             ("expired", "fresh", 0, ("NODE_EXPIRED", "failed", 0)),
             ("lease_expired", "expired", -1, ("NODE_EXPIRED", "failed", 0)),
             ("legacy", "legacy", None, ("NODE_LEGACY", "warning", None)),
+            ("revoked", "revoked", None, ("NODE_REVOKED", "ok", None)),
         ):
             with self.subTest(node_threshold=label):
                 check = _expiry.node_check(lease, remaining)
                 self.assertEqual((check["code"], check["severity"], check["days_left"]), expected)
-        for check, expected_exit in (
-            (_expiry.make_check("node", "OK", "ok", 40), 0),
-            (_expiry.make_check("node", "NODE_DUE", "warning", 20), 3),
-            (_expiry.make_check("peer_tls", "TLS_UNVERIFIED", "unverified"), 4),
-            (_expiry.make_check("node", "HUB_UNREACHABLE", "unverified"), 5),
-            (_expiry.make_check("node", "NODE_EXPIRED", "failed", 0), 1),
-        ):
-            with self.subTest(exit_code=check["code"]):
-                report = _expiry.build_report("dispatcher", [check])
-                self.assertEqual(_expiry.exit_code(report), expected_exit)
 
         row_root = self.root / "expiry-thresholds"
         row_root.mkdir(mode=0o700)
@@ -3878,7 +3871,6 @@ class DispatcherRenewalTests(unittest.TestCase):
             (peer["subject"], peer["code"], peer["severity"], peer["days_left"]),
             ("peer_tls", "TLS_EXPIRING", "warning", 20),
         )
-        self.assertEqual(_expiry.exit_code(report), 3)
         self.assertEqual(hub.requests, [("GET", WHOAMI_PATH)])
         self.assertLess(peer["days_left"], (ca_expiry - injected + day - 1) // day)
         after = {
@@ -3919,7 +3911,6 @@ class DispatcherRenewalTests(unittest.TestCase):
                 self.assertNotIn(sentinel, output)
 
         real_now = int(time.time())
-        scenarios = {}
         expired_root = self.root / "expiry-expired"
         expired_root.mkdir(mode=0o700)
         expired_hub = _LocalTlsHub(
@@ -3928,13 +3919,10 @@ class DispatcherRenewalTests(unittest.TestCase):
         self.addCleanup(expired_hub.stop)
         expired_config, _, _, expired_connected = self._connect_managed(expired_hub, expired_root)
         expired_hub.now = real_now
-        expired_report = remote.credential_health(
-            Config.load(expired_config), expired_config, clock=lambda: real_now,
-        )
-        scenarios["expired"] = expired_report["checks"][0]["code"]
+        code, expired_report, _ = self._cli_report(expired_config, "remote", "credential-health")
         self.assertEqual(
             (expired_report["checks"][0]["code"], expired_report["checks"][0]["severity"],
-             expired_report["checks"][0]["days_left"], _expiry.exit_code(expired_report)),
+             expired_report["checks"][0]["days_left"], code),
             ("NODE_EXPIRED", "failed", 0, 1),
         )
 
@@ -3946,13 +3934,10 @@ class DispatcherRenewalTests(unittest.TestCase):
         self.addCleanup(revoked_hub.stop)
         revoked_config, _, _, revoked_connected = self._connect_managed(revoked_hub, revoked_root)
         revoked_hub.nodes().revoke(revoked_connected["node_id"])
-        revoked_report = remote.credential_health(
-            Config.load(revoked_config), revoked_config, clock=lambda: real_now,
-        )
-        scenarios["revoked"] = revoked_report["checks"][0]["code"]
+        code, revoked_report, _ = self._cli_report(revoked_config, "remote", "credential-health")
         self.assertEqual(
             (revoked_report["checks"][0]["code"], revoked_report["checks"][0]["severity"],
-             revoked_report["checks"][0]["days_left"], _expiry.exit_code(revoked_report)),
+             revoked_report["checks"][0]["days_left"], code),
             ("NODE_AUTH_REQUIRED", "failed", None, 1),
         )
 
@@ -3965,17 +3950,13 @@ class DispatcherRenewalTests(unittest.TestCase):
         with patch.object(remote, "_new_candidate", return_value=SENTINEL_CREDENTIAL):
             pending_state = self._prepare_due(pending_hub, pending_root)
         self._cut_after_intent(pending_state)
-        pending_report = remote.credential_health(
-            Config.load(pending_state["config"]), pending_state["config"],
-            clock=lambda: real_now,
+        code, pending_report, pending_output = self._cli_report(
+            pending_state["config"], "remote", "credential-health",
         )
-        scenarios["pending"] = pending_report["checks"][0]["code"]
         self.assertEqual(
-            (pending_report["checks"][0]["code"], pending_report["checks"][0]["severity"],
-             _expiry.exit_code(pending_report)),
+            (pending_report["checks"][0]["code"], pending_report["checks"][0]["severity"], code),
             ("RENEWAL_PENDING", "unverified", 4),
         )
-        pending_output = json.dumps(pending_report) + "\n".join(_expiry.guidance_lines(pending_report))
         self.assertNotIn(SENTINEL_CREDENTIAL, pending_output)
 
         state_root = self.root / "expiry-unverified-state"
@@ -3988,22 +3969,18 @@ class DispatcherRenewalTests(unittest.TestCase):
         state_file = state_credential.with_name(f".{state_credential.name}.renewal")
         state_file.write_text("{malformed", encoding="utf-8")
         os.chmod(state_file, 0o600)
-        state_report = remote.credential_health(
-            Config.load(state_config), state_config, clock=lambda: real_now,
-        )
-        scenarios["state_unverified"] = state_report["checks"][0]["code"]
+        code, state_report, state_output = self._cli_report(state_config, "remote", "credential-health")
         self.assertEqual(
             (state_report["checks"][0]["code"], state_report["checks"][0]["severity"],
-             state_report["outcome"], _expiry.exit_code(state_report)),
+             state_report["outcome"], code),
             ("NODE_STATE_UNVERIFIED", "unverified", "unverified", 4),
         )
-        state_guidance = "\n".join(_expiry.guidance_lines(state_report))
         self.assertIn(
             "Local credential files or their lock could not be verified. "
             "Keep them; check owner, mode and directory, then repeat.",
-            state_guidance,
+            state_output,
         )
-        self.assertNotIn("Renewal was interrupted", state_guidance)
+        self.assertNotIn("Renewal was interrupted", state_output)
 
         wrong_mode_root = self.root / "expiry-wrong-mode"
         wrong_mode_root.mkdir(mode=0o700)
@@ -4015,12 +3992,9 @@ class DispatcherRenewalTests(unittest.TestCase):
             wrong_mode_hub, wrong_mode_root,
         )
         os.chmod(wrong_mode_credential, 0o644)
-        wrong_mode_report = remote.credential_health(
-            Config.load(wrong_mode_config), wrong_mode_config, clock=lambda: real_now,
-        )
+        code, wrong_mode_report, _ = self._cli_report(wrong_mode_config, "remote", "credential-health")
         self.assertEqual(
-            (wrong_mode_report["checks"][0]["code"], wrong_mode_report["checks"][0]["severity"],
-             _expiry.exit_code(wrong_mode_report)),
+            (wrong_mode_report["checks"][0]["code"], wrong_mode_report["checks"][0]["severity"], code),
             ("NODE_STATE_UNVERIFIED", "unverified", 4),
         )
 
@@ -4042,13 +4016,10 @@ class DispatcherRenewalTests(unittest.TestCase):
             hub_id="hub_unreachable", node_id="node_unreachable",
             credential=SENTINEL_CREDENTIAL, replacing=False,
         )
-        unreachable_report = remote.credential_health(
-            unreachable_object, unreachable_config, clock=lambda: real_now,
-        )
-        scenarios["unreachable"] = unreachable_report["checks"][0]["code"]
+        code, unreachable_report, _ = self._cli_report(unreachable_config, "remote", "credential-health")
         self.assertEqual(
             (unreachable_report["checks"][0]["code"], unreachable_report["checks"][0]["severity"],
-             unreachable_report["checks"][1]["code"], _expiry.exit_code(unreachable_report)),
+             unreachable_report["checks"][1]["code"], code),
             ("HUB_UNREACHABLE", "unverified", "CERT_NOT_CHECKED", 5),
         )
 
@@ -4069,15 +4040,13 @@ class DispatcherRenewalTests(unittest.TestCase):
             hub_id="hub_bad", node_id="node_bad",
             credential=SENTINEL_CREDENTIAL, replacing=False,
         )
-        bad_report = remote.credential_health(bad_object, bad_config, clock=lambda: real_now)
-        scenarios["bad_cert"] = bad_report["checks"][0]["code"]
+        code, bad_report, bad_output = self._cli_report(bad_config, "remote", "credential-health")
         self.assertEqual(
             (bad_report["checks"][0]["code"], bad_report["checks"][0]["severity"],
-             bad_report["checks"][1]["code"], _expiry.exit_code(bad_report)),
+             bad_report["checks"][1]["code"], code),
             ("TLS_UNVERIFIED", "unverified", "TLS_UNVERIFIED", 4),
         )
         self.assertEqual(bad_hub.requests, [])
-        bad_output = json.dumps(bad_report) + "\n".join(_expiry.guidance_lines(bad_report))
         self.assertNotIn(SENTINEL_CREDENTIAL, bad_output)
         self.assertNotIn(bad_hub.origin, bad_output)
 
@@ -4088,20 +4057,23 @@ class DispatcherRenewalTests(unittest.TestCase):
         ).start()
         self.addCleanup(missing_hub.stop)
         missing_config, _, _, _ = self._connect_managed(missing_hub, missing_root)
-        with patch.object(remote, "_response_peer_expiry", return_value=None):
-            missing_report = remote.credential_health(
-                Config.load(missing_config), missing_config, clock=lambda: real_now,
-            )
-        scenarios["missing_date"] = missing_report["checks"][1]["code"]
-        self.assertEqual(
-            (missing_report["checks"][0]["code"], missing_report["checks"][1]["code"],
-             missing_report["checks"][1]["severity"], _expiry.exit_code(missing_report)),
-            ("OK", "CERT_NOT_CHECKED", "unverified", 4),
-        )
-        self.assertEqual(
-            len(set(scenarios.values())), len(scenarios),
-            f"Diagnostic codes must differ: {scenarios}",
-        )
+        parsed = x509.load_pem_x509_certificate((missing_hub.root / "tls.crt").read_bytes())
+        real_client = httpx.Client
+        for label, certificate, expected in (
+            ("absent", None, ("OK", "CERT_NOT_CHECKED", "unverified", 4)),
+            ("at the size limit", b"x" * (256 * 1024), ("OK", "OK", "ok", 0)),
+            ("over the size limit", b"x" * (256 * 1024 + 1), ("OK", "CERT_NOT_CHECKED", "unverified", 4)),
+        ):
+            stream = MagicMock()
+            stream.get_extra_info.return_value.getpeercert.return_value = certificate
+            hooks = {"response": [lambda response: response.extensions.update(network_stream=stream)]}
+            # The decoder accepts any bytes here, so only the size limit can withhold the date.
+            with self.subTest(peer_certificate=label), \
+                    patch.object(httpx, "Client", functools.partial(real_client, event_hooks=hooks)), \
+                    patch.object(x509, "load_der_x509_certificate", return_value=parsed):
+                code, missing_report, _ = self._cli_report(missing_config, "remote", "credential-health")
+                node, peer = missing_report["checks"]
+                self.assertEqual((node["code"], peer["code"], peer["severity"], code), expected)
 
         malformed_root = self.root / "expiry-malformed"
         malformed_root.mkdir(mode=0o700)
@@ -4143,20 +4115,17 @@ class DispatcherRenewalTests(unittest.TestCase):
             with self.subTest(malformed=label):
                 mode_holder["headers"] = headers
                 malformed_server.requests.clear()
-                malformed_report = remote.credential_health(
-                    malformed_object, malformed_config, clock=lambda: injected,
+                code, malformed_report, malformed_output = self._cli_report(
+                    malformed_config, "remote", "credential-health",
                 )
                 self.assertEqual(
                     (malformed_report["checks"][0]["code"],
                      malformed_report["checks"][0]["severity"],
-                     malformed_report["outcome"], _expiry.exit_code(malformed_report)),
+                     malformed_report["outcome"], code),
                     ("HUB_RESPONSE_INVALID", "unverified", "unverified", 4),
                 )
                 self.assertEqual(
                     [item[0] for item in malformed_server.requests], ["GET"],
-                )
-                malformed_output = json.dumps(malformed_report) + "\n".join(
-                    _expiry.guidance_lines(malformed_report)
                 )
                 for sentinel in (SENTINEL_HEADER, SENTINEL_CREDENTIAL, malformed_server.origin):
                     self.assertNotIn(sentinel, malformed_output)
@@ -4164,14 +4133,15 @@ class DispatcherRenewalTests(unittest.TestCase):
         hub_root = self.root / "expiry-hub-report"
         hub_root.mkdir(mode=0o700)
         hub_material = hub_root / "hub"
+        issued = datetime.datetime.now(datetime.UTC)
         hub_leaf_expiry, _ = _expiry_certificates(
-            hub_material, leaf_seconds=20 * day, leaf_cn=SENTINEL_SUBJECT,
+            hub_material, leaf_seconds=20 * day, leaf_cn=SENTINEL_SUBJECT, now=issued,
         )
         public_expiry = hub_root / "public.crt"
         public_dir = hub_root / "public"
         public_dir.mkdir(mode=0o700)
-        _expiry_certificates(public_dir, leaf_seconds=9 * day + 12 * 3600, leaf_cn=SENTINEL_SUBJECT)
-        public_expiry.write_bytes((public_dir / "tls.crt").read_bytes())
+        _expiry_certificates(public_dir, leaf_seconds=6 * day, leaf_cn=SENTINEL_SUBJECT, now=issued)
+        public_expiry.write_bytes((public_dir / "tls.crt").read_bytes() + (public_dir / "ca.crt").read_bytes())
         os.chmod(public_expiry, 0o600)
         generate_hub_key(hub_material / "hub.key")
         os.chmod(hub_material / "hub.key", 0o600)
@@ -4186,10 +4156,12 @@ class DispatcherRenewalTests(unittest.TestCase):
             clock=lambda: inventory_now,
         )
         used_invite = inventory_nodes.issue_invite(None, 10000)
-        inventory_nodes.redeem(used_invite.invitation)
+        used_node = inventory_nodes.redeem(used_invite.invitation)
         unused_invite = inventory_nodes.issue_invite(None, 7200)
         rotate_node = inventory_nodes.redeem(inventory_nodes.issue_invite(None, 500).invitation)
         rotate_invite = inventory_nodes.rotate(rotate_node.node_id, 8000)
+        revoked_node = inventory_nodes.redeem(inventory_nodes.issue_invite(None, 500).invitation)
+        inventory_nodes.revoke(revoked_node.node_id)
         key_path = hub_material / "hub.key"
         tls_key_file = hub_material / "never-open.key"
         _write_private(tls_key_file, "PRIVATE KEY " + SENTINEL_HEADER)
@@ -4209,16 +4181,16 @@ class DispatcherRenewalTests(unittest.TestCase):
         os.chmod(hub_config_path, 0o600)
         hub_config = Config.load(hub_config_path)
         database_before = hub_database.read_bytes()
-        hub_report = _hub_nodes.hub_credential_health(
-            hub_config, public_cert=public_expiry,
-            clock=lambda: hub_leaf_expiry - 20 * day,
+        hub_health = functools.partial(
+            _hub_nodes.hub_credential_health, clock=lambda: hub_leaf_expiry - 20 * day,
         )
+        hub_report = hub_health(hub_config, public_cert=public_expiry)
         self.assertEqual((hub_report["role"], hub_report["version"]), ("hub", 1))
         self.assertEqual(
             hub_report["last_unused_invite_expires_at"],
             max(unused_invite.expires_at, rotate_invite.expires_at),
         )
-        self.assertEqual(hub_report["outcome"], "warning")
+        self.assertEqual(hub_report["outcome"], "failed")
         by_subject: dict[str, list[dict]] = {}
         for check in hub_report["checks"]:
             by_subject.setdefault(check["subject"], []).append(check)
@@ -4228,7 +4200,7 @@ class DispatcherRenewalTests(unittest.TestCase):
         )
         self.assertEqual(
             (by_subject["public_tls"][0]["code"], by_subject["public_tls"][0]["days_left"]),
-            ("TLS_EXPIRING", 10),
+            ("TLS_EXPIRING", 6),
         )
         hub_output = json.dumps(hub_report)
         for sentinel in (
@@ -4237,11 +4209,32 @@ class DispatcherRenewalTests(unittest.TestCase):
         ):
             self.assertNotIn(sentinel, hub_output)
         self.assertEqual(
-            (hub_report["checks"][0]["subject"], hub_report["checks"][0]["code"],
-             hub_report["checks"][0]["severity"]),
-            ("node", "NODE_LEGACY", "warning"),
+            [(check["node_id"], check["code"], check["severity"]) for check in by_subject["node"]],
+            sorted([
+                (used_node.node_id, "NODE_LEGACY", "warning"), (rotate_node.node_id, "NODE_LEGACY", "warning"),
+                (revoked_node.node_id, "NODE_REVOKED", "ok"),
+            ]),
         )
-        self.assertEqual(len(by_subject["node"]), 2)
+
+        public_file = hub_root / "candidate.pem"
+        for label, content, expected in (
+            ("missing", None, "CERT_NOT_CHECKED"),
+            ("blank at the limit", b"\n" * (256 * 1024), "CERT_NOT_CHECKED"),
+            ("blank over the limit", b"\n" * (256 * 1024 + 1), "TLS_UNVERIFIED"),
+            ("malformed", b"not a certificate", "TLS_UNVERIFIED"),
+            ("private key", public_expiry.read_bytes() + (public_dir / "tls.key").read_bytes(), "TLS_UNVERIFIED"),
+        ):
+            with self.subTest(public_cert=label):
+                if content is not None:
+                    public_file.write_bytes(content)
+                check = _hub_nodes.hub_credential_health(hub_config, public_cert=public_file)["checks"][-1]
+                self.assertEqual(
+                    (check["subject"], check["code"], check["severity"]), ("public_tls", expected, "unverified"),
+                )
+        if hasattr(os, "symlink"):
+            link = hub_root / "public-link.pem"
+            link.symlink_to(public_expiry)
+            self.assertEqual(hub_health(hub_config, public_cert=link), hub_report)
 
         ingress_dir = hub_root / "ingress"
         ingress_dir.mkdir(mode=0o700)
@@ -4255,35 +4248,23 @@ class DispatcherRenewalTests(unittest.TestCase):
             },
         })
         os.chmod(ingress_config_path, 0o600)
-        ingress_config = Config.load(ingress_config_path)
-        ingress_report = _hub_nodes.hub_credential_health(ingress_config)
+        code, ingress_report, _ = self._cli_report(ingress_config_path, "hub", "credential-health")
         ingress_public = [c for c in ingress_report["checks"] if c["subject"] == "public_tls"]
         self.assertEqual(
             (ingress_public[0]["code"], ingress_public[0]["severity"],
-             ingress_report["outcome"], _expiry.exit_code(ingress_report)),
+             ingress_report["outcome"], code),
             ("CERT_NOT_CHECKED", "unverified", "unverified", 4),
         )
         self.assertFalse(any(c["subject"] == "hub_tls" for c in ingress_report["checks"]))
         if hasattr(os, "mkfifo"):
             fifo = hub_root / "public-fifo.pem"
             os.mkfifo(fifo)
-            with self.assertRaises(_expiry.CertificateError):
-                _expiry.public_certificate_expiry(fifo)
-            fifo_report = _hub_nodes.hub_credential_health(
-                ingress_config, public_cert=fifo,
-            )
-            fifo_public = [c for c in fifo_report["checks"] if c["subject"] == "public_tls"]
-            self.assertEqual(
-                (fifo_public[0]["code"], fifo_public[0]["severity"]),
-                ("TLS_UNVERIFIED", "unverified"),
-            )
-        if hasattr(os, "symlink"):
-            link = hub_root / "public-link.pem"
-            link.symlink_to(public_expiry)
-            self.assertEqual(
-                _expiry.public_certificate_expiry(link),
-                _expiry.public_certificate_expiry(public_expiry),
-            )
+            # A child process, so that waiting for a writer fails the test instead of hanging it.
+            fifo_result = _run_cli(hub_config_path, "hub", "credential-health", "--public-cert", str(fifo))
+            self.assertEqual(fifo_result.returncode, 4, fifo_result.stderr)
+            self.assertEqual(json.loads(fifo_result.stdout)["checks"][-1], {
+                "subject": "public_tls", "code": "TLS_UNVERIFIED", "severity": "unverified", "days_left": None,
+            })
 
         missing_db_dir = hub_root / "missing-db"
         missing_db_dir.mkdir(mode=0o700)
@@ -4300,38 +4281,44 @@ class DispatcherRenewalTests(unittest.TestCase):
             },
         })
         os.chmod(missing_db_config, 0o600)
-        missing_db_report = _hub_nodes.hub_credential_health(
-            Config.load(missing_db_config),
-        )
+        code, missing_db_report, missing_db_output = self._cli_report(missing_db_config, "hub", "credential-health")
         self.assertEqual(
-            (missing_db_report["checks"][0]["code"], missing_db_report["outcome"],
-             _expiry.exit_code(missing_db_report)),
+            (missing_db_report["checks"][0]["code"], missing_db_report["outcome"], code),
             ("HUB_STORAGE_UNVERIFIED", "unverified", 4),
         )
+        self.assertIn("Check the database, key and WAL state without changing them.", missing_db_output)
         self.assertFalse((missing_db_dir / "absent.sqlite3").exists())
         self.assertEqual(list(missing_db_dir.iterdir()), [missing_db_config])
 
-        cli_code, cli_out, cli_err = _invoke_cli(
-            hub_config_path, "hub", "credential-health",
-            "--public-cert", str(public_expiry),
-        )
-        self.assertEqual(cli_code, 3, cli_err)
-        cli_report = json.loads(cli_out)
-        self.assertEqual(cli_report["role"], "hub")
-        self.assertIn("The checked certificate expires in 10 days.", cli_err)
-        cli_summary_code, cli_summary_out, cli_summary_err = _invoke_cli(
-            hub_config_path, "hub", "credential-health",
-            "--public-cert", str(public_expiry), "--summary",
-        )
-        self.assertEqual(cli_summary_code, 3)
-        cli_summary = json.loads(cli_summary_out)
-        self.assertEqual(set(cli_summary), {"version", "role", "outcome", "checks"})
-        self.assertEqual(cli_summary["role"], "hub")
-        self.assertEqual(cli_summary_err, "")
-        self.assertEqual(
-            {entry["code"] for entry in cli_summary["checks"]},
-            {"NODE_LEGACY", "TLS_EXPIRING"},
-        )
+        with patch.object(_hub_nodes, "hub_credential_health", hub_health):
+            cli_code, cli_out, cli_err = _invoke_cli(
+                hub_config_path, "hub", "credential-health", "--public-cert", str(public_expiry),
+            )
+            cli_summary_code, cli_summary_out, cli_summary_err = _invoke_cli(
+                hub_config_path, "hub", "credential-health", "--public-cert", str(public_expiry), "--summary",
+            )
+        # The same checks with the failed certificate ahead of the warning one.
+        reordered = {**hub_report, "checks": hub_report["checks"][::-1]}
+        with patch.object(_hub_nodes, "hub_credential_health", return_value=reordered):
+            reordered_summary = _invoke_cli(hub_config_path, "hub", "credential-health", "--summary")
+        self.assertEqual(cli_code, 1, cli_err)
+        self.assertEqual(json.loads(cli_out), hub_report)
+        self.assertEqual(len(cli_err.splitlines()), 4, cli_err)  # Both legacy nodes share one line.
+        for line in (
+            "Automatic expiry is not verified.", "The node is revoked.",
+            "The checked certificate expires in 20 days.", "The checked certificate expires in 6 days.",
+        ):
+            self.assertIn(line, cli_err)
+        for code, out, err in ((cli_summary_code, cli_summary_out, cli_summary_err), reordered_summary):
+            self.assertEqual((code, err), (1, ""))
+            self.assertEqual(json.loads(out), {
+                "version": 1, "role": "hub", "outcome": "failed",
+                "checks": [
+                    {"code": "NODE_LEGACY", "severity": "warning", "days_left": None, "count": 2},
+                    {"code": "NODE_REVOKED", "severity": "ok", "days_left": None, "count": 1},
+                    {"code": "TLS_EXPIRING", "severity": "failed", "days_left": 6, "count": 2},
+                ],
+            })
         for output in (cli_out, cli_err, cli_summary_out, cli_summary_err):
             for sentinel in (
                 SENTINEL_SUBJECT, SENTINEL_CREDENTIAL, SENTINEL_HEADER,
@@ -4404,8 +4391,8 @@ class DispatcherRenewalTests(unittest.TestCase):
         )
         self.assertEqual(
             (report["checks"][0]["code"], report["checks"][0]["severity"],
-             report["checks"][0]["days_left"], _expiry.exit_code(report)),
-            ("NODE_DUE", "warning", 29, 3),
+             report["checks"][0]["days_left"]),
+            ("NODE_DUE", "warning", 29),
         )
         self.assertEqual(hub.requests, [("GET", WHOAMI_PATH)])
         after = {
@@ -4520,17 +4507,15 @@ class DispatcherRenewalTests(unittest.TestCase):
                 self.assertEqual(
                     str(caught.exception), "Local credential lock is busy. No work was sent.",
                 )
-                busy_report, busy_renewed = remote.maintain_report(
-                    Config.load(config_path), config_path, clock=lambda: real_now,
-                )
+                code, busy_report, busy_output = self._cli_report(config_path, "remote", "maintain")
         finally:
             release_lock.set()
             lock_thread.join(10)
         self.assertFalse(lock_thread.is_alive())
-        self.assertIsNone(busy_renewed)
+        self.assertNotIn("RENEWED", busy_output)
         self.assertEqual(
             (busy_report["checks"][0]["code"], busy_report["checks"][0]["severity"],
-             busy_report["outcome"], _expiry.exit_code(busy_report)),
+             busy_report["outcome"], code),
             ("HUB_BUSY", "unverified", "unverified", 5),
         )
         self.assertEqual(hub.requests, [])
@@ -4583,13 +4568,30 @@ class DispatcherRenewalTests(unittest.TestCase):
                 return tools, result.structured_content
 
         hub.requests.clear()
+        started = time.time()
         tools, tool_report = asyncio.run(remote_tool())
+        finished = time.time()
+        leaf_expiry = int(x509.load_pem_x509_certificate(
+            (hub.root / "tls.crt").read_bytes(),
+        ).not_valid_after_utc.timestamp())
+        # The server process reads its own clock, so accept the day count of any moment during the call.
+        peer_days = tool_report["checks"][1]["days_left"]
+        self.assertLessEqual(leaf_expiry - finished, peer_days * 86400)
+        self.assertGreater(leaf_expiry - started, (peer_days - 1) * 86400)
         self.assertTrue(tools["bridge_connection_health"].annotations.read_only_hint)
-        self.assertEqual(tool_report["role"], "dispatcher")
-        self.assertIsNone(tool_report["last_unused_invite_expires_at"])
-        self.assertEqual(tool_report["checks"][0]["node_id"], connected["node_id"])
-        self.assertEqual(tool_report["checks"][0]["generation"], 3)
+        self.assertEqual(tool_report, {
+            "version": 1, "role": "dispatcher", "outcome": "ok",
+            "checks": [
+                {"subject": "node", "code": "OK", "severity": "ok", "days_left": 90,
+                 "node_id": connected["node_id"], "generation": 3},
+                {"subject": "peer_tls", "code": "OK", "severity": "ok", "days_left": peer_days},
+            ],
+            "last_unused_invite_expires_at": None,
+        })
         self.assertEqual(hub.requests, [("GET", WHOAMI_PATH)])
+        same_day = functools.partial(remote.credential_health, clock=lambda: leaf_expiry - peer_days * 86400)
+        with patch.object(remote, "credential_health", same_day):
+            self.assertEqual(self._cli_report(config_path, "remote", "credential-health")[:2], (0, tool_report))
         tool_text = json.dumps(tool_report)
         for sentinel in (old_secret, new_secret, str(config_path), hub.origin):
             self.assertNotIn(sentinel, tool_text)
@@ -4635,6 +4637,10 @@ class DispatcherRenewalTests(unittest.TestCase):
             for path in sorted(config_path.parent.iterdir()) if path.is_file()
         }
         self.assertEqual(node_files_after, node_files_before)
+
+    def _cli_report(self, config_path: Path, *args: str) -> tuple[int, dict, str]:
+        code, out, err = _invoke_cli(config_path, *args)
+        return code, json.loads(out), out + err
 
     def _generation(self, hub: _LocalTlsHub, node_id: str) -> int:
         generations = {

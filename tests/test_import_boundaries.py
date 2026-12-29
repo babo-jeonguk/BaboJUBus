@@ -30,6 +30,7 @@ FOLDER_IMPORTS = {
 # Contracts and owners shared by several modules. Each may import only what is listed.
 ALLOWED_IMPORTS = {
     "core._batch_admission": {"core._wire_rules", "core.errors", "core.task_snapshot"},
+    "core._certificate_dates": set(),
     "core._delivery": {"core._wire_rules"},
     "core._expiry": set(),
     "core._node_protocol": set(),

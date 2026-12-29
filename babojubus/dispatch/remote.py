@@ -17,7 +17,7 @@ from typing import Any
 
 import httpx
 
-from ..core import _expiry, _work_protocol
+from ..core import _certificate_dates, _expiry, _work_protocol
 from ._destination import Remote as RemoteDestination
 from ..core._encoding import MAX_WORK_REQUEST_BYTES, load_unique_json
 from ..core._node_protocol import (
@@ -241,7 +241,7 @@ def _response_peer_expiry(response: httpx.Response) -> int | None:
         ssl_object = network_stream.get_extra_info("ssl_object")
         if ssl_object is None:
             return None
-        return _expiry.der_certificate_expiry(ssl_object.getpeercert(True))
+        return _certificate_dates.der_certificate_expiry(ssl_object.getpeercert(True))
     except Exception:
         return None
 
@@ -1554,25 +1554,6 @@ def status(config: Config, config_path: str | os.PathLike[str]) -> dict[str, Any
     report["node_id"] = identity["node_id"]
     report["protocol_version"] = identity["protocol_version"]
     return report
-
-
-_STATUS_WARNINGS = {
-    "REMOTE_AUTH_REJECTED": "NODE_AUTH_REQUIRED",
-    "REMOTE_TLS_UNVERIFIED": "TLS_UNVERIFIED",
-    "REMOTE_TLS_CONFIG": "TLS_UNVERIFIED",
-    "REMOTE_UNREACHABLE": "HUB_UNREACHABLE",
-    "REMOTE_HUB_ERROR": "HUB_RESPONSE_INVALID",
-    "REMOTE_REDIRECTED": "HUB_RESPONSE_INVALID",
-    "REMOTE_IDENTITY_MISMATCH": "DESTINATION_CHANGED",
-    "REMOTE_CREDENTIAL_INVALID": "NODE_CREDENTIAL_MISSING",
-    "REMOTE_DISCONNECTED": "NODE_CREDENTIAL_MISSING",
-}
-
-
-def status_warning(report: dict[str, Any]) -> str | None:
-    """Return one fixed redacted warning for a known status error, if any."""
-    code = _STATUS_WARNINGS.get(report.get("error"))
-    return None if code is None else _expiry.MESSAGES[code]
 
 
 def disconnect(config: Config, config_path: str | os.PathLike[str]) -> dict[str, Any]:
