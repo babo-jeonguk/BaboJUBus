@@ -26,12 +26,14 @@ d /run/bb-release 0700 root root -
 f /run/lock/bb-ops.lock 0600 root root -
 ```
 
+On a node's machine, install the launcher in `/opt/bb` and `bb.conf` the same way. The node's expiry check and backup use them.
+
 Create these files in `/etc/bb/hub`, owned by `bb-hub` with mode `0600`:
 
 - `config.json` — the [Hub config](deploy.md#configure-the-service) with `database` set to `/var/lib/bb-hub/hub.sqlite3`, `hub.key_file` to `/etc/bb/hub/store.key` and `hub.listen` to `{"mode":"direct-tls","host":"127.0.0.1","port":8743,"tls":{"cert_file":"/etc/bb/hub/tls.crt","key_file":"/etc/bb/hub/tls.key"}}`.
 - `tls.crt` and `tls.key` — the certificate chain and key that nodes and the public ingress verify.
 
-Put SMTP secrets in a root-owned `0600` systemd drop-in for `bb-hub.service`.
+Put service secrets, such as Worker tokens and SMTP passwords, in a root-owned `0600` systemd drop-in for `bb-hub.service`.
 
 ## Origins
 
@@ -52,6 +54,8 @@ runuser -u bb-hub -- /opt/bb/bin/babojubus --config /etc/bb/hub/config.json doct
 runuser -u bb-hub -- /opt/bb/bin/babojubus --config /etc/bb/hub/config.json hub init-key
 runuser -u bb-hub -- /opt/bb/bin/babojubus --config /etc/bb/hub/config.json hub nodes
 ```
+
+`SMTP_PASSWORD_MISSING` from `doctor` is expected here, because only the service has the password.
 
 [Back up and verify the empty Hub](recovery.md#back-up) and keep a separate copy of the key. After approval, install and start the service:
 
@@ -105,13 +109,13 @@ restrict,port-forwarding,permitopen="127.0.0.1:8743",command="/usr/bin/false" ss
 
 Run a separate `sshd` service for each node so that you can cut off one node alone. Give it its own port, `UsePAM no`, `AllowUsers bb-tun-a`, `KillMode=control-group` and the rules in [tunnel.sshd.conf](../assets/hardened-host/tunnel.sshd.conf). Check it with `sshd -t -f <sshd-config>` and keep the administrator's own SSH access.
 
-On the node's machine, create a `bb-tunnel` account and install [tunnel.ssh_config](../assets/hardened-host/tunnel.ssh_config) as `/etc/bb/tunnel/ssh_config` and [tunnel.service](../assets/hardened-host/tunnel.service) as `/etc/systemd/system/bb-tunnel.service`. Set the host, port, user and `LocalForward` for the chosen [origin](hardened-host.md#origins). Put the private key in `/etc/bb/tunnel/node-key`, owned by `bb-tunnel` with mode `0600`, and keep the directory at `0755`. Pin the server's host key, obtained separately, in `/etc/bb/tunnel/known_hosts` under the name `bb-hub-transport`. Start the service and require `server_confirmed: true` from `remote status`.
+On the node's machine, create a `bb-tunnel` account and install [tunnel.ssh_config](../assets/hardened-host/tunnel.ssh_config) as `/etc/bb/tunnel/ssh_config` and [tunnel.service](../assets/hardened-host/tunnel.service) as `/etc/systemd/system/bb-tunnel.service`. Set the host, port, user and `LocalForward` for the chosen [origin](hardened-host.md#origins). Put the private key in `/etc/bb/tunnel/node-key`, owned by `bb-tunnel` with mode `0600`, and keep the directory at `0755`. Pin the server's host key, obtained separately, in `/etc/bb/tunnel/known_hosts` under the name `bb-hub-transport`. Enable and start both services, [enroll](operations.md#node-access) a new node, then require `server_confirmed: true` from `remote status`.
 
 ### Revoke a node
 
 Do both, because removing the SSH key leaves an open tunnel running:
 
-1. Remove its file from `/etc/ssh/bb-authorized` and stop its `sshd` service.
+1. Remove its file from `/etc/ssh/bb-authorized` and stop and disable its `sshd` service.
 2. Run `hub revoke` through [`hub_locked`](hardened-host.md#run-hub-commands) and check the `revoked` state.
 
 Confirm that the other nodes still connect.
@@ -133,7 +137,7 @@ hub_locked() {
 hub_locked runuser -u bb-hub -- /opt/bb/bin/babojubus --config /etc/bb/hub/config.json hub nodes
 ```
 
-Commands from the other guides work the same way with `$cli` set to `/opt/bb/bin/babojubus` and `$config` to `/etc/bb/hub/config.json`. Output files need a private directory that `bb-hub` can write to.
+Commands from the other guides work the same way with `$cli` set to `/opt/bb/bin/babojubus` and `$config` to `/etc/bb/hub/config.json`. Output files need a private directory that `bb-hub` can write to. Create restore stages under `/var/lib/bb-hub`, because the service can write only there.
 
 ## Daily expiry check
 
@@ -157,19 +161,19 @@ Alert when `bb-expiry-hub-guard.service` or `bb-expiry@hub.service` fails. The g
 
 Keep the Hub ID, origins, key and enrolled nodes. Agree on a maintenance window and get approval for the switch.
 
-1. **Record** `hub nodes`, `hub workers list`, the Hub ID, origins, listeners, each node's route and every service or timer that starts the old Hub.
-2. **Prepare** the account, files, ingress and tunnels above without starting them. Copy the config with the new paths.
+1. **Record** `hub nodes`, `hub workers list`, the Hub ID, origins, listeners, each node's route, and every service or timer of the old Hub with its startup setting.
+2. **Prepare** the account, files, `bb-hub.service`, ingress and tunnels above without starting them. Copy the config with the new paths.
 3. **Stop** the old Hub and its public ingress and disable their automatic start. [Back up and check it](recovery.md#back-up).
 4. **Copy** the stopped database, with its `-wal` and `-shm` files if present, to `/var/lib/bb-hub` and the key to `/etc/bb/hub/store.key`. Set owner `bb-hub` and mode `0600`. Leave the originals unchanged.
-5. **Check** `doctor --json`, then compare `hub nodes` with the record.
-6. **Start** `bb-hub.service`, check it and open the ingress.
-7. **Switch each node** to its tunnel. Keep its config and credential. Require `server_confirmed: true` with the same Hub ID and node ID.
+5. **Check** `doctor --json`, then compare `hub nodes` and `hub workers list` with the record.
+6. **Enable and start** `bb-hub.service`, check it, then do the same with the ingress.
+7. **Switch each node** by enabling and starting its `sshd` service and its tunnel. Keep its config and credential. Require `server_confirmed: true` with the same Hub ID and node ID.
 8. **Remove** the old listener, routes and SSH access after every node and Worker works. Keep the old files until the operator approves deletion.
 
-If a check fails before any new writes or notices, return to the old Hub:
+If a check fails before step 8 and before any new writes or notices, return to the old Hub:
 
 1. Stop and disable the new Hub, its ingress and the tunnel of each switched node.
-2. Start the old Hub and its ingress and enable their automatic start again.
+2. Restore the recorded startup settings and start the old Hub and its ingress.
 3. Restore the former route of each switched node and require `server_confirmed: true`.
 
-After new writes or notices keep the new database, because the old one lacks the new work and node credentials, and repair the new Hub.
+Otherwise keep the new database, because the old one may lack new work and node credentials, and repair the new Hub.

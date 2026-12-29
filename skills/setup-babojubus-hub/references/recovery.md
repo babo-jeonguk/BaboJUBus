@@ -10,7 +10,7 @@ Drain active claims. Stop writers, Workers and notification senders on every aff
 "$cli" --config "$config" hub backup --out "$snapshot" --config-out "$saved_config" --stopped
 ```
 
-Keep the config outside the snapshot. Record the Hub ID, origin and redacted inventory. Keep the Hub key, TLS keys and service secrets in separate custody, because the backup does not contain them. For a partial output preserve the protected config and retry with fresh paths. Verify the snapshot with the restore check.
+Keep the config outside the snapshot. Record the Hub ID, origin and redacted inventory. Keep the Hub key, TLS keys and service secrets in separate custody, because the backup does not contain them. For a partial output preserve the protected config and retry with fresh paths. Verify the snapshot with the restore check. Turn automatic restarts on again when the Hub returns to service.
 
 ## Restore
 
@@ -88,6 +88,6 @@ For terminal tasks without a recorded time supply `--completed-at FILE` mapping 
 2. Before the first start on the staged database, reconcile every entry of `inventory.uncertain_deliveries` in its `maintenance.json` with the transport and account for all post-snapshot changes.
 3. Test a disposable copy with outbound delivery and production access blocked **before startup**, because startup sends pending notices. Verify owner visibility and second-node isolation, Worker claims and routing with synthetic work.
 4. Keep both sides stopped until discrepancies are resolved. Present evidence for activation approval.
-5. Point the stopped Hub config at the verified staged database. Keep old services stopped, start one sender and verify identity, routing and outstanding work. Retain the protected originals.
+5. Point the stopped Hub config at the verified staged database. Keep old services stopped, start one sender with automatic restarts on and verify identity, routing and outstanding work. Retain the protected originals.
 
 For rollback, stop both sides. Before new production writes or external effects, restore the untouched original config and queue with one sender. Afterwards reconcile new work, credential changes, expiry and delivery history first.

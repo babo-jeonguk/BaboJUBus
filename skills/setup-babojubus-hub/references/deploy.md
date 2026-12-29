@@ -86,7 +86,7 @@ While the service is still stopped, [back up and verify the empty Hub](recovery.
 
 ## Start and verify the service
 
-After approval for exposure or restart, start one supervised Hub. Check status from a second shell with the same absolute paths.
+After approval for exposure or restart, start one supervised Hub that also starts after a reboot. Check status from a second shell with the same absolute paths.
 
 ```sh
 "$cli" --config "$config" hub start

@@ -35,7 +35,7 @@ Save the policy as `/etc/bb/backup/hub.json`, owned by `root:bb-hub` with mode `
 
 Add `"shared_profiles_file"` with its absolute path when the Hub config sets it.
 
-Render [export.sshd.conf](../assets/hardened-host/export.sshd.conf) for a dedicated `sshd` that lets the mirror fetch files. `fetch-hub.pub` is the mirror's public key for the Hub.
+Render [export.sshd.conf](../assets/hardened-host/export.sshd.conf) for a dedicated `sshd` service that lets the mirror fetch files. Enable and start it after the installation below. `fetch-hub.pub` is the mirror's public key for the Hub.
 
 ```sh
 install -d -m 0755 /usr/local/libexec/bb /etc/ssh/bb-authorized /etc/bb/backup
@@ -96,7 +96,7 @@ Save the policy as `/etc/bb/backup/dispatcher.json`, owned by `root:<dispatcher-
 }
 ```
 
-Render [capture@dispatcher.conf](../assets/hardened-host/capture@dispatcher.conf) with the node's user and only the files named in the policy. Render [export.sshd.conf](../assets/hardened-host/export.sshd.conf) for `bb-fetch-dispatcher` and `/srv/bb-export/dispatcher`.
+Render [capture@dispatcher.conf](../assets/hardened-host/capture@dispatcher.conf) with the node's user and only the files named in the policy. Render [export.sshd.conf](../assets/hardened-host/export.sshd.conf) for `bb-fetch-dispatcher` and `/srv/bb-export/dispatcher`, and run it as on the Hub.
 
 ```sh
 install -d -m 0755 /usr/local/libexec/bb /etc/ssh/bb-authorized /etc/bb/backup
@@ -147,6 +147,7 @@ for role in hub dispatcher; do
 done
 systemctl daemon-reload
 systemctl enable --now bb-mirror@hub.timer bb-mirror@dispatcher.timer
+systemctl start bb-mirror@hub.service bb-mirror@dispatcher.service
 ```
 
 ## Restore
@@ -154,13 +155,13 @@ systemctl enable --now bb-mirror@hub.timer bb-mirror@dispatcher.timer
 Unpack on an isolated machine with the matching private key. `--out` must be a new path.
 
 ```sh
-python3 -I /usr/local/libexec/bb/archive.py unpack hub --archive <hub-object.age> --identity /secure/offline/hub-identity.txt --out "$recovered_hub"
-python3 -I /usr/local/libexec/bb/archive.py unpack dispatcher --archive <dispatcher-object.age> --identity /secure/offline/dispatcher-identity.txt --out "$recovered_dispatcher"
+python3 -I "$kit/assets/hardened-host/archive.py" unpack hub --archive <hub-object.age> --identity /secure/offline/hub-identity.txt --out "$recovered_hub"
+python3 -I "$kit/assets/hardened-host/archive.py" unpack dispatcher --archive <dispatcher-object.age> --identity /secure/offline/dispatcher-identity.txt --out "$recovered_dispatcher"
 ```
 
 On exit 6 the output is complete but may not survive a power loss. Inspect it and leave the path in place.
 
 - **Hub** — the output holds `snapshot/`, `hub-config.json` and any `shared-profiles.json`. Use a copy of the config with isolated database, key and listener paths and the separately kept storage key. Continue with [stale Hub backup restore](recovery.md#stale-hub-backup-restore).
-- **Node** — put the config, pinned host keys, profiles and CA back at their original paths. Create a new tunnel key, then replace the node's credential with [`hub rotate`](operations.md#node-access).
+- **Node** — put the config, pinned host keys, profiles and CA back at their original paths. Create a new [tunnel key](hardened-host.md#node-tunnels) and install its public key on the Hub, then replace the node's credential with [`hub rotate`](operations.md#node-access).
 
 The checksum beside a backup detects transfer errors. It does not prove who made the backup.
