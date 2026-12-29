@@ -79,8 +79,8 @@ class SetupModes(unittest.TestCase):
     def test_routing_and_approval(self):
         setup = self.install("setup-babojubus")
         hub = self.install("setup-babojubus-hub")
-        entry = (setup / "SKILL.md").read_text(encoding="utf-8")
-        self.assertIn("npx skills add babo-jeonguk/BaboJUBus --skill " + hub.name, entry)
+        connection = (setup / "references/connection.md").read_text(encoding="utf-8")
+        self.assertIn("npx skills add babo-jeonguk/BaboJUBus --skill " + hub.name, connection)
         self.assertIn("explicit operator approval before activating restored or migrated state",
                       (hub / "SKILL.md").read_text(encoding="utf-8"))
         self.assertEqual((hub / "references/dot-instructions.md").read_bytes(),

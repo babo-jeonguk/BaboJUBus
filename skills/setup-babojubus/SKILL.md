@@ -17,5 +17,5 @@ disable-model-invocation: true
 2. Follow the requested branch.
    - **Run locally** (`standalone`, the default) — start existing installs with [static verification](references/verification.md). [Install](references/installation.md), [connect](references/connection.md) or [maintain](references/maintenance.md) the Dispatcher and Worker. Merge the [Dot template](references/dot-instructions.md) only on owner request.
    - **Join an existing Hub** (`remote`) — follow [node enrollment](references/remote.md) for setup, credential renewal, disconnect or reconnect.
-   - **Deploy or administer a Hub** — hand off to `/setup-babojubus-hub`. If absent, offer `npx skills add babo-jeonguk/BaboJUBus --skill setup-babojubus-hub` and resume there.
+   - **Deploy or administer a Hub** — hand off to `/setup-babojubus-hub`. If absent, offer to [install it](references/connection.md#install-other-agent-skills) and resume there.
 3. [Verify](references/verification.md) through the approved level. Report mode, changed paths, identities, passed checks and unverified steps. Wait for a separate request before delegating user tasks.

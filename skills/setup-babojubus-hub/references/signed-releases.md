@@ -224,4 +224,10 @@ If the old key was lost or stolen, stop switching, remove it from `allowed_signe
 ssh-keygen -k -u -f /etc/bb/release/revoked.krl <old-public-key>
 ```
 
-Have the signer review and sign the releases that you still need with the new key. For each installed release, unset `role` and `target` and run `bb-release-receipt "$id"`. Continue only if the digest equals `tree_sha256` in its `receipt.json` and the SHA-256 of `/etc/bb/release/renders/$id.json` equals `renders_sha256`. Then replace `SHA256SUMS.sig` in its `bundle`, export `role` and `target` and run the command again.
+Have the signer review and sign the releases that you still need with the new key. For each installed release, unset `role` and `target` and run `bb-release-receipt "$id"`. Continue only if the digest equals `tree_sha256` in its `receipt.json` and the SHA-256 of `/etc/bb/release/renders/$id.json` equals `renders_sha256`. Then replace `SHA256SUMS.sig` in its `bundle` and require `VERIFIED`:
+
+```sh
+bb-release-verify --recheck "/opt/bb/releases/$id/bundle" --expected-manifest "${id#*-}"
+```
+
+Afterwards export `role` and `target` and run `bb-release-receipt "$id"` again.

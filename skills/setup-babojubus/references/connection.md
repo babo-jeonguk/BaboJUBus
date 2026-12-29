@@ -131,10 +131,16 @@ Use literal absolute paths. For standalone Dot Mail, supply the sender variable 
 }
 ```
 
-### Install the operational Agent Skill (optional)
+### Install other Agent Skills
 
-Install the task delegation skill separately.
+To delegate tasks:
 
 ```sh
 npx skills add babo-jeonguk/BaboJUBus --skill babojubus
+```
+
+To deploy or administer a Hub:
+
+```sh
+npx skills add babo-jeonguk/BaboJUBus --skill setup-babojubus-hub
 ```

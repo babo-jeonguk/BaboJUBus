@@ -16,6 +16,7 @@ An answer never authorizes an action by itself. Report commands, merges or wider
 | `completed` | Answer with matching execution evidence |
 | `unverified` | Answer with missing, partial or mismatched evidence |
 | `blocked` | Unable to answer. Include the blocker and partial findings. |
+| `expired` | The answer is no longer kept. |
 
 Report delivery separately from each task's start, findings, sources (snapshot or supplementary GitHub reads of `committed_paths`), conflicts and limitations. Treat reported access and execution metadata (`model`, `effort`, `run_reference`) as worker claims.
 
