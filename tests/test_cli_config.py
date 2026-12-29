@@ -217,6 +217,17 @@ class CliConfigTests(unittest.TestCase):
                         for leaked in ("secret", "비밀", "a" * 81):
                             self.assertNotIn(leaked, str(error.exception))
 
+    def test_an_invalid_worker_key_is_a_config_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp).resolve() / "config.json"
+            path.write_text(json.dumps({"workers": {"secret worker": {}}}), encoding="utf-8")
+            path.chmod(0o600)
+            for load in (Config.load, Config.load_verified):
+                with self.subTest(load=load.__name__), self.assertRaises(BridgeError) as error:
+                    load(path)
+                self.assertEqual(error.exception.code, "CONFIG_INVALID")
+                self.assertNotIn("secret", str(error.exception))
+
     def test_display_names_are_optional_plain_labels(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp).resolve() / "config.json"

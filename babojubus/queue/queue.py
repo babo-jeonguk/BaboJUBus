@@ -48,7 +48,7 @@ from ..storage._incident_audit import AuditInput, append_events_in, review_epoch
 from ..storage._storage import _Store
 from ..storage._worker_access import require_worker_in
 from ..core._task_outcome import RESULT_STATES, Result, TERMINAL_STATES
-from ..core.config import identifier
+from ..core._wire_rules import identifier
 from ..core.errors import BridgeRejection, PublicBridgeError
 from ..core.task_snapshot import ArtifactChunk, Task
 

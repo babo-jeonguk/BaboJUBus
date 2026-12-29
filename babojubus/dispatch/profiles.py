@@ -15,7 +15,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from ..core._encoding import DuplicateJsonKeyError, load_unique_json
 from ..core._profile_contract import MAX_PROFILES_BYTES
-from ..core.config import Config, IDENTIFIER, resolve_config_path
+from ..core._wire_rules import IDENTIFIER
+from ..core.config import Config, resolve_config_path
 from ..core.errors import PublicBridgeError
 from ..core.model_catalog import DEFAULT_EFFORT, DEFAULT_MODEL, EffortId, ModelId
 

@@ -29,14 +29,14 @@ FOLDER_IMPORTS = {
 
 # Contracts and owners shared by several modules. Each may import only what is listed.
 ALLOWED_IMPORTS = {
-    "core._batch_admission": {"core.config", "core.errors", "core.task_snapshot"},
+    "core._batch_admission": {"core._wire_rules", "core.errors", "core.task_snapshot"},
     "core._delivery": {"core._wire_rules"},
     "core._expiry": set(),
     "core._node_protocol": set(),
     "core._profile_contract": set(),
     "core._retention_policy": set(),
     "core._task_outcome": {"core.model_catalog"},
-    "core._wire_rules": {"core._encoding"},
+    "core._wire_rules": {"core._encoding", "core.errors"},
     "core._work_protocol": {
         "core._encoding", "core._hub_status", "core._incident_review", "core._profile_contract", "core._wire_rules",
         "core.errors",
@@ -57,6 +57,7 @@ _LOCAL_HUB = {
 
 # Modules that must not reach another one, directly or through any chain.
 UNREACHABLE = {
+    "core._batch_admission": {"core.config"},
     "core.config": {"storage._hub_storage", "storage._storage"},
     "core._hub_status": {"notify._notifications", "storage._storage"},
     "core.task_snapshot": {*_LOCAL_HUB, "dispatch.profiles", "dispatch.remote"},

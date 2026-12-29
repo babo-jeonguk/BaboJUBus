@@ -217,13 +217,20 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
                 _Store(str(path), clock=self.clock, **options)
 
     def test_queue_boundary_retains_batch_identity_and_count_checks(self):
+        for batch in ("9", "Batch_1.a-" + "b" * 70):
+            with self.subTest(batch=batch):
+                self.queue.enqueue(batch, "dot", [TASK], "none")
+                self.assertEqual(self.queue.status(batch)["tasks"][0]["task_id"], f"{batch}:1")
         for batch, tasks, message in (
-            ("bad id", [TASK], "1–80 letters"),
+            *((batch, [TASK], "1–80 letters") for batch in (
+                "bad id", "", "b" * 81, ".batch", "-batch", "_batch", "é", "batch\n",
+            )),
+            ("bad id", [], "1–80 letters"),
             ("batch", [], "1–6 tasks"),
             ("batch", [TASK] * 7, "1–6 tasks"),
         ):
             with self.subTest(batch=batch, count=len(tasks)):
-                with self.assertRaisesRegex(ValueError, message):
+                with self.assertRaisesRegex(BridgeRejection, message):
                     self.queue.enqueue(batch, "dot", tasks, "none")
         with self.assertRaisesRegex(ValueError, "Unknown batch"):
             self.queue.status("batch")

@@ -18,8 +18,8 @@ from ._node_protocol import (
     CREDENTIAL_LIFETIME_MIN_DAYS,
 )
 from ._retention_policy import DEFAULT_COMPLETED_RETENTION, valid_completed_retention
-from ._wire_rules import IDENTIFIER, valid_display_name
-from .errors import BridgeError, BridgeRejection, PublicBridgeError
+from ._wire_rules import identifier, valid_display_name
+from .errors import BridgeError, PublicBridgeError
 
 
 CONFIG_OVERRIDE_HINT = "Pass --config PATH or set BABOJUBUS_CONFIG."
@@ -168,12 +168,6 @@ def resolve_config_path(
         if not base.is_absolute():
             base = home_directory() / ".config"
     return base / "babojubus" / "config.json"
-
-
-def identifier(value: str) -> str:
-    if not IDENTIFIER.fullmatch(value):
-        raise BridgeRejection("Use 1–80 letters, digits, dots, underscores or hyphens for IDs.")
-    return value
 
 
 def _optional_identifier(value: str | None) -> str | None:

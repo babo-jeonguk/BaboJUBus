@@ -31,9 +31,9 @@ from ..core._incident_review import (
     validate_review_request,
 )
 from ..core._task_outcome import Instruction, TERMINAL_STATES
-from ..core._wire_rules import valid_text
+from ..core._wire_rules import identifier, valid_text
 from ..core._work_protocol import RawWorkCall, call_work
-from ..core.config import Config, identifier
+from ..core.config import Config
 from ..core.errors import BridgeError, BridgeRejection
 from .remote import PinnedWorkCall, public_config_errors
 from ..core.task_snapshot import Task

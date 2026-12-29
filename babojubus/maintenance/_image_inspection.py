@@ -28,8 +28,7 @@ from ..storage._storage import (
 )
 from ..storage._worker_access import suspended_ids_in
 from ..core._task_outcome import RESULT_STATES, Result, TASK_STATES, TerminalOutcome
-from ..core._wire_rules import DELIVERY_STATES, NOTIFICATION_STATES
-from ..core.config import identifier
+from ..core._wire_rules import DELIVERY_STATES, NOTIFICATION_STATES, identifier
 from ..core.task_snapshot import parse_task_json
 
 

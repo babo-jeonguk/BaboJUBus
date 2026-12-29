@@ -65,7 +65,8 @@ from ..core._node_protocol import (
 )
 from ..notify._subscriptions import EventSubscriptions
 from ..core._task_outcome import Instruction, Result
-from ..core.config import Config, identifier, oauth_workers, worker_tokens
+from ..core._wire_rules import identifier
+from ..core.config import Config, oauth_workers, worker_tokens
 from ..core.errors import BridgeRejection, PublicBridgeError
 from .mcp_events import EventsMCPServer
 from ..dispatch.profiles import shared_document

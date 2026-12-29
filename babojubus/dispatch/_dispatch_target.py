@@ -13,7 +13,8 @@ from ._destination import Destination, Remote, Standalone, require_supplied_dest
 from ._dispatcher_contract import WorkerDirectory, WorkerSelection
 from ..core import _work_protocol
 from ..core._delivery import Channel
-from ..core.config import Config, identifier
+from ..core._wire_rules import identifier
+from ..core.config import Config
 from ..core.errors import BridgeError, BridgeRejection, PublicBridgeError
 
 

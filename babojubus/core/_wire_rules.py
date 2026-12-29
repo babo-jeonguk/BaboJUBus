@@ -11,6 +11,7 @@ import unicodedata
 from typing import Any, Final
 
 from ._encoding import bounded_utf8
+from .errors import BridgeRejection
 
 
 IDENTIFIER: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}")
@@ -27,6 +28,12 @@ NOTIFICATION_STATES: Final[frozenset[str]] = frozenset({
 DELIVERY_STATES: Final[frozenset[str]] = frozenset({
     "sending", "accepted", "failed", "uncertain", "disabled",
 })
+
+
+def identifier(value: str) -> str:
+    if not IDENTIFIER.fullmatch(value):
+        raise BridgeRejection("Use 1–80 letters, digits, dots, underscores or hyphens for IDs.")
+    return value
 
 
 def valid_text(value: Any, *, limit: int = _ID_LIMIT, allow_empty: bool = False) -> bool:
