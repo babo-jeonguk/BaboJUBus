@@ -207,7 +207,7 @@ class SkillBundleTests(unittest.TestCase):
     def test_skill_documents_worker_binding_and_results(self):
         refs = SKILL_SOURCE / "references"
         bindings = (refs / "bindings.md").read_text(encoding="utf-8")
-        for field in ("remote_default_worker", "doctor --json"):
+        for field in ("workers resolve", "doctor --json"):
             self.assertIn(field, bindings)
         status = (refs / "status.md").read_text(encoding="utf-8")
         self.assertIn("result.body", status)

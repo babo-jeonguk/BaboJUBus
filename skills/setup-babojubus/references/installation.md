@@ -3,15 +3,12 @@
 ## 1. Prerequisites
 
 - **Local host:** Python 3.11+ and Git.
-- **Managed (unattended) host:** an independently approved, verified release and its verified operations kit from the operator. `uv`, `pipx`, `git+` and a checkout at a pinned ref are for local or development use only; they are not sufficient for a managed host and have no in-place upgrade path. If the verified operations kit is absent on a Dispatcher host, stop and ask the operator for the verified kit; never fall back to `pipx`, `uv`, `git+` or a checkout.
 - **Standalone ChatGPT Dot connection:** Public HTTPS endpoint (TLS reverse proxy or supported Secure MCP Tunnel) and an OAuth 2.1 provider supporting authorization code + PKCE with `RS256` access tokens.
 - Verify available tools before installing: `python3 --version`, `git --version`, and `command -v uv pipx babojubus` (on Windows PowerShell: `py -3 --version`, `git --version`, `where.exe babojubus`).
 
-## 2. Choose one installation method (local or development only)
+## 2. Choose one installation method
 
-These methods are for local, standalone or development testing. Do not use them to install or upgrade a managed Hub or Dispatcher.
-
-### Option A: Tool install without cloning (recommended for local use)
+### Option A: Tool install without cloning (recommended)
 
 Pin a reviewed Git tag or full commit SHA.
 
@@ -27,7 +24,7 @@ Verify the stable absolute launcher path and actual installed revision after ins
 
 - **POSIX:** `cli="$(command -v babojubus)"` and `"$cli" --help`
 - **Windows PowerShell:** `$cli = (Get-Command babojubus -CommandType Application).Source` (or `where.exe babojubus`)
-- Confirm the installed revision matches the pinned commit/tag (for example via `uv tool list` / `pipx list --include-injected` or checking package `direct_url.json` metadata in the tool venv).
+- Confirm the installed revision matches the pinned commit/tag.
 
 ### Option B: Source checkout (development only)
 
@@ -54,7 +51,7 @@ python3 -m venv .venv
 
 ## 4. Config precedence and private permissions
 
-Pin absolute launcher and config paths in services and MCP registrations. Resolution uses `--config` before the subcommand, then absolute `BABOJUBUS_CONFIG`, then the platform default. Check the selected path with `"$cli" doctor --json`. Select checkout-local `./.babojubus/config.json` explicitly.
+Pin absolute launcher and config paths in services and MCP registrations. Resolution uses `--config` before the subcommand, then absolute `BABOJUBUS_CONFIG`, then the platform default. Check the selected path with `"$cli" doctor --json`.
 
 Set `$config` to the absolute path. Platform defaults follow.
 
@@ -62,5 +59,6 @@ Set `$config` to the absolute path. Platform defaults follow.
 - macOS — `$HOME/Library/Application Support/babojubus/config.json`
 - Windows — `%APPDATA%\babojubus\config.json`
 
-- Relative `database` paths resolve against `config.json`'s lexical parent directory; absolute `database` paths are used as-is.
-- Create a new private directory under `umask 077` and create the file exclusively. Use a canonical path without symlinked ancestors. Verify ownership and modes after default ACLs apply (directory `0700`, regular file `0600`), or Windows user-only ACLs. Preserve existing configs and merge requested changes.
+A relative `database` path starts at the config directory.
+
+Create the config in a new private directory under `umask 077` (directory `0700`, file `0600`). On Windows use user-only ACLs. Use a path without symlinks. Preserve existing configs and merge requested changes.

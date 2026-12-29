@@ -32,12 +32,14 @@ ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
 HUB = "kit/skills/setup-babojubus-hub/"
 DISPATCHER = "kit/skills/setup-babojubus/"
 KIT_COMMON = (
-    HUB + "references/releases.md",
-    HUB + "assets/phase1/archive.py",
-    HUB + "assets/phase1/capture@.service",
-    HUB + "assets/phase1/export.sshd.conf",
-    HUB + "assets/phase1/expiry@.service",
-    HUB + "assets/phase1/expiry@.timer",
+    HUB + "references/signed-releases.md",
+    HUB + "references/hardened-host.md",
+    HUB + "references/encrypted-backups.md",
+    HUB + "assets/hardened-host/archive.py",
+    HUB + "assets/hardened-host/capture@.service",
+    HUB + "assets/hardened-host/export.sshd.conf",
+    HUB + "assets/hardened-host/expiry@.service",
+    HUB + "assets/hardened-host/expiry@.timer",
 )
 KIT_HUB = KIT_COMMON + (
     HUB + "SKILL.md",
@@ -45,16 +47,15 @@ KIT_HUB = KIT_COMMON + (
     HUB + "references/deploy.md",
     HUB + "references/operations.md",
     HUB + "references/recovery.md",
-    HUB + "references/phase1-migration.md",
     HUB + "references/dot-instructions.md",
-    HUB + "assets/phase1/window",
-    HUB + "assets/phase1/hub.service",
-    HUB + "assets/phase1/hub-window.service",
-    HUB + "assets/phase1/hub-window.timer",
-    HUB + "assets/phase1/capture@hub-preflight.conf",
-    HUB + "assets/phase1/public.nginx.conf",
-    HUB + "assets/phase1/tunnel.sshd.conf",
-    HUB + "assets/phase1/expiry-hub-guard.service",
+    HUB + "assets/hardened-host/window",
+    HUB + "assets/hardened-host/hub.service",
+    HUB + "assets/hardened-host/hub-window.service",
+    HUB + "assets/hardened-host/hub-window.timer",
+    HUB + "assets/hardened-host/capture@hub-preflight.conf",
+    HUB + "assets/hardened-host/public.nginx.conf",
+    HUB + "assets/hardened-host/tunnel.sshd.conf",
+    HUB + "assets/hardened-host/expiry-hub-guard.service",
 )
 KIT_DISPATCHER = KIT_COMMON + (
     DISPATCHER + "SKILL.md",
@@ -65,10 +66,10 @@ KIT_DISPATCHER = KIT_COMMON + (
     DISPATCHER + "references/verification.md",
     DISPATCHER + "references/remote.md",
     DISPATCHER + "references/dot-instructions.md",
-    HUB + "assets/phase1/capture@dispatcher.conf",
-    HUB + "assets/phase1/dispatcher-capture.timer",
-    HUB + "assets/phase1/tunnel.service",
-    HUB + "assets/phase1/tunnel.ssh_config",
+    HUB + "assets/hardened-host/capture@dispatcher.conf",
+    HUB + "assets/hardened-host/dispatcher-capture.timer",
+    HUB + "assets/hardened-host/tunnel.service",
+    HUB + "assets/hardened-host/tunnel.ssh_config",
 )
 KIT = {"hub": KIT_HUB, "dispatcher": KIT_DISPATCHER}
 

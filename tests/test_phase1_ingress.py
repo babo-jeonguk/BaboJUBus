@@ -27,7 +27,7 @@ from babojubus.storage._hub_storage import generate_hub_key
 
 
 ROOT = Path(__file__).resolve().parents[1]
-PUBLIC_NGINX_CONF = ROOT / "skills" / "setup-babojubus-hub" / "assets" / "phase1" / "public.nginx.conf"
+PUBLIC_NGINX_CONF = ROOT / "skills" / "setup-babojubus-hub" / "assets" / "hardened-host" / "public.nginx.conf"
 DISCOVERY_PATH = "/.well-known/oauth-protected-resource/mcp"
 NODE_AND_WORK_ROUTES = (
     ("POST", ENROLL_PATH),

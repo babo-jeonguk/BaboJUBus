@@ -7,8 +7,6 @@ Set `$worker` to the ID from [bindings](bindings.md) and confirm [task scope](pr
 
 ## Record the manifest
 
-Check task v2 in both modes. Expect manifest v3 with a `destination`. For remote, match origin, Hub ID, node ID and protocol version to the intended enrollment.
-
 Use the returned work directory and repeat `--task` for every file in submission order.
 
 ```bash
@@ -17,11 +15,9 @@ Use the returned work directory and repeat `--task` for every file in submission
   --task "$work/task-1.json"
 ```
 
-Inspect the exact frozen task JSON files and manifest. Stop if the manifest Worker ID differs from `$worker`. Check destination, instructions, requested settings, pins, deleted diff lines and attachments. Screen for secrets manually. The user's delegation request authorizes the destination and scope when clear. Resolve ambiguity or suspected secrets before sharing.
+Inspect the exact frozen task JSON files and manifest. Check destination, instructions, requested settings, pins, deleted diff lines and attachments. Screen for secrets manually. For remote, match the origin, Hub ID and node ID in `destination` to the intended enrollment. The user's delegation request authorizes the destination and scope when clear. Resolve ambiguity or suspected secrets before sharing.
 
-Before sharing, tell the user the exact Worker ID, why it was selected and the destination. A label may accompany the ID but never replace it.
-
-The manifest fixes the Worker. Later changes to the default, a label or the registered Workers do not move it. A different Worker needs a new manifest with a fresh batch ID.
+Before sharing, tell the user the exact Worker ID and the destination. A different Worker needs a new manifest with a fresh batch ID.
 
 Set `manifest_sha256` to the printed SHA-256 after inspection. Keep the files unchanged. For changed inputs, prepare and inspect again with a fresh ID.
 
@@ -35,7 +31,7 @@ Set `manifest_sha256` to the printed SHA-256 after inspection. Keep the files un
   --approved-sha256 "$manifest_sha256"
 ```
 
-Pass the full returned `send_args` unchanged to `bridge_batch_send`, including `worker` and `destination`. Stop on a mismatch. A standalone path check cannot detect a database replaced at the same path.
+On success, pass the full returned `send_args` unchanged to `bridge_batch_send`.
 
 ### CLI dispatch
 

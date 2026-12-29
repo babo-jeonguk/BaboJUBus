@@ -1,0 +1,31 @@
+#!/bin/bash
+# Print the digest of an installed release and write its receipt.json.
+# Environment: role target
+set -euo pipefail
+release_name="${1:?usage: receipt SEQUENCE-DIGEST}"
+release="${release:-/opt/bb/releases/$release_name}"
+tree_sha256=$(
+  cd "$release"
+  find bundle venv \( -type f -o -type l \) -print0 |
+    LC_ALL=C sort -z |
+    while IFS= read -r -d '' path; do
+      if [ -L "$path" ]; then
+        printf 'link  %s -> %s\n' "$path" "$(readlink "$path")"
+      else
+        printf '%s  %s\n' "$(sha256sum "$path" | cut -d' ' -f1)" "$path"
+      fi
+    done |
+    sha256sum | cut -d' ' -f1
+)
+printf '%s\n' "$tree_sha256"
+if [ -n "${role:-}" ] && [ -n "${target:-}" ]; then
+  render_map="/etc/bb/release/renders/$release_name.json"
+  renders_sha256=$(sha256sum "$render_map" | cut -d' ' -f1)
+  umask 077
+  printf '{"v":1,"id":"%s","role":"%s","target":"%s","epoch":"lease-v1","renders_sha256":"%s","tree_sha256":"%s"}\n' \
+    "$release_name" "$role" "$target" "$renders_sha256" "$tree_sha256" \
+    > "$release/receipt.json"
+  chmod 0600 "$release/receipt.json"
+else
+  echo "Set role and target from the approved host profile to write the receipt." >&2
+fi
