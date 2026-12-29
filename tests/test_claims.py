@@ -651,6 +651,7 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
         high_rejections = (
             (Result(outcome="completed", body="No defects found."), PROOF_REQUIRED),
             (COMPLETED.model_copy(update={"model": None}), PROOF_REQUIRED),
+            (COMPLETED.model_copy(update={"model": "other-model-v1"}), PROOF_REQUIRED),
             (COMPLETED.model_copy(update={"effort": "medium"}), PROOF_REQUIRED),
             (COMPLETED.model_copy(update={"run_reference": None}), PROOF_REQUIRED),
             (COMPLETED.model_copy(update={"outcome": "unverified"}), CONTRADICTORY_PROOF),
@@ -666,7 +667,7 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((before["tasks"][0]["state"], before["tasks"][0]["result"]), ("claimed", None))
             for result, message in cases:
                 with self.subTest(requested_effort=task.effort, result=result):
-                    with self.assertRaises(ValueError) as rejected:
+                    with self.assertRaises(BridgeRejection) as rejected:
                         self.queue.submit("dot", claim["task_id"], claim["claim_token"], claim["revision"], result)
                     self.assertEqual(str(rejected.exception), message)
                     self.assertEqual(self.queue.status(batch), before)
@@ -678,6 +679,7 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
             (TASK, UNVERIFIED, {}),
             (TASK, UNVERIFIED, {"model": TASK.model, "run_reference": "run-1"}),
             (TASK, UNVERIFIED, {**complete, "effort": "medium", "body": "No defects found. Actual effort was medium."}),
+            (TASK, UNVERIFIED, {**complete, "model": "other-model-v1", "body": "No defects found. Actual model differed."}),
             (TASK, BLOCKED, {}),
             (TASK, BLOCKED, {"effort": TASK.effort}),
             (TASK, BLOCKED, complete),
@@ -826,10 +828,14 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
                 self.queue.change(task, "revision-" + batch, "instruction", "Check edge cases.")
                 progress = self.queue.progress("dot", task, token, "Checking")
                 invalid = Result(outcome="completed", body="Missing proof")
-                with self.assertRaisesRegex(ValueError, REVISION_CHANGED):
+                with self.assertRaisesRegex(BridgeRejection, REVISION_CHANGED):
                     self.queue.submit("dot", task, token, 1, invalid)
                 receipt = {"task_id": task, "state": result.outcome}
-                self.assertEqual(self.queue.submit("dot", task, token, 2, result), receipt)
+                padded = {"body": f" \n{result.body}\t "}
+                if result.run_reference is not None:
+                    padded["run_reference"] = f" \n{result.run_reference}\t "
+                first = Result.model_validate({**result.model_dump(), **padded})
+                self.assertEqual(self.queue.submit("dot", task, token, 2, first), receipt)
                 with self.assertRaisesRegex(ValueError, INVALID_CLAIM):
                     self.queue.get_task("dot", task, token)
                 self.now = progress["lease_until"] + 1
@@ -837,12 +843,12 @@ class ClaimsTests(unittest.IsolatedAsyncioTestCase):
                 identical = Result.model_validate(field_values)
                 self.assertEqual(self.queue.submit("dot", task, token, 2, identical), receipt)
                 for worker, proof_token in (("other", token), ("dot", "incorrect")):
-                    with self.assertRaisesRegex(ValueError, INVALID_CLAIM):
+                    with self.assertRaisesRegex(BridgeRejection, INVALID_CLAIM):
                         self.queue.submit(worker, task, proof_token, 1, invalid)
-                with self.assertRaisesRegex(ValueError, REVISION_CHANGED):
+                with self.assertRaisesRegex(BridgeRejection, REVISION_CHANGED):
                     self.queue.submit("dot", task, token, 1, invalid)
                 for conflicting in (invalid, COMPLETED.model_copy(update={"outcome": "unverified"})):
-                    with self.assertRaisesRegex(ValueError, DIFFERENT_RESULT):
+                    with self.assertRaisesRegex(BridgeRejection, DIFFERENT_RESULT):
                         self.queue.submit("dot", task, token, 2, conflicting)
                 with self.assertRaisesRegex(ValueError, INVALID_CLAIM):
                     self.queue.progress("dot", task, token, "Done")
