@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "babojubus"
-version = "0.4.0"
+version = "0.4.1"
 description = "Delegate tasks to ChatGPT Dot, track progress, and retrieve results via CLI or MCP."
 readme = "README.md"
 license = { file = "LICENSE" }
