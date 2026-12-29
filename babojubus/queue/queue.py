@@ -22,20 +22,10 @@ from ..core._hub_status import (
 )
 from ..core._incident_review import (
     DEFAULT_PAGE_LIMIT,
-    INVALID_INCIDENT_PAGE,
     INVALID_INCIDENT_WINDOW,
-    MAX_GENERATION,
-    RESULT_CURSOR,
-    RESULT_EXPIRED,
-    RESULT_NOT_READY,
-    REVIEW_CONFLICT,
-    REVIEW_LIMIT,
-    UNKNOWN_RESULT,
     ResultPage,
-    ResultReason,
     ReviewReceipt,
     build_result_page,
-    decode_cursor,
     incident_error,
     parse_window,
     review_value,
@@ -43,11 +33,11 @@ from ..core._incident_review import (
     validate_review_request,
 )
 from ..core._retention_policy import DEFAULT_COMPLETED_RETENTION, answer_due_through
-from ..storage._hub_storage import RESULT_STATES_SQL
 from ..storage._incident_audit import AuditInput, append_events_in, review_epoch_in
+from ..storage._result_reviews import find_results_in, set_review_in
 from ..storage._storage import _Store
 from ..storage._worker_access import require_worker_in
-from ..core._task_outcome import RESULT_STATES, Result, TERMINAL_STATES
+from ..core._task_outcome import Result
 from ..core._wire_rules import identifier
 from ..core.errors import BridgeRejection, PublicBridgeError
 from ..core.task_snapshot import ArtifactChunk, Task
@@ -178,12 +168,6 @@ class _DispatcherCore:
             batch_id=batch, tasks=tasks, notifications=notifications, review_support="available",
         )
 
-    def _owned_tasks(self) -> tuple[str, str]:
-        """Return the only tasks this Dispatcher may see and the column with its own batch ID."""
-        if self._store.is_hub:
-            return "tasks t JOIN dispatcher_batches d ON d.ref = t.batch AND d.owner = :owner", "d.local_id"
-        return "tasks t", "t.batch"
-
     def _retention_cutoff(self, now: int) -> int:
         """Use -1 as the review comparison floor when answers do not expire by age."""
         cutoff = answer_due_through(now, self._store.completed_retention)
@@ -205,50 +189,11 @@ class _DispatcherCore:
             if hi > now:
                 raise incident_error(INVALID_INCIDENT_WINDOW)
             validate_page_args(limit, cursor)
-            history = review_epoch_in(db)
-            relation, local_id = self._owned_tasks()
-            named = {
-                "owner": self._owner, "worker": worker, "start": lo, "until": hi, "low": lo, "last": "",
-                "due": self._retention_cutoff(now), "limit": limit + 1,
-            }
-            if cursor is not None:
-                named["low"], named["last"] = decode_cursor(cursor, RESULT_CURSOR, history.epoch, worker, lo, hi)
-                # The anchor may have expired since, but it must be this owner's.
-                if db.execute(
-                    f"""SELECT 1 FROM {relation} WHERE t.id = :last AND t.worker = :worker AND t.terminal_at = :low
-                          AND t.unknown_by IS NULL AND t.state NOT IN ('queued', 'claimed')""",
-                    named,
-                ).fetchone() is None:
-                    raise incident_error(INVALID_INCIDENT_PAGE)
-            rows = db.execute(
-                f"""SELECT {local_id} AS batch_id, t.id AS task_id, t.worker, t.state, t.terminal_at,
-                           t.review_generation
-                    FROM {relation}
-                    WHERE t.worker = :worker AND t.unknown_by IS NULL
-                      AND t.terminal_at >= :low AND t.terminal_at < :until
-                      AND t.state IN ({RESULT_STATES_SQL}) AND t.terminal_at > :due
-                      AND (t.terminal_at, t.id) > (:low, :last)
-                    ORDER BY t.terminal_at, t.id LIMIT :limit""",
-                named,
-            ).fetchall()
-            unknown, expired = db.execute(
-                f"""SELECT EXISTS(SELECT 1 FROM {relation}
-                               WHERE t.worker = :worker AND t.unknown_by >= :start
-                                 AND t.state NOT IN ('queued', 'claimed')),
-                           EXISTS(SELECT 1 FROM {relation}
-                               WHERE t.worker = :worker AND t.unknown_by IS NULL
-                                 AND t.terminal_at >= :start AND t.terminal_at < :until
-                                 AND (t.state = 'expired' OR t.terminal_at <= :due))""",
-                named,
-            ).fetchone()
-        coverage_facts: dict[ResultReason, bool] = {
-            "before_tracking": lo < history.started_at,
-            "restored_history": history.restored_after(lo),
-            "unknown_submission_time": bool(unknown),
-            "result_expired": bool(expired),
-        }
+            rows, epoch, coverage_facts = find_results_in(
+                db, self._owner, worker, (lo, hi), limit, cursor, self._retention_cutoff(now),
+            )
         return build_result_page(
-            worker, (lo, hi), history.epoch, [dict(row) for row in rows], limit=limit,
+            worker, (lo, hi), epoch, rows, limit=limit,
             coverage_facts=coverage_facts, completed_retention_seconds=self._store.completed_retention,
         )
 
@@ -266,32 +211,11 @@ class _DispatcherCore:
         )
         with self._store.transaction() as db:
             self._authorize_in(db)
-            cutoff = self._retention_cutoff(int(self._clock()))
-            relation, _local_id = self._owned_tasks()
-            row = db.execute(
-                f"SELECT t.state, t.terminal_at, t.review_generation FROM {relation} WHERE t.id = :task",
-                {"owner": self._owner, "task": task_id},
-            ).fetchone()
-            if row is None:
-                raise incident_error(UNKNOWN_RESULT)
-            if row["state"] not in TERMINAL_STATES:
-                raise incident_error(RESULT_NOT_READY)
-            if row["state"] not in RESULT_STATES or row["terminal_at"] is not None and row["terminal_at"] <= cutoff:
-                raise incident_error(RESULT_EXPIRED)
-            epoch = review_epoch_in(db).epoch
-            current = row["review_generation"]
-            settled = current % 2 == flagged and current in (expected_generation, expected_generation + 1)
-            if epoch != expected_epoch or not settled and current != expected_generation:
-                raise incident_error(REVIEW_CONFLICT)
-            if not settled:
-                if current == MAX_GENERATION:
-                    raise incident_error(REVIEW_LIMIT)
-                current += 1
-                db.execute(
-                    "UPDATE tasks SET review_generation = ? WHERE id = ? AND review_generation = ?",
-                    (current, task_id, expected_generation),
-                )
-        return {"task_id": task_id, "review": review_value(epoch, current)}
+            due = self._retention_cutoff(int(self._clock()))
+            epoch, generation = set_review_in(
+                db, self._owner, task_id, flagged, expected_generation, expected_epoch, due,
+            )
+        return {"task_id": task_id, "review": review_value(epoch, generation)}
 
 
 class Queue(_DispatcherCore):

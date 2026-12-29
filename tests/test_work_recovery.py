@@ -23,6 +23,7 @@ from babojubus import runtime
 from babojubus.core._encoding import MAX_WORK_RESPONSE_BYTES
 from babojubus.hub._hub_nodes import HubNodes, NodeAuthenticationError
 from babojubus.hub.dispatcher_mcp import dispatcher_server
+from babojubus.core._incident_review import format_utc
 from babojubus.core._node_protocol import PROTOCOL_VERSION
 from babojubus.storage._hub_storage import generate_hub_key
 from babojubus.dispatch._remote_dispatcher import RemoteDispatcher
@@ -304,6 +305,43 @@ class WorkRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 "REQUEST_CONFLICT",
             )
             self.assertEqual(self.dispatcher.batch_status("recover"), committed)
+
+    async def test_lost_review_reply_is_already_committed_before_the_same_request_repeats_it(self):
+        with self._remote_client():
+            await self.dispatcher.batch_send("review", "dot", [make_task("review")], channel="none")
+            claim, = self.parts.queue.claim("dot", 1)
+            self.parts.queue.submit(
+                "dot", claim["task_id"], claim["claim_token"], 1, Result(outcome="unverified", body="Partly checked."),
+            )
+            window = "dot", format_utc(self.now), format_utc(self.now + 1)
+            self.now += 60
+            original = self.dispatcher.batch_status("review")
+            page = self.dispatcher.find_results(*window)
+            task, = original["tasks"]
+            request = {
+                "flagged": True, "expected_generation": 0, "expected_epoch": task["review"]["epoch"],
+            }
+            self.loss.lose_next(remote.WORK_PATHS["set_result_review"])
+            await self._expect_unknown(
+                asyncio.to_thread(self.dispatcher.set_result_review, task["task_id"], **request),
+                "Outcome is unknown for this result review.",
+            )
+
+        self._restart_hub()
+
+        with self._remote_client():
+            # Read before repeating the request: a repeat would also hide a mark that was never stored.
+            marked = {**task["review"], "flagged": True, "generation": 1}
+            committed = {**original, "tasks": [{**task, "review": marked}]}
+            self.assertEqual(self.dispatcher.batch_status("review"), committed)
+            self.assertEqual(self.dispatcher.find_results(*window), {
+                **page, "results": [{**page["results"][0], "review": marked}],
+            })
+            self.assertEqual(
+                self.dispatcher.set_result_review(task["task_id"], **request),
+                {"task_id": task["task_id"], "review": marked},
+            )
+            self.assertEqual(self.dispatcher.batch_status("review"), committed)
 
     async def test_replays_and_rejections_precede_worker_registry_policy(self):
         task = make_task("registry")

@@ -820,12 +820,25 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
             old, flagged=True, expected_generation=0, expected_epoch=review["epoch"],
         )["review"]["flagged"])
 
+        recent = [self.finished(self.a_queue, f"recent-{at}", at=at) for at in (11_400, 11_401)]
+        self.now = 11_402
+        stale = self.find(self.a_queue, 9_999, 11_402, limit=1)["next_cursor"]
+
         with self.store.transaction() as db:
             mark_restored_in(db)
         self.assertEqual(reasons(self.b_queue, 11_350, 11_400), ["restored_history"])
-        self.assertEqual(reasons(self.a_queue, 9_999, 11_400), [
-            "before_tracking", "restored_history", "unknown_submission_time", "result_expired",
-        ])
+        everything = ["before_tracking", "restored_history", "unknown_submission_time", "result_expired"]
+        self.assertEqual(reasons(self.a_queue, 9_999, 11_400), everything)
+        # Every page describes the whole window, and nothing read before the restore still applies.
+        first = self.find(self.a_queue, 9_999, 11_402, limit=1)
+        second = self.find(self.a_queue, 9_999, 11_402, limit=1, cursor=first["next_cursor"])
+        self.assertEqual([row["task_id"] for page in (first, second) for row in page["results"]], recent)
+        self.assertEqual([page["coverage"]["reasons"] for page in (first, second)], [everything] * 2)
+        self.assert_code("INVALID_INCIDENT_PAGE", self.find, self.a_queue, 9_999, 11_402, limit=1, cursor=stale)
+        self.assert_code(
+            "REVIEW_CONFLICT", self.a_queue.set_result_review, recent[0], flagged=True,
+            expected_generation=0, expected_epoch=review["epoch"],
+        )
         with self.store.transaction() as db:
             resume_review_lineage_in(db, 11_360)
         self.assertEqual(reasons(self.b_queue, 11_360, 11_400), ["restored_history"])
@@ -923,7 +936,7 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
             tasks["blocked"], flagged=False, expected_generation=3, expected_epoch=epoch,
         )
 
-    def test_competing_and_interrupted_reviews_leave_one_decision(self):
+    def test_competing_and_revoked_reviews_leave_one_decision(self):
         task = self.finished(self.a_queue, "done", at=10_100)
         self.now = 10_200
         epoch = self.find(self.a_queue, 10_100, 10_101)["results"][0]["review"]["epoch"]
@@ -960,17 +973,18 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         self.find(queue, 10_100, 10_101)
         revoked = True
         self.assert_code("NODE_REVOKED", self.find, queue, 10_100, 10_101)
+        # A search learns nothing before it is admitted. A malformed mark never opens a write.
+        self.assert_code("NODE_REVOKED", self.find, queue, 10_101, 10_100, worker="not a worker", limit=0)
+        self.assert_code(
+            "INVALID_REVIEW_REQUEST", queue.set_result_review, task, flagged=1, expected_generation=2,
+            expected_epoch=epoch,
+        )
         self.assert_code(
             "NODE_REVOKED", queue.set_result_review, task, flagged=True, expected_generation=2, expected_epoch=epoch,
         )
-        with patch("babojubus.queue.queue.review_value", side_effect=RuntimeError("simulated")), \
-                self.assertRaises(RuntimeError):
-            self.a_queue.set_result_review(task, flagged=True, expected_generation=2, expected_epoch=epoch)
-        # That reply was lost after its commit, so the same request reports the same decision.
-        self.assertEqual(
-            self.a_queue.set_result_review(task, flagged=True, expected_generation=2, expected_epoch=epoch)["review"],
-            {"flagged": True, "generation": 3, "epoch": epoch},
-        )
+        self.assertEqual(self.a_queue.status("done")["tasks"][0]["review"], {
+            "flagged": False, "generation": 2, "epoch": epoch,
+        })
 
     def access_history(self, *, since: int = 0) -> list[tuple]:
         """Read committed rows from a separate connection."""
