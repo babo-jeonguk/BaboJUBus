@@ -2,7 +2,7 @@
 
 ## Node access
 
-Set `$invite` to a fresh private output path for each issuance and `$node` to the verified node ID.
+Run the command for the approved change. Set `$invite` to a fresh private output path for each issuance and `$node` to the verified node ID.
 
 ```sh
 "$cli" --config "$config" hub nodes
@@ -60,7 +60,7 @@ Suspend a Worker when its connected account, token, mailbox or webhook receiver 
 2. **Recover the account** while the Worker stays suspended. Confirm that the intended person controls the account, mailbox and webhook receiver.
    - **OAuth** — remove unauthorized sessions and grants and replace compromised factors at the provider. Issued access tokens stay valid until they expire, so wait for their maximum lifetime or map the Worker to a new verified subject and restart the Hub.
    - **Token** — put a new secret in the Worker's `token_env`, update the authorized client and restart the Hub.
-   - Confirm that the old credential fails to sign in.
+   - Confirm that the old credential gets a 401. `WORKER_SUSPENDED` means that it still signs in.
 3. **Resume** with operator approval after every check in step 2 passes. Require `"state": "active"`.
 
    ```sh
@@ -99,6 +99,8 @@ Opening the database with a new release can upgrade its storage, and the prior r
 1. Capture node IDs, states and generations with `hub nodes`. [Back up the stopped Hub](recovery.md#back-up), check the backup with the prior launcher and match its Hub ID and origin to operator records.
 2. Install the reviewed revision separately. Stage a disposable copy of the backup with the prior launcher. Point a private test config at its database, open it with the new launcher and compare `hub nodes` with the captured list. Keep production access and outbound delivery blocked during testing.
 3. Resolve any discrepancies before switching launchers. With the original config, key and database path, run `doctor --json` and confirm the Worker in `oauth_workers`. [Start and verify the service](deploy.md#start-and-verify-the-service), then compare the production node list with the original and run `hub credential-health`. Coordinate node, skill and Dot instruction updates.
+
+If the new release fails before new writes or notices, stop it and [restore](recovery.md#restore) the verified backup with the prior launcher. Otherwise keep the database and repair the new release.
 
 ## Diagnostics
 

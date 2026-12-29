@@ -2,7 +2,7 @@
 
 A daily timer on the [hardened host](hardened-host.md) stops the Hub briefly, writes an `age`-encrypted backup and starts it again. Nodes back up their settings the same way. A separate mirror machine fetches the encrypted files and cannot read them.
 
-Install `age` on every machine. Commands run as root. Set `$kit` as for the hardened host and replace every `<placeholder>`.
+Install `age` on every machine. Commands run as root. Set `$kit` as for the hardened host and replace every `<placeholder>`. On a host with [signed releases](signed-releases.md), skip the copies into `/usr/local/libexec/bb`. Its links provide them.
 
 ## Keys
 
@@ -20,7 +20,7 @@ A backup does not contain the Hub storage key, TLS keys, SMTP secrets, node cred
 
 ## Hub
 
-Save the policy as `/etc/bb/backup/hub.json`, owned by `root:bb-hub` with mode `0640`:
+Create `/etc/bb/backup` and save the policy there as `hub.json`, owned by `root:bb-hub` with mode `0640`:
 
 ```json
 {
@@ -35,7 +35,7 @@ Save the policy as `/etc/bb/backup/hub.json`, owned by `root:bb-hub` with mode `
 
 Add `"shared_profiles_file"` with its absolute path when the Hub config sets it.
 
-Render [export.sshd.conf](../assets/hardened-host/export.sshd.conf) for a dedicated `sshd` service that lets the mirror fetch files. Enable and start it after the installation below. `fetch-hub.pub` is the mirror's public key for the Hub.
+Render [export.sshd.conf](../assets/hardened-host/export.sshd.conf) for a dedicated `sshd` service that lets the mirror fetch files. Give it its own port, `UsePAM no` and `AllowUsers bb-fetch-hub`. Enable and start it after the installation below. `fetch-hub.pub` is the mirror's public key for the Hub.
 
 ```sh
 install -d -m 0755 /usr/local/libexec/bb /etc/ssh/bb-authorized /etc/bb/backup
@@ -57,8 +57,6 @@ install -d -m 0700 -o bb-hub -g bb-hub /srv/bb-stage/hub
 install -d -m 2750 -o bb-hub -g bb-read-hub /srv/bb-export/hub/published /srv/bb-export/hub/published/objects
 ```
 
-On a host with [signed releases](signed-releases.md), skip the two helper copies. Its links provide them.
-
 Enable the backup and run it once:
 
 ```sh
@@ -76,13 +74,13 @@ Read the result with `systemctl show -p ExecMainStatus bb-hub-window.service`:
 | 2 | The backup window's own files or permissions are wrong. |
 | 3 | Skipped without stopping the Hub. Work or a notice is in progress, the Hub was not running, or the check in `bb-capture@hub-preflight.service` failed. |
 | 4 | The backup failed. Check that the Hub is ready. |
-| 6 | The Hub may not be ready. Check it now. |
+| 6 | The Hub may not be ready. Repair the cause, run `/usr/local/libexec/bb/window resume-if-owned` and check the Hub. |
 
 The last published backup stays available after every failure.
 
 ## Node settings
 
-Save the policy as `/etc/bb/backup/dispatcher.json`, owned by `root:<dispatcher-group>` with mode `0640`. Leave out `profiles_file` and `ca_file` when unused:
+Create `/etc/bb/backup` and save the policy there as `dispatcher.json`, owned by `root:<dispatcher-group>` with mode `0640`. Leave out `profiles_file` and `ca_file` when unused:
 
 ```json
 {
@@ -96,7 +94,7 @@ Save the policy as `/etc/bb/backup/dispatcher.json`, owned by `root:<dispatcher-
 }
 ```
 
-Render [capture@dispatcher.conf](../assets/hardened-host/capture@dispatcher.conf) with the node's user and only the files named in the policy. Render [export.sshd.conf](../assets/hardened-host/export.sshd.conf) for `bb-fetch-dispatcher` and `/srv/bb-export/dispatcher`, and run it as on the Hub.
+Render [capture@dispatcher.conf](../assets/hardened-host/capture@dispatcher.conf) with the node's user and only the files named in the policy. Render [export.sshd.conf](../assets/hardened-host/export.sshd.conf) for `bb-fetch-dispatcher` and `/srv/bb-export/dispatcher`, and run its `sshd` service as on the Hub.
 
 ```sh
 install -d -m 0755 /usr/local/libexec/bb /etc/ssh/bb-authorized /etc/bb/backup
@@ -108,7 +106,7 @@ usermod -a -G bb-read-dispatcher bb-fetch-dispatcher
 install -m 0644 /secure/keys/fetch-dispatcher.pub /etc/ssh/bb-authorized/bb-fetch-dispatcher
 install -m 0644 <rendered-export-sshd-dispatcher> /etc/ssh/bb-export-dispatcher.conf
 install -m 0644 "$kit/assets/hardened-host/capture@.service" /etc/systemd/system/bb-capture@.service
-install -m 0644 "$kit/assets/hardened-host/dispatcher-capture.timer" /etc/systemd/system/bb-capture@dispatcher.timer
+install -m 0644 "$kit/assets/hardened-host/dispatcher-capture.timer" /etc/systemd/system/bb-capture@.timer
 install -d -m 0755 /etc/systemd/system/bb-capture@dispatcher.service.d
 install -m 0644 <rendered-dispatcher-dropin> /etc/systemd/system/bb-capture@dispatcher.service.d/override.conf
 install -d -m 0755 /srv/bb-export/dispatcher
@@ -164,4 +162,4 @@ On exit 6 the output is complete but may not survive a power loss. Inspect it an
 - **Hub** — the output holds `snapshot/`, `hub-config.json` and any `shared-profiles.json`. Use a copy of the config with isolated database, key and listener paths and the separately kept storage key. Continue with [stale Hub backup restore](recovery.md#stale-hub-backup-restore).
 - **Node** — put the config, pinned host keys, profiles and CA back at their original paths. Create a new [tunnel key](hardened-host.md#node-tunnels) and install its public key on the Hub, then replace the node's credential with [`hub rotate`](operations.md#node-access).
 
-The checksum beside a backup detects transfer errors. It does not prove who made the backup.
+The checksum beside a backup detects transfer errors. It does not prove who made the backup, so compare the restored origin, host keys and CA with your own records before use.

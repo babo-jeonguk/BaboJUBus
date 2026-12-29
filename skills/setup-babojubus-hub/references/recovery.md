@@ -50,8 +50,8 @@ Make `$isolated_config` from the Hub config with the recovered Hub key and a `da
 2. **Check, then stage.** Pass `--revoke-node` for every node in the snapshot without current authorization and `--suspend-worker` for every Worker on the list.
 
    ```sh
-   babojubus --config "$isolated_config" hub restore --from "$recovered_hub/snapshot" --stage "$stage" --expected-hub-id "$hub_id" --expected-origin "$origin" --check-only
-   babojubus --config "$isolated_config" hub restore --from "$recovered_hub/snapshot" --stage "$stage" --expected-hub-id "$hub_id" --expected-origin "$origin" --revoke-node NODE_ID --suspend-worker WORKER_ID
+   "$cli" --config "$isolated_config" hub restore --from "$recovered_hub/snapshot" --stage "$stage" --expected-hub-id "$hub_id" --expected-origin "$origin" --check-only
+   "$cli" --config "$isolated_config" hub restore --from "$recovered_hub/snapshot" --stage "$stage" --expected-hub-id "$hub_id" --expected-origin "$origin" --revoke-node NODE_ID --suspend-worker WORKER_ID
    ```
 
    Then set `database` in `$isolated_config` to `$stage/hub.sqlite3`.
@@ -59,17 +59,17 @@ Make `$isolated_config` from the Hub config with the recovered Hub key and a `da
 3. **Wait out old invitations.** Read `last_unused_invite_expires_at` and continue after that time.
 
    ```sh
-   babojubus --config "$isolated_config" hub credential-health
+   "$cli" --config "$isolated_config" hub credential-health
    ```
 
 4. **Replace each node credential.** Reconcile `inventory.uncertain_deliveries` in the stage's `maintenance.json` with the transport first, because the first start settles those entries. Start the staged Hub on a private path that only the recovery operator and the node being replaced can reach. Issue a rotation for each authorized node, then redeem it on that node with the invitation on stdin.
 
    ```sh
-   babojubus --config "$isolated_config" hub rotate NODE_ID --output "$invitation"
-   babojubus --config "$config" remote connect --restore-node NODE_ID --expect-hub-id HUB_ID
+   "$cli" --config "$isolated_config" hub rotate NODE_ID --output "$invitation"
+   "$cli" --config "$config" remote connect --restore-node NODE_ID --expect-hub-id HUB_ID
    ```
 
-   Here `$config` is the node's config. Require `server_confirmed: true` with the expected Hub ID, node ID and owner. After an unclear result, repeat with a fresh rotation or revoke the node.
+   Here `$cli` and `$config` are the node's. Require `server_confirmed: true` with the expected Hub ID, node ID and owner. After an unclear result, repeat with a fresh rotation or revoke the node. A node enrolled after the snapshot is missing from the stage. [Enroll it](operations.md#node-access) as a new node with a new `credential_file` after reopening.
 5. **Reopen** once every node is confirmed or revoked. Resume a Worker only after its [account recovery](operations.md#worker-access). Stop the staged Hub and continue with step 3 of [verify and activate](recovery.md#verify-and-activate-either-stage) on this stage. Staging again would drop the new credentials.
 
 ## Migrate standalone v2

@@ -12,7 +12,7 @@ A release ID is `<sequence>-<digest>`. The sequence increases with every release
 
 ## Build
 
-Build one release for each role and host platform. On the target host, print its platform label:
+Build one release for each role and host platform. On the target host, set `role` to `hub` or `dispatcher` and print its platform label:
 
 ```sh
 python3 -I - "$role" <<'PY'
@@ -22,7 +22,7 @@ print(f"{sys.argv[1]}-linux-{platform.machine()}-glibc{os.confstr('CS_GNU_LIBC_V
 PY
 ```
 
-On the builder, export `role` (`hub` or `dispatcher`), `target` (that label), `release_id` (lowercase name), `sequence`, `source_commit`, `source_tree` (a checkout of that commit), `builder_python` (with a reviewed `setuptools`) and `stage` (a new directory):
+Use a builder of the same platform, because the wheels are built for the machine that runs the commands. Export `role`, `target` (that label), `release_id` (lowercase name), `sequence`, `source_commit`, `source_tree` (a checkout of that commit), `builder_python` (with a reviewed `setuptools`) and `stage` (a new directory):
 
 ```sh
 "$builder_python" -m pip wheel --only-binary=:all: --wheel-dir "$stage/wheels" -r <locked-requirements>
@@ -177,10 +177,10 @@ On a Hub, first [test the release on an isolated copy](operations.md#upgrade-an-
    ```
 
 3. Install the rendered files. Write `{"v":1,"role":"<role>","max":"<id>"}` to `/var/lib/bb-release/high-water` with mode `0600`.
-4. Run `systemctl daemon-reload` and start the serving unit. On a Hub, require `ready: true` from `hub status`. On a node, run `remote maintain` and require `server_confirmed: true` from `remote status`.
+4. Run `systemctl daemon-reload` and start the serving unit. On a Hub, require `ready: true` from `hub status`, run with `runuser` alone because this shell already holds the lock. On a node, run `remote maintain` and require `server_confirmed: true` from `remote status`.
 5. Release the lock with `exec 9>&-`, start the timers and reopen the ingress and clients.
 
-If step 4 fails, stop the serving unit. If the storage and node credentials are confirmed unchanged, restore the copies and start the previous installation. Otherwise keep the current state and repair the new release.
+If step 4 fails, stop the serving unit. If the storage and node credentials are confirmed unchanged, restore the copies, run `systemctl daemon-reload`, start the previous installation and finish with step 5. Otherwise keep the current state and repair the new release.
 
 ## Switch releases
 
@@ -201,9 +201,9 @@ bb-release-switch begin hub "$from" "$to"
 Use `rollback` in place of `begin` to return to an older release, and `dispatcher` in place of `hub` on a node. The program stops at two points with exit 6:
 
 - `stage=waiting result=render` — install the rendered files of the selected release, then run `bb-release-switch resume hub`.
-- `stage=waiting result=commit` — the new release is running. Check identity, queue and delivery, then run `bb-release-switch commit hub`, or `bb-release-switch reject hub` to go back. After `reject`, commit the old release the same way.
+- `stage=waiting result=commit` — the new release is running. Check identity, queue and delivery with read-only commands, run with `runuser` alone because `hub_locked` refuses during a switch. Then run `bb-release-switch commit hub`, or `bb-release-switch reject hub` to go back. After `reject`, commit the old release the same way.
 
-After a crash or reboot, run `resume`. The program keeps its state in `/var/lib/bb-release`; leave those files, `/opt/bb/current` and the hold files to it. Reopen the ingress and clients after `stage=done`.
+After a crash or reboot, run `resume`. If it interrupted the installation of rendered files, finish installing them first. The program keeps its state in `/var/lib/bb-release`; leave those files, `/opt/bb/current` and the hold files to it. Reopen the ingress and clients after `stage=done`.
 
 | Exit | Meaning |
 | --- | --- |

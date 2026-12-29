@@ -31,7 +31,7 @@ def _guide_command(guide: str, expected: list[str]) -> list[str]:
     for block in SH_BLOCK_PATTERN.findall(guide):
         for line in block.splitlines():
             stripped = line.strip()
-            if not stripped.startswith(('"$cli"', "babojubus ")):
+            if not stripped.startswith('"$cli"'):
                 continue
             tokens = shlex.split(stripped)
             if tokens == expected:
@@ -343,7 +343,7 @@ class SetupModes(unittest.TestCase):
         recovery_text = (hub_bundle / "references/recovery.md").read_text(encoding="utf-8")
         restore_cmd = _guide_command(
             recovery_text,
-            ["babojubus", "--config", "$config", "remote", "connect",
+            ["$cli", "--config", "$config", "remote", "connect",
              "--restore-node", "NODE_ID", "--expect-hub-id", "HUB_ID"],
         )
         health_cmd = _guide_command(
@@ -412,7 +412,7 @@ class SetupModes(unittest.TestCase):
         def run(guide, operation):
             line, = [
                 line.strip() for line in guide.splitlines()
-                if line.strip().startswith('"$cli"') and operation in line
+                if line.strip().startswith('"$cli" --config "$config"') and operation in line
             ]
             args = [values.get(arg, arg) for arg in shlex.split(line)]
             out = StringIO()
@@ -477,7 +477,7 @@ class SetupModes(unittest.TestCase):
 
         # The backup is older than the suspension, so the restore has to apply it again.
         tokens = _guide_command(recovery, [
-            "babojubus", "--config", "$isolated_config", "hub", "restore",
+            "$cli", "--config", "$isolated_config", "hub", "restore",
             "--from", "$recovered_hub/snapshot", "--stage", "$stage",
             "--expected-hub-id", "$hub_id", "--expected-origin", "$origin",
             "--revoke-node", "NODE_ID", "--suspend-worker", "WORKER_ID",

@@ -155,14 +155,14 @@ systemctl enable --now bb-expiry@hub.timer
 
 On a node's machine, install the service and timer without the guard and enable `bb-expiry@dispatcher.timer`.
 
-Alert when `bb-expiry-hub-guard.service` or `bb-expiry@hub.service` fails. The guard exits 5 when a backup or another operation is running and 4 when `/run/bb-window` is missing or unsafe. For the check itself, read `systemctl show -p ExecMainStatus bb-expiry@hub.service`.
+Alert when `bb-expiry-hub-guard.service`, `bb-expiry@hub.service` or a node's `bb-expiry@dispatcher.service` fails. The guard exits 5 when a backup or another operation is running and 4 when `/run/bb-window` is missing or unsafe. For the check itself, read `systemctl show -p ExecMainStatus bb-expiry@hub.service`.
 
 ## Move an existing Hub
 
 Keep the Hub ID, origins, key and enrolled nodes. Agree on a maintenance window and get approval for the switch.
 
 1. **Record** `hub nodes`, `hub workers list`, the Hub ID, origins, listeners, each node's route, and every service or timer of the old Hub with its startup setting.
-2. **Prepare** the account, files, `bb-hub.service`, ingress and tunnels above without starting them. Copy the config with the new paths.
+2. **Prepare** the account, files, `bb-hub.service`, ingress and tunnels above without starting them. Copy the config, and any `shared_profiles_file` it names, to `/etc/bb/hub` and set the new paths.
 3. **Stop** the old Hub and its public ingress and disable their automatic start. [Back up and check it](recovery.md#back-up).
 4. **Copy** the stopped database, with its `-wal` and `-shm` files if present, to `/var/lib/bb-hub` and the key to `/etc/bb/hub/store.key`. Set owner `bb-hub` and mode `0600`. Leave the originals unchanged.
 5. **Check** `doctor --json`, then compare `hub nodes` and `hub workers list` with the record.
@@ -172,7 +172,7 @@ Keep the Hub ID, origins, key and enrolled nodes. Agree on a maintenance window 
 
 If a check fails before step 8 and before any new writes or notices, return to the old Hub:
 
-1. Stop and disable the new Hub, its ingress and the tunnel of each switched node.
+1. Stop and disable the new Hub, its ingress, and the tunnel and `sshd` service of each switched node.
 2. Restore the recorded startup settings and start the old Hub and its ingress.
 3. Restore the former route of each switched node and require `server_confirmed: true`.
 
